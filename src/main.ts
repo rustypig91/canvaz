@@ -5025,6 +5025,7 @@ interface TraceEntry {
 // row, keyed by the row element so the expansion table can show them without
 // re-decoding in TS. Auto-cleared when a row is evicted (element GC'd).
 const traceRowSignals = new WeakMap<HTMLTableRowElement, (number | null)[]>();
+const traceExpansionMessages = new WeakMap<HTMLTableRowElement, DbcMessage>();
 
 type TraceMode = "overwrite" | "append";
 type TraceDataFormat = "hex" | "dec" | "ascii";
@@ -5478,7 +5479,8 @@ function updateTraceRowEl(tr: HTMLTableRowElement, entry: TraceEntry) {
         else tr.dataset.err = error;
         tr.classList.toggle("dbc-match", entry.messageName !== null);
     }
-    tr.style.display = traceRowVisible(entry.channelHandle, entry.canId, entry.data, entry.direction, entry.cycleTimeMs, entry.dlc, entry.messageName, entry.j1939) ? "" : "none";
+    const visible = traceRowVisible(entry.channelHandle, entry.canId, entry.data, entry.direction, entry.cycleTimeMs, entry.dlc, entry.messageName, entry.j1939);
+    tr.style.display = visible ? "" : "none";
     const gc = (k: string) => tr.querySelector<HTMLTableCellElement>(`[data-col="${k}"]`);
     const tsCell = gc("ts"); if (tsCell) tsCell.textContent = fmtElapsed(entry.timestampMs);
     const formatCell = gc("format");
@@ -5502,8 +5504,10 @@ function updateTraceRowEl(tr: HTMLTableRowElement, entry: TraceEntry) {
     // Refresh open expansion row with updated signal values + current min/max
     const next = tr.nextElementSibling as HTMLTableRowElement | null;
     if (next?.dataset.expand) {
-        const msg = dbcMessageFor(entry.channelHandle, entry.canId, entry.isExtended, entry.dbcMessageId);
-        if (!msg || next.dataset.msgid !== String(msg.key ?? msg.id)) {
+        const msg = visible ? dbcMessageFor(entry.channelHandle, entry.canId, entry.isExtended, entry.dbcMessageId) : null;
+        // Signal cells follow the DBC definition used to build the expansion.
+        // Reloading the DBC can change their order while keeping the same ID.
+        if (!msg || traceExpansionMessages.get(next) !== msg) {
             collapseTraceRow(tr, next);
         } else {
             const vals = entry.signals; // interleaved [value, raw], index-aligned with msg.signals
@@ -6573,6 +6577,7 @@ function expandTraceRow(tr: HTMLTableRowElement) {
 
     const expandTr = document.createElement("tr");
     expandTr.dataset.expand = "1";
+    traceExpansionMessages.set(expandTr, msg);
     // Identity for the inline signal plots (DBC message id, not the wire id).
     expandTr.dataset.handle = String(trHandle);
     expandTr.dataset.msgid = String(msg.key ?? msg.id);

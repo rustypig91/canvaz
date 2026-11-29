@@ -545,6 +545,47 @@ test("Trace keeps live FD flags and clipped payload tooltips current", () => {
     assert.equal(tooltipEl.textContent, `${"AB ".repeat(63)}CD`);
 });
 
+test("Trace closes expanded details when the latest FD frame is filtered out or its DBC is reloaded", () => {
+    const message = { id: 0x123, signals: [] };
+    for (const change of ["payload", "reload"]) {
+        let definition = message;
+        const row = {
+            dataset: { msg: "FD message" }, style: {},
+            classList: { contains: name => name === "dbc-match", add() {} },
+            querySelector: () => null,
+            after(expansion) { this.nextElementSibling = expansion; },
+        };
+        const ctx = harness(["expandTraceRow", "updateTraceRowEl", "traceRowDbcMessageId"], {
+            dbcMessageFor: () => definition,
+            traceExpansionMessages: new WeakMap(), traceRowSignals: new WeakMap(),
+            traceRowVisible: (_handle, _id, bytes) => bytes[63] === 0xAB,
+            visibleTraceCols: () => [],
+            document: { createElement: () => ({ dataset: {}, appendChild() {}, querySelectorAll: () => [] }) },
+            collapseTraceRow(parent, expansion) {
+                assert.equal(parent, row);
+                assert.equal(expansion, row.nextElementSibling);
+                row.nextElementSibling = null;
+            },
+        });
+        const entry = {
+            format: "fd", direction: "rx", dbcMessageId: message.id, messageName: "FD message",
+            timestampMs: 1, dlc: 64, data: Array(64).fill(0xAB), signals: [],
+        };
+
+        ctx.expandTraceRow(row);
+        const expansion = row.nextElementSibling;
+        assert.ok(expansion);
+        ctx.updateTraceRowEl(row, entry);
+        assert.equal(row.nextElementSibling, expansion);
+
+        if (change === "payload") entry.data[63] = 0xCD;
+        else definition = { ...message, signals: [{ name: "NewSignal" }] };
+        ctx.updateTraceRowEl(row, entry);
+        assert.equal(row.nextElementSibling, null, change);
+        assert.equal(row.style.display, change === "payload" ? "none" : "");
+    }
+});
+
 test("Trace reuses the CAN ID and message cells until the message changes", () => {
     const replacements = [];
     const canIdCell = { set outerHTML(_) { assert.fail("CAN ID is part of the overwrite key"); } };
