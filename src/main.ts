@@ -2513,9 +2513,13 @@ document.addEventListener("mouseout", (e) => {
     // hide once the pointer leaves it (and isn't entering another tipped element
     // — that case re-fires mouseover and swaps the text instantly).
     if (related && related.closest("[data-tip]") === tipTarget) return;
+    hideTooltip();
+});
+
+function hideTooltip() {
     tipTarget = null;
     if (tooltipEl) tooltipEl.style.display = "none";
-});
+}
 
 function showFilterMenu(
     x: number, y: number,
@@ -5004,7 +5008,7 @@ interface TraceEntry {
     format: FrameFormat;
     brs: boolean;
     esi: boolean;
-    dbcMessageId?: number | null;
+    dbcMessage: DbcMessage | null;
     dlc: number;
     data: number[];
     messageName: string | null;
@@ -5021,11 +5025,8 @@ interface TraceEntry {
     signals: (number | null)[];
 }
 
-// Decoded signal values (interleaved [value, raw] pairs) for each rendered trace
-// row, keyed by the row element so the expansion table can show them without
-// re-decoding in TS. Auto-cleared when a row is evicted (element GC'd).
-const traceRowSignals = new WeakMap<HTMLTableRowElement, (number | null)[]>();
-const traceExpansionMessages = new WeakMap<HTMLTableRowElement, DbcMessage>();
+// Live signal pairs use the order of the DBC definition that decoded the frame.
+const traceRowDecoded = new WeakMap<HTMLTableRowElement, Pick<TraceEntry, "dbcMessage" | "signals">>();
 
 type TraceMode = "overwrite" | "append";
 type TraceDataFormat = "hex" | "dec" | "ascii";
@@ -5392,12 +5393,8 @@ function buildTraceCellHtml(key: string, entry: TraceEntry): string {
     }
 }
 
-function traceRowDbcMessageId(tr: HTMLTableRowElement): number | null | undefined {
-    const id = tr.dataset.dbcMessageId;
-    return id === undefined ? undefined : id === "" ? null : Number(id);
-}
-
 function entryFromRow(tr: HTMLTableRowElement): TraceEntry {
+    const decoded = traceRowDecoded.get(tr);
     return {
         data: JSON.parse(tr.dataset.bytes ?? "[]"),
         channelHandle: parseInt(tr.dataset.channelHandle ?? "0"),
@@ -5406,7 +5403,7 @@ function entryFromRow(tr: HTMLTableRowElement): TraceEntry {
         format: tr.dataset.format === "fd" ? "fd" : "classical",
         brs: tr.dataset.brs === "1",
         esi: tr.dataset.esi === "1",
-        dbcMessageId: traceRowDbcMessageId(tr),
+        dbcMessage: decoded?.dbcMessage ?? null,
         timestampMs: parseInt(tr.dataset.ts ?? "0"),
         direction: (tr.dataset.dir as "rx" | "tx" | "err") ?? "rx",
         messageName: tr.dataset.msg || null,
@@ -5422,14 +5419,14 @@ function entryFromRow(tr: HTMLTableRowElement): TraceEntry {
                 da: parseInt(tr.dataset.da ?? "255"),
             }
             : null,
-        signals: traceRowSignals.get(tr) ?? [],
+        signals: decoded?.signals ?? [],
     };
 }
 
 function buildTraceRow(entry: TraceEntry): HTMLTableRowElement {
     const tr = document.createElement("tr");
     traceEntryRows.set(entry, tr);
-    traceRowSignals.set(tr, entry.signals);
+    traceRowDecoded.set(tr, { dbcMessage: entry.dbcMessage, signals: entry.signals });
     tr.dataset.bytes = JSON.stringify(entry.data);
     tr.dataset.channelHandle = String(entry.channelHandle);
     tr.dataset.canid = String(entry.canId);
@@ -5441,8 +5438,6 @@ function buildTraceRow(entry: TraceEntry): HTMLTableRowElement {
     tr.dataset.format = entry.format;
     tr.dataset.brs = entry.brs ? "1" : "0";
     tr.dataset.esi = entry.esi ? "1" : "0";
-    if (entry.dbcMessageId === undefined) delete tr.dataset.dbcMessageId;
-    else tr.dataset.dbcMessageId = entry.dbcMessageId === null ? "" : String(entry.dbcMessageId);
     tr.dataset.cycle = entry.cycleTimeMs != null ? String(entry.cycleTimeMs) : "";
     if (entry.reassembled) tr.dataset.reassembled = "1";
     if (entry.error) tr.dataset.err = entry.error;
@@ -5458,16 +5453,27 @@ function buildTraceRow(entry: TraceEntry): HTMLTableRowElement {
     return tr;
 }
 
+function updateTraceSignalCell(cell: HTMLElement | undefined, value: number | undefined, raw: number | undefined) {
+    if (!cell) return;
+    cell.textContent = value === undefined ? "—" : formatSigValue(value, "");
+    if (raw === undefined) {
+        delete cell.dataset.tip;
+        if (tipTarget === cell) hideTooltip();
+    } else {
+        cell.dataset.tip = `Raw: ${raw}`;
+        if (tipTarget === cell && tooltipEl) tooltipEl.textContent = cell.dataset.tip;
+    }
+}
+
 function updateTraceRowEl(tr: HTMLTableRowElement, entry: TraceEntry) {
-    traceRowSignals.set(tr, entry.signals);
+    const previousMessage = traceRowDecoded.get(tr)?.dbcMessage;
+    traceRowDecoded.set(tr, { dbcMessage: entry.dbcMessage, signals: entry.signals });
     tr.dataset.bytes = JSON.stringify(entry.data);
     tr.dataset.ts = String(entry.timestampMs);
     tr.dataset.dlc = String(entry.dlc);
     tr.dataset.format = entry.format;
     tr.dataset.brs = entry.brs ? "1" : "0";
     tr.dataset.esi = entry.esi ? "1" : "0";
-    if (entry.dbcMessageId === undefined) delete tr.dataset.dbcMessageId;
-    else tr.dataset.dbcMessageId = entry.dbcMessageId === null ? "" : String(entry.dbcMessageId);
     tr.dataset.cycle = entry.cycleTimeMs != null ? String(entry.cycleTimeMs) : "";
     if (entry.reassembled) tr.dataset.reassembled = "1"; else delete tr.dataset.reassembled;
     const messageName = entry.messageName ?? "";
@@ -5504,10 +5510,8 @@ function updateTraceRowEl(tr: HTMLTableRowElement, entry: TraceEntry) {
     // Refresh open expansion row with updated signal values + current min/max
     const next = tr.nextElementSibling as HTMLTableRowElement | null;
     if (next?.dataset.expand) {
-        const msg = visible ? dbcMessageFor(entry.channelHandle, entry.canId, entry.isExtended, entry.dbcMessageId) : null;
-        // Signal cells follow the DBC definition used to build the expansion.
-        // Reloading the DBC can change their order while keeping the same ID.
-        if (!msg || traceExpansionMessages.get(next) !== msg) {
+        const msg = entry.dbcMessage;
+        if (!visible || !msg || previousMessage !== msg) {
             collapseTraceRow(tr, next);
         } else {
             const vals = entry.signals; // interleaved [value, raw], index-aligned with msg.signals
@@ -5518,23 +5522,14 @@ function updateTraceRowEl(tr: HTMLTableRowElement, entry: TraceEntry) {
             msg.signals.forEach((sig: DbcSignal, i: number) => {
                 // Null pairs mark signals of a multiplexer group not active in this frame.
                 const hasVal = 2 * i + 1 < vals.length && vals[2 * i] != null;
-                if (valCells[i]) {
-                    valCells[i].textContent = hasVal ? formatSigValue(vals[2 * i]!, "") : "—";
-                    if (hasVal) valCells[i].dataset.tip = `Raw: ${vals[2 * i + 1]}`;
-                }
+                updateTraceSignalCell(valCells[i], hasVal ? vals[2 * i]! : undefined, hasVal ? vals[2 * i + 1]! : undefined);
                 // Keyed by the DBC message id (not the wire id): J1939 frames from
                 // different senders share the same signal series.
                 const key = plotKey(entry.channelHandle, msg.key ?? msg.id, sig.name);
                 const mn = signalMinValues.get(key);
                 const mx = signalMaxValues.get(key);
-                if (minCells[i]) {
-                    minCells[i].textContent = mn !== undefined ? formatSigValue(mn, "") : "—";
-                    if (mn !== undefined) minCells[i].dataset.tip = `Raw: ${physToRaw(sig, mn)}`;
-                }
-                if (maxCells[i]) {
-                    maxCells[i].textContent = mx !== undefined ? formatSigValue(mx, "") : "—";
-                    if (mx !== undefined) maxCells[i].dataset.tip = `Raw: ${physToRaw(sig, mx)}`;
-                }
+                updateTraceSignalCell(minCells[i], mn, mn === undefined ? undefined : physToRaw(sig, mn));
+                updateTraceSignalCell(maxCells[i], mx, mx === undefined ? undefined : physToRaw(sig, mx));
                 if (enumCells[i]) enumCells[i].textContent = hasVal ? (enumLabelForRaw(sig, vals[2 * i + 1]!) || "—") : "—";
             });
         }
@@ -5632,7 +5627,7 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
             format: ev.format ?? "classical",
             brs: ev.brs ?? false,
             esi: ev.esi ?? false,
-            dbcMessageId: ev.dbc_message_id,
+            dbcMessage: msg,
             dlc: ev.dlc,
             data: ev.data,
             messageName,
@@ -5724,8 +5719,7 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
 // messages the list can be a subset of the DBC's — align by name against the
 // message's signal order and fill the gaps with null pairs, mirroring the
 // live-event layout.
-function interleaveFrameSignals(f: FrameInfo): (number | null)[] {
-    const msg = dbcMessageFor(f.channel_handle, f.can_id, f.is_extended, f.dbc_message_id);
+function interleaveFrameSignals(f: FrameInfo, msg = dbcMessageFor(f.channel_handle, f.can_id, f.is_extended, f.dbc_message_id)): (number | null)[] {
     if (!msg || (msg.signals.length === f.signals.length && msg.signals.every((sig, i) => sig.name === f.signals[i].name))) {
         return f.signals.flatMap(s => [s.value, s.raw]);
     }
@@ -5762,6 +5756,7 @@ async function loadTraceFrames() {
         } else {
             traceSeenNoJ1939 = true;
         }
+        const msg = dbcMessageFor(f.channel_handle, f.can_id, f.is_extended, f.dbc_message_id);
         return {
             channelHandle: f.channel_handle,
             canId: f.can_id,
@@ -5769,7 +5764,7 @@ async function loadTraceFrames() {
             format: f.format ?? "classical",
             brs: f.brs ?? false,
             esi: f.esi ?? false,
-            dbcMessageId: f.dbc_message_id,
+            dbcMessage: msg,
             dlc: f.dlc,
             data: f.data,
             messageName: f.message_name,
@@ -5781,7 +5776,7 @@ async function loadTraceFrames() {
             error: f.error ?? null,
             // get_frames returns named signals; flatten to the interleaved
             // [value, raw] layout used everywhere else (same DBC order).
-            signals: interleaveFrameSignals(f),
+            signals: interleaveFrameSignals(f, msg),
         };
     }).reverse();
     return true;
@@ -6568,16 +6563,14 @@ async function toggleTracePlot(sigRow: HTMLTableRowElement, handle: number, msgI
 function expandTraceRow(tr: HTMLTableRowElement) {
     if (!tr.classList.contains("dbc-match") || tr.classList.contains("trace-row-expanded")) return;
 
-    const trHandle = parseInt(tr.dataset.channelHandle ?? "0");
-    const canId = parseInt(tr.dataset.canid ?? "0");
-    const msg = dbcMessageFor(trHandle, canId, tr.dataset.ext === "1", traceRowDbcMessageId(tr));
+    const decoded = traceRowDecoded.get(tr);
+    const msg = decoded?.dbcMessage;
     if (!msg) return;
-    // Interleaved [value, raw] pairs, index-aligned with msg.signals.
-    const vals = traceRowSignals.get(tr) ?? [];
+    const vals = decoded.signals;
+    const trHandle = parseInt(tr.dataset.channelHandle ?? "0");
 
     const expandTr = document.createElement("tr");
     expandTr.dataset.expand = "1";
-    traceExpansionMessages.set(expandTr, msg);
     // Identity for the inline signal plots (DBC message id, not the wire id).
     expandTr.dataset.handle = String(trHandle);
     expandTr.dataset.msgid = String(msg.key ?? msg.id);
@@ -6626,6 +6619,7 @@ function collapseTraceRow(tr: HTMLTableRowElement, expandTr: HTMLTableRowElement
     for (const plotTr of [...tracePlots.keys()]) {
         if (expandTr.contains(plotTr)) destroyTracePlot(plotTr);
     }
+    if (tipTarget && expandTr.contains(tipTarget)) hideTooltip();
     expandTr.remove();
     tr.classList.remove("trace-row-expanded");
 }
@@ -6974,10 +6968,7 @@ function startBusStatsPoll() {
 function stopBusStatsPoll() {
     if (busStatsTimer) { clearInterval(busStatsTimer); busStatsTimer = null; }
     // Removing a hovered chip fires no mouseout — hide its tooltip explicitly.
-    if (tipTarget && tipTarget.closest("#bus-stats")) {
-        tipTarget = null;
-        if (tooltipEl) tooltipEl.style.display = "none";
-    }
+    if (tipTarget?.closest("#bus-stats")) hideTooltip();
     document.getElementById("bus-stats")!.innerHTML = "";
 }
 

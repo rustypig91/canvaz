@@ -528,7 +528,7 @@ test("Trace keeps live FD flags and clipped payload tooltips current", () => {
     const row = { dataset: {}, style: {}, classList: { toggle() {} }, querySelector: key => cells[key] };
     const tooltipEl = { textContent: "" };
     const ctx = harness(["updateTraceRowEl", "traceFormatLabel", "updateTraceDataCell", "fmtData"], {
-        traceDataFormat: "hex", traceRowSignals: new WeakMap(), traceRowVisible: () => true,
+        traceDataFormat: "hex", traceRowDecoded: new WeakMap(), traceRowVisible: () => true,
         tipTarget: formatCell, tooltipEl,
     });
     const entry = {
@@ -548,16 +548,14 @@ test("Trace keeps live FD flags and clipped payload tooltips current", () => {
 test("Trace closes expanded details when the latest FD frame is filtered out or its DBC is reloaded", () => {
     const message = { id: 0x123, signals: [] };
     for (const change of ["payload", "reload"]) {
-        let definition = message;
         const row = {
             dataset: { msg: "FD message" }, style: {},
             classList: { contains: name => name === "dbc-match", add() {} },
             querySelector: () => null,
             after(expansion) { this.nextElementSibling = expansion; },
         };
-        const ctx = harness(["expandTraceRow", "updateTraceRowEl", "traceRowDbcMessageId"], {
-            dbcMessageFor: () => definition,
-            traceExpansionMessages: new WeakMap(), traceRowSignals: new WeakMap(),
+        const ctx = harness(["expandTraceRow", "updateTraceRowEl"], {
+            traceRowDecoded: new WeakMap(),
             traceRowVisible: (_handle, _id, bytes) => bytes[63] === 0xAB,
             visibleTraceCols: () => [],
             document: { createElement: () => ({ dataset: {}, appendChild() {}, querySelectorAll: () => [] }) },
@@ -568,10 +566,11 @@ test("Trace closes expanded details when the latest FD frame is filtered out or 
             },
         });
         const entry = {
-            format: "fd", direction: "rx", dbcMessageId: message.id, messageName: "FD message",
+            format: "fd", direction: "rx", dbcMessage: message, messageName: "FD message",
             timestampMs: 1, dlc: 64, data: Array(64).fill(0xAB), signals: [],
         };
 
+        ctx.updateTraceRowEl(row, entry);
         ctx.expandTraceRow(row);
         const expansion = row.nextElementSibling;
         assert.ok(expansion);
@@ -579,7 +578,7 @@ test("Trace closes expanded details when the latest FD frame is filtered out or 
         assert.equal(row.nextElementSibling, expansion);
 
         if (change === "payload") entry.data[63] = 0xCD;
-        else definition = { ...message, signals: [{ name: "NewSignal" }] };
+        else entry.dbcMessage = { ...message, signals: [{ name: "NewSignal" }] };
         ctx.updateTraceRowEl(row, entry);
         assert.equal(row.nextElementSibling, null, change);
         assert.equal(row.style.display, change === "payload" ? "none" : "");
@@ -597,7 +596,7 @@ test("Trace reuses the CAN ID and message cells until the message changes", () =
     };
     const ctx = harness(["updateTraceRowEl"], {
         buildTraceCellHtml: (col, entry) => [col, entry.messageName, entry.error],
-        traceRowSignals: new WeakMap(), traceRowVisible: () => true,
+        traceRowDecoded: new WeakMap(), traceRowVisible: () => true,
     });
     const entry = { data: [], signals: [], timestampMs: 1, dlc: 0, messageName: "First" };
     ctx.updateTraceRowEl(row, entry);
@@ -617,28 +616,55 @@ test("Trace reuses the CAN ID and message cells until the message changes", () =
     assert.equal(replacements.length, 2);
 });
 
-test("Trace rows keep an explicit DBC mismatch through expansion and column rebuilds", () => {
-    const message = { id: 0, signals: [] };
-    const ctx = harness(["buildTraceRow", "entryFromRow", "expandTraceRow", "traceRowDbcMessageId", "dbcMessageFor", "dbcMessageId"], {
-        channels: new Map([[1, { dbc: { messages: { 0: message } }, config: {} }]]),
-        traceEntryRows: new WeakMap(), traceRowSignals: new WeakMap(),
+test("Trace expansion uses the definition that decoded the row's signals", () => {
+    const message = { id: 0, signals: [{ name: "OriginalSignal" }] };
+    const replacement = { id: 0, signals: [{ name: "ReplacementSignal" }] };
+    const channel = { dbc: { messages: { 0: message } }, config: {} };
+    const ctx = harness(["buildTraceRow", "entryFromRow", "expandTraceRow", "dbcMessageFor"], {
+        channels: new Map([[1, channel]]), traceEntryRows: new WeakMap(), traceRowDecoded: new WeakMap(),
         traceRowVisible: () => true, visibleTraceCols: () => [],
-        document: { createElement: tag => {
-            assert.equal(tag, "tr", "an incompatible frame must not open a signal expansion");
-            return { dataset: {}, classList: { add() {}, contains: name => name === "dbc-match" } };
-        } },
+        plotKey: () => "signal", signalMinValues: new Map(), signalMaxValues: new Map(),
+        formatSigValue: String,
+        document: { createElement: () => ({
+            dataset: {}, classList: { add() {}, contains: name => name === "dbc-match" },
+            after(expansion) { this.expansion = expansion; },
+            appendChild(cell) { this.cell = cell; },
+        }) },
     });
     const entry = {
         channelHandle: 1, canId: 0, isExtended: false, timestampMs: 100, format: "fd",
         direction: "rx", messageName: null, dlc: 0, data: [], signals: [],
     };
-    const unmatched = ctx.buildTraceRow({ ...entry, dbcMessageId: null });
-    assert.equal(ctx.entryFromRow(unmatched).dbcMessageId, null);
+    const unmatched = ctx.buildTraceRow({ ...entry, dbcMessage: ctx.dbcMessageFor(1, 0, false, null) });
+    assert.equal(ctx.entryFromRow(unmatched).dbcMessage, null);
     ctx.expandTraceRow(unmatched);
-    const decoded = ctx.buildTraceRow({ ...entry, dbcMessageId: 0 });
-    assert.equal(ctx.entryFromRow(decoded).dbcMessageId, 0);
-    const legacy = ctx.buildTraceRow(entry);
-    assert.equal(ctx.entryFromRow(legacy).dbcMessageId, undefined);
+    assert.equal(unmatched.expansion, undefined);
+
+    const decoded = ctx.buildTraceRow({ ...entry, messageName: "FD message",
+        dbcMessage: ctx.dbcMessageFor(1, 0, false, 0), signals: [33, 11] });
+    channel.dbc.messages[0] = replacement;
+    assert.equal(ctx.entryFromRow(decoded).dbcMessage, message);
+    ctx.expandTraceRow(decoded);
+    assert.match(decoded.expansion.cell.innerHTML, /OriginalSignal/);
+    assert.match(decoded.expansion.cell.innerHTML, /data-tip="Raw: 11">33/);
+    assert.doesNotMatch(decoded.expansion.cell.innerHTML, /ReplacementSignal/);
+});
+
+test("Trace updates a hovered signal tooltip and removes it when the mux signal becomes inactive", () => {
+    const cell = { dataset: { tip: "Raw: 11" } };
+    const tooltipEl = { textContent: "Raw: 11", style: { display: "block" } };
+    const ctx = harness(["updateTraceSignalCell", "hideTooltip"], {
+        tooltipEl, tipTarget: cell, formatSigValue: String,
+    });
+    ctx.updateTraceSignalCell(cell, 42, 14);
+    assert.equal(cell.textContent, "42");
+    assert.equal(cell.dataset.tip, "Raw: 14");
+    assert.equal(tooltipEl.textContent, "Raw: 14");
+    ctx.updateTraceSignalCell(cell, undefined, undefined);
+    assert.equal(cell.textContent, "—");
+    assert.equal(cell.dataset.tip, undefined);
+    assert.equal(ctx.tipTarget, null);
+    assert.equal(tooltipEl.style.display, "none");
 });
 
 test("retained CAN FD and Classical frames with the same ID track independent cycle times", async () => {
@@ -651,7 +677,7 @@ test("retained CAN FD and Classical frames with the same ID track independent cy
     const ctx = harness(["loadTraceFrames", "traceKey"], {
         invoke: async () => frames, traceMaxRows: 100, traceLoadGeneration: 0, traceLocalBuffer: [],
         traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),
-        traceSeenNoJ1939: false, interleaveFrameSignals: () => [],
+        traceSeenNoJ1939: false, dbcMessageFor: () => null, interleaveFrameSignals: () => [],
     });
     assert.equal(await ctx.loadTraceFrames(), true);
     const [classic, longFd, firstClassic, shortFd] = ctx.traceLocalBuffer;
