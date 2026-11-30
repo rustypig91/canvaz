@@ -417,7 +417,7 @@ test("a Socketcand disconnect before the open response leaves the channel discon
     assert.equal(h.ch.open, false);
     assert.equal(h.ch.error, "Socketcand disconnected");
     close.resolve();
-    assert.equal(await opening, false);
+    assert.equal(await opening, true);
     await error;
     assert.equal(h.timers.size, 1);
 });

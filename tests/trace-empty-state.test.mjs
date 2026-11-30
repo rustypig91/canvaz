@@ -176,7 +176,7 @@ for (const backend of ["socketcan", "socketcand"]) {
         h.context.onCanFrameBatch([frame(2)]);
         assert.deepEqual(decoded, []);
         finishClose();
-        assert.equal(await opening, false);
+        assert.equal(await opening, true);
         assert.equal(ch.open, false);
         assert.equal(ch.error, "Disconnected");
         assert.deepEqual(decoded, [["New", 1], ["New", 2]]);

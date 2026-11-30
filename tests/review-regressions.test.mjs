@@ -1318,13 +1318,13 @@ test("dropping a message or signal resolves its current DBC definition", () => {
     assert.equal(ctx.parseDragMessage(messageDrag), null);
 });
 
-test("a channel that fails during startup keeps its captured frames and gets a recovery attempt", async () => {
+test("the only local channel can disconnect before its open response without aborting capture", async () => {
     const opened = deferred();
-    const failed = { info: { backend: "socketcan" }, open: true };
-    const healthy = { info: { backend: "socketcan" }, open: true };
+    const opening = deferred();
+    const channel = { info: { backend: "socketcan" }, config: { mode: "fd" }, available: true, open: false };
     const recovery = [];
-    const ctx = harness(["startApp", "finishStartingCapture", "onChannelError", "onCanFrameBatch"], {
-        channels: new Map([[1, failed], [2, healthy]]),
+    const ctx = harness(["startApp", "finishStartingCapture", "openConfiguredChannels", "openChannelByHandle", "onChannelError", "onCanFrameBatch"], {
+        channels: new Map([[1, channel]]), ghostChannels: [],
         appRunning: false, appStartTime: 0, startingCapture: null, stoppingCapture: null,
         startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(),
         failedChannelCloses: new Map(), channelName: String,
@@ -1333,31 +1333,39 @@ test("a channel that fails during startup keeps its captured frames and gets a r
         traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(), traceSeenNoJ1939: false,
         signalLastValues: new Map(), signalLastRaw: new Map(), signalMinValues: new Map(), signalMaxValues: new Map(),
         signalValueEls: new Map(), signalRangeEls: new Map(), dbcMessageFor: () => null,
+        sigKeyCache: new Map(), pgnMapCache: new Map(),
         simEntries: new Map(), plotPanes: [],
         document: { getElementById: () => ({ value: "", classList: { add() {} } }) },
-        openConfiguredChannels: () => opened.promise, restoreProjectEntries: async () => {},
+        refreshHardware: async () => true, renderChannelList() {}, restoreProjectEntries: async () => {},
         clearTrace() {}, trimTraceRows() {}, updateTraceEmptyState() {}, reconcileSimMessages() {}, renderDbcTree() {},
         updatePauseViewBtn() {}, updateSimTxStatus() {}, startScrollLoop() {}, startBusStatsPoll() {},
         invoke: async command => {
+            if (command === "open_channel") {
+                opening.resolve();
+                return opened.promise;
+            }
             assert.equal(command, "get_capture_start_ms");
             return 100;
         },
     });
-    const frame = (sequence, channel_handle) => ({
-        sequence, channel_handle, can_id: 0x123, timestamp_ms: 100 + sequence,
+    const frame = sequence => ({
+        sequence, channel_handle: 1, can_id: 0x123, timestamp_ms: 100 + sequence,
         format: "fd", dlc: 12, data: Array(12).fill(0), signals: [],
     });
 
     const starting = ctx.startApp();
-    ctx.onCanFrameBatch([frame(1, 1)]);
+    await opening.promise;
+    ctx.onCanFrameBatch([frame(1)]);
     const handlingError = ctx.onChannelError({ channel_handle: 1, error: "adapter unplugged", fatal: true });
     await ctx.failedChannelCloses.get(1);
-    assert.equal(failed.open, false);
     assert.deepEqual(recovery, []);
-    ctx.onCanFrameBatch([frame(2, 2)]);
-    opened.resolve(true);
+    ctx.onCanFrameBatch([frame(2)]);
+    opened.resolve(null);
     await Promise.all([starting, handlingError]);
 
+    assert.equal(ctx.appRunning, true);
+    assert.equal(channel.open, false);
+    assert.equal(channel.error, "adapter unplugged");
     assert.deepEqual(Array.from(ctx.traceLocalBuffer, entry => entry.sequence), [2, 1]);
     assert.deepEqual(recovery, [1]);
 });

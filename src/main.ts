@@ -2255,7 +2255,8 @@ async function openChannelByHandle(handle: number, resumeCapture = false): Promi
     // RX can emit frames before the open response reaches the webview.
     // Release them after installing their DBC, even if RX has since failed.
     if (opening.frames.length) onCanFrameBatch(opening.frames);
-    return !opening.failed;
+    // Startup can retain frames and recover even if RX has already stopped.
+    return true;
 }
 
 // ── Channel error handling / recovery ─────────────────────────────────────────
@@ -2354,7 +2355,7 @@ async function recoverChannel(handle: number, resumeCapture: boolean) {
     await failedChannelCloses.get(handle);
     const ch = channels.get(handle);
     if (!appRunning || !ch || ch.open) return;
-    if (!await openChannelByHandle(handle, resumeCapture) || !appRunning) return;
+    if (!await openChannelByHandle(handle, resumeCapture) || !ch.open || !appRunning) return;
     if (resumeCapture) log("info", `Channel ${channelName(handle)} recovered`);
     renderChannelList();
     reconcileSimMessages(handle);
