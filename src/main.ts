@@ -5472,9 +5472,11 @@ function applyTraceSort() {
 
     const rows = Array.from(tbody.rows).filter(r => !(r as HTMLTableRowElement).dataset.expand) as HTMLTableRowElement[];
     const dir = traceSortDir === "asc" ? 1 : -1;
-    const keyed = rows.map(r => ({ r, k: traceRowSortKey(r, col) }));
-    // Array.sort is stable, so ties keep their arrival order and don't jitter.
-    keyed.sort((a, b) => dir * compareSortKeys(a.k, b.k));
+    const newestFirst = traceMode === "append";
+    const keyed = rows.map(r => ({ r, k: traceRowSortKey(r, col), sequence: Number(r.dataset.sequence) }));
+    // Delayed frames can enter between rows from different sort groups.
+    // Keep equal keys in capture order (newest first) in Append mode.
+    keyed.sort((a, b) => dir * compareSortKeys(a.k, b.k) || (newestFirst ? b.sequence - a.sequence : 0));
 
     if (keyed.every((e, i) => e.r === rows[i])) return; // already sorted
 
@@ -5574,6 +5576,7 @@ function buildTraceRow(entry: TraceEntry): HTMLTableRowElement {
     const tr = document.createElement("tr");
     traceEntryRows.set(entry, tr);
     traceRowDecoded.set(tr, { dbcMessage: entry.dbcMessage, dbcRevision: entry.dbcRevision, signals: entry.signals });
+    tr.dataset.sequence = String(entry.sequence);
     tr.dataset.bytes = JSON.stringify(entry.data);
     tr.dataset.channelHandle = String(entry.channelHandle);
     tr.dataset.canid = String(entry.canId);
@@ -5880,13 +5883,22 @@ let traceAppendRenderPending = false;
 
 function renderAppendTrace() {
     traceAppendRenderPending = false;
-    destroyAllTracePlots();
     const tbody = document.getElementById("trace-tbody") as HTMLTableSectionElement;
     const frag = document.createDocumentFragment();
     for (const entry of traceLocalBuffer) {
-        if (traceRowVisible(entry.channelHandle, entry.canId, entry.data, entry.direction, entry.cycleTimeMs, entry.dlc, entry.messageName, entry.j1939)) {
-            frag.appendChild(buildTraceRow(entry));
-        }
+        if (!traceRowVisible(entry.channelHandle, entry.canId, entry.data, entry.direction, entry.cycleTimeMs, entry.dlc, entry.messageName, entry.j1939)) continue;
+        const row = traceEntryRows.get(entry) ?? buildTraceRow(entry);
+        const expansion = row.nextElementSibling as HTMLTableRowElement | null;
+        frag.appendChild(row);
+        if (expansion?.dataset.expand) frag.appendChild(expansion);
+    }
+    // Only filtered or evicted rows remain in the table. Release their plots
+    // and tooltips while keeping the details attached to retained rows.
+    for (const row of Array.from(tbody.rows)) {
+        if (row.dataset.expand) continue;
+        const expansion = row.nextElementSibling as HTMLTableRowElement | null;
+        if (expansion?.dataset.expand) collapseTraceRow(row, expansion);
+        if (tipTarget && row.contains(tipTarget)) hideTooltip();
     }
     tbody.replaceChildren(frag);
     applyTraceSort();

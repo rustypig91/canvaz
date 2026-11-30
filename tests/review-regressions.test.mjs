@@ -1054,7 +1054,7 @@ test("Append Trace retains paused frames after backend history expires", async (
     assert.deepEqual(rendered.at(-1), [6, 5, 4]);
 });
 
-test("Trace inserts delayed reconnect frames by sequence and renders frames captured on another tab", () => {
+test("Append Trace retains expanded rows across delayed frames and refreshes", () => {
     const tbody = {
         rows: [],
         get firstChild() { return this.rows[0] ?? null; },
@@ -1066,23 +1066,39 @@ test("Trace inserts delayed reconnect frames by sequence and renders frames capt
         },
         replaceChildren(fragment) { this.rows = []; this.insertBefore(fragment, null); },
     };
+    const collapsed = [];
     const ctx = harness(["appendTraceEntries", "trimTraceRows", "renderAppendTrace"], {
         traceLocalBuffer: [], traceMaxRows: 3, traceTabActive: true, traceEntryRows: new WeakMap(), tipTarget: null,
         document: {
             getElementById: () => tbody,
-            createDocumentFragment: () => ({ rows: [], appendChild(row) { this.rows.push(row); } }),
+            createDocumentFragment: () => ({ rows: [], appendChild(row) { row.remove(); this.rows.push(row); } }),
         },
         traceRowVisible: () => true,
         buildTraceRow: entry => {
-            const row = { sequence: entry.sequence, remove() { tbody.rows.splice(tbody.rows.indexOf(this), 1); } };
+            const row = {
+                dataset: {}, sequence: entry.sequence,
+                get nextElementSibling() {
+                    const index = tbody.rows.indexOf(this);
+                    return index >= 0 ? tbody.rows[index + 1] : null;
+                },
+                remove() {
+                    const index = tbody.rows.indexOf(this);
+                    if (index >= 0) tbody.rows.splice(index, 1);
+                },
+            };
             ctx.traceEntryRows.set(entry, row);
             return row;
         },
+        collapseTraceRow(row, details) { collapsed.push(row.sequence); details.remove(); },
         destroyAllTracePlots() {}, applyTraceSort() {}, updateTraceEmptyState() {},
     });
-    const append = (...sequences) => ctx.appendTraceEntries(sequences.map(sequence => ({ sequence })));
+    const append = (...sequences) => ctx.appendTraceEntries(sequences.map(sequence => ({ sequence, canId: sequence })));
     append(3, 4);
-    const expansion = { sequence: "expanded" };
+    const expandedRow = tbody.rows[0];
+    const expansion = {
+        dataset: { expand: "1" }, sequence: "expanded",
+        remove() { tbody.rows.splice(tbody.rows.indexOf(this), 1); },
+    };
     tbody.rows.splice(1, 0, expansion);
     append(1, 2);
     assert.deepEqual(Array.from(ctx.traceLocalBuffer, e => e.sequence), [4, 3, 2]);
@@ -1093,8 +1109,50 @@ test("Trace inserts delayed reconnect frames by sequence and renders frames capt
     assert.equal(ctx.traceAppendRenderPending, true);
     ctx.traceTabActive = true;
     ctx.renderAppendTrace();
-    assert.deepEqual(tbody.rows.map(row => row.sequence), [5, 4, 3]);
+    assert.deepEqual(tbody.rows.map(row => row.sequence), [5, 4, "expanded", 3]);
+    assert.equal(tbody.rows[1], expandedRow);
+    assert.equal(tbody.rows[2], expansion);
     assert.equal(ctx.traceAppendRenderPending, false);
+
+    ctx.traceRowVisible = (_channel, canId) => canId !== 4;
+    ctx.renderAppendTrace();
+    assert.deepEqual(tbody.rows.map(row => row.sequence), [5, 3]);
+    assert.deepEqual(collapsed, [4]);
+});
+
+test("Append Trace sorts equal-format frames newest first after a delayed reconnect batch", () => {
+    const tbody = {
+        rows: [],
+        get firstChild() { return this.rows[0] ?? null; },
+        insertBefore(node, before) {
+            const rows = node.rows ?? [node];
+            for (const row of rows) row.parentElement = this;
+            this.rows.splice(before ? this.rows.indexOf(before) : this.rows.length, 0, ...rows);
+            return node;
+        },
+        appendChild(fragment) { this.rows = fragment.rows; },
+        querySelectorAll: () => [],
+    };
+    const ctx = harness(["appendTraceEntries", "applyTraceSort", "traceRowSortKey", "compareSortKeys", "traceFormatLabel"], {
+        traceMode: "append", traceSortCol: "format", traceSortDir: "asc",
+        traceLocalBuffer: [], traceMaxRows: 3, traceTabActive: true, traceEntryRows: new WeakMap(),
+        document: {
+            getElementById: () => tbody,
+            createDocumentFragment: () => ({ rows: [], appendChild(row) { this.rows.push(row); } }),
+        },
+        traceRowVisible: () => true,
+        buildTraceRow: entry => {
+            const row = { dataset: { format: entry.format, sequence: String(entry.sequence) } };
+            ctx.traceEntryRows.set(entry, row);
+            return row;
+        },
+        trimTraceRows() {},
+    });
+    ctx.appendTraceEntries([{ format: "classical", sequence: 2 }, { format: "fd", sequence: 4 }]);
+    ctx.applyTraceSort();
+    ctx.appendTraceEntries([{ format: "fd", sequence: 3 }]);
+    ctx.applyTraceSort();
+    assert.deepEqual(tbody.rows.map(row => row.dataset.sequence), ["2", "4", "3"]);
 });
 
 for (const traceMode of ["append", "overwrite"]) test(`Trace keeps startup CAN FD frames in ${traceMode} mode`, async () => {
