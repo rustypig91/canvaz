@@ -16,8 +16,8 @@ function harness() {
         elements.set(id, { rows: [], hidden: false, textContent: "", click: () => clicks.push(id) });
     }
     const context = vm.createContext({ document: { getElementById: id => elements.get(id) },
-        channels: new Map(), ghostChannels: [], plotPanes: [], traceLocalBuffer: [], traceAppendRenderPending: false,
-        traceHistorySequence: 0, firstCaptureFrameSequence: 0, appRunning: false, viewPaused: false, tipTarget: null,
+        channels: new Map(), ghostChannels: [], plotPanes: [], traceLocalBuffer: [], traceMaxRows: 1000, traceAppendRenderPending: false,
+        firstCaptureFrameSequence: 0, appRunning: false, viewPaused: false, tipTarget: null,
         anyFilterActive: () => context.filtered, filtered: false });
     vm.runInContext(code, context);
     return { context, elements, clicks, title: () => elements.get("trace-empty-title").textContent,
@@ -105,7 +105,7 @@ test("Socketcand frames wait for their DBC and frames from a cancelled open are 
         invoke: () => new Promise(resolve => { openChannel = resolve; }),
         log: (_level, message) => assert.fail(message),
     });
-    const frame = (id, attempt) => ({ channel_handle: 1, socketcand_attempt: attempt, can_id: id,
+    const frame = (id, attempt) => ({ sequence: id, channel_handle: 1, socketcand_attempt: attempt, can_id: id,
         timestamp_ms: id, data: [], dlc: 0, signals: [] });
     const opening = h.context.openChannelByHandle(1);
     h.context.onCanFrameBatch([frame(1, 1), frame(2, 2)]);
@@ -135,7 +135,7 @@ test("local CAN FD frames wait for the DBC that decoded them during a reconnect"
     });
     const opening = h.context.openChannelByHandle(1, true);
     h.context.onCanFrameBatch([{
-        channel_handle: 1, can_id: 0x123, dbc_message_id: 0x123, format: "fd", is_extended: true,
+        sequence: 1, channel_handle: 1, can_id: 0x123, dbc_message_id: 0x123, format: "fd", is_extended: true,
         timestamp_ms: 1, data: Array(12).fill(0), dlc: 12, signals: [],
     }]);
     assert.deepEqual(decoded, []);

@@ -5839,8 +5839,7 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
         }
 
         if (traceMode === "overwrite") latestOverwrite.set(key, entry);
-        // History can include frames whose batched events are still in flight.
-        else if (entry.sequence > traceHistorySequence) appendEntries.push(entry);
+        else appendEntries.push(entry);
     }
 
     // Sidebar: one DOM write per signal per batch, from the latest values.
@@ -5901,7 +5900,13 @@ function renderAppendTrace() {
 }
 
 function appendTraceEntries(entries: TraceEntry[]) {
-    const delayed = entries[0].sequence < (traceLocalBuffer[0]?.sequence ?? 0);
+    const delayed = traceLocalBuffer.length > 0 && entries[0].sequence <= traceLocalBuffer[0].sequence;
+    if (delayed) {
+        // A history snapshot can contain some of the batched frames still in flight.
+        const seen = new Set(traceLocalBuffer.map(entry => entry.sequence));
+        entries = entries.filter(entry => !seen.has(entry.sequence));
+        if (entries.length === 0) return;
+    }
     const newestFirst = entries.slice().reverse();
     traceLocalBuffer = newestFirst.concat(traceLocalBuffer);
     if (delayed) traceLocalBuffer.sort((a, b) => b.sequence - a.sequence);
@@ -5966,11 +5971,9 @@ function trimTraceRows() {
 }
 
 let traceLoadGeneration = 0;
-let traceHistorySequence = 0;
 
 async function loadTraceFrames() {
     const generation = ++traceLoadGeneration;
-    const sequenceBeforeLoad = traceLocalBuffer[0]?.sequence ?? 0;
     const frames = await invoke<FrameInfo[]>("get_frames", { handle: null, limit: traceMaxRows });
     // A clear or newer load supersedes this response, including project switches.
     if (generation !== traceLoadGeneration || viewPaused) return false;
@@ -5988,19 +5991,10 @@ async function loadTraceFrames() {
         await Promise.all(pendingDbcs);
         if (generation !== traceLoadGeneration || viewPaused) return false;
     }
-    traceHistorySequence = Math.max(traceHistorySequence, frames[frames.length - 1]?.sequence ?? 0);
-    const capturedThrough = Math.max(sequenceBeforeLoad, traceHistorySequence);
-    const knownCycles = new Map(traceLocalBuffer.map(entry => [entry.sequence, entry.cycleTimeMs]));
-    const live = traceLocalBuffer.filter(entry => entry.sequence > capturedThrough)
-        .sort((a, b) => b.sequence - a.sequence);
-    const lastLoadedFrame = new Map<string, { sequence: number; timestampMs: number }>();
-    // Backend returns oldest first so cycle times can use the previous frame.
-    const history = frames.map((f): TraceEntry => {
-        const k = traceKey(f.channel_handle, f.can_id, f.direction, f.is_extended, f.format, f.reassembled);
-        const previous = lastLoadedFrame.get(k);
-        // The snapshot can start after a predecessor observed live.
-        const cycleTimeMs = previous ? f.timestamp_ms - previous.timestampMs : knownCycles.get(f.sequence) ?? null;
-        lastLoadedFrame.set(k, { sequence: f.sequence, timestampMs: f.timestamp_ms });
+    // The backend retains frames by time and the view retains them by row count.
+    // Keep both sources, including events that arrived while the request was pending.
+    const entriesBySequence = new Map(traceLocalBuffer.map(entry => [entry.sequence, entry]));
+    for (const f of frames) {
         if (f.message_name) traceSeenMsgNames.add(f.message_name);
         traceSeenChannels.add(f.channel_handle);
         // Error rows have no real identifier — keep id 0 out of the filter menu.
@@ -6017,7 +6011,7 @@ async function loadTraceFrames() {
             traceSeenNoJ1939 = true;
         }
         const msg = dbcMessageFor(f.channel_handle, f.can_id, f.is_extended, f.dbc_message_id, f.dbc_revision);
-        return {
+        entriesBySequence.set(f.sequence, {
             sequence: f.sequence,
             channelHandle: f.channel_handle,
             canId: f.can_id,
@@ -6031,7 +6025,7 @@ async function loadTraceFrames() {
             data: f.data,
             messageName: f.message_name,
             timestampMs: f.timestamp_ms,
-            cycleTimeMs,
+            cycleTimeMs: entriesBySequence.get(f.sequence)?.cycleTimeMs ?? null,
             direction: f.direction,
             j1939: f.j1939 ?? null,
             reassembled: f.reassembled ?? false,
@@ -6039,27 +6033,26 @@ async function loadTraceFrames() {
             // get_frames returns named signals; flatten to the interleaved
             // [value, raw] layout used everywhere else (same DBC order).
             signals: interleaveFrameSignals(f, msg),
-        };
-    }).reverse();
-    // Bridge the snapshot to live entries that arrived while the request was pending.
-    for (let i = live.length - 1; i >= 0; i--) {
-        const entry = live[i];
+        });
+    }
+    const entries = [...entriesBySequence.values()].sort((a, b) => a.sequence - b.sequence);
+    const lastLoadedFrame = new Map<string, { sequence: number; timestampMs: number }>();
+    for (const entry of entries) {
         const key = traceKey(entry.channelHandle, entry.canId, entry.direction, entry.isExtended, entry.format, entry.reassembled);
         const previous = lastLoadedFrame.get(key);
-        if (previous) entry.cycleTimeMs = entry.timestampMs - previous.timestampMs;
+        if (previous) entry.cycleTimeMs ??= entry.timestampMs - previous.timestampMs;
         lastLoadedFrame.set(key, { sequence: entry.sequence, timestampMs: entry.timestampMs });
     }
     for (const [key, frame] of lastLoadedFrame) {
         const liveFrame = traceLastFrame.get(key);
         if (!liveFrame || frame.sequence > liveFrame.sequence) traceLastFrame.set(key, frame);
     }
-    traceLocalBuffer = live.concat(history).slice(0, traceMaxRows);
+    traceLocalBuffer = entries.reverse().slice(0, traceMaxRows);
     return true;
 }
 
 function clearTrace() {
     ++traceLoadGeneration;
-    traceHistorySequence = 0;
     traceAppendRenderPending = false;
     destroyAllTracePlots();
     (document.getElementById("trace-tbody") as HTMLTableSectionElement).innerHTML = "";

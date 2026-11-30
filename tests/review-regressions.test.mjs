@@ -15,7 +15,7 @@ function harness(names, globals = {}) {
     const code = ts.transpileModule([...constants, ...functions].map(n => n.getText(source)).join("\n").replaceAll("import.meta.env.DEV", "false"), {
         compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
     }).outputText;
-    const context = vm.createContext({ log() {}, firstCaptureFrameSequence: 0, startupFirstTimestamps: new Map(), traceAppendRenderPending: false, traceHistorySequence: 0, traceLastFrame: new Map(), traceSeenNoMsg: false, viewPaused: false, ...globals });
+    const context = vm.createContext({ log() {}, firstCaptureFrameSequence: 0, startupFirstTimestamps: new Map(), traceAppendRenderPending: false, traceLastFrame: new Map(), traceSeenNoMsg: false, viewPaused: false, ...globals });
     vm.runInContext(code, context);
     return context;
 }
@@ -994,6 +994,27 @@ test("Trace merges in-flight CAN FD events with history without dropping equal-t
     assert.deepEqual(Array.from(ctx.traceLocalBuffer, f => f.sequence), [4, 3, 2]);
 });
 
+test("Trace history keeps displayed frames and accepts delayed frames outside the snapshot", async () => {
+    const frame = (sequence, canId) => ({
+        sequence, can_id: canId, channel_handle: 1, format: "fd", direction: "rx",
+        timestamp_ms: sequence * 10, dlc: 1, data: [sequence], signals: [],
+    });
+    const [first, second, delayed, latest] = [frame(1, 0x123), frame(2, 0x123), frame(3, 0x456), frame(4, 0x123)];
+    const ctx = harness(["loadTraceFrames", "onCanFrameBatch", "traceKey"], {
+        invoke: async () => [second, latest], traceMaxRows: 4, traceLoadGeneration: 0, traceLocalBuffer: [],
+        channels: new Map(), appRunning: true, traceMode: "append", traceTabActive: false,
+        traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),
+        traceSeenNoJ1939: false, dbcMessageFor: () => null, interleaveFrameSignals: () => [],
+        trimTraceRows() { ctx.traceLocalBuffer.splice(ctx.traceMaxRows); }, updateTraceEmptyState() {},
+    });
+    ctx.onCanFrameBatch([first, second]);
+    assert.equal(await ctx.loadTraceFrames(), true);
+    ctx.onCanFrameBatch([delayed, latest]);
+    assert.deepEqual(Array.from(ctx.traceLocalBuffer, frame => [frame.sequence, frame.cycleTimeMs]), [
+        [4, 20], [3, null], [2, 10], [1, null],
+    ]);
+});
+
 test("Trace inserts delayed reconnect frames by sequence and renders frames captured on another tab", () => {
     const tbody = {
         rows: [],
@@ -1163,17 +1184,19 @@ test("clearing trace invalidates an in-flight fetch from the previous project", 
 test("an older trace response cannot overwrite a newer load", async () => {
     const first = deferred(), second = deferred();
     const responses = [first.promise, second.promise];
-    const ctx = harness(["loadTraceFrames"], {
-        traceLoadGeneration: 0, traceMaxRows: 100, traceLocalBuffer: ["old"],
-        invoke: () => responses.shift(),
+    const ctx = harness(["loadTraceFrames", "traceKey"], {
+        traceLoadGeneration: 0, traceMaxRows: 100, traceLocalBuffer: [],
+        invoke: () => responses.shift(), channels: new Map(),
+        traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),
+        traceSeenNoJ1939: false, dbcMessageFor: () => null, interleaveFrameSignals: () => [],
     });
     const older = ctx.loadTraceFrames();
     const newer = ctx.loadTraceFrames();
-    second.resolve([]);
+    second.resolve([{ sequence: 2, channel_handle: 7, can_id: 123, direction: "rx", timestamp_ms: 20 }]);
     assert.equal(await newer, true);
-    first.resolve([{ channel_handle: 7, can_id: 123 }]);
+    first.resolve([{ sequence: 1, channel_handle: 7, can_id: 123, direction: "rx", timestamp_ms: 10 }]);
     assert.equal(await older, false);
-    assert.equal(ctx.traceLocalBuffer.length, 0);
+    assert.deepEqual(Array.from(ctx.traceLocalBuffer, frame => frame.sequence), [2]);
 });
 
 test("lowering Max rows evicts displayed frames and any expanded details immediately", () => {
