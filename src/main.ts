@@ -2218,6 +2218,10 @@ async function openChannelByHandle(handle: number, resumeCapture = false): Promi
             socketcandAttempt: opening.socketcandAttempt,
         });
         if (ch.opening !== opening) return false;
+        if (opening.failed) {
+            await failedChannelCloses.get(handle);
+            if (ch.opening !== opening) return false;
+        }
         if (!resumeCapture) ch.captureDbcs?.clear();
         if (dbc && dbc.revision !== undefined) {
             const captureDbcs = ch.captureDbcs ??= new Map();
@@ -2229,17 +2233,11 @@ async function openChannelByHandle(handle: number, resumeCapture = false): Promi
         sigKeyCache.delete(handle); // key tables are derived from the DBC just replaced
         pgnMapCache.delete(handle);
         ch.socketcandAttempt = opening.socketcandAttempt;
-        if (opening.failed) {
-            await failedChannelCloses.get(handle);
-            return false;
-        }
         if (ch.dbc) rebindChannelPlots(handle, ch.dbc, !resumeCapture);
-        ch.open = true;
-        ch.error = null;
-        // RX can emit frames before the open response reaches the webview.
-        // Apply them only after installing the DBC that decoded their signals.
-        if (opening.frames.length) onCanFrameBatch(opening.frames);
-        return true;
+        if (!opening.failed) {
+            ch.open = true;
+            ch.error = null;
+        }
     } catch (e) {
         if (ch.opening !== opening) return false;
         const msg = String(e);
@@ -2254,6 +2252,10 @@ async function openChannelByHandle(handle: number, resumeCapture = false): Promi
         if (ch.opening === opening) delete ch.opening;
         completeOpening();
     }
+    // RX can emit frames before the open response reaches the webview.
+    // Release them after installing their DBC, even if RX has since failed.
+    if (opening.frames.length) onCanFrameBatch(opening.frames);
+    return !opening.failed;
 }
 
 // ── Channel error handling / recovery ─────────────────────────────────────────

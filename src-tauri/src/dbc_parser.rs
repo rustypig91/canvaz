@@ -651,11 +651,16 @@ pub(crate) fn pack_bits(data: &mut [u8], raw: u64, start_bit: u64, length: u64, 
     }
 }
 
-/// Numeric view of a `BA_` attribute value. DBC tools disagree on whether
-/// numeric attributes are written quoted or bare, so parse strings too.
+/// Resolve the frame format from an enum label or index.
 fn dbc_frame_format(value: &AttributeValue, variants: Option<&[String]>) -> Option<DbcFrameFormat> {
-    let label = match value {
-        AttributeValue::String(label) => label,
+    let label: &str = match value {
+        AttributeValue::String(value) => {
+            let value = value.trim();
+            match value.parse::<usize>() {
+                Ok(index) => variants?.get(index)?,
+                Err(_) => value,
+            }
+        }
         AttributeValue::Uint(index) => variants?.get(usize::try_from(*index).ok()?)?,
         AttributeValue::Int(index) => variants?.get(usize::try_from(*index).ok()?)?,
         _ => return None,
@@ -668,6 +673,7 @@ fn dbc_frame_format(value: &AttributeValue, variants: Option<&[String]>) -> Opti
     }
 }
 
+/// Numeric view of a `BA_` attribute, including quoted values.
 fn attribute_to_f64(v: &AttributeValue) -> Option<f64> {
     match v {
         AttributeValue::Uint(n) => Some(*n as f64),
@@ -787,8 +793,8 @@ BO_ 2364531712 Transport: 10 Vector__XXX
  SG_ Late : 72|8@1+ (1,0) [0|255] "" Vector__XXX
 
 BA_DEF_ BO_ "VFrameFormat" ENUM "StandardCAN","StandardCAN_FD","J1939PG";
-BA_DEF_DEF_ "VFrameFormat" "StandardCAN";
-BA_ "VFrameFormat" BO_ 291 1;
+BA_DEF_DEF_ "VFrameFormat" "0";
+BA_ "VFrameFormat" BO_ 291 "1";
 BA_ "VFrameFormat" BO_ 292 1;
 BA_ "VFrameFormat" BO_ 2364531712 2;
 "#).unwrap();
@@ -804,6 +810,7 @@ BA_ "VFrameFormat" BO_ 2364531712 2;
         assert!(dbc.decode_frame(&short).is_none());
         short.can_id = 293;
         short.metadata = Default::default();
+        assert_eq!(dbc.messages[&293].wire_format(), Some(FrameFormat::Classical));
         assert_eq!(dbc.decode_frame(&short).unwrap().signals[0].raw, 0xCA);
         let long = &dbc.messages[&292];
         assert_eq!(long.transmit_length(FrameFormat::Fd).unwrap(), 12);

@@ -145,6 +145,45 @@ test("local CAN FD frames wait for the DBC that decoded them during a reconnect"
     assert.deepEqual([...h.context.traceSeenCanIds], [0x123]);
 });
 
+for (const backend of ["socketcan", "socketcand"]) {
+    test(`${backend}: a failed reconnect retains frames received before its open response`, async () => {
+        const h = harness();
+        const ch = channel({ info: { backend, name: "can0" }, dbc: { name: "Old" } });
+        const decoded = [];
+        let finishOpen, finishClose;
+        const closing = new Promise(resolve => { finishClose = resolve; });
+        h.context.channels.set(1, ch);
+        Object.assign(h.context, {
+            appRunning: true, traceMode: "append", traceTabActive: false,
+            traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),
+            traceSeenNoJ1939: false, traceSeenNoMsg: false,
+            dbcMessageFor: (_handle, id) => { decoded.push([ch.dbc.name, id]); return null; },
+            sigKeyCache: new Map(), pgnMapCache: new Map(), nextSocketcandAttempt: 0,
+            failedChannelCloses: new Map([[1, closing]]),
+            invoke: () => new Promise(resolve => { finishOpen = resolve; }),
+            log: (_level, message) => assert.fail(message),
+        });
+        const frame = sequence => ({
+            sequence, channel_handle: 1, socketcand_attempt: ch.opening.socketcandAttempt,
+            can_id: sequence, timestamp_ms: sequence, format: "fd", data: [], dlc: 0, signals: [],
+        });
+        const opening = h.context.openChannelByHandle(1, true);
+        h.context.onCanFrameBatch([frame(1)]);
+        ch.opening.failed = true;
+        ch.error = "Disconnected";
+        finishOpen({ name: "New" });
+        await new Promise(setImmediate);
+        h.context.onCanFrameBatch([frame(2)]);
+        assert.deepEqual(decoded, []);
+        finishClose();
+        assert.equal(await opening, false);
+        assert.equal(ch.open, false);
+        assert.equal(ch.error, "Disconnected");
+        assert.deepEqual(decoded, [["New", 1], ["New", 2]]);
+        assert.deepEqual([...h.context.traceSeenCanIds], [1, 2]);
+    });
+}
+
 test("retained frames follow signal names when the DBC changes during a reconnect", () => {
     const h = harness();
     h.context.dbcMessageFor = () => ({ signals: [{ name: "B" }, { name: "A" }, { name: "D" }] });
