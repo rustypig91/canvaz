@@ -374,6 +374,7 @@ let startingCapture: Promise<void> | null = null;
 const startupFrames: CanFrameEvent[] = [];
 const startupFirstTimestamps = new Map<number, number>();
 const startupEarlierFrames = new Map<string, [CanFrameEvent | undefined, CanFrameEvent]>();
+const startupSignalFrames = new Map<string, { min: CanFrameEvent; max: CanFrameEvent; latest: CanFrameEvent }>();
 let firstCaptureFrameSequence = 0;
 let stoppingCapture: Promise<void> | null = null;
 let nextSocketcandAttempt = 0;
@@ -4162,6 +4163,7 @@ async function refreshHardware(startCapture = false): Promise<boolean> {
             startupFrames.length = 0;
             startupFirstTimestamps.clear();
             startupEarlierFrames.clear();
+            startupSignalFrames.clear();
         }
     } catch (e) {
         log("error", `Backend reload failed: ${e}`);
@@ -4263,6 +4265,7 @@ async function startApp(reportMissing = true) {
         startupFrames.length = 0;
         startupFirstTimestamps.clear();
         startupEarlierFrames.clear();
+        startupSignalFrames.clear();
         startingCapture = null;
     }
 }
@@ -4328,13 +4331,20 @@ async function finishStartingCapture(reportMissing: boolean) {
     }
 
     appRunning = true;
-    // Replay sparse IDs for the sidebar and cycle timing in both Trace modes.
-    // Append Trace applies its row limit after processing the decoded values.
-    const bufferedFrames = [...startupEarlierFrames.values()]
-        .flatMap(([previous, latest]) => previous ? [previous, latest] : [latest])
-        .sort((a, b) => a.sequence - b.sequence)
-        .concat(startupFrames);
-    const initialFrames = bufferedFrames.filter(frame => channels.get(frame.channel_handle)?.open);
+    // Fold the Trace and signal summaries back into the startup stream once.
+    const bufferedFrames = new Set(startupFrames);
+    for (const [previous, latest] of startupEarlierFrames.values()) {
+        if (previous) bufferedFrames.add(previous);
+        bufferedFrames.add(latest);
+    }
+    for (const { min, max, latest } of startupSignalFrames.values()) {
+        bufferedFrames.add(min);
+        bufferedFrames.add(max);
+        bufferedFrames.add(latest);
+    }
+    const initialFrames = [...bufferedFrames]
+        .filter(frame => channels.get(frame.channel_handle)?.open)
+        .sort((a, b) => a.sequence - b.sequence);
     appStartTime = Date.now();
     for (const [handle, timestampMs] of startupFirstTimestamps) {
         if (channels.get(handle)?.open) appStartTime = Math.min(appStartTime, timestampMs);
@@ -5699,6 +5709,23 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
                 const key = traceKey(event.channel_handle, event.can_id, event.direction ?? "rx",
                     event.is_extended, event.format, event.reassembled);
                 startupEarlierFrames.set(key, [startupEarlierFrames.get(key)?.[1], event]);
+
+                // Later frames of a multiplexed message can leave this signal inactive.
+                // Keep its last active value and range even after those rows are evicted.
+                if (event.dbc_message_id == null) continue;
+                for (let i = 0; i < event.signals.length; i += 2) {
+                    const value = event.signals[i];
+                    if (value == null) continue;
+                    const signalKey = `${event.channel_handle}::${event.dbc_revision}::${event.dbc_message_id}::${i}`;
+                    const samples = startupSignalFrames.get(signalKey);
+                    if (samples) {
+                        if (value < samples.min.signals[i]!) samples.min = event;
+                        if (value > samples.max.signals[i]!) samples.max = event;
+                        samples.latest = event;
+                    } else {
+                        startupSignalFrames.set(signalKey, { min: event, max: event, latest: event });
+                    }
+                }
             }
         }
         return;

@@ -1043,7 +1043,7 @@ for (const traceMode of ["append", "overwrite"]) test(`Trace keeps startup CAN F
     const sparseMessage = { id: 0x456, name: "Sparse", signals: [{ name: "Value" }] };
     const ctx = harness(["startApp", "finishStartingCapture", "onCanFrameBatch", "traceKey", "updateSignalRange"], {
         channels: new Map([[1, channel]]), appRunning: false, appStartTime: 0,
-        startingCapture: null, stoppingCapture: null, startupFrames: [], startupEarlierFrames: new Map(), firstCaptureFrameSequence: 1,
+        startingCapture: null, stoppingCapture: null, startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(), firstCaptureFrameSequence: 1,
         traceMaxRows: 2, traceMode, traceTabActive: false, traceLocalBuffer: [{ sequence: 0 }], traceRowEls: new Map(),
         traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),
         traceSeenNoJ1939: false, traceFilterMsgNames: null, sidebarSnapshot: null,
@@ -1064,30 +1064,36 @@ for (const traceMode of ["append", "overwrite"]) test(`Trace keeps startup CAN F
     const starting = ctx.startApp();
     ctx.onCanFrameBatch([frame(0)]); // an event from the previous capture
     channel.opening = {};
-    ctx.onCanFrameBatch([frame(1, 0x456, 80), frame(2, 0x456, 81)]);
-    ctx.onCanFrameBatch([frame(3, 0x123, 100), frame(4)]);
+    ctx.onCanFrameBatch([
+        { ...frame(1, 0x456, 80), signals: [1, 2] },
+        { ...frame(2, 0x456, 81), signals: [8, 16] },
+        { ...frame(3, 0x456, 82), signals: [4, 8] },
+        { ...frame(4, 0x456, 83), signals: [null, null] },
+        { ...frame(5, 0x456, 84), signals: [null, null] },
+    ].map(event => ({ ...event, dbc_message_id: 0x456, dbc_revision: 1 })));
+    ctx.onCanFrameBatch([frame(6), frame(7)]);
     assert.equal(ctx.traceLocalBuffer[0].sequence, 0);
     Object.assign(channel, { open: true, dbc: { revision: 1 } });
     delete channel.opening;
     opened.resolve(true);
     await restoring.promise;
     ctx.onCanFrameBatch([frame(0)]);
-    ctx.onCanFrameBatch([frame(5)]);
+    ctx.onCanFrameBatch([frame(8)]);
     restore.resolve();
     await starting;
     if (traceMode === "append") {
-        assert.deepEqual(Array.from(ctx.traceLocalBuffer, f => f.sequence), [5, 4]);
+        assert.deepEqual(Array.from(ctx.traceLocalBuffer, f => f.sequence), [8, 7]);
     } else {
         const byId = new Map([...ctx.traceRowEls.values()].map(row => [row.canId, row]));
-        assert.equal(byId.get(0x456)?.sequence, 2);
+        assert.equal(byId.get(0x456)?.sequence, 5);
         assert.equal(byId.get(0x456)?.cycleTimeMs, 1);
-        assert.equal(byId.get(0x123)?.sequence, 5);
+        assert.equal(byId.get(0x123)?.sequence, 8);
     }
     assert.equal(ctx.appStartTime, 80);
-    assert.equal(ctx.signalLastValues.get("sparse"), 2);
-    assert.equal(ctx.signalLastRaw.get("sparse"), 4);
+    assert.equal(ctx.signalLastValues.get("sparse"), 4);
+    assert.equal(ctx.signalLastRaw.get("sparse"), 8);
     assert.equal(ctx.signalMinValues.get("sparse"), 1);
-    assert.equal(ctx.signalMaxValues.get("sparse"), 2);
+    assert.equal(ctx.signalMaxValues.get("sparse"), 8);
 });
 
 test("capture startup retains plotted FD samples and cycle timing beyond the Trace row limit", async () => {
@@ -1102,7 +1108,7 @@ test("capture startup retains plotted FD samples and cycle timing beyond the Tra
         "appendPlotPoint", "mergePlotHistory", "loadPlotSeriesHistory", "updateSignalRange",
     ], {
         channels: new Map([[1, channel]]), appRunning: false, appStartTime: 0,
-        startingCapture: null, stoppingCapture: null, startupFrames: [], startupEarlierFrames: new Map(), firstCaptureFrameSequence: 2,
+        startingCapture: null, stoppingCapture: null, startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(), firstCaptureFrameSequence: 2,
         traceMaxRows: 2, traceMode: "append", traceTabActive: false, traceLocalBuffer: [], traceFilterMsgNames: null, sidebarSnapshot: null,
         traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),
         traceSeenNoJ1939: false,
