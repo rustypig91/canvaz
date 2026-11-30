@@ -176,6 +176,7 @@ mod tests {
             reassembled: false,
             error: None,
             dbc_msg_id: None,
+            dbc_revision: None,
             signals: vec![],
         }
     }

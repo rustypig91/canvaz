@@ -78,6 +78,7 @@ interface DbcMessage {
 
 interface ParsedDbc {
     path: string;
+    revision: number;
     // Keyed by CAN id (matches the Rust HashMap serialization).
     messages: Record<number, DbcMessage>;
     // All BU_ nodes declared in the DBC, including ones with no messages.
@@ -97,6 +98,7 @@ interface FrameInfo {
     brs?: boolean;
     esi?: boolean;
     dbc_message_id?: number | null;
+    dbc_revision?: number;
     channel_handle: number;
     can_id: number;
     is_extended: boolean;
@@ -119,6 +121,7 @@ interface CanFrameEvent {
     brs?: boolean;
     esi?: boolean;
     dbc_message_id?: number | null;
+    dbc_revision?: number;
     channel_handle: number;
     socketcand_attempt?: number;
     can_id: number;
@@ -165,6 +168,7 @@ interface Channel {
     info: ChannelInfo;       // backend + hardware name (immutable identity)
     config: ChannelConfig;   // user settings: DBC path + bitrate
     dbc: ParsedDbc | null;   // DBC tree, parsed by open_channel; null until opened
+    captureDbcs?: Map<number, ParsedDbc>; // Definitions used by retained capture frames.
     available: boolean;      // interface detected during the last hardware scan
     open: boolean;           // hardware currently open?
     error?: string | null;   // last fatal channel error; cleared on successful open
@@ -601,14 +605,14 @@ function plotKey(channel: number, messageId: number, signalName: string) {
 // plotKey strings for every signal of a message, built once per (channel,
 // message) and reused. Building them per signal per frame dominated GC churn at
 // high frame rates. Invalidated whenever a channel's DBC is (re)loaded.
-const sigKeyCache = new Map<number, Map<number, string[]>>();
+const sigKeyCache = new Map<number, WeakMap<DbcMessage, string[]>>();
 function sigKeysFor(handle: number, msg: DbcMessage): string[] {
     let byMsg = sigKeyCache.get(handle);
-    if (!byMsg) { byMsg = new Map(); sigKeyCache.set(handle, byMsg); }
-    let keys = byMsg.get(msg.key ?? msg.id);
+    if (!byMsg) { byMsg = new WeakMap(); sigKeyCache.set(handle, byMsg); }
+    let keys = byMsg.get(msg);
     if (!keys) {
         keys = msg.signals.map(s => plotKey(handle, msg.key ?? msg.id, s.name));
-        byMsg.set(msg.key ?? msg.id, keys);
+        byMsg.set(msg, keys);
     }
     return keys;
 }
@@ -650,11 +654,16 @@ function j1939MatchKey(canId: number): number {
 
 // DBC message for a frame: exact id match first, then (on J1939 channels) by
 // PGN + source address.
-function dbcMessageFor(handle: number, canId: number, isExtended: boolean, decodedId?: number | null): DbcMessage | null {
+function dbcMessageFor(handle: number, canId: number, isExtended: boolean, decodedId?: number | null, revision?: number): DbcMessage | null {
     const ch = channels.get(handle);
-    const dbc = ch?.dbc;
+    const current = ch?.dbc;
+    if (decodedId !== undefined) {
+        if (decodedId === null) return null;
+        const dbc = revision === undefined || current?.revision === revision ? current : ch?.captureDbcs?.get(revision);
+        return dbc?.messages[decodedId] ?? null;
+    }
+    const dbc = current;
     if (!dbc) return null;
-    if (decodedId !== undefined) return decodedId === null ? null : dbc.messages[decodedId] ?? null;
     const exact = dbc.messages[dbcMessageId(canId, isExtended)];
     if (exact && !!exact.is_extended === isExtended) return exact;
     if (ch!.config.protocol !== "j1939" || !isExtended) return null;
@@ -2107,7 +2116,14 @@ async function openChannelByHandle(handle: number, resumeCapture = false): Promi
             socketcandAttempt: opening.socketcandAttempt,
         });
         if (ch.opening !== opening) return false;
-        ch.dbc = dbc ?? null;
+        if (!resumeCapture) ch.captureDbcs?.clear();
+        if (dbc && dbc.revision !== undefined) {
+            const captureDbcs = ch.captureDbcs ??= new Map();
+            ch.dbc = captureDbcs.get(dbc.revision) ?? dbc;
+            captureDbcs.set(dbc.revision, ch.dbc);
+        } else {
+            ch.dbc = dbc ?? null;
+        }
         sigKeyCache.delete(handle); // key tables are derived from the DBC just replaced
         pgnMapCache.delete(handle);
         ch.socketcandAttempt = opening.socketcandAttempt;
@@ -5566,7 +5582,7 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
         const isError = ev.error != null;
         // Rust supplies the decoded DBC identity. Resolve it against the same
         // DBC here to get names and units for the interleaved signal values.
-        const msg = isError ? null : dbcMessageFor(ev.channel_handle, ev.can_id, ev.is_extended, ev.dbc_message_id);
+        const msg = isError ? null : dbcMessageFor(ev.channel_handle, ev.can_id, ev.is_extended, ev.dbc_message_id, ev.dbc_revision);
         const messageName = msg?.name ?? null;
 
         // Update seen sets (for filter autocomplete) and cycle timing. Error
@@ -5725,7 +5741,7 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
 // messages the list can be a subset of the DBC's — align by name against the
 // message's signal order and fill the gaps with null pairs, mirroring the
 // live-event layout.
-function interleaveFrameSignals(f: FrameInfo, msg = dbcMessageFor(f.channel_handle, f.can_id, f.is_extended, f.dbc_message_id)): (number | null)[] {
+function interleaveFrameSignals(f: FrameInfo, msg = dbcMessageFor(f.channel_handle, f.can_id, f.is_extended, f.dbc_message_id, f.dbc_revision)): (number | null)[] {
     if (!msg || (msg.signals.length === f.signals.length && msg.signals.every((sig, i) => sig.name === f.signals[i].name))) {
         return f.signals.flatMap(s => [s.value, s.raw]);
     }
@@ -5762,7 +5778,7 @@ async function loadTraceFrames() {
         } else {
             traceSeenNoJ1939 = true;
         }
-        const msg = dbcMessageFor(f.channel_handle, f.can_id, f.is_extended, f.dbc_message_id);
+        const msg = dbcMessageFor(f.channel_handle, f.can_id, f.is_extended, f.dbc_message_id, f.dbc_revision);
         return {
             channelHandle: f.channel_handle,
             canId: f.can_id,

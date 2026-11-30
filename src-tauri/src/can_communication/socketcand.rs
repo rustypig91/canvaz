@@ -605,7 +605,18 @@ mod tests {
         assert_eq!(rx.receive(100).unwrap().unwrap().data, [0xAA]);
         assert!(rx.receive(100).unwrap().unwrap().is_extended);
         server.join().unwrap();
-        assert!(rx.receive(100).is_err());
+        // Joining the server closes its socket, but TCP can deliver EOF later.
+        let deadline = Instant::now() + OPEN_TIMEOUT;
+        loop {
+            match rx.receive(100) {
+                Err(error) => {
+                    assert_eq!(error, "Socketcand disconnected");
+                    break;
+                }
+                Ok(None) => assert!(Instant::now() < deadline, "Socketcand did not report EOF"),
+                Ok(Some(frame)) => panic!("Unexpected frame after disconnect: {frame:?}"),
+            }
+        }
         rx.close();
     }
 

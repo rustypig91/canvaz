@@ -683,6 +683,34 @@ test("Trace updates a hovered signal tooltip and removes it when the mux signal 
     assert.equal(tooltipEl.style.display, "none");
 });
 
+test("retained Trace rows resolve their original DBC after a reconnect", async () => {
+    const original = { id: 0x123, signals: [{ name: "OldSignal", unit: "V" }] };
+    const updated = { id: 0x123, signals: [{ name: "NewSignal", unit: "A" }] };
+    const oldDbc = { revision: 1, messages: { 0x123: original } };
+    const newDbc = { revision: 2, messages: { 0x123: updated } };
+    const channel = { dbc: null, info: { backend: "socketcan" }, config: {}, available: true };
+    const frame = {
+        dbc_message_id: 0x123, dbc_revision: 1, can_id: 0x123, timestamp_ms: 100, direction: "rx",
+        channel_handle: 1, is_extended: false, format: "fd", message_name: "Status", data: [33], dlc: 1,
+        signals: [{ name: "OldSignal", value: 33, raw: 11, unit: "V" }],
+    };
+    const openedDbcs = [oldDbc, newDbc];
+    const ctx = harness(["openChannelByHandle", "loadTraceFrames", "traceKey", "dbcMessageFor", "interleaveFrameSignals"], {
+        channels: new Map([[1, channel]]), sigKeyCache: new Map(), pgnMapCache: new Map(),
+        invoke: async command => command === "open_channel" ? openedDbcs.shift() : [frame],
+        traceMaxRows: 100, traceLoadGeneration: 0, traceLocalBuffer: [], traceSeenNoJ1939: false,
+        traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),
+    });
+    assert.equal(await ctx.openChannelByHandle(1), true);
+    channel.open = false;
+    assert.equal(await ctx.openChannelByHandle(1, true), true);
+    assert.equal(channel.dbc, newDbc);
+    assert.equal(await ctx.loadTraceFrames(), true);
+    const [entry] = ctx.traceLocalBuffer;
+    assert.equal(entry.dbcMessage, original);
+    assert.deepEqual(Array.from(entry.signals), [33, 11]);
+});
+
 test("retained CAN FD and Classical frames with the same ID track independent cycle times", async () => {
     const frames = [
         { format: "fd", brs: true, esi: true, timestamp_ms: 100, dlc: 8, data: Array(8).fill(0) },

@@ -68,6 +68,8 @@ struct CanFrameEvent {
     timestamp_ms: u64,
     direction: &'static str,
     dbc_message_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dbc_revision: Option<u32>,
     /// J1939 breakdown of the identifier; only set on J1939 channels.
     #[serde(skip_serializing_if = "Option::is_none")]
     j1939: Option<J1939Info>,
@@ -118,6 +120,8 @@ pub struct FrameInfo {
     pub direction: &'static str,
     pub message_name: Option<String>,
     pub dbc_message_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dbc_revision: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub j1939: Option<J1939Info>,
     /// True if this row is a synthetic frame reassembled from a J1939 TP.CM /
@@ -210,6 +214,7 @@ struct StoredFrame {
     /// differ from `can_id` (PGN match ignores priority/source-address bits);
     /// signal-history queries key on it.
     dbc_msg_id: Option<u32>,
+    dbc_revision: Option<u32>,
     signals: Vec<StoredSignal>,
 }
 
@@ -330,6 +335,7 @@ impl ChannelData {
                 direction: f.direction,
                 message_name: f.message_name.clone(),
                 dbc_message_id: f.dbc_msg_id,
+                dbc_revision: f.dbc_revision,
                 signals: f
                     .signals
                     .iter()
@@ -756,12 +762,15 @@ impl CanManager {
         }
 
         // Parse the DBC before touching hardware so a bad path fails fast.
-        let dbc = dbc_path.map(|p| ParsedDbc::new(p).map(Arc::new)).transpose()?;
+        let mut dbc = dbc_path.map(|p| ParsedDbc::new(p).map(Arc::new)).transpose()?;
 
         let endpoint = {
             let mut lock = guard.shared.lock().map_err(|_| "Lock poisoned".to_string())?;
             let ch = lock.channels.get_mut(&handle).ok_or("Channel not found")?;
             ch.prepare_capture(resume_capture);
+            if let Some(previous) = ch.dbc.as_ref().filter(|old| dbc.as_ref().is_some_and(|new| old.same_source(new))) {
+                dbc = Some(Arc::clone(previous));
+            }
             ch.dbc = dbc.clone();
             ch.protocol = protocol;
             ch.listen_only = settings.listen_only;
@@ -1426,6 +1435,7 @@ fn ingest_frame(
         None => (None, None),
     };
     let message_name = decoded_msg.as_ref().map(|m| m.name.clone());
+    let dbc_revision = dbc.filter(|_| dbc_msg_id.is_some()).map(|dbc| dbc.revision);
 
     // Interleaved [value, raw] pairs covering *every* signal of the DBC message
     // (decode preserves order), so the frontend's position-based name lookup
@@ -1465,12 +1475,14 @@ fn ingest_frame(
         reassembled,
         error: raw.error.clone(),
         dbc_msg_id,
+        dbc_revision,
         signals: stored_signals,
     };
 
     let event = CanFrameEvent {
         metadata: raw.metadata,
         dbc_message_id: dbc_msg_id,
+        dbc_revision,
         channel_handle: handle,
         socketcand_attempt: lock.channels.get(&handle).and_then(|ch| ch.socketcand_attempt),
         can_id: raw.can_id,
@@ -1543,6 +1555,7 @@ mod tests {
                 can_id, is_extended: extended, data: vec![0; 8], timestamp_ms: 100, direction: "rx",
                 message_name: Some("Message".into()), j1939: None, reassembled: false, error: None,
                 dbc_msg_id: Some(dbc_id),
+                dbc_revision: None,
                 signals: vec![StoredSignal { name: "Value".into(), value, raw: value as i64, unit: String::new() }],
             });
         }
@@ -1614,7 +1627,9 @@ BA_ "VFrameFormat" BO_ 2147483939 1;
                 metadata: raw.metadata, can_id: raw.can_id, is_extended: raw.is_extended,
                 data: raw.data, timestamp_ms: 100, direction: "rx",
                 message_name: decoded.as_ref().map(|message| message.name.clone()),
-                j1939: None, reassembled: false, error: None, dbc_msg_id: None,
+                j1939: None, reassembled: false, error: None,
+                dbc_msg_id: decoded.as_ref().map(|_| message_key(raw.can_id, raw.is_extended)),
+                dbc_revision: decoded.as_ref().map(|_| dbc.revision),
                 signals: decoded.into_iter().flat_map(|message| message.signals).map(|signal| StoredSignal {
                     name: signal.name, value: signal.physical, raw: signal.raw, unit: signal.unit,
                 }).collect(),
@@ -1629,6 +1644,7 @@ BA_ "VFrameFormat" BO_ 2147483939 1;
         assert_eq!(history[1].data.len(), 64);
         let json = serde_json::to_value(&history[1]).unwrap();
         assert_eq!(json["format"], "fd");
+        assert_eq!(json["dbc_revision"], dbc.revision);
         assert_eq!(json["brs"], true);
         assert_eq!(json["esi"], true);
         assert_eq!(json["dlc"], 64);

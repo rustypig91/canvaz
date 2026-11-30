@@ -1,16 +1,21 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use can_dbc::{
     AttributeDefinition, AttributeValue, AttributeValueType, ByteOrder, Comment, Dbc, MessageId, MultiplexIndicator, NumericValue, SignalExtendedValueType,
     ValueType,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::can_communication::{CanFrame, FrameFormat, FD_LENGTHS};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParsedDbc {
     pub path: String,
+    pub revision: u32,
+    #[serde(skip)]
+    source_digest: [u8; 32],
     /// Keyed by message_key: low extended IDs carry bit 31 to avoid standard-ID collisions.
     pub messages: HashMap<u32, ParsedMessage>,
     /// J1939 (PGN, source address) → keys into `messages`, for matching on J1939
@@ -306,6 +311,8 @@ impl ParsedDbc {
     pub fn new(path: &str) -> Result<Self, String> {
         let mut dbc = Self {
             path: path.to_string(),
+            revision: 0,
+            source_digest: [0; 32],
             messages: HashMap::new(),
             pgn_index: HashMap::new(),
             nodes: Vec::new(),
@@ -315,7 +322,12 @@ impl ParsedDbc {
         Ok(dbc)
     }
 
-    pub fn reload(&mut self) -> Result<(), String> {
+    pub fn same_source(&self, other: &Self) -> bool {
+        self.path == other.path && self.source_digest == other.source_digest
+    }
+
+    fn reload(&mut self) -> Result<(), String> {
+        static NEXT_REVISION: AtomicU32 = AtomicU32::new(1);
         let text = std::fs::read_to_string(self.path.as_str()).map_err(|e| format!("Failed to read DBC file: {e}"))?;
         let dbc = Dbc::try_from(text.as_str()).map_err(|e| format!("Failed to parse DBC: {e}"))?;
 
@@ -360,6 +372,10 @@ impl ParsedDbc {
 
         let mut messages = HashMap::new();
         for msg in &dbc.messages {
+            // Vector stores unassigned signals in a zero-length pseudo-message.
+            if msg.name == "VECTOR__INDEPENDENT_SIG_MSG" {
+                continue;
+            }
             // Classic CAN, CAN FD and J1939 TP messages share this decoder.
             // Bound allocations and bit arithmetic before accepting a DBC.
             if msg.size > 1785 {
@@ -491,6 +507,8 @@ impl ParsedDbc {
         }
         self.messages = messages;
         self.nodes = dbc.nodes.iter().map(|n| n.0.clone()).collect();
+        self.source_digest = Sha256::digest(text.as_bytes()).into();
+        self.revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
 
         Ok(())
     }
@@ -705,6 +723,30 @@ mod tests {
             assert_eq!(encoded, expected);
             assert_eq!(msg.decode_data(&encoded).signals[0].physical, value as f64);
         }
+    }
+
+    #[test]
+    fn vector_independent_signals_do_not_prevent_loading_can_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("independent-signals.dbc");
+        std::fs::write(&path, r#"VERSION ""
+
+NS_ :
+
+BS_:
+
+BU_:
+
+BO_ 3221225472 VECTOR__INDEPENDENT_SIG_MSG: 0 Vector__XXX
+ SG_ UnassignedValue : 0|8@1+ (1,0) [0|255] "" Vector__XXX
+
+BO_ 512 Status: 8 Vector__XXX
+ SG_ Value : 0|8@1+ (1,0) [0|255] "" Vector__XXX
+"#).unwrap();
+
+        let dbc = ParsedDbc::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(dbc.messages.len(), 1);
+        assert_eq!(dbc.messages[&512].decode_data(&[42; 8]).signals[0].raw, 42);
     }
 
     #[test]

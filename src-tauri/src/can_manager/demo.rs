@@ -51,6 +51,7 @@ fn demo_channel(dbc: ParsedDbc, start_ms: u64) -> ChannelData {
                 reassembled: false,
                 error: None,
                 dbc_msg_id: Some(id),
+                dbc_revision: Some(dbc.revision),
                 signals: decoded
                     .signals
                     .into_iter()
