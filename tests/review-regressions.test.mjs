@@ -853,6 +853,43 @@ test("moving a plot signal preserves the source when the target has another DBC 
     assert.deepEqual(closed, ["source"]);
 });
 
+test("the paused DBC sidebar keeps its signal definitions and values across reconnects", () => {
+    const makeDbc = (revision, name, unit) => ({
+        revision, messages: { 291: { id: 291, name: "Status", signals: [{ name, message_id: 291, unit }] } },
+    });
+    const oldDbc = makeDbc(1, "Voltage", "V");
+    const newDbc = makeDbc(2, "Current", "A");
+    const channel = { dbc: oldDbc };
+    const makeElement = () => ({
+        dataset: {}, classList: { add() {} }, setAttribute() {}, addEventListener() {},
+        appendChild(el) { (this.children ??= []).push(el); }, querySelector() { return {}; },
+        set innerHTML(html) { this.html = html; this.children = []; }, get innerHTML() { return this.html; },
+    });
+    const tree = makeElement();
+    const ctx = harness(["snapshotPlotPanes", "renderDbcTree", "resumeFromPause", "plotKey"], {
+        channels: new Map([[1, channel]]), selectedChannel: 1, sidebarSnapshot: null, viewPaused: true, appStartTime: 0,
+        document: { createElement: makeElement, getElementById: id => id === "dbc-tree" ? tree : { value: "Status" } },
+        signalLastValues: new Map([["dbc:1::1::291::Voltage", 12]]), signalLastRaw: new Map(),
+        signalMinValues: new Map(), signalMaxValues: new Map(), signalValueEls: new Map(), signalRangeEls: new Map(),
+        signalEnums: new Map(), signalUnits: new Map(), plotPanes: [], traceMode: "overwrite", tracePendingOverwrite: new Map(),
+        updateSignalHighlights() {}, isKeyPlotted: () => false, escapeHtml: String,
+        sidebarValueText: (_key, value, _raw, unit) => `${value} ${unit}`,
+        refreshSidebarValues() {}, applyTraceSort() {}, updateTraceEmptyState() {}, startScrollLoop() {},
+    });
+
+    ctx.snapshotPlotPanes();
+    channel.dbc = newDbc;
+    ctx.signalLastValues.set("dbc:2::1::291::Current", 3);
+    ctx.renderDbcTree("Status");
+    assert.match(tree.children[0].children[1].innerHTML, /12 V/);
+    assert.ok(ctx.signalValueEls.has("dbc:1::1::291::Voltage"));
+
+    ctx.viewPaused = false;
+    ctx.resumeFromPause();
+    assert.match(tree.children[0].children[1].innerHTML, /3 A/);
+    assert.ok(ctx.signalValueEls.has("dbc:2::1::291::Current"));
+});
+
 test("Trace updates a hovered signal tooltip and removes it when the mux signal becomes inactive", () => {
     const cell = { dataset: { tip: "Raw: 11" } };
     const tooltipEl = { textContent: "Raw: 11", style: { display: "block" } };

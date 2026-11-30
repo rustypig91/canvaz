@@ -780,6 +780,7 @@ function snapshotPlotPanes() {
     // Freeze the sidebar value maps too, so signal rows built during the pause
     // match the frozen view instead of showing live values.
     sidebarSnapshot = {
+        dbcs: new Map([...channels].map(([handle, channel]) => [handle, channel.dbc])),
         values: new Map(signalLastValues),
         raw: new Map(signalLastRaw),
         min: new Map(signalMinValues),
@@ -1407,7 +1408,10 @@ function renderDbcTree(filter = "") {
     signalEnums.clear();
     signalUnits.clear();
 
-    const dbc = selectedChannel !== null ? (channels.get(selectedChannel)?.dbc ?? null) : null;
+    const snapshot = viewPaused ? sidebarSnapshot : null;
+    const dbc = selectedChannel === null ? null : snapshot
+        ? snapshot.dbcs.get(selectedChannel) ?? null
+        : channels.get(selectedChannel)?.dbc ?? null;
     if (!dbc) {
         tree.innerHTML = `<div style="padding:8px 12px;color:var(--text-muted);font-size:11px">${selectedChannel !== null ? "No DBC loaded for this channel" : "Select a channel"
             }</div>`;
@@ -1825,10 +1829,11 @@ const signalRangeEls = new Map<string, HTMLElement>();
 const signalEnums = new Map<string, SignalEnumValue[]>();
 // Unit per sidebar-visible signal (plotKey → unit); frame events no longer carry it.
 const signalUnits = new Map<string, string>();
-// Copies of the signal value maps taken when the view is paused. Signal rows
+// Copies of the DBCs and signal value maps taken when the view is paused. Signal rows
 // built while paused (the tree populates lazily on expand) read from these so
 // they show pause-time values; live tracking continues in the maps above.
 interface SidebarSnapshot {
+    dbcs: Map<number, ParsedDbc | null>;
     values: Map<string, number>;
     raw: Map<string, number>;
     min: Map<string, number>;
@@ -2360,7 +2365,7 @@ async function recoverChannel(handle: number, resumeCapture: boolean) {
     renderChannelList();
     reconcileSimMessages(handle);
     if (ch.dbc) {
-        renderDbcTree((document.getElementById("signal-search") as HTMLInputElement).value);
+        if (!viewPaused) renderDbcTree((document.getElementById("signal-search") as HTMLInputElement).value);
         await restoreProjectEntries();
     }
     // Re-register simulations the user kept armed while disconnected.
@@ -7164,8 +7169,13 @@ function refreshSidebarValues() {
 
 function resumeFromPause() {
     // Sidebar values/min/max were frozen during the pause; snap them to current.
+    const pausedDbcs = sidebarSnapshot?.dbcs;
     sidebarSnapshot = null;
-    refreshSidebarValues();
+    if (pausedDbcs && selectedChannel !== null && pausedDbcs.get(selectedChannel) !== channels.get(selectedChannel)?.dbc) {
+        renderDbcTree((document.getElementById("signal-search") as HTMLInputElement).value);
+    } else {
+        refreshSidebarValues();
+    }
 
     // Flush pending trace updates
     const tbody = document.getElementById("trace-tbody") as HTMLTableSectionElement;
