@@ -394,9 +394,16 @@ test("restored raw payloads transmit the chosen length and retain bytes beyond i
 test("FD raw editor offers legal lengths and delivers byte 64 to Send and Simulate", async () => {
     class Element {
         dataset = {};
-        addEventListener() {}
-        querySelector() { return new Element(); }
+        handlers = new Map();
+        children = new Map();
+        addEventListener(event, callback) { this.handlers.set(event, callback); }
+        querySelector(selector) {
+            if (!this.children.has(selector)) this.children.set(selector, new Element());
+            return this.children.get(selector);
+        }
         querySelectorAll() { return []; }
+        replaceWith(replacement) { this.replacement = replacement; }
+        focus() {}
     }
     const sent = [];
     const ctx = harness(["createSimEntryEl", "escapeHtml", "sendSimOnce", "startSim", "queueSimOperation", "updateRunningSim"], {
@@ -412,7 +419,8 @@ test("FD raw editor offers legal lengths and delivers byte 64 to Send and Simula
         data, periodMs: 100, running: false, periodicHandle: null,
     };
     ctx.simEntries.set("fd", entry);
-    const editor = ctx.createSimEntryEl("fd", entry).innerHTML;
+    const element = ctx.createSimEntryEl("fd", entry);
+    const editor = element.innerHTML;
     assert.match(editor, /<option value="64" selected>/);
     assert.doesNotMatch(editor, /<option value="63"/);
     assert.match(editor, /Data byte 64 in hexadecimal/);
@@ -426,6 +434,17 @@ test("FD raw editor offers legal lengths and delivers byte 64 to Send and Simula
         assert.equal(command.is_extended, true);
         assert.deepEqual(Array.from(command.data), data);
     }
+
+    const select = element.querySelector(".sim-format-sel");
+    await select.handlers.get("change")({ target: { value: "classical" } });
+    assert.equal(entry.dlc, 64);
+    assert.match(element.replacement.innerHTML, /Select length/);
+    assert.match(entry.txError, /Select a valid payload length/);
+    assert.equal(sent.length, 3, "changing format must not send a truncated payload");
+    await element.replacement.querySelector(".sim-format-sel").handlers.get("change")({ target: { value: "fd" } });
+    assert.equal(sent.at(-1)[0], "update_periodic_frame");
+    assert.equal(sent.at(-1)[1].format, "fd");
+    assert.deepEqual(Array.from(sent.at(-1)[1].data), data);
 });
 
 test("rejected FD simulator edits leave the running registration active", async () => {
@@ -711,15 +730,18 @@ test("retained Trace plots use only history and live samples from their DBC revi
     const pane = { series: new Map() };
     const otherSeries = { dbcRevision: 2, timestamps: [90], data: [{ x: 0.09, y: 700 }], lastValue: 700 };
     const other = { series: new Map([[`1::${messageId}::Value`, otherSeries]]) };
+    const sidebarPane = { series: new Map() };
+    const channel = { dbc: newDbc, captureDbcs: new Map([[1, oldDbc]]) };
     const inline = { sigKey: `dbc:1::1::${messageId}::Value`, data: [], lastTs: 0 };
     const ctx = harness([
         "addSignalToPane", "onCanFrameBatch", "sigKeysFor", "plotKey", "traceKey",
-        "dbcMessageFor", "updateSignalRange", "pushTracePlotPoint", "rebindTracePlots",
+        "dbcMessageFor", "updateSignalRange", "pushTracePlotPoint", "rebindChannelPlots",
     ], {
-        channels: new Map([[1, { dbc: newDbc, captureDbcs: new Map([[1, oldDbc]]) }]]),
-        plotPanes: [pane, other], sigKeyCache: new Map(),
+        channels: new Map([[1, channel]]),
+        plotPanes: [pane, sidebarPane], sigKeyCache: new Map(),
         tracePlotSigKeys: new Set([inline.sigKey]), tracePlots: new Map([[{}, inline]]),
         traceMode: "append", traceTabActive: false, viewPaused: false, appRunning: true, appStartTime: 0,
+        traceLocalBuffer: [], trimTraceRows() {},
         traceSeenChannels: new Set(), traceSeenCanIds: new Set(),
         traceSeenMsgNames: new Set(), traceSeenNoJ1939: false,
         signalLastValues: new Map(), signalLastRaw: new Map(), signalMinValues: new Map(), signalMaxValues: new Map(),
@@ -736,10 +758,23 @@ test("retained Trace plots use only history and live samples from their DBC revi
     const [plotted] = pane.series.values();
     assert.equal(plotted.unit, "V");
     assert.equal(plotted.lastValue, 1);
-    ctx.onCanFrameBatch([[1, 2], [2, 800]].map(([revision, value]) => ({
+
+    const historyRequests = [];
+    ctx.invoke = async (_command, args) => {
+        historyRequests.push(args.dbcRevision);
+        return [{ timestamp_ms: 90, value: 500 }];
+    };
+    await ctx.addSignalToPane(sidebarPane, 1, newSignal);
+    const [sidebarSeries] = sidebarPane.series.values();
+    assert.deepEqual(historyRequests, [2]);
+    ctx.plotPanes.push(other);
+
+    const frame = (revision, value) => ({
+        sequence: revision,
         channel_handle: 1, can_id: messageId, dbc_message_id: messageId, dbc_revision: revision,
         timestamp_ms: 100 + revision, data: [1], dlc: 1, signals: [value, 1],
-    })));
+    });
+    ctx.onCanFrameBatch([frame(1, 2), frame(2, 800)]);
     assert.deepEqual(Array.from(plotted.data, point => point.y), [1, 2]);
     assert.deepEqual(otherSeries.data.map(point => point.y), [700, 800]);
     assert.deepEqual(inline.data.map(point => point.y), [2]);
@@ -749,8 +784,19 @@ test("retained Trace plots use only history and live samples from their DBC revi
     assert.equal(ctx.signalLastValues.get(inline.sigKey), 2);
     assert.equal(ctx.signalLastValues.get(newKey), 800);
     assert.equal(ctx.signalMinValues.get(newKey), 800);
+    assert.deepEqual(Array.from(sidebarSeries.data, point => point.y), [500, 800]);
 
-    ctx.rebindTracePlots(1, newDbc);
+    const changedSignal = { ...newSignal, unit: "mA" };
+    const changedDbc = { revision: 3, messages: { [messageId]: { id: messageId, name: "Status", signals: [changedSignal] } } };
+    channel.captureDbcs.set(2, newDbc);
+    channel.dbc = changedDbc;
+    ctx.rebindChannelPlots(1, changedDbc, false);
+    ctx.onCanFrameBatch([frame(3, 900)]);
+    assert.equal(plotted.dbcRevision, 1);
+    assert.equal(sidebarSeries.unit, "mA");
+    assert.deepEqual(Array.from(sidebarSeries.data, point => point.y), [900]);
+
+    ctx.rebindChannelPlots(1, newDbc, true);
     assert.equal(plotted.dbcRevision, 2);
     assert.equal(plotted.unit, "A");
     assert.equal(plotted.lastValue, null);
@@ -788,7 +834,7 @@ test("retained Trace rows resolve their original DBC after a reconnect", async (
     const openedDbcs = [oldDbc, newDbc];
     const ctx = harness(["openChannelByHandle", "loadTraceFrames", "traceKey", "dbcMessageFor", "interleaveFrameSignals"], {
         channels: new Map([[1, channel]]), sigKeyCache: new Map(), pgnMapCache: new Map(),
-        rebindTracePlots() {},
+        rebindChannelPlots() {},
         invoke: async command => command === "open_channel" ? openedDbcs.shift() : [frame],
         traceMaxRows: 100, traceLoadGeneration: 0, traceLocalBuffer: [], traceSeenNoJ1939: false,
         traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),
@@ -816,6 +862,7 @@ test("Trace history waits for the reconnect response to install its DBC", async 
     };
     const ctx = harness(["openChannelByHandle", "loadTraceFrames", "traceKey", "dbcMessageFor", "interleaveFrameSignals"], {
         channels: new Map([[1, channel]]), sigKeyCache: new Map(), pgnMapCache: new Map(),
+        rebindChannelPlots() {},
         invoke: command => command === "open_channel" ? opened.promise : [frame],
         traceMaxRows: 100, traceLoadGeneration: 0, traceLocalBuffer: [], traceSeenNoJ1939: false,
         traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),

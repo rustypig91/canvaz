@@ -7,7 +7,7 @@ import ts from "typescript";
 const source = ts.createSourceFile("main.ts", readFileSync(new URL("../src/main.ts", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
 const names = ["simEntryStatus", "simFormatError", "canRegisterSim", "updateSimEntryStatus", "updateSimTxStatus", "queueSimOperation",
     "startSim", "stopSim", "openConfiguredChannels", "startApp", "finishStartingCapture", "stopApp", "finishStoppingCapture",
-    "onChannelError", "closeFailedChannel", "openChannelByHandle",
+    "onChannelError", "closeFailedChannel", "openChannelByHandle", "rebindChannelPlots",
     "scheduleChannelRecovery", "attemptChannelRecovery", "recoverChannel", "reconcileSimMessages", "restoreProjectEntries", "simMessageSettings", "defaultSimFormat", "restoreSimMessageTransmission"];
 const declarations = source.statements.filter(n => (ts.isFunctionDeclaration(n) && names.includes(n.name?.text))
     || (ts.isVariableStatement(n) && n.declarationList.declarations.some(d => d.name.getText(source) === "FD_LENGTHS")));
@@ -34,7 +34,7 @@ function harness(kind = "raw", invoke = async () => 42) {
         document: { querySelector: () => row, getElementById: id => id === "sim-tx-status" ? footer : count },
         invoke, scheduleAutoSave() {}, log() {}, channelName: () => "CAN 1", simSignalValues: () => ({}), simGenerators: () => [],
         viewPaused: false, updatePauseViewBtn() {}, stopBusStatsPoll() {}, renderChannelList() {},
-        sigKeyCache: new Map(), pgnMapCache: new Map(),
+        sigKeyCache: new Map(), pgnMapCache: new Map(), plotPanes: [],
         channelRecoveryTimers: new Map(), channelRecoveryTasks: new Map(), failedChannelCloses: new Map(),
         pendingSimMessages: [], handleToId: () => "socketcand:can://localhost/vcan0",
         CHANNEL_RECOVERY_INTERVAL_MS: 5000,

@@ -244,7 +244,8 @@ interface PlotSeries {
     signalName: string;
     messageName: string;
     messageId: number;
-    dbcRevision?: number; // Set for plots opened from a specific Trace frame.
+    dbcRevision?: number;
+    followsChannelDbc: boolean; // Trace plots stay with their frame's DBC until a fresh capture.
     unit: string;
     color: string;
     channel: number;
@@ -1102,12 +1103,14 @@ function closePlotPane(id: string) {
 // ── Signal → pane ─────────────────────────────────────────────────────────────
 
 async function addSignalToPane(pane: PlotPane, handle: number, sig: DbcSignal, dbcRevision?: number) {
+    const followsChannelDbc = dbcRevision === undefined;
+    dbcRevision ??= channels.get(handle)?.dbc?.revision;
     const key = plotKey(handle, sig.message_id, sig.name);
     if (pane.series.has(key)) return;
     const color = pickPlotColor(pane);
     const series: PlotSeries = {
         signalName: sig.name, messageName: sig.message_name, messageId: sig.message_id, unit: sig.unit,
-        dbcRevision, color, channel: handle, timestamps: [], data: [], lastValue: null, frozenData: null,
+        dbcRevision, followsChannelDbc, color, channel: handle, timestamps: [], data: [], lastValue: null, frozenData: null,
     };
     // Register the series NOW so live signal-value events are captured immediately
     // while we await the history fetch below.
@@ -1180,13 +1183,14 @@ async function addSignalToNewPlotFromTrace(handle: number, sig: DbcSignal, dbcRe
     flashPlotTabButton();
 }
 
-// Starting a fresh capture discards the previous frames. Rebind Trace plots
-// whose signal is present in the DBC used by the new capture.
-function rebindTracePlots(handle: number, dbc: ParsedDbc) {
+// When a channel reconnects, sidebar plots follow its current DBC. Trace plots
+// keep their original definition until the previous capture is discarded.
+function rebindChannelPlots(handle: number, dbc: ParsedDbc, freshCapture: boolean) {
     for (const pane of plotPanes) {
         let changed = false;
         for (const series of pane.series.values()) {
-            if (series.channel !== handle || series.dbcRevision === undefined || series.dbcRevision === dbc.revision) continue;
+            if (series.channel !== handle || series.dbcRevision === dbc.revision) continue;
+            if (!freshCapture && !series.followsChannelDbc) continue;
             const signal = dbc.messages[series.messageId]?.signals.find(sig => sig.name === series.signalName);
             if (!signal) continue;
             series.dbcRevision = dbc.revision;
@@ -2172,7 +2176,7 @@ async function openChannelByHandle(handle: number, resumeCapture = false): Promi
             await failedChannelCloses.get(handle);
             return false;
         }
-        if (!resumeCapture && ch.dbc) rebindTracePlots(handle, ch.dbc);
+        if (ch.dbc) rebindChannelPlots(handle, ch.dbc, !resumeCapture);
         ch.open = true;
         ch.error = null;
         // RX can emit frames before the open response reaches the webview.
@@ -3332,11 +3336,8 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
     el.querySelector<HTMLSelectElement>(".sim-format-sel")!.addEventListener("change", async e => {
         entry.format = (e.target as HTMLSelectElement).value === "fd" ? "fd" : "classical";
         if (entry.format === "classical") entry.brs = false;
-        if (entry.kind === "raw") {
-            if (entry.format === "classical") entry.dlc = Math.min(entry.dlc, 8);
-            if (entry.format === "fd" && entry.data.length < 64) {
-                entry.data = Array.from({ length: 64 }, (_, i) => entry.data[i] ?? 0);
-            }
+        if (entry.kind === "raw" && entry.format === "fd" && entry.data.length < 64) {
+            entry.data = Array.from({ length: 64 }, (_, i) => entry.data[i] ?? 0);
         }
         const replacement = createSimEntryEl(key, entry);
         el.replaceWith(replacement);
@@ -5707,7 +5708,7 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
                 dirtySignals.add(traceSigKey);
                 for (const pane of plotPanes) {
                     const series = pane.series.get(sigKey);
-                    if (!series || (series.dbcRevision !== undefined && series.dbcRevision !== ev.dbc_revision)) continue;
+                    if (!series || series.dbcRevision !== ev.dbc_revision) continue;
                     if (series.timestamps.length > 0 &&
                         series.timestamps[series.timestamps.length - 1] >= ev.timestamp_ms) continue;
                     series.timestamps.push(ev.timestamp_ms);
