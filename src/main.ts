@@ -5756,26 +5756,6 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
         const msg = isError ? null : dbcMessageFor(ev.channel_handle, ev.can_id, ev.is_extended, ev.dbc_message_id, ev.dbc_revision);
         const messageName = msg?.name ?? null;
 
-        // Update seen sets for filter autocomplete. Error
-        // frames only contribute their channel — their id 0 would pollute the
-        // CAN-ID filter menu.
-        traceSeenChannels.add(ev.channel_handle);
-        if (!isError) {
-            traceSeenCanIds.add(ev.can_id);
-            if (messageName) traceSeenMsgNames.add(messageName);
-            else traceSeenNoMsg = true;
-        }
-        if (ev.j1939) {
-            traceSeenPgns.add(ev.j1939.pgn);
-            traceSeenPrios.add(ev.j1939.priority);
-            traceSeenSas.add(ev.j1939.sa);
-            traceSeenDas.add(ev.j1939.da);
-        } else {
-            traceSeenNoJ1939 = true;
-        }
-
-        const direction = ev.direction ?? "rx";
-        const key = traceKey(ev.channel_handle, ev.can_id, direction, ev.is_extended, ev.format, ev.reassembled);
         // Process decoded signals (interleaved [value, raw] pairs, index-aligned
         // with msg.signals) — update value maps and plot series regardless of
         // pause state (frozen charts display a snapshot, data keeps flowing).
@@ -5802,6 +5782,30 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
                 if (tracePlotSigKeys.has(traceSigKey)) pushTracePlotPoint(traceSigKey, ev.sequence, x, value);
             }
         }
+
+        if (ev.sequence <= clearedTraceSequence) continue;
+        lastTraceSequence = Math.max(lastTraceSequence, ev.sequence);
+
+        // Update seen sets for filter autocomplete. Error
+        // frames only contribute their channel — their id 0 would pollute the
+        // CAN-ID filter menu.
+        traceSeenChannels.add(ev.channel_handle);
+        if (!isError) {
+            traceSeenCanIds.add(ev.can_id);
+            if (messageName) traceSeenMsgNames.add(messageName);
+            else traceSeenNoMsg = true;
+        }
+        if (ev.j1939) {
+            traceSeenPgns.add(ev.j1939.pgn);
+            traceSeenPrios.add(ev.j1939.priority);
+            traceSeenSas.add(ev.j1939.sa);
+            traceSeenDas.add(ev.j1939.da);
+        } else {
+            traceSeenNoJ1939 = true;
+        }
+
+        const direction = ev.direction ?? "rx";
+        const key = traceKey(ev.channel_handle, ev.can_id, direction, ev.is_extended, ev.format, ev.reassembled);
 
         const entry: TraceEntry = {
             sequence: ev.sequence,
@@ -5967,12 +5971,15 @@ function trimTraceRows() {
 }
 
 let traceLoadGeneration = 0;
+let lastTraceSequence = 0;
+let clearedTraceSequence = 0;
 
 async function loadTraceFrames() {
     const generation = ++traceLoadGeneration;
-    const frames = await invoke<FrameInfo[]>("get_frames", { handle: null, limit: traceMaxRows });
+    const history = await invoke<FrameInfo[]>("get_frames", { handle: null, limit: traceMaxRows });
     // A clear or newer load supersedes this response, including project switches.
     if (generation !== traceLoadGeneration || viewPaused) return false;
+    const frames = history.filter(frame => frame.sequence >= firstCaptureFrameSequence && frame.sequence > clearedTraceSequence);
     // The backend can capture frames before the channel-open response installs
     // their DBC. Wait for those opens before creating rows from the snapshot.
     const pendingDbcs = new Set<Promise<void>>();
@@ -5991,6 +5998,8 @@ async function loadTraceFrames() {
     // Keep both sources, including events that arrived while the request was pending.
     const entriesBySequence = new Map(traceLocalBuffer.map(entry => [entry.sequence, entry]));
     for (const f of frames) {
+        lastTraceSequence = Math.max(lastTraceSequence, f.sequence);
+        if (entriesBySequence.has(f.sequence)) continue;
         if (f.message_name) traceSeenMsgNames.add(f.message_name);
         traceSeenChannels.add(f.channel_handle);
         // Error rows have no real identifier — keep id 0 out of the filter menu.
@@ -6031,7 +6040,9 @@ async function loadTraceFrames() {
             signals: interleaveFrameSignals(f, msg),
         });
     }
-    traceLocalBuffer = [...entriesBySequence.values()].sort((a, b) => b.sequence - a.sequence).slice(0, traceMaxRows);
+    const entries = [...entriesBySequence.values()].sort((a, b) => b.sequence - a.sequence).slice(0, traceMaxRows);
+    if (entries.length === traceLocalBuffer.length && entries.every((entry, index) => entry === traceLocalBuffer[index])) return false;
+    traceLocalBuffer = entries;
     return true;
 }
 
@@ -6041,7 +6052,7 @@ async function refreshAppendTrace() {
         log("debug", `Could not refresh Trace history: ${e}`);
         return false;
     });
-    if (loaded) renderAppendTrace();
+    if (loaded || (traceAppendRenderPending && !viewPaused)) renderAppendTrace();
 }
 
 function clearTrace() {
@@ -6890,7 +6901,11 @@ function setupTrace() {
     rebuildTraceColumns();
     updateTraceEmptyState();
 
-    document.getElementById("btn-clear-trace")!.addEventListener("click", clearTrace);
+    document.getElementById("btn-clear-trace")!.addEventListener("click", () => {
+        // History and delayed live batches can still contain the cleared rows.
+        clearedTraceSequence = lastTraceSequence;
+        clearTrace();
+    });
 
     // Expand/collapse every decoded (DBC-matched) row currently in the table.
     document.getElementById("btn-trace-expand-all")!.addEventListener("click", () => {

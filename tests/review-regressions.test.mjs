@@ -15,7 +15,7 @@ function harness(names, globals = {}) {
     const code = ts.transpileModule([...constants, ...functions].map(n => n.getText(source)).join("\n").replaceAll("import.meta.env.DEV", "false"), {
         compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
     }).outputText;
-    const context = vm.createContext({ log() {}, firstCaptureFrameSequence: 0, startupFirstTimestamps: new Map(), traceAppendRenderPending: false, tracePendingAppend: [], traceSeenNoMsg: false, viewPaused: false, ...globals });
+    const context = vm.createContext({ log() {}, firstCaptureFrameSequence: 0, startupFirstTimestamps: new Map(), traceAppendRenderPending: false, tracePendingAppend: [], traceSeenNoMsg: false, lastTraceSequence: 0, clearedTraceSequence: 0, viewPaused: false, ...globals });
     vm.runInContext(code, context);
     return context;
 }
@@ -971,7 +971,7 @@ test("Trace merges in-flight CAN FD events with history without dropping equal-t
     const loading = ctx.loadTraceFrames();
     ctx.onCanFrameBatch([frame(1), frame(2), frame(3)]);
     pending.resolve([frame(1), frame(2)]);
-    assert.equal(await loading, true);
+    assert.equal(await loading, false);
     assert.deepEqual(Array.from(ctx.traceLocalBuffer, f => f.sequence), [3, 2, 1]);
     assert.equal(ctx.traceSeenNoMsg, true);
 
@@ -1219,6 +1219,44 @@ test("clearing trace invalidates an in-flight fetch from the previous project", 
     assert.equal(await loading, false);
     assert.equal(ctx.traceLocalBuffer.length, 0);
     for (const cache of Object.values(caches)) assert.equal(cache.size, 0);
+});
+
+test("the Trace Clear button keeps cleared CAN FD frames out of later history and live batches", async () => {
+    const handlers = new Map();
+    const frame = sequence => ({
+        sequence, channel_handle: 1, can_id: sequence, is_extended: false, format: "fd",
+        direction: "rx", timestamp_ms: sequence * 10, cycle_time_ms: null, dlc: 0, data: [], signals: [],
+    });
+    const ctx = harness(["setupTrace", "clearTrace", "refreshAppendTrace", "loadTraceFrames", "onCanFrameBatch", "traceKey"], {
+        channels: new Map(), traceMode: "append", traceTabActive: false, appRunning: true,
+        traceLocalBuffer: [], traceLoadGeneration: 0, traceMaxRows: 10,
+        traceRowEls: new Map(), tracePendingOverwrite: new Map(),
+        traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(), traceSeenNoJ1939: false,
+        traceSeenPgns: new Set(), traceSeenPrios: new Set(), traceSeenSas: new Set(), traceSeenDas: new Set(),
+        document: { getElementById: id => ({ addEventListener: (event, fn) => handlers.set(`${id}:${event}`, fn) }) },
+        rebuildTraceColumns() {}, updateTraceEmptyState() {}, updateTraceModeControls() {},
+        destroyAllTracePlots() {}, trimTraceRows() {}, dbcMessageFor: () => null, interleaveFrameSignals: () => [],
+        invoke: async () => [frame(1), frame(2), frame(3)],
+        renderAppendTrace() { ctx.traceAppendRenderPending = false; },
+    });
+    ctx.setupTrace();
+    ctx.onCanFrameBatch([frame(2)]);
+    assert.equal(await ctx.loadTraceFrames(), true);
+    handlers.get("btn-clear-trace:click")();
+    assert.equal(await ctx.loadTraceFrames(), false);
+    ctx.onCanFrameBatch([frame(3), frame(4)]);
+    ctx.invoke = async () => [frame(2), frame(3), frame(4), frame(5)];
+    assert.equal(await ctx.loadTraceFrames(), true);
+    assert.deepEqual(Array.from(ctx.traceLocalBuffer, entry => entry.sequence), [5, 4]);
+    assert.deepEqual([...ctx.traceSeenCanIds], [4, 5]);
+
+    // An overlapping snapshot leaves the already-rendered rows and plots alone.
+    ctx.traceTabActive = true;
+    ctx.traceAppendRenderPending = false;
+    const retained = ctx.traceLocalBuffer;
+    ctx.renderAppendTrace = () => assert.fail("unchanged history should keep the existing Trace rows");
+    await ctx.refreshAppendTrace();
+    assert.equal(ctx.traceLocalBuffer, retained);
 });
 
 test("an older trace response cannot overwrite a newer load", async () => {
