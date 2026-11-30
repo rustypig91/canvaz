@@ -23,7 +23,7 @@ function button() {
 function harness() {
     const buttons = new Map([["btn-pause-view", button()], ["btn-trace-latest", button()], ["btn-trace-all", button()]]);
     const context = vm.createContext({
-        document: { getElementById: id => buttons.get(id) }, traceMode: "overwrite", viewPaused: false, appRunning: true,
+        document: { getElementById: id => buttons.get(id) }, traceMode: "overwrite", viewPaused: false, appRunning: true, pendingTraceClear: null,
         clearTrace() { context.clears = (context.clears ?? 0) + 1; }, updateTraceEmptyState() {},
     });
     vm.runInContext(code, context);

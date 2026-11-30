@@ -5,7 +5,7 @@ import vm from "node:vm";
 import ts from "typescript";
 
 const source = ts.createSourceFile("main.ts", readFileSync(new URL("../src/main.ts", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
-const functions = source.statements.filter(n => ts.isFunctionDeclaration(n) && ["updateTraceEmptyState", "onCanFrameBatch", "appendTraceEntries", "renderAppendTrace", "applyTraceFilter", "openChannelByHandle", "rebindChannelPlots", "interleaveFrameSignals", "trimTraceRows"].includes(n.name?.text));
+const functions = source.statements.filter(n => ts.isFunctionDeclaration(n) && ["updateTraceEmptyState", "onCanFrameBatch", "applyTraceEntries", "appendTraceEntries", "renderAppendTrace", "applyTraceFilter", "openChannelByHandle", "rebindChannelPlots", "interleaveFrameSignals", "trimTraceRows"].includes(n.name?.text));
 const code = ts.transpileModule(functions.map(fn => fn.getText(source)).join("\n"), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
 
 function harness() {
@@ -17,7 +17,7 @@ function harness() {
     }
     const context = vm.createContext({ document: { getElementById: id => elements.get(id) },
         channels: new Map(), ghostChannels: [], plotPanes: [], traceLocalBuffer: [], traceMaxRows: 1000, traceAppendRenderPending: false,
-        firstCaptureFrameSequence: 0, lastTraceSequence: 0, clearedTraceSequence: 0, appRunning: false, viewPaused: false, tipTarget: null,
+        firstCaptureFrameSequence: 0, lastTraceSequence: 0, clearedTraceSequence: 0, pendingTraceClear: null, appRunning: false, viewPaused: false, tipTarget: null,
         anyFilterActive: () => context.filtered, filtered: false });
     vm.runInContext(code, context);
     return { context, elements, clicks, title: () => elements.get("trace-empty-title").textContent,

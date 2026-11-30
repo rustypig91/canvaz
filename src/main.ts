@@ -5624,6 +5624,7 @@ function updateTraceSignalCell(cell: HTMLElement | undefined, value: number | un
 function updateTraceRowEl(tr: HTMLTableRowElement, entry: TraceEntry) {
     const previousMessage = traceRowDecoded.get(tr)?.dbcMessage;
     traceRowDecoded.set(tr, { dbcMessage: entry.dbcMessage, dbcRevision: entry.dbcRevision, signals: entry.signals });
+    tr.dataset.sequence = String(entry.sequence);
     tr.dataset.bytes = JSON.stringify(entry.data);
     tr.dataset.ts = String(entry.timestampMs);
     tr.dataset.dlc = String(entry.dlc);
@@ -5739,9 +5740,7 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
     // Signals touched in this batch; sidebar DOM is written once per signal per
     // batch (the maps below always hold the latest value) instead of per frame.
     const dirtySignals = new Set<string>();
-    // Overwrite mode: only the newest entry per trace key needs a DOM update.
-    const latestOverwrite = new Map<string, TraceEntry>();
-    const appendEntries: TraceEntry[] = [];
+    const traceEntries: TraceEntry[] = [];
 
     for (const ev of events) {
         // The previous capture's last batch may already be in flight at reset.
@@ -5793,28 +5792,7 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
 
         if (ev.sequence <= clearedTraceSequence) continue;
 
-        // Update seen sets for filter autocomplete. Error
-        // frames only contribute their channel — their id 0 would pollute the
-        // CAN-ID filter menu.
-        traceSeenChannels.add(ev.channel_handle);
-        if (!isError) {
-            traceSeenCanIds.add(ev.can_id);
-            if (messageName) traceSeenMsgNames.add(messageName);
-            else traceSeenNoMsg = true;
-        }
-        if (ev.j1939) {
-            traceSeenPgns.add(ev.j1939.pgn);
-            traceSeenPrios.add(ev.j1939.priority);
-            traceSeenSas.add(ev.j1939.sa);
-            traceSeenDas.add(ev.j1939.da);
-        } else {
-            traceSeenNoJ1939 = true;
-        }
-
-        const direction = ev.direction ?? "rx";
-        const key = traceKey(ev.channel_handle, ev.can_id, direction, ev.is_extended, ev.format, ev.reassembled);
-
-        const entry: TraceEntry = {
+        traceEntries.push({
             sequence: ev.sequence,
             channelHandle: ev.channel_handle,
             canId: ev.can_id,
@@ -5829,18 +5807,12 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
             messageName,
             timestampMs: ev.timestamp_ms,
             cycleTimeMs: ev.cycle_time_ms,
-            direction,
+            direction: ev.direction ?? "rx",
             j1939: ev.j1939 ?? null,
             reassembled: ev.reassembled ?? false,
             error: ev.error ?? null,
             signals: ev.signals,
-        };
-
-        if (traceMode === "overwrite") {
-            (viewPaused ? tracePendingOverwrite : latestOverwrite).set(key, entry);
-        } else {
-            appendEntries.push(entry);
-        }
+        });
     }
 
     // Sidebar: one DOM write per signal per batch, from the latest values.
@@ -5858,6 +5830,46 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
                 rangeEl.textContent = `↓${formatSigValue(signalMinValues.get(sigKey)!, "")} ↑${formatSigValue(signalMaxValues.get(sigKey)!, "")}`;
                 rangeEl.classList.remove("sig-value--empty");
             }
+        }
+    }
+
+    if (pendingTraceClear) {
+        for (const entry of traceEntries) pendingTraceClear.push(entry);
+    } else {
+        applyTraceEntries(traceEntries);
+    }
+}
+
+function applyTraceEntries(entries: TraceEntry[]) {
+    const latestOverwrite = new Map<string, TraceEntry>();
+    const appendEntries: TraceEntry[] = [];
+    for (const entry of entries) {
+        if (entry.sequence < firstCaptureFrameSequence || entry.sequence <= clearedTraceSequence) continue;
+        traceSeenChannels.add(entry.channelHandle);
+        // Error frames have no real identifier.
+        if (entry.error === null) {
+            traceSeenCanIds.add(entry.canId);
+            if (entry.messageName) traceSeenMsgNames.add(entry.messageName);
+            else traceSeenNoMsg = true;
+        }
+        const { j1939 } = entry;
+        if (j1939) {
+            traceSeenPgns.add(j1939.pgn);
+            traceSeenPrios.add(j1939.priority);
+            traceSeenSas.add(j1939.sa);
+            traceSeenDas.add(j1939.da);
+        } else {
+            traceSeenNoJ1939 = true;
+        }
+
+        if (traceMode === "overwrite") {
+            const key = traceKey(entry.channelHandle, entry.canId, entry.direction, entry.isExtended, entry.format, entry.reassembled);
+            const updates = viewPaused ? tracePendingOverwrite : latestOverwrite;
+            const displayed = Number(traceRowEls.get(key)?.dataset?.sequence ?? -1);
+            const queued = updates.get(key)?.sequence ?? -1;
+            if (entry.sequence > Math.max(displayed, queued)) updates.set(key, entry);
+        } else {
+            appendEntries.push(entry);
         }
     }
 
@@ -5991,8 +6003,30 @@ function trimTraceRows() {
 let traceLoadGeneration = 0;
 let lastTraceSequence = 0;
 let clearedTraceSequence = 0;
+let pendingTraceClear: TraceEntry[] | null = null;
+
+async function clearCapturedTrace() {
+    clearedTraceSequence = Math.max(clearedTraceSequence, lastTraceSequence);
+    clearTrace();
+    const entries: TraceEntry[] = [];
+    pendingTraceClear = entries;
+    try {
+        const lastCapturedSequence = await invoke<number>("get_last_frame_sequence");
+        if (pendingTraceClear !== entries) return;
+        clearedTraceSequence = Math.max(clearedTraceSequence, lastCapturedSequence);
+    } catch (error) {
+        log("debug", `Could not read the Trace clear boundary: ${error}`);
+    } finally {
+        if (pendingTraceClear === entries) {
+            pendingTraceClear = null;
+            entries.sort((a, b) => a.sequence - b.sequence);
+            applyTraceEntries(entries);
+        }
+    }
+}
 
 async function loadTraceFrames() {
+    if (pendingTraceClear) return false;
     const generation = ++traceLoadGeneration;
     const history = await invoke<FrameInfo[]>("get_frames", { handle: null, limit: traceMaxRows });
     // A clear or newer load supersedes this response, including project switches.
@@ -6076,6 +6110,7 @@ async function refreshAppendTrace() {
 }
 
 function clearTrace() {
+    pendingTraceClear = null;
     ++traceLoadGeneration;
     traceAppendRenderPending = false;
     destroyAllTracePlots();
@@ -6921,11 +6956,7 @@ function setupTrace() {
     rebuildTraceColumns();
     updateTraceEmptyState();
 
-    document.getElementById("btn-clear-trace")!.addEventListener("click", () => {
-        // History and delayed live batches can still contain the cleared rows.
-        clearedTraceSequence = lastTraceSequence;
-        clearTrace();
-    });
+    document.getElementById("btn-clear-trace")!.addEventListener("click", () => clearCapturedTrace());
 
     // Expand/collapse every decoded (DBC-matched) row currently in the table.
     document.getElementById("btn-trace-expand-all")!.addEventListener("click", () => {
@@ -7097,7 +7128,10 @@ function setTraceMode(mode: TraceMode) {
     if (traceMode === mode) return;
     traceMode = mode;
     updateTraceModeControls();
+    // Carry an in-flight Clear over to the newly selected Trace mode.
+    const clearing = pendingTraceClear;
     clearTrace();
+    pendingTraceClear = clearing;
 }
 
 // Rewrite every rendered sidebar row from the latest value maps. Used on resume

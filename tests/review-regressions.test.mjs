@@ -7,7 +7,7 @@ import ts from "typescript";
 const source = ts.createSourceFile("main.ts", readFileSync(new URL("../src/main.ts", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
 function harness(names, globals = {}) {
     names = [...new Set([...names, "defaultSimFormat", "restoreSimMessageTransmission", "simFormatControls", "simFormatError", "canRegisterSim"])];
-    if (names.includes("onCanFrameBatch")) names.push("appendTraceEntries");
+    if (names.includes("onCanFrameBatch")) names.push("applyTraceEntries", "appendTraceEntries");
     const constants = source.statements.filter(n => ts.isVariableStatement(n)
         && n.declarationList.declarations.some(d => d.name.getText(source) === "FD_LENGTHS"));
     const functions = source.statements.filter(n => ts.isFunctionDeclaration(n) && names.includes(n.name?.text));
@@ -15,7 +15,7 @@ function harness(names, globals = {}) {
     const code = ts.transpileModule([...constants, ...functions].map(n => n.getText(source)).join("\n").replaceAll("import.meta.env.DEV", "false"), {
         compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
     }).outputText;
-    const context = vm.createContext({ log() {}, firstCaptureFrameSequence: 0, traceAppendRenderPending: false, tracePendingAppend: [], traceSeenNoMsg: false, lastTraceSequence: 0, clearedTraceSequence: 0, viewPaused: false, ...globals });
+    const context = vm.createContext({ log() {}, firstCaptureFrameSequence: 0, traceAppendRenderPending: false, tracePendingAppend: [], traceSeenNoMsg: false, lastTraceSequence: 0, clearedTraceSequence: 0, pendingTraceClear: null, viewPaused: false, ...globals });
     vm.runInContext(code, context);
     return context;
 }
@@ -568,7 +568,7 @@ test("Trace keeps live FD flags and clipped payload tooltips current", () => {
         tipTarget: formatCell, tooltipEl,
     });
     const entry = {
-        format: "fd", direction: "rx", brs: true, esi: true, data: Array(64).fill(0xAB),
+        sequence: 10, format: "fd", direction: "rx", brs: true, esi: true, data: Array(64).fill(0xAB),
         signals: [], timestampMs: 1, dlc: 64, messageName: null,
     };
 
@@ -577,7 +577,9 @@ test("Trace keeps live FD flags and clipped payload tooltips current", () => {
     assert.equal(tooltipEl.textContent, "CAN FD · BRS on · ESI set (error passive)");
     ctx.tipTarget = dataCell;
     entry.data[63] = 0xCD;
+    entry.sequence = 11;
     ctx.updateTraceRowEl(row, entry);
+    assert.equal(row.dataset.sequence, "11");
     assert.equal(tooltipEl.textContent, `${"AB ".repeat(63)}CD`);
 });
 
@@ -1316,13 +1318,14 @@ test("clearing trace invalidates an in-flight fetch from the previous project", 
     for (const cache of Object.values(caches)) assert.equal(cache.size, 0);
 });
 
-test("the Trace Clear button keeps cleared CAN FD frames out of later history and live batches", async () => {
+test("the Trace Clear button discards in-flight frames up to the backend boundary", async () => {
     const handlers = new Map();
+    const boundary = deferred();
     const frame = sequence => ({
         sequence, channel_handle: 1, can_id: sequence, is_extended: false, format: "fd",
         direction: "rx", timestamp_ms: sequence * 10, cycle_time_ms: null, dlc: 0, data: [], signals: [],
     });
-    const ctx = harness(["setupTrace", "clearTrace", "refreshAppendTrace", "loadTraceFrames", "onCanFrameBatch", "traceKey"], {
+    const ctx = harness(["setupTrace", "clearTrace", "clearCapturedTrace", "refreshAppendTrace", "loadTraceFrames", "onCanFrameBatch", "traceKey"], {
         channels: new Map(), traceMode: "append", traceTabActive: false, appRunning: true,
         traceLocalBuffer: [], traceLoadGeneration: 0, traceMaxRows: 10,
         traceRowEls: new Map(), tracePendingOverwrite: new Map(),
@@ -1331,19 +1334,26 @@ test("the Trace Clear button keeps cleared CAN FD frames out of later history an
         document: { getElementById: id => ({ addEventListener: (event, fn) => handlers.set(`${id}:${event}`, fn) }) },
         rebuildTraceColumns() {}, updateTraceEmptyState() {}, updateTraceModeControls() {},
         destroyAllTracePlots() {}, trimTraceRows() {}, dbcMessageFor: () => null, interleaveFrameSignals: () => [],
-        invoke: async () => [frame(1), frame(2), frame(3)],
+        invoke: async command => command === "get_last_frame_sequence" ? boundary.promise : [frame(1), frame(2), frame(3)],
         renderAppendTrace() { ctx.traceAppendRenderPending = false; },
     });
     ctx.setupTrace();
     ctx.onCanFrameBatch([frame(2)]);
     assert.equal(await ctx.loadTraceFrames(), true);
-    handlers.get("btn-clear-trace:click")();
+    const clear = handlers.get("btn-clear-trace:click");
+    const clearing = clear();
     assert.equal(await ctx.loadTraceFrames(), false);
+    // Both frames arrive while Clear waits for IPC, but only 5 was captured
+    // after the backend processed Clear. Frame 4 had never reached the UI.
+    ctx.onCanFrameBatch([frame(4), frame(5)]);
+    assert.equal(ctx.traceLocalBuffer.length, 0);
+    boundary.resolve(4);
+    await clearing;
     ctx.onCanFrameBatch([frame(3), frame(4)]);
-    ctx.invoke = async () => [frame(2), frame(3), frame(4), frame(5)];
+    ctx.invoke = async () => [frame(3), frame(4), frame(5), frame(6)];
     assert.equal(await ctx.loadTraceFrames(), true);
-    assert.deepEqual(Array.from(ctx.traceLocalBuffer, entry => entry.sequence), [5, 4]);
-    assert.deepEqual([...ctx.traceSeenCanIds], [4, 5]);
+    assert.deepEqual(Array.from(ctx.traceLocalBuffer, entry => entry.sequence), [6, 5]);
+    assert.deepEqual([...ctx.traceSeenCanIds], [5, 6]);
 
     // An overlapping snapshot leaves the already-rendered rows and plots alone.
     ctx.traceTabActive = true;
@@ -1357,18 +1367,19 @@ test("the Trace Clear button keeps cleared CAN FD frames out of later history an
     const opening = deferred();
     const channel = { opening: { socketcandAttempt: 1, frames: [], finished: opening.promise } };
     ctx.channels.set(1, channel);
-    const buffered = { ...frame(6), socketcand_attempt: 1 };
+    const buffered = { ...frame(7), socketcand_attempt: 1 };
     ctx.onCanFrameBatch([buffered]);
     assert.deepEqual(channel.opening.frames, [buffered]);
-    handlers.get("btn-clear-trace:click")();
-    assert.equal(ctx.clearedTraceSequence, 6);
+    ctx.invoke = async () => 7;
+    await clear();
+    assert.equal(ctx.clearedTraceSequence, 7);
 
-    const waitingForDbc = { ...frame(7), dbc_revision: 2 };
-    ctx.invoke = async () => [buffered, waitingForDbc];
+    const waitingForDbc = { ...frame(8), dbc_revision: 2 };
+    ctx.invoke = async command => command === "get_last_frame_sequence" ? 8 : [buffered, waitingForDbc];
     const loading = ctx.loadTraceFrames();
     await new Promise(resolve => setImmediate(resolve));
-    handlers.get("btn-clear-trace:click")();
-    assert.equal(ctx.clearedTraceSequence, 7);
+    await clear();
+    assert.equal(ctx.clearedTraceSequence, 8);
     channel.socketcandAttempt = 1;
     delete channel.opening;
     opening.resolve();
@@ -1376,9 +1387,35 @@ test("the Trace Clear button keeps cleared CAN FD frames out of later history an
 
     ctx.onCanFrameBatch([buffered, waitingForDbc]);
     assert.equal(ctx.traceLocalBuffer.length, 0);
-    ctx.invoke = async () => [buffered, waitingForDbc, frame(8)];
+    ctx.invoke = async () => [buffered, waitingForDbc, frame(9)];
     assert.equal(await ctx.loadTraceFrames(), true);
-    assert.deepEqual(Array.from(ctx.traceLocalBuffer, entry => entry.sequence), [8]);
+    assert.deepEqual(Array.from(ctx.traceLocalBuffer, entry => entry.sequence), [9]);
+});
+
+test("Latest Trace keeps the newest frame when batches arrive out of capture order", () => {
+    const row = { dataset: { sequence: "5" } };
+    const updates = [];
+    const ctx = harness(["applyTraceEntries", "traceKey"], {
+        traceMode: "overwrite", traceTabActive: true, traceRowEls: new Map([["1::291::rx::std::fd", row]]),
+        tracePendingOverwrite: new Map(), traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenNoJ1939: false,
+        document: { getElementById: () => ({}) }, applyTraceSort() {}, updateTraceEmptyState() {},
+        updateTraceRowEl(tr, entry) {
+            assert.equal(tr, row);
+            tr.dataset.sequence = String(entry.sequence);
+            updates.push(entry.sequence);
+        },
+    });
+    const frame = sequence => ({
+        sequence, channelHandle: 1, canId: 0x123, direction: "rx",
+        isExtended: false, format: "fd", error: null,
+    });
+    ctx.applyTraceEntries([frame(7), frame(6)]);
+    ctx.applyTraceEntries([frame(4)]);
+    assert.deepEqual(updates, [7]);
+    ctx.viewPaused = true;
+    ctx.applyTraceEntries([frame(9)]);
+    ctx.applyTraceEntries([frame(8)]);
+    assert.deepEqual([...ctx.tracePendingOverwrite.values()].map(entry => entry.sequence), [9]);
 });
 
 test("an older trace response cannot overwrite a newer load", async () => {

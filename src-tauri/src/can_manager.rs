@@ -1124,6 +1124,11 @@ impl CanManager {
         self.cans.values().filter_map(Can::capture_start_ms).min().unwrap_or_else(now_ms)
     }
 
+    pub fn last_frame_sequence(&self) -> Result<u64, String> {
+        let lock = self.shared.lock().map_err(|_| "Lock poisoned".to_string())?;
+        Ok(lock.next_frame_sequence - 1)
+    }
+
     pub fn get_frames(&self, handle: Option<u32>, limit: usize) -> Vec<FrameInfo> {
         let lock = match self.shared.lock() {
             Ok(l) => l,

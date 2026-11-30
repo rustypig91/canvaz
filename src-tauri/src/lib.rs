@@ -380,6 +380,16 @@ fn get_capture_start_ms(state: State<'_, TauriState>) -> Result<u64, String> {
 }
 
 #[tauri::command]
+async fn get_last_frame_sequence(state: State<'_, TauriState>) -> Result<u64, String> {
+    let manager = Arc::clone(&state.can_manager);
+    tauri::async_runtime::spawn_blocking(move || {
+        manager.lock().map_err(|e| e.to_string())?.last_frame_sequence()
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 fn get_frames(handle: Option<u32>, limit: Option<usize>, state: State<'_, TauriState>) -> Result<Vec<FrameInfo>, String> {
     Ok(state
         .can_manager
@@ -678,6 +688,7 @@ pub fn run() {
             update_periodic_frame,
             remove_periodic,
             get_capture_start_ms,
+            get_last_frame_sequence,
             get_frames,
             get_signal_history,
             get_bus_stats,
