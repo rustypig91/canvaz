@@ -15,7 +15,7 @@ function harness(names, globals = {}) {
     const code = ts.transpileModule([...constants, ...functions].map(n => n.getText(source)).join("\n").replaceAll("import.meta.env.DEV", "false"), {
         compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
     }).outputText;
-    const context = vm.createContext({ log() {}, firstCaptureFrameSequence: 0, traceAppendRenderPending: false, traceHistorySequence: 0, traceSeenNoMsg: false, viewPaused: false, ...globals });
+    const context = vm.createContext({ log() {}, firstCaptureFrameSequence: 0, traceAppendRenderPending: false, traceHistorySequence: 0, traceLastFrame: new Map(), traceSeenNoMsg: false, viewPaused: false, ...globals });
     vm.runInContext(code, context);
     return context;
 }
@@ -720,7 +720,7 @@ test("retained Trace plots use only history and live samples from their DBC revi
         plotPanes: [pane, other], sigKeyCache: new Map(),
         tracePlotSigKeys: new Set([inline.sigKey]), tracePlots: new Map([[{}, inline]]),
         traceMode: "append", traceTabActive: false, viewPaused: false, appRunning: true, appStartTime: 0,
-        traceLastTs: new Map(), traceSeenChannels: new Set(), traceSeenCanIds: new Set(),
+        traceSeenChannels: new Set(), traceSeenCanIds: new Set(),
         traceSeenMsgNames: new Set(), traceSeenNoJ1939: false,
         signalLastValues: new Map(), signalLastRaw: new Map(), signalMinValues: new Map(), signalMaxValues: new Map(),
         signalValueEls: new Map(), signalRangeEls: new Map(),
@@ -832,20 +832,25 @@ test("Trace history waits for the reconnect response to install its DBC", async 
     assert.deepEqual(Array.from(entry.signals), [33, 11]);
 });
 
-test("retained CAN FD and Classical frames with the same ID track independent cycle times", async () => {
+test("Trace keeps separate cycle times for CAN FD and Classical frames across history and live capture", async () => {
     const frames = [
         { format: "fd", brs: true, esi: true, timestamp_ms: 100, dlc: 8, data: Array(8).fill(0) },
         { format: "classical", timestamp_ms: 103, dlc: 8, data: Array(8).fill(0) },
         { format: "fd", brs: true, timestamp_ms: 110, dlc: 64, data: Array(64).fill(0xAB) },
         { format: "classical", timestamp_ms: 123, dlc: 8, data: Array(8).fill(0) },
     ].map((frame, i) => ({ ...frame, sequence: i + 1, can_id: 0x123, is_extended: true, channel_handle: 1, direction: "rx" }));
-    const ctx = harness(["loadTraceFrames", "traceKey"], {
+    const ctx = harness(["loadTraceFrames", "onCanFrameBatch", "traceKey"], {
         invoke: async () => frames, traceMaxRows: 100, traceLoadGeneration: 0, traceLocalBuffer: [],
+        channels: new Map(), appRunning: true, traceMode: "append", traceTabActive: false,
         traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),
         traceSeenNoJ1939: false, dbcMessageFor: () => null, interleaveFrameSignals: () => [],
+        trimTraceRows() {}, updateTraceEmptyState() {},
     });
-    assert.equal(await ctx.loadTraceFrames(), true);
-    const [classic, longFd, firstClassic, shortFd] = ctx.traceLocalBuffer;
+    const loading = ctx.loadTraceFrames();
+    ctx.onCanFrameBatch([{ ...frames[2], sequence: 5, timestamp_ms: 130, signals: [] }]);
+    assert.equal(await loading, true);
+    const [inFlightFd, classic, longFd, firstClassic, shortFd] = ctx.traceLocalBuffer;
+    assert.equal(inFlightFd.cycleTimeMs, 20);
     assert.equal(classic.cycleTimeMs, 20);
     assert.equal(longFd.cycleTimeMs, 10);
     assert.equal(longFd.brs, true);
@@ -853,6 +858,16 @@ test("retained CAN FD and Classical frames with the same ID track independent cy
     assert.equal(firstClassic.cycleTimeMs, null);
     assert.equal(shortFd.cycleTimeMs, null);
     assert.equal(shortFd.esi, true);
+
+    // An older batched FD event can still be in flight when the snapshot arrives.
+    ctx.onCanFrameBatch([
+        { ...frames[0], signals: [] },
+        { ...frames[3], sequence: 6, timestamp_ms: 148, signals: [] },
+        { ...frames[2], sequence: 7, timestamp_ms: 150, signals: [] },
+    ]);
+    assert.deepEqual(Array.from(ctx.traceLocalBuffer.slice(0, 2), e => [e.format, e.cycleTimeMs]), [
+        ["fd", 20], ["classical", 25],
+    ]);
 });
 
 test("Trace merges in-flight CAN FD events with history without dropping equal-timestamp frames", async () => {
@@ -864,7 +879,7 @@ test("Trace merges in-flight CAN FD events with history without dropping equal-t
     const ctx = harness(["loadTraceFrames", "onCanFrameBatch", "traceKey"], {
         invoke: () => pending.promise, traceMaxRows: 3, traceLoadGeneration: 0, traceLocalBuffer: [],
         channels: new Map(), appRunning: true, viewPaused: false, traceMode: "append", traceTabActive: false,
-        traceLastTs: new Map(), traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),
+        traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),
         traceSeenNoJ1939: false, dbcMessageFor: () => null, interleaveFrameSignals: () => [],
         trimTraceRows() {}, updateTraceEmptyState() {},
     });
@@ -943,7 +958,7 @@ test("Trace keeps startup CAN FD frames through local open and project restorati
         channels: new Map([[1, channel]]), appRunning: false, appStartTime: 0,
         startingCapture: null, stoppingCapture: null, startupFrames: [], firstCaptureFrameSequence: 1,
         traceMaxRows: 100, traceMode: "append", traceTabActive: false, traceLocalBuffer: [{ sequence: 0 }],
-        traceLastTs: new Map(), traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),
+        traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),
         traceSeenNoJ1939: false, traceFilterMsgNames: null, sidebarSnapshot: null,
         signalLastValues: new Map(), signalLastRaw: new Map(), signalMinValues: new Map(), signalMaxValues: new Map(),
         simEntries: new Map(), plotPanes: [], document: { getElementById: () => ({ value: "", classList: { add() {} } }) },
@@ -976,7 +991,7 @@ test("Trace keeps startup CAN FD frames through local open and project restorati
 test("clearing trace invalidates an in-flight fetch from the previous project", async () => {
     const pending = deferred();
     const caches = Object.fromEntries([
-        "traceRowEls", "tracePendingOverwrite", "traceLastTs", "traceSeenChannels",
+        "traceRowEls", "tracePendingOverwrite", "traceLastFrame", "traceSeenChannels",
         "traceSeenCanIds", "traceSeenMsgNames", "traceSeenPgns", "traceSeenPrios",
         "traceSeenSas", "traceSeenDas",
     ].map(key => [key, new Map([["old", 1]])]));

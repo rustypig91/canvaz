@@ -99,7 +99,7 @@ test("Socketcand frames wait for their DBC and frames from a cancelled open are 
     Object.assign(h.context, {
         appRunning: true, traceMode: "append", traceTabActive: false,
         traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),
-        traceLastTs: new Map(), traceKey: (_handle, id) => id, traceSeenNoJ1939: false, traceSeenNoMsg: false,
+        traceLastFrame: new Map(), traceKey: (_handle, id) => id, traceSeenNoJ1939: false, traceSeenNoMsg: false,
         dbcMessageFor: () => { names.push(remote.dbc.name); return null; },
         sigKeyCache: new Map(), pgnMapCache: new Map(), nextSocketcandAttempt: 1,
         invoke: () => new Promise(resolve => { openChannel = resolve; }),
@@ -127,7 +127,7 @@ test("local CAN FD frames wait for the DBC that decoded them during a reconnect"
     Object.assign(h.context, {
         appRunning: true, traceMode: "append", traceTabActive: false,
         traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),
-        traceLastTs: new Map(), traceKey: (_handle, id) => id, traceSeenNoJ1939: false, traceSeenNoMsg: false,
+        traceLastFrame: new Map(), traceKey: (_handle, id) => id, traceSeenNoJ1939: false, traceSeenNoMsg: false,
         dbcMessageFor: (_handle, _canId, _isExtended, id) => { decoded.push([local.dbc.name, id]); return null; },
         sigKeyCache: new Map(), pgnMapCache: new Map(),
         invoke: () => new Promise(resolve => { finishOpen = resolve; }),
@@ -164,7 +164,7 @@ for (const mode of ["overwrite", "append"]) {
         h.context.document.createDocumentFragment = () => ({ rows: [], appendChild(row) { this.rows.push(row); } });
         Object.assign(h.context, {
             appRunning: true, traceMode: mode, traceTabActive: true, filtered: true,
-            traceEntryRows: new WeakMap(), traceMaxRows: 2, traceSortCol: null, traceRowEls: new Map(), traceLastTs: new Map(),
+            traceEntryRows: new WeakMap(), traceMaxRows: 2, traceSortCol: null, traceRowEls: new Map(), traceLastFrame: new Map(),
             traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),
             traceSeenNoMsg: false, traceSeenNoJ1939: false,
             signalValueEls: new Map(), signalRangeEls: new Map(),

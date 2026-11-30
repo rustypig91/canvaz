@@ -1039,8 +1039,7 @@ impl CanManager {
     }
 
     /// Encode a DBC message and zero-fill from its declared size to the next
-    /// legal CAN FD wire length. Generators work on the declared DBC bytes;
-    /// the same zero-fill runs after generation on every transmission path.
+    /// legal CAN FD wire length before applying any checksum generators.
     fn message_payload(
         &self,
         handle: u32,
@@ -1299,16 +1298,9 @@ fn encode_dbc_transmission(
     let wire_len = msg.transmit_length(metadata.format)?;
     let mut data = msg.encode_signals(signal_values);
     data.resize(wire_len, 0);
-    let source: Option<FrameDataSource> = if generators.is_empty() {
-        None
-    } else {
-        let mut generate = build_frame_source(msg.clone(), signal_values.clone(), generators.clone());
-        Some(Box::new(move || {
-            let mut data = generate();
-            data.resize(wire_len, 0);
-            data
-        }))
-    };
+    let source = (!generators.is_empty()).then(|| {
+        build_frame_source(msg.clone(), signal_values.clone(), generators.clone(), wire_len)
+    });
     let frame = CanFrame {
         metadata, can_id: msg.id, is_extended: msg.is_extended, data, timestamp_ms: None, error: None,
     };
@@ -1622,6 +1614,7 @@ BU_:
 
 BO_ 2147483939 FdMessage: 10 Vector__XXX
  SG_ Late : 72|8@1+ (1,0) [0|255] "" Vector__XXX
+ SG_ Crc : 0|8@1+ (1,0) [0|255] "" Vector__XXX
 
 BA_DEF_ BO_ "VFrameFormat" ENUM "StandardCAN","ExtendedCAN_FD";
 BA_ "VFrameFormat" BO_ 2147483939 1;
@@ -1643,6 +1636,13 @@ BA_ "VFrameFormat" BO_ 2147483939 1;
         let mut source = source.unwrap();
         assert_eq!(&source()[9..], &[0, 0, 0]);
         assert_eq!(&source()[9..], &[1, 0, 0]);
+
+        let generators = HashMap::from([("Crc".into(), SignalGen::Checksum {
+            algorithm: crate::sim_generator::ChecksumAlgorithm::Crc8Sae,
+        })]);
+        let (_, source) = encode_dbc_transmission(message, &values, &generators, tx).unwrap();
+        let mut source = source.unwrap();
+        assert_eq!(source(), [0x8C, 0, 0, 0, 0, 0, 0, 0, 0, 42, 0, 0]);
 
         let mut fd = CanFrame {
             metadata: FrameMetadata::fd(true, true), can_id: 0x123, is_extended: true,

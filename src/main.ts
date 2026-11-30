@@ -5144,7 +5144,7 @@ let colDragGhost: HTMLDivElement | null = null;
 let colDropBefore: string | null | undefined = undefined;
 let colDropIndicator: HTMLDivElement | null = null;
 
-const traceLastTs = new Map<string, number>();
+const traceLastFrame = new Map<string, { sequence: number; timestampMs: number }>();
 const traceRowEls = new Map<string, HTMLTableRowElement>();
 const tracePendingOverwrite = new Map<string, TraceEntry>(); // accumulates overwrite updates while viewPaused
 const traceSeenChannels = new Set<number>();
@@ -5668,9 +5668,11 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
 
         const direction = ev.direction ?? "rx";
         const key = traceKey(ev.channel_handle, ev.can_id, direction, ev.is_extended, ev.format, ev.reassembled);
-        const prev = traceLastTs.get(key);
-        const cycleTime = prev != null ? ev.timestamp_ms - prev : null;
-        traceLastTs.set(key, ev.timestamp_ms);
+        const previous = traceLastFrame.get(key);
+        // Batched events already included in a history snapshot can arrive later.
+        const advancesCycle = !previous || ev.sequence > previous.sequence;
+        const cycleTime = previous && advancesCycle ? ev.timestamp_ms - previous.timestampMs : null;
+        if (advancesCycle) traceLastFrame.set(key, { sequence: ev.sequence, timestampMs: ev.timestamp_ms });
 
         // Process decoded signals (interleaved [value, raw] pairs, index-aligned
         // with msg.signals) — update value maps and plot series regardless of
@@ -5884,13 +5886,13 @@ async function loadTraceFrames() {
     const capturedThrough = Math.max(sequenceBeforeLoad, traceHistorySequence);
     const live = traceLocalBuffer.filter(entry => entry.sequence > capturedThrough)
         .sort((a, b) => b.sequence - a.sequence);
-    const cycleTimes = new Map<string, number>();
+    const lastLoadedFrame = new Map<string, { sequence: number; timestampMs: number }>();
     // Backend returns oldest first so cycle times can use the previous frame.
     const history = frames.map((f): TraceEntry => {
         const k = traceKey(f.channel_handle, f.can_id, f.direction, f.is_extended, f.format, f.reassembled);
-        const prev = cycleTimes.get(k);
-        const cycleTimeMs = prev != null ? f.timestamp_ms - prev : null;
-        cycleTimes.set(k, f.timestamp_ms);
+        const previous = lastLoadedFrame.get(k);
+        const cycleTimeMs = previous ? f.timestamp_ms - previous.timestampMs : null;
+        lastLoadedFrame.set(k, { sequence: f.sequence, timestampMs: f.timestamp_ms });
         if (f.message_name) traceSeenMsgNames.add(f.message_name);
         traceSeenChannels.add(f.channel_handle);
         // Error rows have no real identifier — keep id 0 out of the filter menu.
@@ -5931,6 +5933,18 @@ async function loadTraceFrames() {
             signals: interleaveFrameSignals(f, msg),
         };
     }).reverse();
+    // Bridge the snapshot to live entries that arrived while the request was pending.
+    for (let i = live.length - 1; i >= 0; i--) {
+        const entry = live[i];
+        const key = traceKey(entry.channelHandle, entry.canId, entry.direction, entry.isExtended, entry.format, entry.reassembled);
+        const previous = lastLoadedFrame.get(key);
+        if (previous) entry.cycleTimeMs = entry.timestampMs - previous.timestampMs;
+        lastLoadedFrame.set(key, { sequence: entry.sequence, timestampMs: entry.timestampMs });
+    }
+    for (const [key, frame] of lastLoadedFrame) {
+        const liveFrame = traceLastFrame.get(key);
+        if (!liveFrame || frame.sequence > liveFrame.sequence) traceLastFrame.set(key, frame);
+    }
     traceLocalBuffer = live.concat(history).slice(0, traceMaxRows);
     return true;
 }
@@ -5943,7 +5957,7 @@ function clearTrace() {
     (document.getElementById("trace-tbody") as HTMLTableSectionElement).innerHTML = "";
     traceRowEls.clear();
     tracePendingOverwrite.clear();
-    traceLastTs.clear();
+    traceLastFrame.clear();
     traceSeenChannels.clear();
     traceSeenCanIds.clear();
     traceSeenMsgNames.clear();
