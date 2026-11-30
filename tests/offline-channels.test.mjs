@@ -16,7 +16,7 @@ function harness(names, globals) {
     const code = ts.transpileModule([...constants, ...functions].map(n => n.getText(source)).join("\n"), {
         compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
     }).outputText;
-    const context = vm.createContext({ pendingPaneSignals: [], pendingSimMessages: [], startingCapture: null, startupFrames: [], startupFirstTimestamps: new Map(), startupEarlierFrames: new Map(), startupSignalFrames: new Map(), firstCaptureFrameSequence: 0, stoppingCapture: null, traceMode: "overwrite", ...globals });
+    const context = vm.createContext({ pendingPaneSignals: [], pendingSimMessages: [], startingCapture: null, startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(), firstCaptureFrameSequence: 0, stoppingCapture: null, traceMode: "overwrite", ...globals });
     vm.runInContext(code, context);
     return context;
 }
@@ -367,6 +367,7 @@ test("Start preserves duplicate offline channels, dependent entries and saved ID
             updateSimTxStatus() {}, restoreProjectEntries: async () => {}, clearTrace: () => {}, startScrollLoop: () => {}, startBusStatsPoll: () => {}, log: () => {},
             openChannelByHandle: async handle => { opened.push(handle); return true; },
             invoke: async (command) => {
+                if (command === "get_capture_start_ms") return Date.now();
                 if (command === "reload_backends") return {
                     first_frame_sequence: 1,
                     remapped: [

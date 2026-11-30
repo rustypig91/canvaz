@@ -375,6 +375,11 @@ fn remove_periodic(cmd: RemovePeriodicCmd, state: State<'_, TauriState>) -> Resu
 // ── Query commands ────────────────────────────────────────────────────────────
 
 #[tauri::command]
+fn get_capture_start_ms(state: State<'_, TauriState>) -> Result<u64, String> {
+    Ok(state.can_manager.lock().map_err(|e| e.to_string())?.capture_start_ms())
+}
+
+#[tauri::command]
 fn get_frames(handle: Option<u32>, limit: Option<usize>, state: State<'_, TauriState>) -> Result<Vec<FrameInfo>, String> {
     Ok(state
         .can_manager
@@ -672,6 +677,7 @@ pub fn run() {
             update_periodic_message,
             update_periodic_frame,
             remove_periodic,
+            get_capture_start_ms,
             get_frames,
             get_signal_history,
             get_bus_stats,

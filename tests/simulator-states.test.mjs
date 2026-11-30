@@ -30,9 +30,10 @@ function harness(kind = "raw", invoke = async () => 42) {
     const row = { querySelector: selector => controls[selector] };
     const ctx = vm.createContext({
         channels: new Map([[1, ch]]), simEntries: new Map([["entry", entry]]), appRunning: true,
-        startingCapture: null, startupFrames: [], startupFirstTimestamps: new Map(), startupEarlierFrames: new Map(), startupSignalFrames: new Map(), stoppingCapture: null, nextSocketcandAttempt: 0, traceMode: "overwrite",
+        startingCapture: null, startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(), stoppingCapture: null, nextSocketcandAttempt: 0, traceMode: "overwrite",
         document: { querySelector: () => row, getElementById: id => id === "sim-tx-status" ? footer : count },
-        invoke, scheduleAutoSave() {}, log() {}, channelName: () => "CAN 1", simSignalValues: () => ({}), simGenerators: () => [],
+        invoke: async (command, args) => command === "get_capture_start_ms" ? Date.now() : invoke(command, args),
+        scheduleAutoSave() {}, log() {}, channelName: () => "CAN 1", simSignalValues: () => ({}), simGenerators: () => [],
         viewPaused: false, updatePauseViewBtn() {}, stopBusStatsPoll() {}, renderChannelList() {},
         sigKeyCache: new Map(), pgnMapCache: new Map(), plotPanes: [],
         channelRecoveryTimers: new Map(), channelRecoveryTasks: new Map(), failedChannelCloses: new Map(),

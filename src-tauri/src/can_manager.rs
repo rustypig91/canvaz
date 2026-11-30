@@ -1120,6 +1120,10 @@ impl CanManager {
 
     // ── Queries ───────────────────────────────────────────────────────────────
 
+    pub fn capture_start_ms(&self) -> u64 {
+        self.cans.values().filter_map(Can::capture_start_ms).min().unwrap_or_else(now_ms)
+    }
+
     pub fn get_frames(&self, handle: Option<u32>, limit: usize) -> Vec<FrameInfo> {
         let lock = match self.shared.lock() {
             Ok(l) => l,

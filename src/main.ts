@@ -375,7 +375,6 @@ function markPaneDirty(pane: PlotPane, force = false) {
 let appRunning = false;
 let startingCapture: Promise<void> | null = null;
 const startupFrames: CanFrameEvent[] = [];
-const startupFirstTimestamps = new Map<number, number>();
 const startupEarlierFrames = new Map<string, CanFrameEvent>();
 const startupSignalFrames = new Map<string, { min: CanFrameEvent; max: CanFrameEvent; latest: CanFrameEvent }>();
 let firstCaptureFrameSequence = 0;
@@ -4165,7 +4164,6 @@ async function refreshHardware(startCapture = false): Promise<boolean> {
         if (result.first_frame_sequence !== null) {
             firstCaptureFrameSequence = result.first_frame_sequence;
             startupFrames.length = 0;
-            startupFirstTimestamps.clear();
             startupEarlierFrames.clear();
             startupSignalFrames.clear();
         }
@@ -4267,7 +4265,6 @@ async function startApp(reportMissing = true) {
         await startingCapture;
     } finally {
         startupFrames.length = 0;
-        startupFirstTimestamps.clear();
         startupEarlierFrames.clear();
         startupSignalFrames.clear();
         startingCapture = null;
@@ -4318,6 +4315,7 @@ function reconcileSimMessages(handle: number) {
 }
 
 async function finishStartingCapture(reportMissing: boolean) {
+    const requestedStartMs = Date.now();
     if (!await openConfiguredChannels(reportMissing)) return;
 
     for (const [handle, ch] of channels) {
@@ -4334,6 +4332,11 @@ async function finishStartingCapture(reportMissing: boolean) {
         syncFilteredHeaders();
     }
 
+    // Hardware can receive frames before its first event batch reaches the webview.
+    appStartTime = await invoke<number>("get_capture_start_ms").catch(error => {
+        log("debug", `Could not read the capture start time: ${error}`);
+        return requestedStartMs;
+    });
     appRunning = true;
     // Fold the Trace and signal summaries back into the startup stream once.
     const bufferedFrames = new Set(startupFrames);
@@ -4346,10 +4349,6 @@ async function finishStartingCapture(reportMissing: boolean) {
     const initialFrames = [...bufferedFrames]
         .filter(frame => channels.get(frame.channel_handle)?.open)
         .sort((a, b) => a.sequence - b.sequence);
-    appStartTime = Date.now();
-    for (const [handle, timestampMs] of startupFirstTimestamps) {
-        if (channels.get(handle)?.open) appStartTime = Math.min(appStartTime, timestampMs);
-    }
     signalLastValues.clear();
     signalLastRaw.clear();
     signalMinValues.clear();
@@ -5708,9 +5707,6 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
             for (const event of events) {
                 if (event.sequence < firstCaptureFrameSequence) continue;
                 startupFrames.push(event);
-                // Keep the capture clock independent of the visible row limit.
-                const firstTimestamp = startupFirstTimestamps.get(event.channel_handle) ?? Infinity;
-                startupFirstTimestamps.set(event.channel_handle, Math.min(firstTimestamp, event.timestamp_ms));
             }
             const evicted = startupFrames.splice(0, Math.max(0, startupFrames.length - traceMaxRows));
             // Keep the latest frame per identity so sparse IDs still appear.

@@ -15,7 +15,7 @@ function harness(names, globals = {}) {
     const code = ts.transpileModule([...constants, ...functions].map(n => n.getText(source)).join("\n").replaceAll("import.meta.env.DEV", "false"), {
         compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
     }).outputText;
-    const context = vm.createContext({ log() {}, firstCaptureFrameSequence: 0, startupFirstTimestamps: new Map(), traceAppendRenderPending: false, tracePendingAppend: [], traceSeenNoMsg: false, lastTraceSequence: 0, clearedTraceSequence: 0, viewPaused: false, ...globals });
+    const context = vm.createContext({ log() {}, firstCaptureFrameSequence: 0, traceAppendRenderPending: false, tracePendingAppend: [], traceSeenNoMsg: false, lastTraceSequence: 0, clearedTraceSequence: 0, viewPaused: false, ...globals });
     vm.runInContext(code, context);
     return context;
 }
@@ -1196,6 +1196,10 @@ for (const traceMode of ["append", "overwrite"]) test(`Trace keeps startup CAN F
         signalValueEls: new Map(), signalRangeEls: new Map(), tracePlotSigKeys: new Set(),
         sigKeysFor: () => [{ plot: "sparse", trace: "sparse" }],
         simEntries: new Map(), plotPanes: [], document: { getElementById: () => ({ value: "", classList: { add() {} }, appendChild() {} }) },
+        invoke: async command => {
+            assert.equal(command, "get_capture_start_ms");
+            return 80;
+        },
         openConfiguredChannels: () => opened.promise,
         restoreProjectEntries: () => { restoring.resolve(); return restore.promise; },
         clearTrace: () => { ctx.traceLocalBuffer = []; },
@@ -1242,7 +1246,9 @@ for (const traceMode of ["append", "overwrite"]) test(`Trace keeps startup CAN F
     assert.equal(ctx.signalMaxValues.get("sparse"), 8);
 });
 
-test("capture startup retains plotted FD samples and cycle timing beyond the Trace row limit", async () => {
+for (const delayed of [false, true]) test(delayed
+    ? "FD samples in the first delayed batch use the backend capture clock"
+    : "capture startup retains plotted FD samples and cycle timing beyond the Trace row limit", async () => {
     const opened = deferred();
     const signal = { name: "Value", message_id: 0x123, message_name: "Status", unit: "V" };
     const message = { id: 0x123, name: "Status", signals: [signal] };
@@ -1267,20 +1273,24 @@ test("capture startup retains plotted FD samples and cycle timing beyond the Tra
         reconcileSimMessages() {}, renderDbcTree() {}, updatePauseViewBtn() {}, updateSimTxStatus() {},
         setPaneCursors() {}, clearPaneZoom() {}, startScrollLoop() {}, startBusStatsPoll() {}, markPaneDirty() {}, syncDatasets() {},
         invoke: async (command, args) => {
+            if (command === "get_capture_start_ms") return 102;
             assert.equal(command, "get_signal_history");
             assert.equal(args.dbcRevision, 1);
             return [1, 2, 3, 4].map(sequence => ({ sequence, timestamp_ms: 100 + sequence, value: sequence }));
         },
     });
-    const starting = ctx.startApp();
-    ctx.onCanFrameBatch([2, 3, 4].map(sequence => ({
+    const batch = [2, 3, 4].map(sequence => ({
         sequence, channel_handle: 1, can_id: 0x123, timestamp_ms: 100 + sequence, format: "fd",
         direction: "rx", cycle_time_ms: sequence === 2 ? null : 1, dlc: 12, data: Array(12).fill(0), signals: [sequence, sequence], dbc_revision: 1,
-    })));
+    }));
+    const starting = ctx.startApp();
+    if (!delayed) ctx.onCanFrameBatch(batch);
     opened.resolve(true);
     await starting;
+    if (delayed) ctx.onCanFrameBatch(batch);
     assert.deepEqual(Array.from(ctx.traceLocalBuffer, frame => [frame.sequence, frame.cycleTimeMs]), [[4, 1], [3, 1]]);
     assert.deepEqual(Array.from(series.data, point => point.sequence), [2, 3, 4]);
+    assert.deepEqual(Array.from(series.data, point => point.x), [0, 0.001, 0.002]);
 });
 
 test("clearing trace invalidates an in-flight fetch from the previous project", async () => {

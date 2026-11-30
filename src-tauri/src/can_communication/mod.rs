@@ -354,6 +354,7 @@ type SendQueue = Arc<(Mutex<Vec<SendEntry>>, Condvar)>;
 
 struct OpenChannel {
     settings: ChannelSettings,
+    started_ms: u64,
     queue: SendQueue,
     stop: Arc<AtomicBool>,
     rx_thread: JoinHandle<()>,
@@ -448,6 +449,8 @@ impl Can {
         let queue: SendQueue = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
         let stop = Arc::new(AtomicBool::new(false));
 
+        // Establish the capture clock before either worker can publish frames.
+        let started_ms = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as u64;
         let rx_thread = {
             let stop = Arc::clone(&stop);
             let on_rx = Arc::clone(&self.on_rx);
@@ -468,6 +471,7 @@ impl Can {
             channel,
             OpenChannel {
                 settings,
+                started_ms,
                 queue,
                 stop,
                 rx_thread,
@@ -497,6 +501,10 @@ impl Can {
 
     pub fn is_open(&self, channel: u8) -> bool {
         self.channels.contains_key(&channel)
+    }
+
+    pub fn capture_start_ms(&self) -> Option<u64> {
+        self.channels.values().map(|channel| channel.started_ms).min()
     }
 
     /// Enqueue a frame to be sent exactly once.
@@ -840,6 +848,7 @@ mod tests {
         let queue = Arc::new((Mutex::new(vec![]), Condvar::new()));
         can.channels.insert(0, OpenChannel {
             settings: ChannelSettings { mode: FrameFormat::Classical, bitrate: 500_000, data_bitrate: None, listen_only: false },
+            started_ms: 0,
             queue: queue.clone(), stop: Arc::new(AtomicBool::new(false)),
             rx_thread: std::thread::spawn(|| {}), tx_thread: std::thread::spawn(|| {}),
         });
