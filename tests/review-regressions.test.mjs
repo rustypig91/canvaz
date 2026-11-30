@@ -633,10 +633,13 @@ test("Trace reuses the CAN ID and message cells until the message changes", () =
 });
 
 test("Trace expansion uses the definition that decoded the row's signals", () => {
-    const message = { id: 0, signals: [{ name: "OriginalSignal" }] };
+    const label = 'Low < High & "OK"';
+    const message = { id: 0, signals: [
+        { name: "OriginalSignal", unit: "V < Vmax", enum_values: [{ value: 11, description: label }] },
+    ] };
     const replacement = { id: 0, signals: [{ name: "ReplacementSignal" }] };
     const channel = { dbc: { messages: { 0: message } }, config: {} };
-    const ctx = harness(["buildTraceRow", "entryFromRow", "expandTraceRow", "dbcMessageFor"], {
+    const ctx = harness(["buildTraceRow", "entryFromRow", "expandTraceRow", "dbcMessageFor", "escapeHtml", "enumLabelForRaw"], {
         channels: new Map([[1, channel]]), traceEntryRows: new WeakMap(), traceRowDecoded: new WeakMap(),
         traceRowVisible: () => true, visibleTraceCols: () => [],
         plotKey: () => "signal", signalMinValues: new Map(), signalMaxValues: new Map(),
@@ -663,7 +666,39 @@ test("Trace expansion uses the definition that decoded the row's signals", () =>
     ctx.expandTraceRow(decoded);
     assert.match(decoded.expansion.cell.innerHTML, /OriginalSignal/);
     assert.match(decoded.expansion.cell.innerHTML, /data-tip="Raw: 11">33/);
+    assert.match(decoded.expansion.cell.innerHTML, /V &lt; Vmax<\/td>/);
+    assert.match(decoded.expansion.cell.innerHTML, /Low &lt; High &amp; &quot;OK&quot;<\/td>/);
     assert.doesNotMatch(decoded.expansion.cell.innerHTML, /ReplacementSignal/);
+});
+
+test("both Trace plot actions use the retained signal definition after a DBC reload", () => {
+    const messageId = 0x80000123;
+    const original = { name: "Status", unit: "V" };
+    const current = { name: "Status", unit: "A" };
+    const frame = { dataset: { channelHandle: "1" } };
+    const expansion = { dataset: { expand: "1", handle: "1", msgid: String(messageId) }, previousElementSibling: frame };
+    const signalRow = {
+        dataset: { sig: original.name },
+        closest: selector => selector === "tr[data-expand]" ? expansion : { parentElement: expansion },
+    };
+    const target = { closest: () => signalRow };
+    const handlers = new Map();
+    const plots = [];
+    const ctx = harness(["setupTrace", "traceSignalForRow"], {
+        channels: new Map([[1, { dbc: { messages: { [messageId]: { signals: [current] } } } }]]),
+        traceRowDecoded: new WeakMap([[frame, { dbcMessage: { id: 0x123, key: messageId, signals: [original] } }]]),
+        document: { getElementById: id => ({
+            addEventListener: (event, callback) => handlers.set(`${id}:${event}`, callback),
+        }) },
+        rebuildTraceColumns() {}, updateTraceEmptyState() {}, clearTrace() {}, updateTraceModeControls() {},
+        toggleTracePlot: (row, handle, messageId, sig) => plots.push([row, handle, messageId, sig]),
+        addSignalToNewPlotFromTrace: (handle, sig) => plots.push([handle, sig]),
+        showContextMenu: (_x, _y, items) => items[0].action(),
+    });
+    ctx.setupTrace();
+    handlers.get("trace-tbody:click")({ target });
+    handlers.get("trace-tbody:contextmenu")({ target, preventDefault() {} });
+    assert.deepEqual(plots, [[signalRow, 1, messageId, original], [1, original]]);
 });
 
 test("Trace updates a hovered signal tooltip and removes it when the mux signal becomes inactive", () => {

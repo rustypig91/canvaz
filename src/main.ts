@@ -1338,8 +1338,8 @@ function renderDbcTree(filter = "") {
         const mx = (snap?.max ?? signalMaxValues).get(key);
         const rangeText = mn !== undefined ? `↓${formatSigValue(mn, "")} ↑${formatSigValue(mx!, "")}` : "↓— ↑—";
         row.innerHTML = `
-        <span class="sig-name">${sig.name}</span>
-        <span class="sig-value${lastVal == null ? " sig-value--empty" : ""}">${valText}</span>
+        <span class="sig-name">${escapeHtml(sig.name)}</span>
+        <span class="sig-value${lastVal == null ? " sig-value--empty" : ""}">${escapeHtml(valText)}</span>
         <span class="sig-range${mn === undefined ? " sig-value--empty" : ""}">${rangeText}</span>`;
         signalValueEls.set(key, row.querySelector<HTMLElement>(".sig-value")!);
         signalRangeEls.set(key, row.querySelector<HTMLElement>(".sig-range")!);
@@ -1367,7 +1367,7 @@ function renderDbcTree(filter = "") {
         const summary = document.createElement("summary");
         const emptyHint = noSignals ? `<span class="msg-empty-hint">(no signals)</span>` : "";
         const cycleBadge = msg.cycle_time_ms ? `<span class="msg-cycle-badge">${msg.cycle_time_ms}ms</span>` : "";
-        summary.innerHTML = `${msg.name}${emptyHint}<span class="msg-id-badge">0x${msg.id.toString(16).toUpperCase().padStart(3, "0")}</span>${cycleBadge}`;
+        summary.innerHTML = `${escapeHtml(msg.name)}${emptyHint}<span class="msg-id-badge">0x${msg.id.toString(16).toUpperCase().padStart(3, "0")}</span>${cycleBadge}`;
         if (msg.comment) summary.title = msg.comment;
         // Drag / double-click behaviour is delegated on #dbc-tree (setupDbcTree).
         summary.setAttribute("draggable", "true");
@@ -2999,7 +2999,7 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
         el.innerHTML = `
       <div class="sim-group-header">
         <span class="sim-kind-badge kind-msg">MSG</span>
-        <span class="sim-msg-name">${entry.messageName}</span>
+        <span class="sim-msg-name">${escapeHtml(entry.messageName)}</span>
         <span class="label-muted sim-msg-id">${idHex}</span>
         <span class="ch-badge">${escapeHtml(channelName(entry.channel))}</span>
         <span class="label-muted">Period</span>
@@ -3027,12 +3027,12 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
             const enumSel = enums.length ? `
             <select class="sim-enum-sel" aria-label="${escapeHtml(s.def.name)}: Named signal value" data-idx="${i}" title="Named values"${generated ? " disabled" : ""}>
               <option value="" hidden disabled${enums.some(e => e.value === raw) ? "" : " selected"}>—</option>
-              ${enums.map(e => `<option value="${e.value}"${e.value === raw ? " selected" : ""}>${e.description} (${e.value})</option>`).join("")}
+              ${enums.map(e => `<option value="${e.value}"${e.value === raw ? " selected" : ""}>${escapeHtml(e.description)} (${e.value})</option>`).join("")}
             </select>` : "";
             const muxBadge = s.def.multiplexor
                 ? `<span class="sim-mux-badge" title="Multiplexor switch">M</span>`
                 : s.def.mux_value != null
-                    ? `<span class="sim-mux-badge" title="Active when ${muxDef?.name ?? "switch"} = ${s.def.mux_value}">m${s.def.mux_value}</span>`
+                    ? `<span class="sim-mux-badge" title="Active when ${escapeHtml(muxDef?.name ?? "switch")} = ${s.def.mux_value}">m${s.def.mux_value}</span>`
                     : "";
             const inactive = s.def.mux_value != null && s.def.mux_value !== muxRaw0;
             const genVal = simGenSelValue(s.gen);
@@ -3043,10 +3043,10 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
             const wave = isWaveformGen(s.gen);
             return `
           <div class="sim-signal-row${inactive ? " sim-sig-inactive" : ""}">
-            <span class="sim-sig-name" title="${rangeTitle}">${s.def.name}${muxBadge}</span>
+            <span class="sim-sig-name" title="${rangeTitle}">${escapeHtml(s.def.name)}${muxBadge}</span>
             ${genSel}
-            <input type="number" class="sim-phys-input" aria-label="${escapeHtml(s.def.name)}: Physical signal value" data-idx="${i}" value="${fmtNum(phys)}" step="${physStep}"${rangeTitle ? ` min="${s.def.min}" max="${s.def.max}"` : ""}${generated ? " disabled" : ""} title="Physical value${isFloat ? "" : ` — step ${fmtNum(Math.abs(s.def.factor))}`}${s.def.unit ? " " + s.def.unit : ""}${rangeTitle ? " — " + rangeTitle : ""}">
-            <span class="sim-sig-unit label-muted">${s.def.unit || ""}</span>
+            <input type="number" class="sim-phys-input" aria-label="${escapeHtml(s.def.name)}: Physical signal value" data-idx="${i}" value="${fmtNum(phys)}" step="${physStep}"${rangeTitle ? ` min="${s.def.min}" max="${s.def.max}"` : ""}${generated ? " disabled" : ""} title="Physical value${isFloat ? "" : ` — step ${fmtNum(Math.abs(s.def.factor))}`}${s.def.unit ? " " + escapeHtml(s.def.unit) : ""}${rangeTitle ? " — " + rangeTitle : ""}">
+            <span class="sim-sig-unit label-muted">${escapeHtml(s.def.unit || "")}</span>
             <input type="number" class="sim-raw-input" aria-label="${escapeHtml(s.def.name)}: Raw signal value" data-idx="${i}" value="${isFloat ? fmtNum(raw) : raw}"${generated ? " disabled" : ""}${isFloat ? ` step="any" title="Unscaled IEEE float value"` : ` step="1" min="${rr.min}" max="${rr.max}" title="Raw value — range ${rr.min} … ${rr.max}"`}>
             <span class="sim-sig-raw-lbl label-muted">raw</span>
             ${enumSel}
@@ -6593,9 +6593,6 @@ function expandTraceRow(tr: HTMLTableRowElement) {
 
     const expandTr = document.createElement("tr");
     expandTr.dataset.expand = "1";
-    // Identity for the inline signal plots (DBC message id, not the wire id).
-    expandTr.dataset.handle = String(trHandle);
-    expandTr.dataset.msgid = String(msg.key ?? msg.id);
     const td = document.createElement("td");
     td.colSpan = visibleTraceCols().length;
     td.className = "trace-expand-cell";
@@ -6619,13 +6616,14 @@ function expandTraceRow(tr: HTMLTableRowElement) {
         const mx = signalMaxValues.get(key);
         const fmt = (v: number | undefined) => v !== undefined ? formatSigValue(v, "") : "—";
         const rawTip = (v: number | undefined) => v !== undefined ? ` data-tip="Raw: ${physToRaw(sig, v)}"` : "";
-        html += `<tr data-sig="${sig.name}">
-        <td class="te-name" title="Click to plot">${sig.name}</td>
+        const name = escapeHtml(sig.name);
+        html += `<tr data-sig="${name}">
+        <td class="te-name" title="Click to plot">${name}</td>
         <td class="te-val"${hasVal ? ` data-tip="Raw: ${vals[2 * i + 1]}"` : ""}>${hasVal ? formatSigValue(vals[2 * i]!, "") : "—"}</td>
         <td class="te-min"${rawTip(mn)}>${fmt(mn)}</td>
         <td class="te-max"${rawTip(mx)}>${fmt(mx)}</td>
-        <td class="te-unit">${sig.unit || "—"}</td>`
-            + (hasEnums ? `<td class="te-enum">${hasVal ? (enumLabelForRaw(sig, vals[2 * i + 1]!) || "—") : "—"}</td>` : "")
+        <td class="te-unit">${escapeHtml(sig.unit || "—")}</td>`
+            + (hasEnums ? `<td class="te-enum">${hasVal ? escapeHtml(enumLabelForRaw(sig, vals[2 * i + 1]!) || "—") : "—"}</td>` : "")
             + '<td class="te-fill"></td>'
             + `</tr>`;
     }
@@ -6644,6 +6642,15 @@ function collapseTraceRow(tr: HTMLTableRowElement, expandTr: HTMLTableRowElement
     if (tipTarget && expandTr.contains(tipTarget)) hideTooltip();
     expandTr.remove();
     tr.classList.remove("trace-row-expanded");
+}
+
+function traceSignalForRow(sigRow: HTMLTableRowElement) {
+    const expandTr = sigRow.closest<HTMLTableRowElement>("tr[data-expand]");
+    const frame = expandTr?.previousElementSibling as HTMLTableRowElement | null | undefined;
+    const msg = frame ? traceRowDecoded.get(frame)?.dbcMessage : null;
+    const sig = msg?.signals.find(s => s.name === sigRow.dataset.sig);
+    if (!frame || !msg || !sig) return null;
+    return { handle: Number(frame.dataset.channelHandle), messageId: msg.key ?? msg.id, sig };
 }
 
 function setupTrace() {
@@ -6728,14 +6735,8 @@ function setupTrace() {
         // Click on a signal row inside an expansion: toggle its inline plot.
         const sigRow = target.closest<HTMLTableRowElement>(".trace-expand-table tbody tr");
         if (sigRow) {
-            const expandTr = sigRow.closest<HTMLTableCellElement>("td.trace-expand-cell")?.parentElement as HTMLTableRowElement | null;
-            if (expandTr?.dataset.expand && sigRow.dataset.sig) {
-                const handle = parseInt(expandTr.dataset.handle ?? "0");
-                const msgId = parseInt(expandTr.dataset.msgid ?? "0");
-                const sig = channels.get(handle)?.dbc?.messages[msgId]?.signals
-                    .find((s: DbcSignal) => s.name === sigRow.dataset.sig);
-                if (sig) toggleTracePlot(sigRow, handle, msgId, sig);
-            }
+            const signal = traceSignalForRow(sigRow);
+            if (signal) toggleTracePlot(sigRow, signal.handle, signal.messageId, signal.sig);
             return;
         }
 
@@ -6755,16 +6756,11 @@ function setupTrace() {
         const target = e.target as HTMLElement;
         const sigRow = target.closest<HTMLTableRowElement>(".trace-expand-table tbody tr");
         if (!sigRow) return;
-        const expandTr = sigRow.closest<HTMLTableCellElement>("td.trace-expand-cell")?.parentElement as HTMLTableRowElement | null;
-        if (!expandTr?.dataset.expand || !sigRow.dataset.sig) return;
-        const handle = parseInt(expandTr.dataset.handle ?? "0");
-        const msgId = parseInt(expandTr.dataset.msgid ?? "0");
-        const sig = channels.get(handle)?.dbc?.messages[msgId]?.signals
-            .find((s: DbcSignal) => s.name === sigRow.dataset.sig);
-        if (!sig) return;
+        const signal = traceSignalForRow(sigRow);
+        if (!signal) return;
         e.preventDefault();
         showContextMenu(e.clientX, e.clientY, [
-            { label: "Add to Plot", action: () => addSignalToNewPlotFromTrace(handle, sig) },
+            { label: "Add to Plot", action: () => addSignalToNewPlotFromTrace(signal.handle, signal.sig) },
         ]);
     });
 
