@@ -5887,7 +5887,9 @@ function renderAppendTrace() {
     const frag = document.createDocumentFragment();
     for (const entry of traceLocalBuffer) {
         if (!traceRowVisible(entry.channelHandle, entry.canId, entry.data, entry.direction, entry.cycleTimeMs, entry.dlc, entry.messageName, entry.j1939)) continue;
-        const row = traceEntryRows.get(entry) ?? buildTraceRow(entry);
+        // Detached rows missed any column or data format changes.
+        const cached = traceEntryRows.get(entry);
+        const row = cached?.parentElement === tbody ? cached : buildTraceRow(entry);
         const expansion = row.nextElementSibling as HTMLTableRowElement | null;
         frag.appendChild(row);
         if (expansion?.dataset.expand) frag.appendChild(expansion);
@@ -6059,7 +6061,9 @@ async function loadTraceFrames() {
 }
 
 async function refreshAppendTrace() {
-    if (traceAppendRenderPending && traceTabActive && !viewPaused) renderAppendTrace();
+    // The local buffer also holds the frozen rows while paused.
+    if (traceAppendRenderPending && traceTabActive) renderAppendTrace();
+    if (viewPaused || !appRunning) return;
     const loaded = await loadTraceFrames().catch(e => {
         log("debug", `Could not refresh Trace history: ${e}`);
         return false;
@@ -7470,10 +7474,8 @@ window.addEventListener("DOMContentLoaded", async () => {
             plotTabActive = btn.dataset.tab === "plot";
             traceTabActive = btn.dataset.tab === "trace";
             if (plotTabActive && appRunning && !viewPaused) startScrollLoop();
-            if (traceTabActive && traceMode === "append" && appRunning && !viewPaused) {
+            if (traceTabActive && traceMode === "append") {
                 void refreshAppendTrace();
-            } else if (traceTabActive && traceMode === "append" && traceAppendRenderPending && !viewPaused) {
-                renderAppendTrace();
             }
         });
     });

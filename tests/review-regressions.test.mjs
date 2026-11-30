@@ -1048,10 +1048,15 @@ test("Append Trace retains paused frames after backend history expires", async (
     assert.equal(ctx.tracePendingAppend.length, 0);
 
     ctx.onCanFrameBatch([frame(6)]);
+    ctx.viewPaused = true;
+    ctx.onCanFrameBatch([frame(7)]);
     ctx.traceTabActive = true;
-    ctx.invoke = async () => { throw new Error("history unavailable"); };
+    let historyRequests = 0;
+    ctx.invoke = async () => { historyRequests++; throw new Error("history unavailable"); };
     await ctx.refreshAppendTrace();
     assert.deepEqual(rendered.at(-1), [6, 5, 4]);
+    assert.deepEqual(Array.from(ctx.tracePendingAppend, entry => entry.sequence), [7]);
+    assert.equal(historyRequests, 0);
 });
 
 test("Append Trace retains expanded rows across delayed frames and refreshes", () => {
@@ -1064,9 +1069,14 @@ test("Append Trace retains expanded rows across delayed frames and refreshes", (
             this.rows.splice(before ? this.rows.indexOf(before) : this.rows.length, 0, ...rows);
             return node;
         },
-        replaceChildren(fragment) { this.rows = []; this.insertBefore(fragment, null); },
+        replaceChildren(fragment) {
+            for (const row of this.rows) row.parentElement = null;
+            this.rows = [];
+            this.insertBefore(fragment, null);
+        },
     };
     const collapsed = [];
+    let dataFormat = "hex";
     const ctx = harness(["appendTraceEntries", "trimTraceRows", "renderAppendTrace"], {
         traceLocalBuffer: [], traceMaxRows: 3, traceTabActive: true, traceEntryRows: new WeakMap(), tipTarget: null,
         document: {
@@ -1076,7 +1086,7 @@ test("Append Trace retains expanded rows across delayed frames and refreshes", (
         traceRowVisible: () => true,
         buildTraceRow: entry => {
             const row = {
-                dataset: {}, sequence: entry.sequence,
+                dataset: {}, sequence: entry.sequence, dataFormat,
                 get nextElementSibling() {
                     const index = tbody.rows.indexOf(this);
                     return index >= 0 ? tbody.rows[index + 1] : null;
@@ -1084,6 +1094,7 @@ test("Append Trace retains expanded rows across delayed frames and refreshes", (
                 remove() {
                     const index = tbody.rows.indexOf(this);
                     if (index >= 0) tbody.rows.splice(index, 1);
+                    this.parentElement = null;
                 },
             };
             ctx.traceEntryRows.set(entry, row);
@@ -1118,6 +1129,14 @@ test("Append Trace retains expanded rows across delayed frames and refreshes", (
     ctx.renderAppendTrace();
     assert.deepEqual(tbody.rows.map(row => row.sequence), [5, 3]);
     assert.deepEqual(collapsed, [4]);
+
+    // Format changes only visit attached rows. A row hidden by the filter
+    // must use the current display settings when it reappears.
+    dataFormat = "ascii";
+    ctx.traceRowVisible = () => true;
+    ctx.renderAppendTrace();
+    assert.deepEqual(tbody.rows.map(row => row.sequence), [5, 4, 3]);
+    assert.equal(tbody.rows[1].dataFormat, "ascii");
 });
 
 test("Append Trace sorts equal-format frames newest first after a delayed reconnect batch", () => {
@@ -1370,7 +1389,7 @@ test("a superseded resume fetch leaves the current trace view intact", async () 
     const ctx = harness(["resumeFromPause", "refreshAppendTrace"], {
         sidebarSnapshot: {}, refreshSidebarValues() {},
         document: { getElementById: () => tbody },
-        traceMode: "append", loadTraceFrames: () => pending.promise,
+        appRunning: true, traceMode: "append", loadTraceFrames: () => pending.promise,
         renderAppendTrace() { tbody.innerHTML = "stale rows"; },
         appStartTime: Date.now(), plotPanes: [], startScrollLoop() {},
     });
