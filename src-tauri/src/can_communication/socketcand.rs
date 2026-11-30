@@ -3,6 +3,7 @@ use super::{CanBackend, CanFrame, CanOpenError, ChannelCapabilities, ChannelSett
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -20,6 +21,7 @@ struct Registration {
 
 const MAX_MESSAGE_BYTES: usize = 4096;
 const OPEN_TIMEOUT: Duration = Duration::from_secs(3);
+const HANDSHAKE_READ_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_EARLY_FRAMES: usize = 1024;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -29,46 +31,17 @@ const FD_ESI: u8 = 0x02;
 pub(crate) const SOCKETCAND_OPEN_CANCELLED: &str = "Socketcand connection was cancelled";
 
 #[derive(Default)]
-pub(crate) struct SocketcandConnect(Mutex<ConnectState>);
-
-#[derive(Default)]
-enum ConnectState {
-    #[default]
-    Pending,
-    Handshaking(TcpStream),
-    Cancelled,
-}
+pub(crate) struct SocketcandConnect(AtomicBool);
 
 impl SocketcandConnect {
     pub(crate) fn cancel(&self) {
-        let mut state = self.0.lock().unwrap();
-        if let ConnectState::Handshaking(stream) = std::mem::replace(&mut *state, ConnectState::Cancelled) {
-            let _ = stream.shutdown(Shutdown::Both);
-        }
+        self.0.store(true, Ordering::Relaxed);
     }
 
     fn check_cancelled(&self) -> Result<(), String> {
-        if matches!(*self.0.lock().unwrap(), ConnectState::Cancelled) {
+        if self.0.load(Ordering::Relaxed) {
             return Err(SOCKETCAND_OPEN_CANCELLED.into());
         }
-        Ok(())
-    }
-
-    fn track(&self, stream: &TcpStream) -> Result<(), String> {
-        let mut state = self.0.lock().unwrap();
-        if matches!(*state, ConnectState::Cancelled) {
-            return Err(SOCKETCAND_OPEN_CANCELLED.into());
-        }
-        *state = ConnectState::Handshaking(stream.try_clone().map_err(|e| e.to_string())?);
-        Ok(())
-    }
-
-    fn finish_handshake(&self) -> Result<(), String> {
-        let mut state = self.0.lock().unwrap();
-        if matches!(*state, ConnectState::Cancelled) {
-            return Err(SOCKETCAND_OPEN_CANCELLED.into());
-        }
-        *state = ConnectState::Pending;
         Ok(())
     }
 }
@@ -208,11 +181,8 @@ impl SocketcandBackend {
             opening.check_cancelled()?;
             let result = TcpStream::connect_timeout(&address, OPEN_TIMEOUT)
                 .map_err(|e| e.to_string())
-                .and_then(|stream| {
-                    opening.track(&stream)?;
-                    Self::negotiate(stream, bus, mode)
-                });
-            opening.finish_handshake()?;
+                .and_then(|stream| Self::negotiate(stream, bus, mode, opening));
+            opening.check_cancelled()?;
             match result {
                 Ok(rx) => return Ok(rx),
                 Err(e) => last_error = format!("Socketcand {address}: {e}"),
@@ -221,21 +191,21 @@ impl SocketcandBackend {
         Err(last_error)
     }
 
-    fn negotiate(stream: TcpStream, bus: &str, mode: FrameFormat) -> Result<SocketcandRx, String> {
+    fn negotiate(stream: TcpStream, bus: &str, mode: FrameFormat, opening: &SocketcandConnect) -> Result<SocketcandRx, String> {
         stream.set_nodelay(true).map_err(|e| e.to_string())?;
         stream.set_write_timeout(Some(OPEN_TIMEOUT)).map_err(|e| e.to_string())?;
         let mut rx = SocketcandRx::new(stream);
         rx.mode = mode;
         let deadline = Instant::now() + OPEN_TIMEOUT;
-        rx.expect_before("hi", deadline)?;
+        rx.expect_before("hi", deadline, opening)?;
         rx.stream.write_all(format!("< open {bus} >").as_bytes()).map_err(|e| e.to_string())?;
-        rx.expect_before("ok", deadline)?;
+        rx.expect_before("ok", deadline, opening)?;
         rx.stream.write_all(b"< rawmode >").map_err(|e| e.to_string())?;
-        rx.expect_before("ok", deadline)?;
+        rx.expect_before("ok", deadline, opening)?;
         // The daemon acknowledges the mode switch before binding the RAW socket.
         // An echo in RAW mode confirms the bind succeeded, even on a quiet bus.
         rx.stream.write_all(b"< echo >").map_err(|e| e.to_string())?;
-        rx.wait_for_raw_echo(deadline)?;
+        rx.wait_for_raw_echo(deadline, opening)?;
         Ok(rx)
     }
 }
@@ -350,15 +320,28 @@ impl SocketcandRx {
             }
         }
     }
-    fn expect_before(&mut self, expected: &str, deadline: Instant) -> Result<(), String> {
-        let response = self.message(deadline)?.ok_or("Socketcand handshake timed out")?;
+    fn handshake_message(&mut self, deadline: Instant, opening: &SocketcandConnect) -> Result<Option<String>, String> {
+        // Check cancellation between short reads so the handshake thread can
+        // close its socket even when a cross-thread shutdown would leave a read blocked.
+        loop {
+            opening.check_cancelled()?;
+            let read_deadline = deadline.min(Instant::now() + HANDSHAKE_READ_INTERVAL);
+            let message = self.message(read_deadline)?;
+            if message.is_some() || Instant::now() >= deadline {
+                return Ok(message);
+            }
+        }
+    }
+
+    fn expect_before(&mut self, expected: &str, deadline: Instant, opening: &SocketcandConnect) -> Result<(), String> {
+        let response = self.handshake_message(deadline, opening)?.ok_or("Socketcand handshake timed out")?;
         if response != expected { return Err(format!("Socketcand expected '{expected}', received '{response}'")); }
         Ok(())
     }
 
-    fn wait_for_raw_echo(&mut self, deadline: Instant) -> Result<(), String> {
+    fn wait_for_raw_echo(&mut self, deadline: Instant, opening: &SocketcandConnect) -> Result<(), String> {
         while Instant::now() < deadline {
-            let Some(message) = self.message(deadline)? else { break; };
+            let Some(message) = self.handshake_message(deadline, opening)? else { break; };
             if message == "echo" { return Ok(()); }
             if let Some(frame) = self.decode_message(&message)? {
                 if self.early_frames.len() == MAX_EARLY_FRAMES {
@@ -462,7 +445,7 @@ mod tests {
 
     impl SocketcandRx {
         fn expect(&mut self, expected: &str) -> Result<(), String> {
-            self.expect_before(expected, Instant::now() + OPEN_TIMEOUT)
+            self.expect_before(expected, Instant::now() + OPEN_TIMEOUT, &SocketcandConnect::default())
         }
     }
     #[test]
@@ -651,7 +634,10 @@ mod tests {
             stream.write_all(b"< different protocol >").unwrap();
             let (stream, _) = working.accept().unwrap();
             let mut peer = SocketcandRx::new(stream);
-            peer.stream.write_all(b"< hi >").unwrap();
+            peer.stream.write_all(b"< h").unwrap();
+            // The full handshake deadline still applies across read intervals.
+            std::thread::sleep(HANDSHAKE_READ_INTERVAL * 2);
+            peer.stream.write_all(b"i >").unwrap();
             peer.expect("open vcan0").unwrap();
             peer.stream.write_all(b"< ok >").unwrap();
             peer.expect("rawmode").unwrap();
@@ -716,7 +702,7 @@ mod tests {
             sender.write_all(batch.as_bytes()).unwrap();
         });
         let mut rx = SocketcandRx::new(stream);
-        rx.wait_for_raw_echo(Instant::now() + OPEN_TIMEOUT).unwrap();
+        rx.wait_for_raw_echo(Instant::now() + OPEN_TIMEOUT, &SocketcandConnect::default()).unwrap();
         assert_eq!(rx.early_frames.len(), MAX_EARLY_FRAMES);
         assert_eq!(rx.early_frames.front().unwrap().can_id, 1);
         assert_eq!(rx.early_frames.back().unwrap().can_id, MAX_EARLY_FRAMES as u32);
