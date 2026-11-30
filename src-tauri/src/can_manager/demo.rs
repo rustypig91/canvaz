@@ -40,6 +40,7 @@ fn demo_channel(dbc: ParsedDbc, start_ms: u64) -> ChannelData {
             let data = message.encode_signals(&values);
             let decoded = message.decode_data(&data);
             channel.frames.push_back(StoredFrame {
+                sequence: channel.frames.len() as u64 + 1,
                 metadata: Default::default(),
                 can_id: id,
                 is_extended: false,

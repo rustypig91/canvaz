@@ -94,6 +94,7 @@ interface FrameSignal {
 }
 
 interface FrameInfo {
+    sequence: number;
     format?: FrameFormat;
     brs?: boolean;
     esi?: boolean;
@@ -117,6 +118,7 @@ interface FrameInfo {
 }
 
 interface CanFrameEvent {
+    sequence: number;
     format?: FrameFormat;
     brs?: boolean;
     esi?: boolean;
@@ -354,6 +356,7 @@ function markPaneDirty(pane: PlotPane, force = false) {
 
 let appRunning = false;
 let startingCapture: Promise<void> | null = null;
+const startupFrames: CanFrameEvent[] = [];
 let stoppingCapture: Promise<void> | null = null;
 let nextSocketcandAttempt = 0;
 let appStartTime = Date.now();
@@ -4194,6 +4197,7 @@ async function startApp(reportMissing = true) {
     try {
         await startingCapture;
     } finally {
+        startupFrames.length = 0;
         startingCapture = null;
     }
 }
@@ -4259,7 +4263,8 @@ async function finishStartingCapture(reportMissing: boolean) {
     }
 
     appRunning = true;
-    appStartTime = Date.now();
+    const initialFrames = startupFrames.filter(frame => channels.get(frame.channel_handle)?.open);
+    appStartTime = Math.min(Date.now(), initialFrames[0]?.timestamp_ms ?? Infinity);
     signalLastValues.clear();
     signalLastRaw.clear();
     signalMinValues.clear();
@@ -4285,6 +4290,8 @@ async function finishStartingCapture(reportMissing: boolean) {
         pane.chart.update();
     }
 
+    clearTrace();
+    if (initialFrames.length > 0) onCanFrameBatch(initialFrames);
     await restoreProjectEntries();
 
     // Register backend periodics for all entries the user has marked as running
@@ -4294,7 +4301,6 @@ async function finishStartingCapture(reportMissing: boolean) {
     }
 
     updateSimTxStatus();
-    clearTrace();
     startScrollLoop();
     startBusStatsPoll();
     for (const [handle, ch] of channels) {
@@ -5052,6 +5058,7 @@ function handleMenuAction(action: string) {
 // ── Trace tab ─────────────────────────────────────────────────────────────────
 
 interface TraceEntry {
+    sequence: number;
     channelHandle: number;
     canId: number;
     isExtended: boolean;
@@ -5424,7 +5431,7 @@ function updateTraceDataCell(cell: HTMLTableCellElement, data: number[]) {
     }
 }
 
-function buildTraceCellHtml(key: string, entry: TraceEntry): string {
+function buildTraceCellHtml(key: string, entry: Omit<TraceEntry, "sequence">): string {
     const dirClass = entry.direction === "tx" ? "dir-tx" : entry.direction === "err" ? "dir-err" : "dir-rx";
     const j = entry.j1939;
     switch (key) {
@@ -5450,7 +5457,7 @@ function buildTraceCellHtml(key: string, entry: TraceEntry): string {
     }
 }
 
-function entryFromRow(tr: HTMLTableRowElement): TraceEntry {
+function entryFromRow(tr: HTMLTableRowElement): Omit<TraceEntry, "sequence"> {
     const decoded = traceRowDecoded.get(tr);
     return {
         data: JSON.parse(tr.dataset.bytes ?? "[]"),
@@ -5602,7 +5609,15 @@ function updateSignalRange(key: string, value: number) {
 }
 
 function onCanFrameBatch(events: CanFrameEvent[]) {
-    if (!appRunning || events.length === 0) return;
+    if (events.length === 0) return;
+    if (!appRunning) {
+        // Local hardware can produce frames before startup has installed its DBCs.
+        if (startingCapture) {
+            startupFrames.push(...events);
+            startupFrames.splice(0, Math.max(0, startupFrames.length - traceMaxRows));
+        }
+        return;
+    }
 
     // Signals touched in this batch; sidebar DOM is written once per signal per
     // batch (the maps below always hold the latest value) instead of per frame.
@@ -5684,6 +5699,7 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
         }
 
         const entry: TraceEntry = {
+            sequence: ev.sequence,
             channelHandle: ev.channel_handle,
             canId: ev.can_id,
             isExtended: ev.is_extended,
@@ -5711,9 +5727,8 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
         }
 
         if (traceMode === "overwrite") latestOverwrite.set(key, entry);
-        // Append rows are only built while the trace tab is visible; switching to
-        // the tab reloads the buffer from the backend and rebuilds the table.
-        else if (traceTabActive) appendEntries.push(entry);
+        // History can include frames whose batched events are still in flight.
+        else if (entry.sequence > traceHistorySequence) appendEntries.push(entry);
     }
 
     // Sidebar: one DOM write per signal per batch, from the latest values.
@@ -5749,9 +5764,11 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
     }
 
     if (appendEntries.length > 0) {
-        // Retain filtered-out live frames so clearing filters can restore them.
+        // Keep incoming frames during a history request, including on another tab.
         traceLocalBuffer = appendEntries.slice().reverse().concat(traceLocalBuffer);
         trimTraceRows();
+    }
+    if (traceTabActive && appendEntries.length > 0) {
         const tbody = document.getElementById("trace-tbody") as HTMLTableSectionElement;
         // Events arrive oldest→newest; insert in reverse so the newest ends up on top.
         const frag = document.createDocumentFragment();
@@ -5766,7 +5783,7 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
 
     // Keep the user's column sort applied as rows arrive and update in place
     // (no-op when no sort is active or the order is already correct).
-    if (latestOverwrite.size > 0 || appendEntries.length > 0) applyTraceSort();
+    if (latestOverwrite.size > 0 || (traceTabActive && appendEntries.length > 0)) applyTraceSort();
     updateTraceEmptyState();
 }
 
@@ -5794,20 +5811,27 @@ function trimTraceRows() {
         if (!row) continue;
         const next = row.nextElementSibling as HTMLTableRowElement | null;
         if (next?.dataset.expand) collapseTraceRow(row, next);
+        if (tipTarget && row.contains(tipTarget)) hideTooltip();
         row.remove();
     }
 }
 
 let traceLoadGeneration = 0;
+let traceHistorySequence = 0;
 
 async function loadTraceFrames() {
     const generation = ++traceLoadGeneration;
+    const sequenceBeforeLoad = traceLocalBuffer[0]?.sequence ?? 0;
     const frames = await invoke<FrameInfo[]>("get_frames", { handle: null, limit: traceMaxRows });
     // A clear or newer load supersedes this response, including project switches.
-    if (generation !== traceLoadGeneration) return false;
+    if (generation !== traceLoadGeneration || viewPaused) return false;
+    traceHistorySequence = Math.max(traceHistorySequence, frames[frames.length - 1]?.sequence ?? 0);
+    const capturedThrough = Math.max(sequenceBeforeLoad, traceHistorySequence);
+    const live = traceLocalBuffer.filter(entry => entry.sequence > capturedThrough)
+        .sort((a, b) => b.sequence - a.sequence);
     const cycleTimes = new Map<string, number>();
-    // Backend returns oldest-first; we want newest-first in traceLocalBuffer.
-    traceLocalBuffer = frames.slice(Math.max(0, frames.length - traceMaxRows)).map(f => {
+    // Backend returns oldest first so cycle times can use the previous frame.
+    const history = frames.map((f): TraceEntry => {
         const k = traceKey(f.channel_handle, f.can_id, f.direction, f.is_extended, f.format, f.reassembled);
         const prev = cycleTimes.get(k);
         const cycleTimeMs = prev != null ? f.timestamp_ms - prev : null;
@@ -5815,7 +5839,10 @@ async function loadTraceFrames() {
         if (f.message_name) traceSeenMsgNames.add(f.message_name);
         traceSeenChannels.add(f.channel_handle);
         // Error rows have no real identifier — keep id 0 out of the filter menu.
-        if (f.error == null) traceSeenCanIds.add(f.can_id);
+        if (f.error == null) {
+            traceSeenCanIds.add(f.can_id);
+            if (!f.message_name) traceSeenNoMsg = true;
+        }
         if (f.j1939) {
             traceSeenPgns.add(f.j1939.pgn);
             traceSeenPrios.add(f.j1939.priority);
@@ -5826,6 +5853,7 @@ async function loadTraceFrames() {
         }
         const msg = dbcMessageFor(f.channel_handle, f.can_id, f.is_extended, f.dbc_message_id, f.dbc_revision);
         return {
+            sequence: f.sequence,
             channelHandle: f.channel_handle,
             canId: f.can_id,
             isExtended: f.is_extended,
@@ -5848,11 +5876,13 @@ async function loadTraceFrames() {
             signals: interleaveFrameSignals(f, msg),
         };
     }).reverse();
+    traceLocalBuffer = live.concat(history).slice(0, traceMaxRows);
     return true;
 }
 
 function clearTrace() {
     ++traceLoadGeneration;
+    traceHistorySequence = 0;
     destroyAllTracePlots();
     (document.getElementById("trace-tbody") as HTMLTableSectionElement).innerHTML = "";
     traceRowEls.clear();
@@ -7268,7 +7298,7 @@ window.addEventListener("DOMContentLoaded", async () => {
             plotTabActive = btn.dataset.tab === "plot";
             traceTabActive = btn.dataset.tab === "trace";
             if (plotTabActive && appRunning && !viewPaused) startScrollLoop();
-            if (traceTabActive && appRunning) {
+            if (traceTabActive && traceMode === "append" && appRunning && !viewPaused) {
                 loadTraceFrames().then(loaded => { if (loaded) applyTraceFilter(); });
             }
         });

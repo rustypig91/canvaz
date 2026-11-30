@@ -55,6 +55,7 @@ impl Protocol {
 
 #[derive(Debug, Clone, Serialize)]
 struct CanFrameEvent {
+    sequence: u64,
     channel_handle: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     socketcand_attempt: Option<u32>,
@@ -109,6 +110,7 @@ struct ChannelErrorEvent {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FrameInfo {
+    pub sequence: u64,
     pub channel_handle: u32,
     pub can_id: u32,
     pub is_extended: bool,
@@ -197,6 +199,7 @@ struct StoredSignal {
 
 #[derive(Clone)]
 struct StoredFrame {
+    sequence: u64,
     metadata: FrameMetadata,
     can_id: u32,
     is_extended: bool,
@@ -322,6 +325,7 @@ impl ChannelData {
             .iter()
             .skip(skip)
             .map(|f| FrameInfo {
+                sequence: f.sequence,
                 channel_handle: handle,
                 can_id: f.can_id,
                 is_extended: f.is_extended,
@@ -384,6 +388,7 @@ struct ManagerShared {
     /// and a flusher thread drains it every FLUSH_INTERVAL_MS as one batched
     /// "can-frame-batch" event — one IPC message per tick instead of per frame.
     pending_events: Vec<CanFrameEvent>,
+    next_frame_sequence: u64,
     recorder: recording::Recorder,
 }
 
@@ -486,6 +491,7 @@ impl CanManager {
             index_to_handle: HashMap::new(),
             handle_to_index: HashMap::new(),
             pending_events: Vec::new(),
+            next_frame_sequence: 1,
             recorder: recording::Recorder::default(),
         }));
 
@@ -1095,7 +1101,8 @@ impl CanManager {
             lock.channels.get(&h).map(|c| c.get_frames(h, limit)).unwrap_or_default()
         } else {
             let mut all: Vec<FrameInfo> = lock.channels.iter().flat_map(|(&h, c)| c.get_frames(h, limit)).collect();
-            all.sort_unstable_by_key(|f| f.timestamp_ms);
+            // Use the same capture order as live batches, even at equal timestamps.
+            all.sort_unstable_by_key(|f| f.sequence);
             let skip = all.len().saturating_sub(limit);
             all[skip..].to_vec()
         }
@@ -1467,7 +1474,10 @@ fn ingest_frame(
         }
     }
 
+    let sequence = lock.next_frame_sequence;
+    lock.next_frame_sequence += 1;
     let stored = StoredFrame {
+        sequence,
         metadata: raw.metadata,
         can_id: raw.can_id,
         is_extended: raw.is_extended,
@@ -1484,6 +1494,7 @@ fn ingest_frame(
     };
 
     let event = CanFrameEvent {
+        sequence,
         metadata: raw.metadata,
         dbc_message_id: dbc_msg_id,
         dbc_revision,
@@ -1555,6 +1566,7 @@ mod tests {
             (0x18F00400, true, 0x0CF00400, 3.0),
         ] {
             channel.frames.push_back(StoredFrame {
+                sequence: channel.frames.len() as u64 + 1,
                 metadata: Default::default(),
                 can_id, is_extended: extended, data: vec![0; 8], timestamp_ms: 100, direction: "rx",
                 message_name: Some("Message".into()), j1939: None, reassembled: false, error: None,
@@ -1639,6 +1651,7 @@ BA_ "VFrameFormat" BO_ 2147483939 1;
         for raw in [classic, fd] {
             let decoded = dbc.decode_frame(&raw);
             channel.push(StoredFrame {
+                sequence: channel.frames.len() as u64 + 1,
                 metadata: raw.metadata, can_id: raw.can_id, is_extended: raw.is_extended,
                 data: raw.data, timestamp_ms: 100, direction: "rx",
                 message_name: decoded.as_ref().map(|message| message.name.clone()),
@@ -1658,6 +1671,7 @@ BA_ "VFrameFormat" BO_ 2147483939 1;
         assert_eq!(history[1].signals[0].value, 42.0);
         assert_eq!(history[1].data.len(), 64);
         let json = serde_json::to_value(&history[1]).unwrap();
+        assert_eq!(json["sequence"], 2);
         assert_eq!(json["format"], "fd");
         assert_eq!(json["dbc_revision"], dbc.revision);
         assert_eq!(json["brs"], true);

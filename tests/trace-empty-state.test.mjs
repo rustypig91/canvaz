@@ -16,7 +16,7 @@ function harness() {
         elements.set(id, { rows: [], hidden: false, textContent: "", click: () => clicks.push(id) });
     }
     const context = vm.createContext({ document: { getElementById: id => elements.get(id) },
-        channels: new Map(), ghostChannels: [], plotPanes: [], traceLocalBuffer: [], appRunning: false, viewPaused: false,
+        channels: new Map(), ghostChannels: [], plotPanes: [], traceLocalBuffer: [], traceHistorySequence: 0, appRunning: false, viewPaused: false, tipTarget: null,
         anyFilterActive: () => context.filtered, filtered: false });
     vm.runInContext(code, context);
     return { context, elements, clicks, title: () => elements.get("trace-empty-title").textContent,
@@ -179,7 +179,7 @@ for (const mode of ["overwrite", "append"]) {
             applyTraceSort() {}, destroyAllTracePlots() {}, updateClearFiltersBtn() {}, scheduleAutoSave() {},
         });
         h.context.channels.set(1, channel({ open: true }));
-        const event = id => ({ channel_handle: 1, can_id: id, timestamp_ms: id, data: [], dlc: 0, signals: [] });
+        const event = id => ({ sequence: id, channel_handle: 1, can_id: id, timestamp_ms: id, data: [], dlc: 0, signals: [] });
         h.context.onCanFrameBatch([event(1)]);
         assert.equal(h.title(), "All frames are hidden by filters");
         h.context.onCanFrameBatch([event(2), event(3)]);
