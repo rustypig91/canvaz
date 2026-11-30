@@ -15,7 +15,7 @@ function harness(names, globals = {}) {
     const code = ts.transpileModule([...constants, ...functions].map(n => n.getText(source)).join("\n").replaceAll("import.meta.env.DEV", "false"), {
         compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
     }).outputText;
-    const context = vm.createContext({ log() {}, firstCaptureFrameSequence: 0, traceAppendRenderPending: false, traceHistorySequence: 0, traceLastFrame: new Map(), traceSeenNoMsg: false, viewPaused: false, ...globals });
+    const context = vm.createContext({ log() {}, firstCaptureFrameSequence: 0, startupFirstTimestamps: new Map(), traceAppendRenderPending: false, traceHistorySequence: 0, traceLastFrame: new Map(), traceSeenNoMsg: false, viewPaused: false, ...globals });
     vm.runInContext(code, context);
     return context;
 }
@@ -945,6 +945,7 @@ test("Trace merges in-flight CAN FD events with history without dropping equal-t
     assert.equal(await reloading, true);
     ctx.onCanFrameBatch([frame(4)]);
     assert.deepEqual(Array.from(ctx.traceLocalBuffer, f => f.sequence), [4, 3, 2]);
+    assert.equal(ctx.traceLocalBuffer[2].cycleTimeMs, 0);
 
     const paused = deferred();
     ctx.invoke = () => paused.promise;
@@ -1022,7 +1023,7 @@ for (const traceMode of ["append", "overwrite"]) test(`Trace keeps startup CAN F
     const starting = ctx.startApp();
     ctx.onCanFrameBatch([frame(0)]); // an event from the previous capture
     channel.opening = {};
-    ctx.onCanFrameBatch([frame(1, 0x456), frame(2, 0x456)]);
+    ctx.onCanFrameBatch([frame(1, 0x456, 80), frame(2, 0x456, 81)]);
     ctx.onCanFrameBatch([frame(3, 0x123, 100), frame(4)]);
     assert.equal(ctx.traceLocalBuffer[0].sequence, 0);
     Object.assign(channel, { open: true, dbc: { revision: 1 } });
@@ -1041,7 +1042,7 @@ for (const traceMode of ["append", "overwrite"]) test(`Trace keeps startup CAN F
         assert.equal(byId.get(0x456)?.cycleTimeMs, 1);
         assert.equal(byId.get(0x123)?.sequence, 5);
     }
-    assert.equal(ctx.appStartTime, 100);
+    assert.equal(ctx.appStartTime, 80);
 });
 
 test("clearing trace invalidates an in-flight fetch from the previous project", async () => {

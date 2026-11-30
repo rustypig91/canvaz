@@ -382,7 +382,7 @@ impl RxHandle for PcanRxHandle {
             })
         } else {
             Self::receive_pcan_frame(timeout_ms, &ch.ts_anchor, "CAN_Read", |msg| {
-                let mut classic = TPCANMsg { id: 0, msg_type: 0, len: 0, data: [0; 8] };
+                let mut classic = TPCANMsg { id: msg.id, msg_type: 0, len: 0, data: [0; 8] };
                 let mut ts = TPCANTimestamp { millis: 0, millis_overflow: 0, micros: 0 };
                 let status = unsafe { (ch.lib.read)(ch.handle, &mut classic, &mut ts) };
                 msg.id = classic.id;
@@ -417,9 +417,13 @@ impl PcanRxHandle {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
 
         loop {
-            let mut msg = TPCANMsgFd { id: 0, msg_type: 0, dlc: 0, data: [0; 64] };
+            let mut msg = TPCANMsgFd { id: u32::MAX, msg_type: 0, dlc: 0, data: [0; 64] };
             let (s, hw_ms) = read(&mut msg);
-            let s_primary = s & !PCAN_ERROR_ANYBUSERR;
+            let mut s_primary = s & !PCAN_ERROR_ANYBUSERR;
+            // A bus state can be reported without a frame in the output buffer.
+            if s != PCAN_ERROR_OK && s_primary == PCAN_ERROR_OK && msg.id == u32::MAX && msg.msg_type == 0 {
+                s_primary = PCAN_ERROR_QRCVEMPTY;
+            }
             let is_status = msg.msg_type & PCAN_MESSAGE_STATUS != 0;
             let status = if is_status {
                 // Some driver versions report the status only in the message.
@@ -759,6 +763,21 @@ mod tests {
         assert_eq!(frame.data, [0xAB; 12]);
         let failure = PcanRxHandle::receive_pcan_frame(100, &anchor, "CAN_ReadFD", read).unwrap_err();
         assert!(failure.contains("not initialized"));
+    }
+
+    #[test]
+    fn pcan_bus_state_without_a_message_does_not_create_a_zero_id_frame() {
+        let anchor = Mutex::new(None);
+        let idle = PcanRxHandle::receive_pcan_frame(0, &anchor, "CAN_ReadFD", |_| (PCAN_ERROR_BUSOFF, 0)).unwrap();
+        assert!(idle.is_none());
+        assert!(anchor.lock().unwrap().is_none());
+
+        let frame = PcanRxHandle::receive_pcan_frame(0, &anchor, "CAN_ReadFD", |msg| {
+            msg.id = 0;
+            (PCAN_ERROR_BUSHEAVY, 0)
+        }).unwrap().unwrap();
+        assert_eq!(frame.can_id, 0);
+        assert!(frame.data.is_empty());
     }
 
     #[test]

@@ -358,6 +358,7 @@ function markPaneDirty(pane: PlotPane, force = false) {
 let appRunning = false;
 let startingCapture: Promise<void> | null = null;
 const startupFrames: CanFrameEvent[] = [];
+const startupFirstTimestamps = new Map<number, number>();
 const startupEarlierFrames = new Map<string, [CanFrameEvent | undefined, CanFrameEvent]>();
 let firstCaptureFrameSequence = 0;
 let stoppingCapture: Promise<void> | null = null;
@@ -4111,6 +4112,7 @@ async function refreshHardware(startCapture = false): Promise<boolean> {
         if (result.first_frame_sequence !== null) {
             firstCaptureFrameSequence = result.first_frame_sequence;
             startupFrames.length = 0;
+            startupFirstTimestamps.clear();
             startupEarlierFrames.clear();
         }
     } catch (e) {
@@ -4211,6 +4213,7 @@ async function startApp(reportMissing = true) {
         await startingCapture;
     } finally {
         startupFrames.length = 0;
+        startupFirstTimestamps.clear();
         startupEarlierFrames.clear();
         startingCapture = null;
     }
@@ -4282,7 +4285,10 @@ async function finishStartingCapture(reportMissing: boolean) {
             .sort((a, b) => a.sequence - b.sequence).concat(startupFrames)
         : startupFrames;
     const initialFrames = bufferedFrames.filter(frame => channels.get(frame.channel_handle)?.open);
-    appStartTime = initialFrames.reduce((start, frame) => Math.min(start, frame.timestamp_ms), Date.now());
+    appStartTime = Date.now();
+    for (const [handle, timestampMs] of startupFirstTimestamps) {
+        if (channels.get(handle)?.open) appStartTime = Math.min(appStartTime, timestampMs);
+    }
     signalLastValues.clear();
     signalLastRaw.clear();
     signalMinValues.clear();
@@ -5623,7 +5629,11 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
         // Local hardware can produce frames before startup has installed its DBCs.
         if (startingCapture) {
             for (const event of events) {
-                if (event.sequence >= firstCaptureFrameSequence) startupFrames.push(event);
+                if (event.sequence < firstCaptureFrameSequence) continue;
+                startupFrames.push(event);
+                // Keep the capture clock independent of the visible row limit.
+                const firstTimestamp = startupFirstTimestamps.get(event.channel_handle) ?? Infinity;
+                startupFirstTimestamps.set(event.channel_handle, Math.min(firstTimestamp, event.timestamp_ms));
             }
             const evicted = startupFrames.splice(0, Math.max(0, startupFrames.length - traceMaxRows));
             if (traceMode === "overwrite") {
@@ -5900,6 +5910,7 @@ async function loadTraceFrames() {
     }
     traceHistorySequence = Math.max(traceHistorySequence, frames[frames.length - 1]?.sequence ?? 0);
     const capturedThrough = Math.max(sequenceBeforeLoad, traceHistorySequence);
+    const knownCycles = new Map(traceLocalBuffer.map(entry => [entry.sequence, entry.cycleTimeMs]));
     const live = traceLocalBuffer.filter(entry => entry.sequence > capturedThrough)
         .sort((a, b) => b.sequence - a.sequence);
     const lastLoadedFrame = new Map<string, { sequence: number; timestampMs: number }>();
@@ -5907,7 +5918,8 @@ async function loadTraceFrames() {
     const history = frames.map((f): TraceEntry => {
         const k = traceKey(f.channel_handle, f.can_id, f.direction, f.is_extended, f.format, f.reassembled);
         const previous = lastLoadedFrame.get(k);
-        const cycleTimeMs = previous ? f.timestamp_ms - previous.timestampMs : null;
+        // The snapshot can start after a predecessor observed live.
+        const cycleTimeMs = previous ? f.timestamp_ms - previous.timestampMs : knownCycles.get(f.sequence) ?? null;
         lastLoadedFrame.set(k, { sequence: f.sequence, timestampMs: f.timestamp_ms });
         if (f.message_name) traceSeenMsgNames.add(f.message_name);
         traceSeenChannels.add(f.channel_handle);
