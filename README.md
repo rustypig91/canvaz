@@ -75,7 +75,7 @@ available when its driver is installed. SocketCAN is included by default on Linu
    specified. For an ambiguous definition, select the transmit format in the
    simulator. Classical CAN is the initial choice for definitions up to eight
    bytes. DBC FD transmissions zero-fill up to the next legal wire length.
-   Signal generators operate on the DBC-declared bytes before padding.
+   Checksum generators calculate over the padded payload.
    Classical J1939 transport messages continue to be reassembled for decoding.
 
 The Trace **Format** and **Bytes** columns show frame type, FD flags, and byte

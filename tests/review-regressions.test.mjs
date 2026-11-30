@@ -951,41 +951,50 @@ test("Trace inserts delayed reconnect frames by sequence and renders frames capt
     assert.equal(ctx.traceAppendRenderPending, false);
 });
 
-test("Trace keeps startup CAN FD frames through local open and project restoration", async () => {
+for (const traceMode of ["append", "overwrite"]) test(`Trace keeps startup CAN FD frames in ${traceMode} mode`, async () => {
     const opened = deferred(), restore = deferred(), restoring = deferred();
     const channel = { info: { backend: "socketcan" }, open: false };
     const ctx = harness(["startApp", "finishStartingCapture", "onCanFrameBatch", "traceKey"], {
         channels: new Map([[1, channel]]), appRunning: false, appStartTime: 0,
-        startingCapture: null, stoppingCapture: null, startupFrames: [], firstCaptureFrameSequence: 1,
-        traceMaxRows: 100, traceMode: "append", traceTabActive: false, traceLocalBuffer: [{ sequence: 0 }],
+        startingCapture: null, stoppingCapture: null, startupFrames: [], startupEarlierFrames: new Map(), firstCaptureFrameSequence: 1,
+        traceMaxRows: 2, traceMode, traceTabActive: false, traceLocalBuffer: [{ sequence: 0 }], traceRowEls: new Map(),
         traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),
         traceSeenNoJ1939: false, traceFilterMsgNames: null, sidebarSnapshot: null,
         signalLastValues: new Map(), signalLastRaw: new Map(), signalMinValues: new Map(), signalMaxValues: new Map(),
-        simEntries: new Map(), plotPanes: [], document: { getElementById: () => ({ value: "", classList: { add() {} } }) },
+        simEntries: new Map(), plotPanes: [], document: { getElementById: () => ({ value: "", classList: { add() {} }, appendChild() {} }) },
         openConfiguredChannels: () => opened.promise,
         restoreProjectEntries: () => { restoring.resolve(); return restore.promise; },
         clearTrace: () => { ctx.traceLocalBuffer = []; },
         dbcMessageFor: () => { assert.equal(channel.dbc.revision, 1); return null; },
-        trimTraceRows() {}, updateTraceEmptyState() {}, reconcileSimMessages() {}, renderDbcTree() {},
+        trimTraceRows() { ctx.traceLocalBuffer.splice(ctx.traceMaxRows); }, updateTraceEmptyState() {}, reconcileSimMessages() {}, renderDbcTree() {},
         updatePauseViewBtn() {}, updateSimTxStatus() {}, startScrollLoop() {}, startBusStatsPoll() {},
+        buildTraceRow: entry => ({ ...entry }), updateTraceRowEl: Object.assign, applyTraceSort() {},
     });
-    const frame = sequence => ({ sequence, channel_handle: 1, can_id: 0x123, timestamp_ms: 100 + sequence,
+    const frame = (sequence, canId = 0x123, timestamp = 100 + sequence) => ({ sequence, channel_handle: 1, can_id: canId, timestamp_ms: timestamp,
         format: "fd", direction: "rx", dlc: 12, data: Array(12).fill(0), signals: [] });
     const starting = ctx.startApp();
     ctx.onCanFrameBatch([frame(0)]); // an event from the previous capture
     channel.opening = {};
-    ctx.onCanFrameBatch([frame(1)]);
+    ctx.onCanFrameBatch([frame(1, 0x456), frame(2, 0x456)]);
+    ctx.onCanFrameBatch([frame(3, 0x123, 100), frame(4)]);
     assert.equal(ctx.traceLocalBuffer[0].sequence, 0);
     Object.assign(channel, { open: true, dbc: { revision: 1 } });
     delete channel.opening;
     opened.resolve(true);
     await restoring.promise;
     ctx.onCanFrameBatch([frame(0)]);
-    ctx.onCanFrameBatch([frame(2)]);
+    ctx.onCanFrameBatch([frame(5)]);
     restore.resolve();
     await starting;
-    assert.deepEqual(Array.from(ctx.traceLocalBuffer, f => f.sequence), [2, 1]);
-    assert.equal(ctx.appStartTime, 101);
+    if (traceMode === "append") {
+        assert.deepEqual(Array.from(ctx.traceLocalBuffer, f => f.sequence), [5, 4]);
+    } else {
+        const byId = new Map([...ctx.traceRowEls.values()].map(row => [row.canId, row]));
+        assert.equal(byId.get(0x456)?.sequence, 2);
+        assert.equal(byId.get(0x456)?.cycleTimeMs, 1);
+        assert.equal(byId.get(0x123)?.sequence, 5);
+    }
+    assert.equal(ctx.appStartTime, 100);
 });
 
 test("clearing trace invalidates an in-flight fetch from the previous project", async () => {

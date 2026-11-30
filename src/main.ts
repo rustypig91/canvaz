@@ -357,6 +357,7 @@ function markPaneDirty(pane: PlotPane, force = false) {
 let appRunning = false;
 let startingCapture: Promise<void> | null = null;
 const startupFrames: CanFrameEvent[] = [];
+const startupEarlierFrames = new Map<string, [CanFrameEvent | undefined, CanFrameEvent]>();
 let firstCaptureFrameSequence = 0;
 let stoppingCapture: Promise<void> | null = null;
 let nextSocketcandAttempt = 0;
@@ -4109,6 +4110,7 @@ async function refreshHardware(startCapture = false): Promise<boolean> {
         if (result.first_frame_sequence !== null) {
             firstCaptureFrameSequence = result.first_frame_sequence;
             startupFrames.length = 0;
+            startupEarlierFrames.clear();
         }
     } catch (e) {
         log("error", `Backend reload failed: ${e}`);
@@ -4208,6 +4210,7 @@ async function startApp(reportMissing = true) {
         await startingCapture;
     } finally {
         startupFrames.length = 0;
+        startupEarlierFrames.clear();
         startingCapture = null;
     }
 }
@@ -4273,8 +4276,12 @@ async function finishStartingCapture(reportMissing: boolean) {
     }
 
     appRunning = true;
-    const initialFrames = startupFrames.filter(frame => channels.get(frame.channel_handle)?.open);
-    appStartTime = Math.min(Date.now(), initialFrames[0]?.timestamp_ms ?? Infinity);
+    const bufferedFrames = traceMode === "overwrite"
+        ? [...startupEarlierFrames.values()].flatMap(([previous, latest]) => previous ? [previous, latest] : [latest])
+            .sort((a, b) => a.sequence - b.sequence).concat(startupFrames)
+        : startupFrames;
+    const initialFrames = bufferedFrames.filter(frame => channels.get(frame.channel_handle)?.open);
+    appStartTime = initialFrames.reduce((start, frame) => Math.min(start, frame.timestamp_ms), Date.now());
     signalLastValues.clear();
     signalLastRaw.clear();
     signalMinValues.clear();
@@ -5617,7 +5624,15 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
             for (const event of events) {
                 if (event.sequence >= firstCaptureFrameSequence) startupFrames.push(event);
             }
-            startupFrames.splice(0, Math.max(0, startupFrames.length - traceMaxRows));
+            const evicted = startupFrames.splice(0, Math.max(0, startupFrames.length - traceMaxRows));
+            if (traceMode === "overwrite") {
+                // Keep sparse IDs visible and retain their preceding frame for cycle timing.
+                for (const event of evicted) {
+                    const key = traceKey(event.channel_handle, event.can_id, event.direction ?? "rx",
+                        event.is_extended, event.format, event.reassembled);
+                    startupEarlierFrames.set(key, [startupEarlierFrames.get(key)?.[1], event]);
+                }
+            }
         }
         return;
     }
