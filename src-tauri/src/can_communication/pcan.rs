@@ -22,9 +22,12 @@ const PCAN_NONEBUS: TPCANHandle = 0x00;
 // ── Constants ──────────────────────────────────────────────────────────────────
 
 const PCAN_ERROR_OK: TPCANStatus = 0x00000;
+const PCAN_ERROR_OVERRUN: TPCANStatus = 0x00002;
 const PCAN_ERROR_QRCVEMPTY: TPCANStatus = 0x00020;
+const PCAN_ERROR_QOVERRUN: TPCANStatus = 0x00040;
 const PCAN_ERROR_ILLDATA: TPCANStatus = 0x20000;
 const PCAN_ERROR_CAUTION: TPCANStatus = 0x0200_0000;
+const PCAN_RX_OVERRUN: TPCANStatus = PCAN_ERROR_OVERRUN | PCAN_ERROR_QOVERRUN;
 
 // Bus-error flags that may be OR'd into an otherwise-valid CAN_Read status.
 const PCAN_ERROR_BUSLIGHT: TPCANStatus  = 0x00004;
@@ -210,7 +213,8 @@ fn pcan_baud(hz: u32) -> Option<TPCANBaudrate> {
 fn pcan_err(s: TPCANStatus) -> String {
     let desc = match s {
         0x00001 => "TX buffer full",
-        0x00002 => "RX overrun",
+        PCAN_ERROR_OVERRUN => "RX controller overrun",
+        PCAN_ERROR_QOVERRUN => "RX queue overrun",
         PCAN_ERROR_BUSLIGHT => "bus light error",
         PCAN_ERROR_BUSHEAVY => "bus heavy error",
         PCAN_ERROR_BUSOFF => "bus off",
@@ -416,10 +420,26 @@ impl PcanRxHandle {
             let mut msg = TPCANMsgFd { id: 0, msg_type: 0, dlc: 0, data: [0; 64] };
             let (s, hw_ms) = read(&mut msg);
             let s_primary = s & !PCAN_ERROR_ANYBUSERR;
+            let is_status = msg.msg_type & PCAN_MESSAGE_STATUS != 0;
+            let status = if is_status {
+                // Some driver versions report the status only in the message.
+                s_primary | u32::from_be_bytes(msg.data[..4].try_into().unwrap())
+            } else {
+                s_primary
+            };
+            if status & PCAN_RX_OVERRUN != 0 && s_primary & !(PCAN_RX_OVERRUN | PCAN_ERROR_QRCVEMPTY) == 0 {
+                return Ok(Some(CanFrame {
+                    metadata: Default::default(),
+                    can_id: 0,
+                    is_extended: false,
+                    data: Vec::new(),
+                    timestamp_ms: None,
+                    error: Some("PCAN receive overrun: frames were dropped".into()),
+                }));
+            }
 
-            // Read/ReadFD return the status code carried by a status frame,
-            // including RX overruns. The next queued frame can still be read.
-            let skip = msg.msg_type & PCAN_MESSAGE_STATUS != 0
+            // Other status frames are covered by bus polling.
+            let skip = is_status
                 || (s_primary == PCAN_ERROR_OK && msg.msg_type & (PCAN_MESSAGE_RTR | PCAN_MESSAGE_ECHO) != 0);
             if skip {
                 if std::time::Instant::now() >= deadline {
@@ -700,26 +720,38 @@ mod tests {
     }
 
     #[test]
-    fn pcan_capture_continues_after_an_overrun_status_frame() {
-        const PCAN_ERROR_OVERRUN: TPCANStatus = 0x00002;
+    fn pcan_capture_reports_overruns_and_continues_reading() {
         const PCAN_ERROR_INITIALIZE: TPCANStatus = 0x0400_0000;
         let anchor = Mutex::new(None);
-        let mut statuses = [PCAN_ERROR_OVERRUN, PCAN_ERROR_OK, PCAN_ERROR_INITIALIZE].into_iter();
+        let mut records = [
+            (PCAN_ERROR_OVERRUN, Some(PCAN_ERROR_OVERRUN)),
+            (PCAN_ERROR_OK, Some(PCAN_ERROR_OVERRUN)),
+            (PCAN_ERROR_QOVERRUN | PCAN_ERROR_QRCVEMPTY, None),
+            (PCAN_ERROR_BUSHEAVY, Some(PCAN_ERROR_BUSHEAVY)),
+            (PCAN_ERROR_OK, None),
+            (PCAN_ERROR_INITIALIZE, None),
+        ].into_iter();
         let mut read = |msg: &mut TPCANMsgFd| {
-            let status = statuses.next().unwrap();
-            match status {
-                PCAN_ERROR_OVERRUN => msg.msg_type = PCAN_MESSAGE_STATUS,
-                PCAN_ERROR_OK => {
-                    msg.id = 0x123;
-                    msg.msg_type = PCAN_MESSAGE_FD | PCAN_MESSAGE_BRS | PCAN_MESSAGE_EXTENDED;
-                    msg.dlc = 9;
-                    msg.data[..12].fill(0xAB);
-                }
-                _ => {}
+            let (status, message_status) = records.next().unwrap();
+            if let Some(message_status) = message_status {
+                msg.msg_type = PCAN_MESSAGE_STATUS;
+                // A status frame's own DLC is unspecified.
+                msg.data[..4].copy_from_slice(&message_status.to_be_bytes());
+            } else if status == PCAN_ERROR_OK {
+                msg.id = 0x123;
+                msg.msg_type = PCAN_MESSAGE_FD | PCAN_MESSAGE_BRS | PCAN_MESSAGE_EXTENDED;
+                msg.dlc = 9;
+                msg.data[..12].fill(0xAB);
             }
             (status, 1)
         };
 
+        for _ in 0..3 {
+            let notice = PcanRxHandle::receive_pcan_frame(100, &anchor, "CAN_ReadFD", &mut read).unwrap().unwrap();
+            assert_eq!(notice.error.as_deref(), Some("PCAN receive overrun: frames were dropped"));
+            assert_eq!(notice.metadata, FrameMetadata::default());
+            assert!(notice.data.is_empty());
+        }
         let frame = PcanRxHandle::receive_pcan_frame(100, &anchor, "CAN_ReadFD", &mut read).unwrap().unwrap();
         assert_eq!(frame.can_id, 0x123);
         assert!(frame.is_extended);

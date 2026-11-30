@@ -5291,7 +5291,13 @@ function traceRowSortKey(tr: HTMLTableRowElement, col: Exclude<TraceSortCol, nul
         case "sa": return parseInt(tr.dataset.sa ?? "-1");
         case "da": return parseInt(tr.dataset.da ?? "-1");
         case "msg": return tr.dataset.msg ?? "";
-        case "format": return tr.querySelector('[data-col="format"]')?.textContent ?? "";
+        case "format": return traceFormatLabel({
+            format: tr.dataset.format === "fd" ? "fd" : "classical",
+            brs: tr.dataset.brs === "1",
+            esi: tr.dataset.esi === "1",
+            reassembled: tr.dataset.reassembled === "1",
+            direction: tr.dataset.dir === "err" ? "err" : tr.dataset.dir === "tx" ? "tx" : "rx",
+        })[0];
         case "dlc": return parseInt(tr.dataset.dlc ?? "0");
         case "data": return JSON.parse(tr.dataset.bytes ?? "[]");
         // Missing cycle sorts last ascending (first descending), as before.
@@ -5348,7 +5354,7 @@ function applyTraceSort() {
     tbody.appendChild(frag);
 }
 
-function traceFormatLabel(entry: TraceEntry): [string, string] {
+function traceFormatLabel(entry: Pick<TraceEntry, "format" | "brs" | "esi" | "reassembled" | "direction">): [string, string] {
     const label = entry.reassembled ? "J1939 TP" : entry.direction === "err" ? "Error" : entry.format === "fd"
         ? ["FD", entry.brs ? "BRS" : "", entry.esi ? "ESI" : ""].filter(Boolean).join(" · ") : "Classical CAN";
     const tip = entry.format === "fd"

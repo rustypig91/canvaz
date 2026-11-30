@@ -86,6 +86,9 @@ and live recordings append `frame_format`, `brs`, and `esi`. The existing
 frame whose transmitter had set the error state indicator. Bus load estimates
 are unavailable on FD channels.
 
+ESI reporting depends on the adapter driver. PCAN-Basic 5.0.2.14 for Linux
+drops the received ESI flag before exposing the frame to applications.
+
 ### Verification
 
 Mixed Classical CAN and FD RX/TX passed on Linux SocketCAN with virtual

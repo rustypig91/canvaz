@@ -518,6 +518,22 @@ test("Trace renders CAN FD ASCII payload characters as text", () => {
         `<td data-col="data" class="td-data">${" ".repeat(60)}&lt;&amp;&gt;&quot;</td>`);
 });
 
+test("Trace can sort by format while the Format column is hidden", () => {
+    const ctx = harness(["traceRowSortKey", "traceFormatLabel", "compareSortKeys"]);
+    const rows = [
+        { format: "fd", brs: "1", dir: "tx" },
+        { format: "classical", reassembled: "1", dir: "rx" },
+        { format: "fd", esi: "1", dir: "rx" },
+        { format: "classical", dir: "err" },
+        { format: "fd", dir: "rx" },
+        { format: "classical", dir: "rx" },
+    ].map(dataset => ({ dataset, querySelector: () => null }));
+    const keys = rows.map(row => ctx.traceRowSortKey(row, "format"));
+    assert.deepEqual(keys.sort(ctx.compareSortKeys), [
+        "Classical CAN", "Error", "FD", "FD · BRS", "FD · ESI", "J1939 TP",
+    ]);
+});
+
 test("Trace keeps live FD flags and clipped payload tooltips current", () => {
     const formatCell = { textContent: "FD", dataset: { tip: "CAN FD · BRS off · ESI clear (error active)" } };
     const dataCell = { textContent: "00", dataset: { tip: "00", clipTip: "1" } };
