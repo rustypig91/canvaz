@@ -1232,18 +1232,18 @@ impl CanManager {
 
         let lock = self.shared.lock().map_err(|_| "Lock poisoned".to_string())?;
 
-        let mut frames: Vec<(u64, &str, &StoredFrame)> = lock
+        let mut frames: Vec<(&str, &StoredFrame)> = lock
             .channels
             .values()
-            .flat_map(|ch| ch.frames.iter().map(move |f| (f.timestamp_ms, ch.display_name(), f)))
+            .flat_map(|ch| ch.frames.iter().map(move |frame| (ch.display_name(), frame)))
             .collect();
-        frames.sort_unstable_by_key(|r| r.0);
+        frames.sort_unstable_by_key(|(_, frame)| (frame.timestamp_ms, frame.sequence));
 
         let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
         let mut writer = BufWriter::new(file);
 
         writer.write_all(recording::HEADER.as_bytes()).map_err(|e| e.to_string())?;
-        for (_, ch_name, frame) in &frames {
+        for (ch_name, frame) in &frames {
             recording::write_frame(&mut writer, ch_name, frame, start_ms).map_err(|e| e.to_string())?;
         }
 

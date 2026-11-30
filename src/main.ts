@@ -1572,11 +1572,21 @@ interface DragPlotMove {
     key: string;
 }
 
+// Actions from a frozen sidebar must still refer to the displayed definition.
+function sidebarActionDbc(handle: number): ParsedDbc | null {
+    const dbc = channels.get(handle)?.dbc ?? null;
+    if (viewPaused && sidebarSnapshot && (sidebarSnapshot.dbcs.get(handle) ?? null) !== dbc) {
+        log("warn", "The DBC changed while the view was paused. Resume the view to use the updated messages and signals.");
+        return null;
+    }
+    return dbc;
+}
+
 function parseDragSignal(e: DragEvent): { channel: number; sig: DbcSignal } | null {
     try {
         const data: DragSignal | null = JSON.parse(e.dataTransfer?.getData("application/can-signal") ?? "null");
         if (!data) return null;
-        const sig = channels.get(data.channel)?.dbc?.messages[data.messageId]?.signals.find(signal => signal.name === data.signalName);
+        const sig = sidebarActionDbc(data.channel)?.messages[data.messageId]?.signals.find(signal => signal.name === data.signalName);
         return sig ? { channel: data.channel, sig } : null;
     } catch { return null; }
 }
@@ -1585,7 +1595,7 @@ function parseDragMessage(e: DragEvent): { channel: number; msg: DbcMessage } | 
     try {
         const data: DragMessage | null = JSON.parse(e.dataTransfer?.getData("application/can-message") ?? "null");
         if (!data) return null;
-        const msg = channels.get(data.channel)?.dbc?.messages[data.messageId];
+        const msg = sidebarActionDbc(data.channel)?.messages[data.messageId];
         return msg ? { channel: data.channel, msg } : null;
     } catch { return null; }
 }
@@ -1600,7 +1610,7 @@ function parsePlotMove(e: DragEvent): DragPlotMove | null {
 function sigFromRow(row: HTMLElement): { handle: number; sig: DbcSignal } | null {
     const handle = parseInt(row.dataset.channel ?? "");
     const msgId = parseInt(row.dataset.messageId ?? "");
-    const sig = channels.get(handle)?.dbc?.messages[msgId]?.signals.find(s => s.name === row.dataset.signal);
+    const sig = sidebarActionDbc(handle)?.messages[msgId]?.signals.find(s => s.name === row.dataset.signal);
     return sig ? { handle, sig } : null;
 }
 
@@ -1611,7 +1621,7 @@ function msgFromSummary(summary: HTMLElement): { handle: number; msg: DbcMessage
     if (!details) return null;
     const handle = parseInt(details.dataset.channel ?? "");
     const msgId = parseInt(details.dataset.messageId ?? "");
-    const msg = channels.get(handle)?.dbc?.messages[msgId];
+    const msg = sidebarActionDbc(handle)?.messages[msgId];
     return msg ? { handle, msg } : null;
 }
 

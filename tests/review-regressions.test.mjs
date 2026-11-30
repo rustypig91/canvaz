@@ -1339,7 +1339,7 @@ test("dropping a message or signal resolves its current DBC definition", () => {
     const signal = { name: "Value", message_id: messageId, unit: "V" };
     const message = { key: messageId, dlc: 8, signals: [signal] };
     const channel = { dbc: { messages: { [messageId]: message } } };
-    const ctx = harness(["parseDragSignal", "parseDragMessage"], { channels: new Map([[1, channel]]) });
+    const ctx = harness(["parseDragSignal", "parseDragMessage", "sidebarActionDbc"], { channels: new Map([[1, channel]]) });
     const drag = payload => ({ dataTransfer: { getData: () => JSON.stringify(payload) } });
     const signalDrag = drag({ channel: 1, messageId, signalName: signal.name });
     const messageDrag = drag({ channel: 1, messageId });
@@ -1353,6 +1353,36 @@ test("dropping a message or signal resolves its current DBC definition", () => {
     channel.dbc = { messages: {} };
     assert.equal(ctx.parseDragSignal(signalDrag), null);
     assert.equal(ctx.parseDragMessage(messageDrag), null);
+});
+
+test("paused sidebar actions reject stale definitions after a reconnect", () => {
+    const originalSignal = { name: "Value", message_id: 291, unit: "V" };
+    const originalMessage = { key: 291, signals: [originalSignal] };
+    const originalDbc = { revision: 1, messages: { 291: originalMessage } };
+    const editedSignal = { ...originalSignal, unit: "A" };
+    const editedMessage = { ...originalMessage, dlc: 12, frame_format: "fd", signals: [editedSignal] };
+    const channel = { dbc: originalDbc };
+    const warnings = [];
+    const ctx = harness(["sidebarActionDbc", "sigFromRow", "msgFromSummary", "parseDragSignal", "parseDragMessage"], {
+        channels: new Map([[1, channel]]), viewPaused: true,
+        sidebarSnapshot: { dbcs: new Map([[1, originalDbc]]) },
+        log: (_level, message) => warnings.push(message),
+    });
+    const row = { dataset: { channel: "1", messageId: "291", signal: "Value" } };
+    const summary = { closest: () => row };
+    const drag = { dataTransfer: { getData: () => JSON.stringify({ channel: 1, messageId: 291, signalName: "Value" }) } };
+    const lookup = () => [ctx.sigFromRow(row)?.sig, ctx.msgFromSummary(summary)?.msg,
+        ctx.parseDragSignal(drag)?.sig, ctx.parseDragMessage(drag)?.msg];
+
+    assert.deepEqual(lookup(), [originalSignal, originalMessage, originalSignal, originalMessage]);
+
+    channel.dbc = { revision: 2, messages: { 291: editedMessage } };
+    assert.deepEqual(lookup(), [undefined, undefined, undefined, undefined]);
+    assert.equal(warnings.length, 4);
+    assert.match(warnings[0], /Resume the view/);
+
+    ctx.viewPaused = false;
+    assert.deepEqual(lookup(), [editedSignal, editedMessage, editedSignal, editedMessage]);
 });
 
 test("the only local channel can disconnect before its open response without aborting capture", async () => {
