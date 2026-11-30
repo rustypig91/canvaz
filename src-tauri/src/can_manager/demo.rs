@@ -39,14 +39,24 @@ fn demo_channel(dbc: ParsedDbc, start_ms: u64) -> ChannelData {
             let message = &dbc.messages[&id];
             let data = message.encode_signals(&values);
             let decoded = message.decode_data(&data);
+            let timestamp_ms = start_ms + tick * 100;
+            let direction = if id == 768 { "tx" } else { "rx" };
+            let cycle_time_ms = channel.track_cycle_time(TraceFrameKey {
+                can_id: id,
+                is_extended: false,
+                format: FrameFormat::Classical,
+                direction,
+                reassembled: false,
+            }, timestamp_ms);
             channel.frames.push_back(StoredFrame {
                 sequence: channel.frames.len() as u64 + 1,
                 metadata: Default::default(),
                 can_id: id,
                 is_extended: false,
                 data,
-                timestamp_ms: start_ms + tick * 100,
-                direction: if id == 768 { "tx" } else { "rx" },
+                timestamp_ms,
+                cycle_time_ms,
+                direction,
                 message_name: Some(decoded.name),
                 j1939: None,
                 reassembled: false,

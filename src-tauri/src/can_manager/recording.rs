@@ -171,6 +171,7 @@ mod tests {
             is_extended: false,
             data: vec![0xAB, 0xCD],
             timestamp_ms,
+            cycle_time_ms: None,
             direction: "rx",
             message_name: Some("Message, \"quoted\"".into()),
             j1939: None,

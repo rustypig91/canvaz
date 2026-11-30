@@ -106,6 +106,7 @@ interface FrameInfo {
     dlc: number;
     data: number[];
     timestamp_ms: number;
+    cycle_time_ms: number | null;
     direction: "rx" | "tx" | "err";
     message_name: string | null;
     j1939?: J1939Info | null;
@@ -131,6 +132,7 @@ interface CanFrameEvent {
     dlc: number;
     data: number[];
     timestamp_ms: number;
+    cycle_time_ms: number | null;
     direction: "rx" | "tx" | "err";
     // J1939 breakdown of the identifier; only present on J1939 channels.
     j1939?: J1939Info | null;
@@ -373,7 +375,7 @@ let appRunning = false;
 let startingCapture: Promise<void> | null = null;
 const startupFrames: CanFrameEvent[] = [];
 const startupFirstTimestamps = new Map<number, number>();
-const startupEarlierFrames = new Map<string, [CanFrameEvent | undefined, CanFrameEvent]>();
+const startupEarlierFrames = new Map<string, CanFrameEvent>();
 const startupSignalFrames = new Map<string, { min: CanFrameEvent; max: CanFrameEvent; latest: CanFrameEvent }>();
 let firstCaptureFrameSequence = 0;
 let stoppingCapture: Promise<void> | null = null;
@@ -4333,10 +4335,7 @@ async function finishStartingCapture(reportMissing: boolean) {
     appRunning = true;
     // Fold the Trace and signal summaries back into the startup stream once.
     const bufferedFrames = new Set(startupFrames);
-    for (const [previous, latest] of startupEarlierFrames.values()) {
-        if (previous) bufferedFrames.add(previous);
-        bufferedFrames.add(latest);
-    }
+    for (const frame of startupEarlierFrames.values()) bufferedFrames.add(frame);
     for (const { min, max, latest } of startupSignalFrames.values()) {
         bufferedFrames.add(min);
         bufferedFrames.add(max);
@@ -4378,7 +4377,7 @@ async function finishStartingCapture(reportMissing: boolean) {
     if (initialFrames.length > 0) onCanFrameBatch(initialFrames);
     if (startupEarlierFrames.size > 0) {
         // The Trace row limit can drop startup frames that existing plots still need.
-        const overflowChannels = new Set([...startupEarlierFrames.values()].map(([, frame]) => frame.channel_handle));
+        const overflowChannels = new Set([...startupEarlierFrames.values()].map(frame => frame.channel_handle));
         await Promise.all(plotPanes.map(async pane => {
             const series = [...pane.series.values()].filter(s => overflowChannels.has(s.channel) && channels.get(s.channel)?.open);
             if (series.length === 0) return;
@@ -5226,7 +5225,6 @@ let colDragGhost: HTMLDivElement | null = null;
 let colDropBefore: string | null | undefined = undefined;
 let colDropIndicator: HTMLDivElement | null = null;
 
-const traceLastFrame = new Map<string, { sequence: number; timestampMs: number }>();
 const traceRowEls = new Map<string, HTMLTableRowElement>();
 const tracePendingOverwrite = new Map<string, TraceEntry>(); // accumulates overwrite updates while viewPaused
 const traceSeenChannels = new Set<number>();
@@ -5705,11 +5703,11 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
                 startupFirstTimestamps.set(event.channel_handle, Math.min(firstTimestamp, event.timestamp_ms));
             }
             const evicted = startupFrames.splice(0, Math.max(0, startupFrames.length - traceMaxRows));
-            // Keep a predecessor for cycle timing. Latest per ID also shows sparse IDs.
+            // Keep the latest frame per identity so sparse IDs still appear.
             for (const event of evicted) {
                 const key = traceKey(event.channel_handle, event.can_id, event.direction ?? "rx",
                     event.is_extended, event.format, event.reassembled);
-                startupEarlierFrames.set(key, [startupEarlierFrames.get(key)?.[1], event]);
+                startupEarlierFrames.set(key, event);
 
                 // Later frames of a multiplexed message can leave this signal inactive.
                 // Keep its last active value and range even after those rows are evicted.
@@ -5758,7 +5756,7 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
         const msg = isError ? null : dbcMessageFor(ev.channel_handle, ev.can_id, ev.is_extended, ev.dbc_message_id, ev.dbc_revision);
         const messageName = msg?.name ?? null;
 
-        // Update seen sets (for filter autocomplete) and cycle timing. Error
+        // Update seen sets for filter autocomplete. Error
         // frames only contribute their channel — their id 0 would pollute the
         // CAN-ID filter menu.
         traceSeenChannels.add(ev.channel_handle);
@@ -5778,12 +5776,6 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
 
         const direction = ev.direction ?? "rx";
         const key = traceKey(ev.channel_handle, ev.can_id, direction, ev.is_extended, ev.format, ev.reassembled);
-        const previous = traceLastFrame.get(key);
-        // Batched events already included in a history snapshot can arrive later.
-        const advancesCycle = !previous || ev.sequence > previous.sequence;
-        const cycleTime = previous && advancesCycle ? ev.timestamp_ms - previous.timestampMs : null;
-        if (advancesCycle) traceLastFrame.set(key, { sequence: ev.sequence, timestampMs: ev.timestamp_ms });
-
         // Process decoded signals (interleaved [value, raw] pairs, index-aligned
         // with msg.signals) — update value maps and plot series regardless of
         // pause state (frozen charts display a snapshot, data keeps flowing).
@@ -5825,7 +5817,7 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
             data: ev.data,
             messageName,
             timestampMs: ev.timestamp_ms,
-            cycleTimeMs: cycleTime,
+            cycleTimeMs: ev.cycle_time_ms,
             direction,
             j1939: ev.j1939 ?? null,
             reassembled: ev.reassembled ?? false,
@@ -6029,7 +6021,7 @@ async function loadTraceFrames() {
             data: f.data,
             messageName: f.message_name,
             timestampMs: f.timestamp_ms,
-            cycleTimeMs: entriesBySequence.get(f.sequence)?.cycleTimeMs ?? null,
+            cycleTimeMs: f.cycle_time_ms,
             direction: f.direction,
             j1939: f.j1939 ?? null,
             reassembled: f.reassembled ?? false,
@@ -6039,19 +6031,7 @@ async function loadTraceFrames() {
             signals: interleaveFrameSignals(f, msg),
         });
     }
-    const entries = [...entriesBySequence.values()].sort((a, b) => a.sequence - b.sequence);
-    const lastLoadedFrame = new Map<string, { sequence: number; timestampMs: number }>();
-    for (const entry of entries) {
-        const key = traceKey(entry.channelHandle, entry.canId, entry.direction, entry.isExtended, entry.format, entry.reassembled);
-        const previous = lastLoadedFrame.get(key);
-        if (previous) entry.cycleTimeMs ??= entry.timestampMs - previous.timestampMs;
-        lastLoadedFrame.set(key, { sequence: entry.sequence, timestampMs: entry.timestampMs });
-    }
-    for (const [key, frame] of lastLoadedFrame) {
-        const liveFrame = traceLastFrame.get(key);
-        if (!liveFrame || frame.sequence > liveFrame.sequence) traceLastFrame.set(key, frame);
-    }
-    traceLocalBuffer = entries.reverse().slice(0, traceMaxRows);
+    traceLocalBuffer = [...entriesBySequence.values()].sort((a, b) => b.sequence - a.sequence).slice(0, traceMaxRows);
     return true;
 }
 
@@ -6071,7 +6051,6 @@ function clearTrace() {
     (document.getElementById("trace-tbody") as HTMLTableSectionElement).innerHTML = "";
     traceRowEls.clear();
     tracePendingOverwrite.clear();
-    traceLastFrame.clear();
     traceSeenChannels.clear();
     traceSeenCanIds.clear();
     traceSeenMsgNames.clear();

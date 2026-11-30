@@ -67,6 +67,7 @@ struct CanFrameEvent {
     dlc: u16,
     data: Vec<u8>,
     timestamp_ms: u64,
+    cycle_time_ms: Option<f64>,
     direction: &'static str,
     dbc_message_id: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -119,6 +120,7 @@ pub struct FrameInfo {
     pub dlc: u16,
     pub data: Vec<u8>,
     pub timestamp_ms: u64,
+    pub cycle_time_ms: Option<f64>,
     pub direction: &'static str,
     pub message_name: Option<String>,
     pub dbc_message_id: Option<u32>,
@@ -206,6 +208,7 @@ struct StoredFrame {
     is_extended: bool,
     data: Vec<u8>,
     timestamp_ms: u64,
+    cycle_time_ms: Option<f64>,
     direction: &'static str,
     message_name: Option<String>,
     j1939: Option<J1939Info>,
@@ -250,8 +253,18 @@ fn estimate_frame_bits(dlc: usize, extended: bool) -> u64 {
     fixed + data_bits + stuffable / 5
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct TraceFrameKey {
+    can_id: u32,
+    is_extended: bool,
+    format: FrameFormat,
+    direction: &'static str,
+    reassembled: bool,
+}
+
 struct ChannelData {
     frames: VecDeque<StoredFrame>,
+    last_frame_timestamps: HashMap<TraceFrameKey, u64>,
     dbc: Option<Arc<ParsedDbc>>,
     info: ChannelInfo,
     /// User-chosen display name used in CSV exports; `info.name` stays the
@@ -280,6 +293,7 @@ impl ChannelData {
             self.stats.bus_status = None;
         } else {
             self.frames.clear();
+            self.last_frame_timestamps.clear();
             self.stats = ChannelStats::default();
         }
     }
@@ -287,6 +301,7 @@ impl ChannelData {
     fn new(info: ChannelInfo) -> Self {
         Self {
             frames: VecDeque::new(),
+            last_frame_timestamps: HashMap::new(),
             dbc: None,
             info,
             display_name: None,
@@ -303,6 +318,13 @@ impl ChannelData {
     /// hardware name.
     fn display_name(&self) -> &str {
         self.display_name.as_deref().unwrap_or(if self.info.backend == "none" { "Unassigned" } else { &self.info.name })
+    }
+
+    // Measure against the preceding captured frame even if it is later evicted
+    // or the webview receives the history and live batches in a different order.
+    fn track_cycle_time(&mut self, key: TraceFrameKey, timestamp_ms: u64) -> Option<f64> {
+        self.last_frame_timestamps.insert(key, timestamp_ms)
+            .map(|previous| timestamp_ms as f64 - previous as f64)
     }
 
     /// Push a frame, evicting frames older than `window_ms` first.
@@ -337,6 +359,7 @@ impl ChannelData {
                 error: f.error.clone(),
                 data: f.data.clone(),
                 timestamp_ms: f.timestamp_ms,
+                cycle_time_ms: f.cycle_time_ms,
                 direction: f.direction,
                 message_name: f.message_name.clone(),
                 dbc_message_id: f.dbc_msg_id,
@@ -1417,7 +1440,7 @@ fn ingest_frame(
 
     // Traffic stats. Synthetic reassembled frames never appeared on the wire
     // in this form (their TP.DT frames were already counted individually).
-    if let Some(ch) = lock.channels.get_mut(&handle) {
+    let cycle_time_ms = lock.channels.get_mut(&handle).and_then(|ch| {
         if is_error {
             ch.stats.error_frames += 1;
         } else if !reassembled {
@@ -1429,7 +1452,14 @@ fn ingest_frame(
                 ch.stats.wire_bits += estimate_frame_bits(raw.data.len(), raw.is_extended);
             }
         }
-    }
+        ch.track_cycle_time(TraceFrameKey {
+            can_id: raw.can_id,
+            is_extended: raw.is_extended,
+            format: raw.metadata.format,
+            direction,
+            reassembled,
+        }, ts)
+    });
 
     let j1939_info = (protocol == Protocol::J1939 && raw.metadata.format == FrameFormat::Classical && raw.is_extended && !is_error).then(|| j1939::decode_id(raw.can_id));
 
@@ -1481,6 +1511,7 @@ fn ingest_frame(
         is_extended: raw.is_extended,
         data: raw.data.clone(),
         timestamp_ms: ts,
+        cycle_time_ms,
         direction,
         message_name,
         j1939: j1939_info,
@@ -1503,6 +1534,7 @@ fn ingest_frame(
         dlc: raw.data.len() as u16,
         data: raw.data,
         timestamp_ms: ts,
+        cycle_time_ms,
         direction,
         j1939: j1939_info,
         reassembled,
@@ -1556,6 +1588,38 @@ mod tests {
     }
 
     #[test]
+    fn trace_cycle_times_follow_frame_identity_and_capture_boundaries() {
+        let info = ChannelInfo { capabilities: None, backend: "test".into(), name: "test".into() };
+        let mut channel = ChannelData::new(info);
+        let fd = TraceFrameKey {
+            can_id: 0x123,
+            is_extended: false,
+            format: FrameFormat::Fd,
+            direction: "rx",
+            reassembled: false,
+        };
+        let classic = TraceFrameKey { format: FrameFormat::Classical, ..fd };
+        let extended = TraceFrameKey { is_extended: true, ..fd };
+        let transmitted = TraceFrameKey { direction: "tx", ..fd };
+        let reassembled = TraceFrameKey { reassembled: true, ..classic };
+
+        assert_eq!(channel.track_cycle_time(fd, 10), None);
+        assert_eq!(channel.track_cycle_time(classic, 11), None);
+        assert_eq!(channel.track_cycle_time(extended, 12), None);
+        assert_eq!(channel.track_cycle_time(transmitted, 13), None);
+        assert_eq!(channel.track_cycle_time(reassembled, 14), None);
+        assert_eq!(channel.track_cycle_time(fd, 20), Some(10.0));
+        assert_eq!(channel.track_cycle_time(fd, 26), Some(6.0));
+        assert_eq!(channel.track_cycle_time(classic, 30), Some(19.0));
+
+        channel.prepare_capture(true);
+        assert_eq!(channel.track_cycle_time(fd, 40), Some(14.0));
+        assert_eq!(channel.track_cycle_time(fd, 40), Some(0.0));
+        channel.prepare_capture(false);
+        assert_eq!(channel.track_cycle_time(fd, 55), None);
+    }
+
+    #[test]
     fn signal_history_separates_frame_formats_and_keeps_j1939_matching() {
         let mut channel = ChannelData::new(ChannelInfo { capabilities: None, backend: "test".into(), name: "test".into() });
         for (can_id, extended, dbc_id, value) in [
@@ -1566,7 +1630,7 @@ mod tests {
             channel.frames.push_back(StoredFrame {
                 sequence: channel.frames.len() as u64 + 1,
                 metadata: Default::default(),
-                can_id, is_extended: extended, data: vec![0; 8], timestamp_ms: 100, direction: "rx",
+                can_id, is_extended: extended, data: vec![0; 8], timestamp_ms: 100, cycle_time_ms: None, direction: "rx",
                 message_name: Some("Message".into()), j1939: None, reassembled: false, error: None,
                 dbc_msg_id: Some(dbc_id),
                 dbc_revision: None,
@@ -1659,7 +1723,7 @@ BA_ "VFrameFormat" BO_ 2147483939 1;
             channel.push(StoredFrame {
                 sequence: channel.frames.len() as u64 + 1,
                 metadata: raw.metadata, can_id: raw.can_id, is_extended: raw.is_extended,
-                data: raw.data, timestamp_ms: 100, direction: "rx",
+                data: raw.data, timestamp_ms: 100, cycle_time_ms: None, direction: "rx",
                 message_name: decoded.as_ref().map(|message| message.name.clone()),
                 j1939: None, reassembled: false, error: None,
                 dbc_msg_id: decoded.as_ref().map(|_| message_key(raw.can_id, raw.is_extended)),
