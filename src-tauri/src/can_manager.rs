@@ -350,12 +350,16 @@ impl ChannelData {
             .collect()
     }
 
-    fn get_signal_history(&self, can_id: u32, signal_name: &str, since_ms: u64) -> Vec<SignalSample> {
+    fn get_signal_history(&self, can_id: u32, signal_name: &str, since_ms: u64, dbc_revision: Option<u32>) -> Vec<SignalSample> {
         self.frames
             .iter()
             // Match the decoded identity, not just the wire ID: standard and
             // extended frames may share an ID, and J1939 priority/DA may vary.
-            .filter(|f| f.timestamp_ms >= since_ms && f.dbc_msg_id == Some(can_id))
+            .filter(|f| {
+                f.timestamp_ms >= since_ms
+                    && f.dbc_msg_id == Some(can_id)
+                    && dbc_revision.is_none_or(|revision| f.dbc_revision == Some(revision))
+            })
             .filter_map(|f| {
                 f.signals.iter().find(|s| s.name == signal_name).map(|s| SignalSample {
                     timestamp_ms: f.timestamp_ms,
@@ -1097,12 +1101,12 @@ impl CanManager {
         }
     }
 
-    pub fn get_signal_history(&self, handle: u32, message_id: u32, signal_name: &str, since_ms: u64) -> Vec<SignalSample> {
+    pub fn get_signal_history(&self, handle: u32, message_id: u32, signal_name: &str, since_ms: u64, dbc_revision: Option<u32>) -> Vec<SignalSample> {
         match self.shared.lock() {
             Ok(lock) => lock
                 .channels
                 .get(&handle)
-                .map(|c| c.get_signal_history(message_id, signal_name, since_ms))
+                .map(|c| c.get_signal_history(message_id, signal_name, since_ms, dbc_revision))
                 .unwrap_or_default(),
             Err(_) => Vec::new(),
         }
@@ -1560,20 +1564,31 @@ mod tests {
             });
         }
         for (id, expected) in [(0x123, 1.0), (message_key(0x123, true), 2.0), (0x0CF00400, 3.0)] {
-            let samples = channel.get_signal_history(id, "Value", 0);
+            let samples = channel.get_signal_history(id, "Value", 0, None);
             assert_eq!(samples.len(), 1);
             assert_eq!(samples[0].value, expected);
         }
 
+        // A reconnect may keep old samples for the same key and signal name.
+        channel.frames[0].dbc_revision = Some(1);
+        let mut replacement = channel.frames[0].clone();
+        replacement.dbc_revision = Some(2);
+        replacement.timestamp_ms = 200;
+        replacement.signals[0].value = 10.0;
+        channel.frames.push_back(replacement);
+        assert_eq!(channel.get_signal_history(0x123, "Value", 0, Some(1))[0].value, 1.0);
+        assert_eq!(channel.get_signal_history(0x123, "Value", 0, Some(2))[0].value, 10.0);
+        assert!(channel.get_signal_history(0x123, "Value", 150, Some(1)).is_empty());
+
         channel.stats.error_frames = 2;
         channel.stats.last_query = Some((std::time::Instant::now(), 3, 0, 0));
         channel.prepare_capture(true);
-        assert_eq!(channel.get_signal_history(0x123, "Value", 0).len(), 1);
+        assert_eq!(channel.get_signal_history(0x123, "Value", 0, None).len(), 2);
         assert_eq!(channel.stats.error_frames, 2);
         assert!(channel.stats.last_query.is_none());
 
         channel.prepare_capture(false);
-        assert!(channel.get_signal_history(0x123, "Value", 0).is_empty());
+        assert!(channel.get_signal_history(0x123, "Value", 0, None).is_empty());
         assert_eq!(channel.stats.error_frames, 0);
     }
 

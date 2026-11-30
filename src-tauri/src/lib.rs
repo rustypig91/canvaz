@@ -381,6 +381,7 @@ fn get_signal_history(
     message_id: u32,
     signal_name: String,
     since_ms: u64,
+    dbc_revision: Option<u32>,
     state: State<'_, TauriState>,
 ) -> Result<Vec<SignalSample>, String> {
     debug!("get_signal_history: handle={handle}, message_id={message_id:#x}, signal_name={signal_name}, since_ms={since_ms}");
@@ -388,7 +389,7 @@ fn get_signal_history(
         .can_manager
         .lock()
         .map_err(|e| e.to_string())?
-        .get_signal_history(handle, message_id, &signal_name, since_ms))
+        .get_signal_history(handle, message_id, &signal_name, since_ms, dbc_revision))
 }
 
 /// Per-channel bus statistics (frames/sec, bus load, error counters); polled

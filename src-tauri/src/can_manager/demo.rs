@@ -96,7 +96,7 @@ mod tests {
         assert_eq!(channel.frames.front().unwrap().timestamp_ms, 1000);
         assert_eq!(channel.frames.back().unwrap().timestamp_ms, 31000);
         assert!(channel.frames.iter().all(|f| f.message_name.is_some() && !f.signals.is_empty()));
-        let rpm = channel.get_signal_history(256, "EngineRPM", 0);
+        let rpm = channel.get_signal_history(256, "EngineRPM", 0, None);
         assert_eq!(rpm.len(), 301);
         assert!(rpm.iter().any(|sample| sample.value > 3500.0));
         assert!(rpm.iter().any(|sample| sample.value < 1500.0));

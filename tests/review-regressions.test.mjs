@@ -192,7 +192,7 @@ test("standard and extended IDs have separate trace, decoding and plot identitie
     assert.notEqual(ctx.traceKey(1, std.id, "rx", false), ctx.traceKey(1, ext.id, "rx", true));
     assert.equal(ctx.dbcMessageFor(1, 0x123, false), std);
     assert.equal(ctx.dbcMessageFor(1, 0x123, true), ext);
-    assert.notEqual(ctx.sigKeysFor(1, std)[0], ctx.sigKeysFor(1, ext)[0]);
+    assert.notEqual(ctx.sigKeysFor(1, std)[0].plot, ctx.sigKeysFor(1, ext)[0].plot);
     assert.equal(ctx.savedDbcMessage({ messages: { [ext.key]: ext } }, 0x123, undefined, ["Value"]), ext, "legacy unambiguous references still resolve");
 });
 
@@ -671,7 +671,7 @@ test("Trace expansion uses the definition that decoded the row's signals", () =>
     assert.doesNotMatch(decoded.expansion.cell.innerHTML, /ReplacementSignal/);
 });
 
-test("both Trace plot actions use the retained signal definition after a DBC reload", () => {
+test("both Trace plot actions pass the retained signal and DBC revision after a reload", () => {
     const messageId = 0x80000123;
     const original = { name: "Status", unit: "V" };
     const current = { name: "Status", unit: "A" };
@@ -686,19 +686,69 @@ test("both Trace plot actions use the retained signal definition after a DBC rel
     const plots = [];
     const ctx = harness(["setupTrace", "traceSignalForRow"], {
         channels: new Map([[1, { dbc: { messages: { [messageId]: { signals: [current] } } } }]]),
-        traceRowDecoded: new WeakMap([[frame, { dbcMessage: { id: 0x123, key: messageId, signals: [original] } }]]),
+        traceRowDecoded: new WeakMap([[frame, { dbcMessage: { id: 0x123, key: messageId, signals: [original] }, dbcRevision: 1 }]]),
         document: { getElementById: id => ({
             addEventListener: (event, callback) => handlers.set(`${id}:${event}`, callback),
         }) },
         rebuildTraceColumns() {}, updateTraceEmptyState() {}, clearTrace() {}, updateTraceModeControls() {},
-        toggleTracePlot: (row, handle, messageId, sig) => plots.push([row, handle, messageId, sig]),
-        addSignalToNewPlotFromTrace: (handle, sig) => plots.push([handle, sig]),
+        toggleTracePlot: (...args) => plots.push(args),
+        addSignalToNewPlotFromTrace: (...args) => plots.push(args),
         showContextMenu: (_x, _y, items) => items[0].action(),
     });
     ctx.setupTrace();
     handlers.get("trace-tbody:click")({ target });
     handlers.get("trace-tbody:contextmenu")({ target, preventDefault() {} });
-    assert.deepEqual(plots, [[signalRow, 1, messageId, original], [1, original]]);
+    assert.deepEqual(plots, [[signalRow, 1, messageId, original, 1], [1, original, 1]]);
+});
+
+test("retained Trace plots use only history and live samples from their DBC revision", async () => {
+    const messageId = 0x123;
+    const oldSignal = { name: "Value", message_id: messageId, message_name: "Status", unit: "V" };
+    const newSignal = { ...oldSignal, unit: "A" };
+    const oldDbc = { revision: 1, messages: { [messageId]: { id: messageId, name: "Status", signals: [oldSignal] } } };
+    const newDbc = { revision: 2, messages: { [messageId]: { id: messageId, name: "Status", signals: [newSignal] } } };
+    const pane = { series: new Map() };
+    const otherSeries = { dbcRevision: 2, timestamps: [90], data: [{ x: 0.09, y: 700 }], lastValue: 700 };
+    const other = { series: new Map([[`1::${messageId}::Value`, otherSeries]]) };
+    const inline = { sigKey: `dbc:1::1::${messageId}::Value`, data: [], lastTs: 0 };
+    const ctx = harness([
+        "addSignalToPane", "onCanFrameBatch", "sigKeysFor", "plotKey", "traceKey",
+        "dbcMessageFor", "updateSignalRange", "pushTracePlotPoint", "rebindTracePlots",
+    ], {
+        channels: new Map([[1, { dbc: newDbc, captureDbcs: new Map([[1, oldDbc]]) }]]),
+        plotPanes: [pane, other], sigKeyCache: new Map(),
+        tracePlotSigKeys: new Set([inline.sigKey]), tracePlots: new Map([[{}, inline]]),
+        traceMode: "append", traceTabActive: false, viewPaused: false, appRunning: true, appStartTime: 0,
+        traceLastTs: new Map(), traceSeenChannels: new Set(), traceSeenCanIds: new Set(),
+        traceSeenMsgNames: new Set(), traceSeenNoJ1939: false,
+        signalLastValues: new Map(), signalLastRaw: new Map(), signalMinValues: new Map(), signalMaxValues: new Map(),
+        signalValueEls: new Map(), signalRangeEls: new Map(),
+        invoke: async (command, args) => {
+            assert.equal(command, "get_signal_history");
+            assert.equal(args.dbcRevision, 1);
+            return [{ timestamp_ms: 95, value: 1 }];
+        },
+        pickPlotColor: () => "red", markPaneDirty() {}, syncDatasets() {}, updatePaneTitle() {},
+        updateSignalHighlights() {}, scheduleAutoSave() {}, updateTraceEmptyState() {},
+    });
+    await ctx.addSignalToPane(pane, 1, oldSignal, 1);
+    const [plotted] = pane.series.values();
+    assert.equal(plotted.unit, "V");
+    assert.equal(plotted.lastValue, 1);
+    ctx.onCanFrameBatch([[1, 2], [2, 800]].map(([revision, value]) => ({
+        channel_handle: 1, can_id: messageId, dbc_message_id: messageId, dbc_revision: revision,
+        timestamp_ms: 100 + revision, data: [1], dlc: 1, signals: [value, 1],
+    })));
+    assert.deepEqual(Array.from(plotted.data, point => point.y), [1, 2]);
+    assert.deepEqual(otherSeries.data.map(point => point.y), [700, 800]);
+    assert.deepEqual(inline.data.map(point => point.y), [2]);
+    assert.equal(ctx.signalMaxValues.get(inline.sigKey), 2);
+
+    ctx.rebindTracePlots(1, newDbc);
+    assert.equal(plotted.dbcRevision, 2);
+    assert.equal(plotted.unit, "A");
+    assert.equal(plotted.lastValue, null);
+    assert.equal(plotted.data.length, 0);
 });
 
 test("Trace updates a hovered signal tooltip and removes it when the mux signal becomes inactive", () => {
@@ -732,6 +782,7 @@ test("retained Trace rows resolve their original DBC after a reconnect", async (
     const openedDbcs = [oldDbc, newDbc];
     const ctx = harness(["openChannelByHandle", "loadTraceFrames", "traceKey", "dbcMessageFor", "interleaveFrameSignals"], {
         channels: new Map([[1, channel]]), sigKeyCache: new Map(), pgnMapCache: new Map(),
+        rebindTracePlots() {},
         invoke: async command => command === "open_channel" ? openedDbcs.shift() : [frame],
         traceMaxRows: 100, traceLoadGeneration: 0, traceLocalBuffer: [], traceSeenNoJ1939: false,
         traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),
@@ -743,6 +794,7 @@ test("retained Trace rows resolve their original DBC after a reconnect", async (
     assert.equal(await ctx.loadTraceFrames(), true);
     const [entry] = ctx.traceLocalBuffer;
     assert.equal(entry.dbcMessage, original);
+    assert.equal(entry.dbcRevision, 1);
     assert.deepEqual(Array.from(entry.signals), [33, 11]);
 });
 
@@ -806,6 +858,33 @@ test("an older trace response cannot overwrite a newer load", async () => {
     first.resolve([{ channel_handle: 7, can_id: 123 }]);
     assert.equal(await older, false);
     assert.equal(ctx.traceLocalBuffer.length, 0);
+});
+
+test("lowering Max rows evicts displayed frames and any expanded details immediately", () => {
+    const entries = Array.from({ length: 101 }, () => ({}));
+    const oldEntry = entries.at(-1);
+    const expansion = { dataset: { expand: "1" } };
+    const removed = [];
+    const row = { nextElementSibling: expansion, remove: () => removed.push("frame") };
+    const handlers = new Map();
+    const ctx = harness(["setupTrace", "trimTraceRows"], {
+        traceMaxRows: entries.length, traceLocalBuffer: entries,
+        traceEntryRows: new WeakMap([[oldEntry, row]]),
+        document: { getElementById: id => ({
+            addEventListener: (event, callback) => handlers.set(`${id}:${event}`, callback),
+        }) },
+        collapseTraceRow: (parent, details) => {
+            assert.equal(parent, row);
+            assert.equal(details, expansion);
+            removed.push("details");
+        },
+        rebuildTraceColumns() {}, updateTraceModeControls() {}, updateTraceEmptyState() {}, scheduleAutoSave() {}, clearTrace() {},
+    });
+    ctx.setupTrace();
+    handlers.get("input-trace-max:change")({ target: { valueAsNumber: 100, min: "100", max: "10000" } });
+    assert.equal(ctx.traceLocalBuffer.length, 100);
+    assert.ok(!ctx.traceLocalBuffer.includes(oldEntry));
+    assert.deepEqual(removed, ["details", "frame"]);
 });
 
 test("a superseded resume fetch leaves the current trace view intact", async () => {

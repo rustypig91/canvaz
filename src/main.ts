@@ -242,6 +242,7 @@ interface PlotSeries {
     signalName: string;
     messageName: string;
     messageId: number;
+    dbcRevision?: number; // Set for plots opened from a specific Trace frame.
     unit: string;
     color: string;
     channel: number;
@@ -598,20 +599,24 @@ function savedDbcMessage(
     return matches.length === 1 ? matches[0] : undefined;
 }
 
-function plotKey(channel: number, messageId: number, signalName: string) {
-    return `${channel}::${messageId}::${signalName}`;
+function plotKey(channel: number, messageId: number, signalName: string, dbcRevision?: number) {
+    const key = `${channel}::${messageId}::${signalName}`;
+    return dbcRevision === undefined ? key : `dbc:${dbcRevision}::${key}`;
 }
 
 // plotKey strings for every signal of a message, built once per (channel,
 // message) and reused. Building them per signal per frame dominated GC churn at
 // high frame rates. Invalidated whenever a channel's DBC is (re)loaded.
-const sigKeyCache = new Map<number, WeakMap<DbcMessage, string[]>>();
-function sigKeysFor(handle: number, msg: DbcMessage): string[] {
+const sigKeyCache = new Map<number, WeakMap<DbcMessage, { plot: string; trace: string }[]>>();
+function sigKeysFor(handle: number, msg: DbcMessage, dbcRevision?: number) {
     let byMsg = sigKeyCache.get(handle);
     if (!byMsg) { byMsg = new WeakMap(); sigKeyCache.set(handle, byMsg); }
     let keys = byMsg.get(msg);
     if (!keys) {
-        keys = msg.signals.map(s => plotKey(handle, msg.key ?? msg.id, s.name));
+        keys = msg.signals.map(s => ({
+            plot: plotKey(handle, msg.key ?? msg.id, s.name),
+            trace: plotKey(handle, msg.key ?? msg.id, s.name, dbcRevision),
+        }));
         byMsg.set(msg, keys);
     }
     return keys;
@@ -1091,13 +1096,13 @@ function closePlotPane(id: string) {
 
 // ── Signal → pane ─────────────────────────────────────────────────────────────
 
-async function addSignalToPane(pane: PlotPane, handle: number, sig: DbcSignal) {
+async function addSignalToPane(pane: PlotPane, handle: number, sig: DbcSignal, dbcRevision?: number) {
     const key = plotKey(handle, sig.message_id, sig.name);
     if (pane.series.has(key)) return;
     const color = pickPlotColor(pane);
     const series: PlotSeries = {
         signalName: sig.name, messageName: sig.message_name, messageId: sig.message_id, unit: sig.unit,
-        color, channel: handle, timestamps: [], data: [], lastValue: null, frozenData: null,
+        dbcRevision, color, channel: handle, timestamps: [], data: [], lastValue: null, frozenData: null,
     };
     // Register the series NOW so live signal-value events are captured immediately
     // while we await the history fetch below.
@@ -1109,7 +1114,7 @@ async function addSignalToPane(pane: PlotPane, handle: number, sig: DbcSignal) {
     for (const other of plotPanes) {
         if (other === pane) continue;
         const existing = other.series.get(key);
-        if (existing && existing.timestamps.length > 0) {
+        if (existing && existing.dbcRevision === dbcRevision && existing.timestamps.length > 0) {
             series.timestamps = [...existing.timestamps];
             series.data = [...existing.data];
             series.lastValue = existing.lastValue;
@@ -1123,11 +1128,14 @@ async function addSignalToPane(pane: PlotPane, handle: number, sig: DbcSignal) {
         // are already in series.timestamps (pushed by onSignalValue). Prepend only
         // historical samples that are older than the first live sample.
         try {
+            const captureStart = appStartTime;
             const history = await invoke<Array<{ timestamp_ms: number; value: number }>>(
-                "get_signal_history", { handle, messageId: sig.message_id, signalName: sig.name, sinceMs: 0 }
+                "get_signal_history", { handle, messageId: sig.message_id, signalName: sig.name, sinceMs: 0, dbcRevision }
             );
             const liveStart = series.timestamps[0] ?? Infinity;
-            const toInsert = history.filter(s => s.timestamp_ms < liveStart);
+            const toInsert = captureStart === appStartTime && series.dbcRevision === dbcRevision
+                ? history.filter(s => s.timestamp_ms < liveStart)
+                : [];
             if (toInsert.length > 0) {
                 series.timestamps = [...toInsert.map(s => s.timestamp_ms), ...series.timestamps];
                 series.data = [...toInsert.map(s => ({ x: (s.timestamp_ms - appStartTime) / 1000, y: s.value })), ...series.data];
@@ -1161,10 +1169,35 @@ async function addMessageToNewPane(handle: number, msg: DbcMessage) {
 // "Add to Plot" from the trace window's signal context menu: always opens a
 // fresh pane rather than reusing an existing one, since the user picked a
 // specific signal out of a live frame rather than dragging onto a target.
-async function addSignalToNewPlotFromTrace(handle: number, sig: DbcSignal) {
+async function addSignalToNewPlotFromTrace(handle: number, sig: DbcSignal, dbcRevision?: number) {
     const pane = createPlotPane();
-    await addSignalToPane(pane, handle, sig);
+    await addSignalToPane(pane, handle, sig, dbcRevision);
     flashPlotTabButton();
+}
+
+// Starting a fresh capture discards the previous frames. Rebind Trace plots
+// whose signal is present in the DBC used by the new capture.
+function rebindTracePlots(handle: number, dbc: ParsedDbc) {
+    for (const pane of plotPanes) {
+        let changed = false;
+        for (const series of pane.series.values()) {
+            if (series.channel !== handle || series.dbcRevision === undefined || series.dbcRevision === dbc.revision) continue;
+            const signal = dbc.messages[series.messageId]?.signals.find(sig => sig.name === series.signalName);
+            if (!signal) continue;
+            series.dbcRevision = dbc.revision;
+            series.messageName = signal.message_name;
+            series.unit = signal.unit;
+            series.timestamps.length = 0;
+            series.data.length = 0;
+            series.lastValue = null;
+            series.frozenData = null;
+            changed = true;
+        }
+        if (changed) {
+            syncDatasets(pane);
+            updatePaneTitle(pane);
+        }
+    }
 }
 
 // Briefly pulses the Plot tab button with a green hue so a signal added from
@@ -2131,6 +2164,7 @@ async function openChannelByHandle(handle: number, resumeCapture = false): Promi
             await failedChannelCloses.get(handle);
             return false;
         }
+        if (!resumeCapture && ch.dbc) rebindTracePlots(handle, ch.dbc);
         ch.open = true;
         ch.error = null;
         // RX can emit frames before the open response reaches the webview.
@@ -5025,6 +5059,7 @@ interface TraceEntry {
     brs: boolean;
     esi: boolean;
     dbcMessage: DbcMessage | null;
+    dbcRevision?: number;
     dlc: number;
     data: number[];
     messageName: string | null;
@@ -5042,7 +5077,7 @@ interface TraceEntry {
 }
 
 // Live signal pairs use the order of the DBC definition that decoded the frame.
-const traceRowDecoded = new WeakMap<HTMLTableRowElement, Pick<TraceEntry, "dbcMessage" | "signals">>();
+const traceRowDecoded = new WeakMap<HTMLTableRowElement, Pick<TraceEntry, "dbcMessage" | "dbcRevision" | "signals">>();
 
 type TraceMode = "overwrite" | "append";
 type TraceDataFormat = "hex" | "dec" | "ascii";
@@ -5426,6 +5461,7 @@ function entryFromRow(tr: HTMLTableRowElement): TraceEntry {
         brs: tr.dataset.brs === "1",
         esi: tr.dataset.esi === "1",
         dbcMessage: decoded?.dbcMessage ?? null,
+        dbcRevision: decoded?.dbcRevision,
         timestampMs: parseInt(tr.dataset.ts ?? "0"),
         direction: (tr.dataset.dir as "rx" | "tx" | "err") ?? "rx",
         messageName: tr.dataset.msg || null,
@@ -5448,7 +5484,7 @@ function entryFromRow(tr: HTMLTableRowElement): TraceEntry {
 function buildTraceRow(entry: TraceEntry): HTMLTableRowElement {
     const tr = document.createElement("tr");
     traceEntryRows.set(entry, tr);
-    traceRowDecoded.set(tr, { dbcMessage: entry.dbcMessage, signals: entry.signals });
+    traceRowDecoded.set(tr, { dbcMessage: entry.dbcMessage, dbcRevision: entry.dbcRevision, signals: entry.signals });
     tr.dataset.bytes = JSON.stringify(entry.data);
     tr.dataset.channelHandle = String(entry.channelHandle);
     tr.dataset.canid = String(entry.canId);
@@ -5489,7 +5525,7 @@ function updateTraceSignalCell(cell: HTMLElement | undefined, value: number | un
 
 function updateTraceRowEl(tr: HTMLTableRowElement, entry: TraceEntry) {
     const previousMessage = traceRowDecoded.get(tr)?.dbcMessage;
-    traceRowDecoded.set(tr, { dbcMessage: entry.dbcMessage, signals: entry.signals });
+    traceRowDecoded.set(tr, { dbcMessage: entry.dbcMessage, dbcRevision: entry.dbcRevision, signals: entry.signals });
     tr.dataset.bytes = JSON.stringify(entry.data);
     tr.dataset.ts = String(entry.timestampMs);
     tr.dataset.dlc = String(entry.dlc);
@@ -5547,7 +5583,7 @@ function updateTraceRowEl(tr: HTMLTableRowElement, entry: TraceEntry) {
                 updateTraceSignalCell(valCells[i], hasVal ? vals[2 * i]! : undefined, hasVal ? vals[2 * i + 1]! : undefined);
                 // Keyed by the DBC message id (not the wire id): J1939 frames from
                 // different senders share the same signal series.
-                const key = plotKey(entry.channelHandle, msg.key ?? msg.id, sig.name);
+                const key = plotKey(entry.channelHandle, msg.key ?? msg.id, sig.name, entry.dbcRevision);
                 const mn = signalMinValues.get(key);
                 const mx = signalMaxValues.get(key);
                 updateTraceSignalCell(minCells[i], mn, mn === undefined ? undefined : physToRaw(sig, mn));
@@ -5556,6 +5592,13 @@ function updateTraceRowEl(tr: HTMLTableRowElement, entry: TraceEntry) {
             });
         }
     }
+}
+
+function updateSignalRange(key: string, value: number) {
+    const min = signalMinValues.get(key);
+    if (min === undefined || value < min) signalMinValues.set(key, value);
+    const max = signalMaxValues.get(key);
+    if (max === undefined || value > max) signalMaxValues.set(key, value);
 }
 
 function onCanFrameBatch(events: CanFrameEvent[]) {
@@ -5613,24 +5656,22 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
         // with msg.signals) — update value maps and plot series regardless of
         // pause state (frozen charts display a snapshot, data keeps flowing).
         if (msg && ev.signals.length > 0) {
-            const keys = sigKeysFor(ev.channel_handle, msg);
+            const keys = sigKeysFor(ev.channel_handle, msg, ev.dbc_revision);
             const x = (ev.timestamp_ms - appStartTime) / 1000;
             const n = Math.min(keys.length, ev.signals.length >>> 1);
             for (let i = 0; i < n; i++) {
                 const value = ev.signals[2 * i];
                 if (value == null) continue; // inactive multiplexer group in this frame
                 const raw = ev.signals[2 * i + 1]!;
-                const sigKey = keys[i];
+                const { plot: sigKey, trace: traceSigKey } = keys[i];
                 signalLastValues.set(sigKey, value);
                 signalLastRaw.set(sigKey, raw);
-                const mn = signalMinValues.get(sigKey);
-                if (mn === undefined || value < mn) signalMinValues.set(sigKey, value);
-                const mx = signalMaxValues.get(sigKey);
-                if (mx === undefined || value > mx) signalMaxValues.set(sigKey, value);
+                updateSignalRange(sigKey, value);
+                if (traceSigKey !== sigKey) updateSignalRange(traceSigKey, value);
                 dirtySignals.add(sigKey);
                 for (const pane of plotPanes) {
                     const series = pane.series.get(sigKey);
-                    if (!series) continue;
+                    if (!series || (series.dbcRevision !== undefined && series.dbcRevision !== ev.dbc_revision)) continue;
                     if (series.timestamps.length > 0 &&
                         series.timestamps[series.timestamps.length - 1] >= ev.timestamp_ms) continue;
                     series.timestamps.push(ev.timestamp_ms);
@@ -5638,7 +5679,7 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
                     series.lastValue = value;
                     markPaneDirty(pane); // no-op while viewPaused; data accumulates in series
                 }
-                if (tracePlotSigKeys.has(sigKey)) pushTracePlotPoint(sigKey, ev.timestamp_ms, x, value);
+                if (tracePlotSigKeys.has(traceSigKey)) pushTracePlotPoint(traceSigKey, ev.timestamp_ms, x, value);
             }
         }
 
@@ -5650,6 +5691,7 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
             brs: ev.brs ?? false,
             esi: ev.esi ?? false,
             dbcMessage: msg,
+            dbcRevision: ev.dbc_revision,
             dlc: ev.dlc,
             data: ev.data,
             messageName,
@@ -5709,15 +5751,7 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
     if (appendEntries.length > 0) {
         // Retain filtered-out live frames so clearing filters can restore them.
         traceLocalBuffer = appendEntries.slice().reverse().concat(traceLocalBuffer);
-        // Evict the same entries from the display, even when newer frames are
-        // filtered out. Entry identity also handles equal timestamps and sorting.
-        for (const entry of traceLocalBuffer.splice(traceMaxRows)) {
-            const row = traceEntryRows.get(entry);
-            if (!row) continue;
-            const next = row.nextElementSibling as HTMLTableRowElement | null;
-            if (next?.dataset.expand) collapseTraceRow(row, next);
-            row.remove();
-        }
+        trimTraceRows();
         const tbody = document.getElementById("trace-tbody") as HTMLTableSectionElement;
         // Events arrive oldest→newest; insert in reverse so the newest ends up on top.
         const frag = document.createDocumentFragment();
@@ -5752,6 +5786,18 @@ function interleaveFrameSignals(f: FrameInfo, msg = dbcMessageFor(f.channel_hand
     });
 }
 
+function trimTraceRows() {
+    // Evict by entry identity so filters, sorting and equal timestamps do
+    // not affect which visible rows are removed.
+    for (const entry of traceLocalBuffer.splice(traceMaxRows)) {
+        const row = traceEntryRows.get(entry);
+        if (!row) continue;
+        const next = row.nextElementSibling as HTMLTableRowElement | null;
+        if (next?.dataset.expand) collapseTraceRow(row, next);
+        row.remove();
+    }
+}
+
 let traceLoadGeneration = 0;
 
 async function loadTraceFrames() {
@@ -5761,7 +5807,7 @@ async function loadTraceFrames() {
     if (generation !== traceLoadGeneration) return false;
     const cycleTimes = new Map<string, number>();
     // Backend returns oldest-first; we want newest-first in traceLocalBuffer.
-    traceLocalBuffer = frames.map(f => {
+    traceLocalBuffer = frames.slice(Math.max(0, frames.length - traceMaxRows)).map(f => {
         const k = traceKey(f.channel_handle, f.can_id, f.direction, f.is_extended, f.format, f.reassembled);
         const prev = cycleTimes.get(k);
         const cycleTimeMs = prev != null ? f.timestamp_ms - prev : null;
@@ -5787,6 +5833,7 @@ async function loadTraceFrames() {
             brs: f.brs ?? false,
             esi: f.esi ?? false,
             dbcMessage: msg,
+            dbcRevision: f.dbc_revision,
             dlc: f.dlc,
             data: f.data,
             messageName: f.message_name,
@@ -6480,7 +6527,7 @@ function startTracePlotLoop() {
     if (tracePlotRaf === null) tracePlotRaf = requestAnimationFrame(tracePlotTick);
 }
 
-async function toggleTracePlot(sigRow: HTMLTableRowElement, handle: number, msgId: number, sig: DbcSignal) {
+async function toggleTracePlot(sigRow: HTMLTableRowElement, handle: number, msgId: number, sig: DbcSignal, dbcRevision?: number) {
     // A plot row directly under the signal row means it's open: toggle off.
     const next = sigRow.nextElementSibling as HTMLTableRowElement | null;
     if (next?.dataset.sigplot) {
@@ -6512,7 +6559,7 @@ async function toggleTracePlot(sigRow: HTMLTableRowElement, handle: number, msgI
     plotTr.appendChild(td);
     sigRow.after(plotTr);
 
-    const sigKey = plotKey(handle, msgId, sig.name);
+    const sigKey = plotKey(handle, msgId, sig.name, dbcRevision);
     const data: { x: number; y: number }[] = [];
     const now = (Date.now() - appStartTime) / 1000;
     const chart = new Chart(canvas, {
@@ -6563,7 +6610,7 @@ async function toggleTracePlot(sigRow: HTMLTableRowElement, handle: number, msgI
     // appended by onCanFrameBatch and are newer than anything returned here.
     try {
         const history = await invoke<Array<{ timestamp_ms: number; value: number }>>(
-            "get_signal_history", { handle, messageId: msgId, signalName: sig.name, sinceMs: 0 },
+            "get_signal_history", { handle, messageId: msgId, signalName: sig.name, sinceMs: 0, dbcRevision },
         );
         if (tracePlots.get(plotTr) !== tp) return; // closed while awaiting
         const liveStart = tp.data[0]?.x ?? Infinity;
@@ -6611,7 +6658,7 @@ function expandTraceRow(tr: HTMLTableRowElement) {
         const hasVal = 2 * i + 1 < vals.length && vals[2 * i] != null;
         // DBC message id, not the wire id — matches the keys written by
         // onCanFrameBatch (J1939 wire ids embed the sender's address).
-        const key = plotKey(trHandle, msg.key ?? msg.id, sig.name);
+        const key = plotKey(trHandle, msg.key ?? msg.id, sig.name, decoded.dbcRevision);
         const mn = signalMinValues.get(key);
         const mx = signalMaxValues.get(key);
         const fmt = (v: number | undefined) => v !== undefined ? formatSigValue(v, "") : "—";
@@ -6647,10 +6694,11 @@ function collapseTraceRow(tr: HTMLTableRowElement, expandTr: HTMLTableRowElement
 function traceSignalForRow(sigRow: HTMLTableRowElement) {
     const expandTr = sigRow.closest<HTMLTableRowElement>("tr[data-expand]");
     const frame = expandTr?.previousElementSibling as HTMLTableRowElement | null | undefined;
-    const msg = frame ? traceRowDecoded.get(frame)?.dbcMessage : null;
+    const decoded = frame ? traceRowDecoded.get(frame) : undefined;
+    const msg = decoded?.dbcMessage;
     const sig = msg?.signals.find(s => s.name === sigRow.dataset.sig);
-    if (!frame || !msg || !sig) return null;
-    return { handle: Number(frame.dataset.channelHandle), messageId: msg.key ?? msg.id, sig };
+    if (!frame || !decoded || !msg || !sig) return null;
+    return { handle: Number(frame.dataset.channelHandle), messageId: msg.key ?? msg.id, sig, dbcRevision: decoded.dbcRevision };
 }
 
 function setupTrace() {
@@ -6736,7 +6784,7 @@ function setupTrace() {
         const sigRow = target.closest<HTMLTableRowElement>(".trace-expand-table tbody tr");
         if (sigRow) {
             const signal = traceSignalForRow(sigRow);
-            if (signal) toggleTracePlot(sigRow, signal.handle, signal.messageId, signal.sig);
+            if (signal) toggleTracePlot(sigRow, signal.handle, signal.messageId, signal.sig, signal.dbcRevision);
             return;
         }
 
@@ -6760,7 +6808,7 @@ function setupTrace() {
         if (!signal) return;
         e.preventDefault();
         showContextMenu(e.clientX, e.clientY, [
-            { label: "Add to Plot", action: () => addSignalToNewPlotFromTrace(signal.handle, signal.sig) },
+            { label: "Add to Plot", action: () => addSignalToNewPlotFromTrace(signal.handle, signal.sig, signal.dbcRevision) },
         ]);
     });
 
@@ -6769,8 +6817,13 @@ function setupTrace() {
     updateTraceModeControls();
 
     document.getElementById("input-trace-max")!.addEventListener("change", (e) => {
-        traceMaxRows = parseInt((e.target as HTMLInputElement).value) || 100;
-        while (traceLocalBuffer.length > traceMaxRows) traceLocalBuffer.pop();
+        const input = e.target as HTMLInputElement;
+        const min = Number(input.min);
+        const max = Number(input.max);
+        traceMaxRows = Math.max(min, Math.min(max, Math.trunc(input.valueAsNumber) || min));
+        input.value = String(traceMaxRows);
+        trimTraceRows();
+        updateTraceEmptyState();
         scheduleAutoSave("trace max rows changed");
     });
 
