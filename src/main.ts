@@ -4328,10 +4328,12 @@ async function finishStartingCapture(reportMissing: boolean) {
     }
 
     appRunning = true;
-    const bufferedFrames = traceMode === "overwrite"
-        ? [...startupEarlierFrames.values()].flatMap(([previous, latest]) => previous ? [previous, latest] : [latest])
-            .sort((a, b) => a.sequence - b.sequence).concat(startupFrames)
-        : startupFrames;
+    // Replay sparse IDs for the sidebar and cycle timing in both Trace modes.
+    // Append Trace applies its row limit after processing the decoded values.
+    const bufferedFrames = [...startupEarlierFrames.values()]
+        .flatMap(([previous, latest]) => previous ? [previous, latest] : [latest])
+        .sort((a, b) => a.sequence - b.sequence)
+        .concat(startupFrames);
     const initialFrames = bufferedFrames.filter(frame => channels.get(frame.channel_handle)?.open);
     appStartTime = Date.now();
     for (const [handle, timestampMs] of startupFirstTimestamps) {
@@ -4363,13 +4365,6 @@ async function finishStartingCapture(reportMissing: boolean) {
     }
 
     clearTrace();
-    if (traceMode === "append") {
-        for (const [key, [, frame]] of startupEarlierFrames) {
-            if (channels.get(frame.channel_handle)?.open) {
-                traceLastFrame.set(key, { sequence: frame.sequence, timestampMs: frame.timestamp_ms });
-            }
-        }
-    }
     if (initialFrames.length > 0) onCanFrameBatch(initialFrames);
     if (startupEarlierFrames.size > 0) {
         // The Trace row limit can drop startup frames that existing plots still need.

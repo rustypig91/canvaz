@@ -1040,24 +1040,27 @@ test("Trace inserts delayed reconnect frames by sequence and renders frames capt
 for (const traceMode of ["append", "overwrite"]) test(`Trace keeps startup CAN FD frames in ${traceMode} mode`, async () => {
     const opened = deferred(), restore = deferred(), restoring = deferred();
     const channel = { info: { backend: "socketcan" }, open: false };
-    const ctx = harness(["startApp", "finishStartingCapture", "onCanFrameBatch", "traceKey"], {
+    const sparseMessage = { id: 0x456, name: "Sparse", signals: [{ name: "Value" }] };
+    const ctx = harness(["startApp", "finishStartingCapture", "onCanFrameBatch", "traceKey", "updateSignalRange"], {
         channels: new Map([[1, channel]]), appRunning: false, appStartTime: 0,
         startingCapture: null, stoppingCapture: null, startupFrames: [], startupEarlierFrames: new Map(), firstCaptureFrameSequence: 1,
         traceMaxRows: 2, traceMode, traceTabActive: false, traceLocalBuffer: [{ sequence: 0 }], traceRowEls: new Map(),
         traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),
         traceSeenNoJ1939: false, traceFilterMsgNames: null, sidebarSnapshot: null,
         signalLastValues: new Map(), signalLastRaw: new Map(), signalMinValues: new Map(), signalMaxValues: new Map(),
+        signalValueEls: new Map(), signalRangeEls: new Map(), tracePlotSigKeys: new Set(),
+        sigKeysFor: () => [{ plot: "sparse", trace: "sparse" }],
         simEntries: new Map(), plotPanes: [], document: { getElementById: () => ({ value: "", classList: { add() {} }, appendChild() {} }) },
         openConfiguredChannels: () => opened.promise,
         restoreProjectEntries: () => { restoring.resolve(); return restore.promise; },
         clearTrace: () => { ctx.traceLocalBuffer = []; },
-        dbcMessageFor: () => { assert.equal(channel.dbc.revision, 1); return null; },
+        dbcMessageFor: (_handle, canId) => { assert.equal(channel.dbc.revision, 1); return canId === 0x456 ? sparseMessage : null; },
         trimTraceRows() { ctx.traceLocalBuffer.splice(ctx.traceMaxRows); }, updateTraceEmptyState() {}, reconcileSimMessages() {}, renderDbcTree() {},
         updatePauseViewBtn() {}, updateSimTxStatus() {}, startScrollLoop() {}, startBusStatsPoll() {},
         buildTraceRow: entry => ({ ...entry }), updateTraceRowEl: Object.assign, applyTraceSort() {},
     });
     const frame = (sequence, canId = 0x123, timestamp = 100 + sequence) => ({ sequence, channel_handle: 1, can_id: canId, timestamp_ms: timestamp,
-        format: "fd", direction: "rx", dlc: 12, data: Array(12).fill(0), signals: [] });
+        format: "fd", direction: "rx", dlc: 12, data: Array(12).fill(0), signals: canId === 0x456 ? [sequence, sequence * 2] : [] });
     const starting = ctx.startApp();
     ctx.onCanFrameBatch([frame(0)]); // an event from the previous capture
     channel.opening = {};
@@ -1081,6 +1084,10 @@ for (const traceMode of ["append", "overwrite"]) test(`Trace keeps startup CAN F
         assert.equal(byId.get(0x123)?.sequence, 5);
     }
     assert.equal(ctx.appStartTime, 80);
+    assert.equal(ctx.signalLastValues.get("sparse"), 2);
+    assert.equal(ctx.signalLastRaw.get("sparse"), 4);
+    assert.equal(ctx.signalMinValues.get("sparse"), 1);
+    assert.equal(ctx.signalMaxValues.get("sparse"), 2);
 });
 
 test("capture startup retains plotted FD samples and cycle timing beyond the Trace row limit", async () => {
@@ -1104,7 +1111,7 @@ test("capture startup retains plotted FD samples and cycle timing beyond the Tra
         simEntries: new Map(), plotPanes: [pane], windowSizeSec: 60,
         document: { getElementById: () => ({ value: "", classList: { add() {} } }) },
         openConfiguredChannels: () => opened.promise, restoreProjectEntries: async () => {},
-        dbcMessageFor: () => message, clearTrace() {}, trimTraceRows() {}, updateTraceEmptyState() {},
+        dbcMessageFor: () => message, clearTrace() {}, trimTraceRows() { ctx.traceLocalBuffer.splice(ctx.traceMaxRows); }, updateTraceEmptyState() {},
         reconcileSimMessages() {}, renderDbcTree() {}, updatePauseViewBtn() {}, updateSimTxStatus() {},
         setPaneCursors() {}, clearPaneZoom() {}, startScrollLoop() {}, startBusStatsPoll() {}, markPaneDirty() {}, syncDatasets() {},
         invoke: async (command, args) => {
