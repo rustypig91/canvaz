@@ -744,6 +744,11 @@ test("retained Trace plots use only history and live samples from their DBC revi
     assert.deepEqual(otherSeries.data.map(point => point.y), [700, 800]);
     assert.deepEqual(inline.data.map(point => point.y), [2]);
     assert.equal(ctx.signalMaxValues.get(inline.sigKey), 2);
+    // The DBC sidebar uses the same revision key as Trace signal ranges.
+    const newKey = ctx.plotKey(1, messageId, oldSignal.name, 2);
+    assert.equal(ctx.signalLastValues.get(inline.sigKey), 2);
+    assert.equal(ctx.signalLastValues.get(newKey), 800);
+    assert.equal(ctx.signalMinValues.get(newKey), 800);
 
     ctx.rebindTracePlots(1, newDbc);
     assert.equal(plotted.dbcRevision, 2);
@@ -796,6 +801,34 @@ test("retained Trace rows resolve their original DBC after a reconnect", async (
     const [entry] = ctx.traceLocalBuffer;
     assert.equal(entry.dbcMessage, original);
     assert.equal(entry.dbcRevision, 1);
+    assert.deepEqual(Array.from(entry.signals), [33, 11]);
+});
+
+test("Trace history waits for the reconnect response to install its DBC", async () => {
+    const opened = deferred();
+    const message = { id: 0x123, signals: [{ name: "Voltage", unit: "V" }] };
+    const dbc = { revision: 2, messages: { 0x123: message } };
+    const channel = { dbc: null, info: { backend: "socketcan" }, config: {} };
+    const frame = {
+        sequence: 1, dbc_message_id: 0x123, dbc_revision: 2, can_id: 0x123, timestamp_ms: 100,
+        direction: "rx", channel_handle: 1, is_extended: false, format: "fd", message_name: "Status",
+        data: [33], dlc: 1, signals: [{ name: "Voltage", value: 33, raw: 11, unit: "V" }],
+    };
+    const ctx = harness(["openChannelByHandle", "loadTraceFrames", "traceKey", "dbcMessageFor", "interleaveFrameSignals"], {
+        channels: new Map([[1, channel]]), sigKeyCache: new Map(), pgnMapCache: new Map(),
+        invoke: command => command === "open_channel" ? opened.promise : [frame],
+        traceMaxRows: 100, traceLoadGeneration: 0, traceLocalBuffer: [], traceSeenNoJ1939: false,
+        traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),
+    });
+    const opening = ctx.openChannelByHandle(1, true);
+    const loading = ctx.loadTraceFrames();
+    await Promise.resolve();
+    assert.equal(ctx.traceLocalBuffer.length, 0);
+    opened.resolve(dbc);
+    assert.equal(await opening, true);
+    assert.equal(await loading, true);
+    const [entry] = ctx.traceLocalBuffer;
+    assert.equal(entry.dbcMessage, message);
     assert.deepEqual(Array.from(entry.signals), [33, 11]);
 });
 

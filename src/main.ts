@@ -165,7 +165,7 @@ interface CreatedChannel { handle: number; backend: string; available: boolean; 
 interface ChannelConfig { name: string; display_name?: string | null; backend: string; dbc_path: string | null; bitrate: number | null; mode?: FrameFormat; data_bitrate?: number | null; protocol: string | null; listen_only: boolean; }
 // Everything the app tracks about one channel, keyed by its u32 handle in `channels`.
 interface Channel {
-    opening?: { failed: boolean; socketcandAttempt?: number; frames: CanFrameEvent[] };
+    opening?: { failed: boolean; socketcandAttempt?: number; frames: CanFrameEvent[]; finished: Promise<void> };
     socketcandAttempt?: number;
     info: ChannelInfo;       // backend + hardware name (immutable identity)
     config: ChannelConfig;   // user settings: DBC path + bitrate
@@ -1363,7 +1363,7 @@ function renderDbcTree(filter = "") {
         row.dataset.signal = sig.name;
         row.dataset.messageId = String(sig.message_id);
         row.dataset.channel = String(selectedChannel!);
-        const key = plotKey(selectedChannel!, sig.message_id, sig.name);
+        const key = plotKey(selectedChannel!, sig.message_id, sig.name, dbc.revision);
         if (sig.enum_values?.length) signalEnums.set(key, sig.enum_values);
         signalUnits.set(key, sig.unit);
         // While paused, build from the pause-time snapshot so lazily expanded
@@ -1381,7 +1381,7 @@ function renderDbcTree(filter = "") {
         signalValueEls.set(key, row.querySelector<HTMLElement>(".sig-value")!);
         signalRangeEls.set(key, row.querySelector<HTMLElement>(".sig-range")!);
         if (sig.comment) row.title = sig.comment;
-        if (isKeyPlotted(key)) row.classList.add("in-plot");
+        if (isKeyPlotted(plotKey(selectedChannel!, sig.message_id, sig.name))) row.classList.add("in-plot");
         row.setAttribute("draggable", "true");
         // Drag / double-click behaviour is delegated on #dbc-tree (setupDbcTree).
         return row;
@@ -2132,10 +2132,13 @@ async function registerChannel(config: ChannelConfig): Promise<RegisterResult> {
 async function openChannelByHandle(handle: number, resumeCapture = false): Promise<boolean> {
     const ch = channels.get(handle);
     if (!ch || ch.opening) return false;
+    let completeOpening!: () => void;
+    const finished = new Promise<void>(resolve => { completeOpening = resolve; });
     const opening: NonNullable<Channel["opening"]> = {
         failed: false,
         socketcandAttempt: ch.info.backend === "socketcand" ? ++nextSocketcandAttempt : undefined,
         frames: [],
+        finished,
     };
     ch.opening = opening;
     try {
@@ -2187,6 +2190,7 @@ async function openChannelByHandle(handle: number, resumeCapture = false): Promi
         return false;
     } finally {
         if (ch.opening === opening) delete ch.opening;
+        completeOpening();
     }
 }
 
@@ -5680,11 +5684,10 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
                 if (value == null) continue; // inactive multiplexer group in this frame
                 const raw = ev.signals[2 * i + 1]!;
                 const { plot: sigKey, trace: traceSigKey } = keys[i];
-                signalLastValues.set(sigKey, value);
-                signalLastRaw.set(sigKey, raw);
-                updateSignalRange(sigKey, value);
-                if (traceSigKey !== sigKey) updateSignalRange(traceSigKey, value);
-                dirtySignals.add(sigKey);
+                signalLastValues.set(traceSigKey, value);
+                signalLastRaw.set(traceSigKey, raw);
+                updateSignalRange(traceSigKey, value);
+                dirtySignals.add(traceSigKey);
                 for (const pane of plotPanes) {
                     const series = pane.series.get(sigKey);
                     if (!series || (series.dbcRevision !== undefined && series.dbcRevision !== ev.dbc_revision)) continue;
@@ -5863,6 +5866,20 @@ async function loadTraceFrames() {
     const frames = await invoke<FrameInfo[]>("get_frames", { handle: null, limit: traceMaxRows });
     // A clear or newer load supersedes this response, including project switches.
     if (generation !== traceLoadGeneration || viewPaused) return false;
+    // The backend can capture frames before the channel-open response installs
+    // their DBC. Wait for those opens before creating rows from the snapshot.
+    const pendingDbcs = new Set<Promise<void>>();
+    for (const frame of frames) {
+        if (frame.dbc_revision === undefined) continue;
+        const channel = channels.get(frame.channel_handle);
+        if (channel?.opening && channel.dbc?.revision !== frame.dbc_revision && !channel.captureDbcs?.has(frame.dbc_revision)) {
+            pendingDbcs.add(channel.opening.finished);
+        }
+    }
+    if (pendingDbcs.size > 0) {
+        await Promise.all(pendingDbcs);
+        if (generation !== traceLoadGeneration || viewPaused) return false;
+    }
     traceHistorySequence = Math.max(traceHistorySequence, frames[frames.length - 1]?.sequence ?? 0);
     const capturedThrough = Math.max(sequenceBeforeLoad, traceHistorySequence);
     const live = traceLocalBuffer.filter(entry => entry.sequence > capturedThrough)
