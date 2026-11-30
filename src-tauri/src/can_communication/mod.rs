@@ -354,7 +354,6 @@ type SendQueue = Arc<(Mutex<Vec<SendEntry>>, Condvar)>;
 
 struct OpenChannel {
     settings: ChannelSettings,
-    started_ms: u64,
     queue: SendQueue,
     stop: Arc<AtomicBool>,
     rx_thread: JoinHandle<()>,
@@ -431,7 +430,7 @@ impl Can {
         Ok(())
     }
 
-    pub fn open(&mut self, channel: u8, settings: ChannelSettings, admin_password: Option<&str>) -> Result<(), CanOpenError> {
+    pub fn open(&mut self, channel: u8, settings: ChannelSettings, admin_password: Option<&str>) -> Result<u64, CanOpenError> {
         self.ensure_closed(channel)?;
         self.capabilities(channel).validate(settings)?;
 
@@ -440,11 +439,10 @@ impl Can {
         }
 
         let (tx_handle, rx_handle) = self.backend.open_channel(channel, settings, self.admin_password.as_deref())?;
-        self.start_channel(channel, settings, tx_handle, rx_handle);
-        Ok(())
+        Ok(self.start_channel(channel, settings, tx_handle, rx_handle))
     }
 
-    pub(crate) fn start_channel(&mut self, channel: u8, settings: ChannelSettings, tx_handle: Box<dyn TxHandle>, rx_handle: Box<dyn RxHandle>) {
+    pub(crate) fn start_channel(&mut self, channel: u8, settings: ChannelSettings, tx_handle: Box<dyn TxHandle>, rx_handle: Box<dyn RxHandle>) -> u64 {
         debug_assert!(!self.is_open(channel));
         let queue: SendQueue = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
         let stop = Arc::new(AtomicBool::new(false));
@@ -471,13 +469,13 @@ impl Can {
             channel,
             OpenChannel {
                 settings,
-                started_ms,
                 queue,
                 stop,
                 rx_thread,
                 tx_thread,
             },
         );
+        started_ms
     }
 
     pub fn close(&mut self, channel: u8) -> Result<(), String> {
@@ -501,10 +499,6 @@ impl Can {
 
     pub fn is_open(&self, channel: u8) -> bool {
         self.channels.contains_key(&channel)
-    }
-
-    pub fn capture_start_ms(&self) -> Option<u64> {
-        self.channels.values().map(|channel| channel.started_ms).min()
     }
 
     /// Enqueue a frame to be sent exactly once.
@@ -848,7 +842,6 @@ mod tests {
         let queue = Arc::new((Mutex::new(vec![]), Condvar::new()));
         can.channels.insert(0, OpenChannel {
             settings: ChannelSettings { mode: FrameFormat::Classical, bitrate: 500_000, data_bitrate: None, listen_only: false },
-            started_ms: 0,
             queue: queue.clone(), stop: Arc::new(AtomicBool::new(false)),
             rx_thread: std::thread::spawn(|| {}), tx_thread: std::thread::spawn(|| {}),
         });

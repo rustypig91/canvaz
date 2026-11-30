@@ -498,6 +498,7 @@ pub struct CanManager {
     app_state: Arc<AppState>,
     shared: Arc<Mutex<ManagerShared>>,
     cans: BTreeMap<String, Can>,
+    capture_start_ms: Option<u64>,
     opening_socketcand: HashMap<u32, OpeningSocketcand>,
     cancelled_socketcand: HashMap<u32, u32>,
 }
@@ -539,7 +540,7 @@ impl CanManager {
 
         let cans = build_cans(&shared);
         Self {
-            app_state, shared, cans,
+            app_state, shared, cans, capture_start_ms: None,
             opening_socketcand: HashMap::new(), cancelled_socketcand: HashMap::new(),
         }
     }
@@ -833,21 +834,23 @@ impl CanManager {
                 .channels.get_mut(&handle).ok_or("Channel not found")?
                 .socketcand_attempt = socketcand_attempt;
             let can = guard.cans.get_mut(&backend_name).ok_or("Backend not found")?;
-            can.start_channel(hw_index, settings, tx, rx);
+            let started_ms = can.start_channel(hw_index, settings, tx, rx);
+            guard.capture_start_ms.get_or_insert(started_ms);
             return Ok(dbc.map(|d| (*d).clone()));
         }
 
         let manager = &mut *guard;
         let can = manager.cans.get_mut(&backend_name).ok_or("Backend not found")?;
-        match can.open(hw_index, settings, None) {
-            Ok(()) => {}
+        let started_ms = match can.open(hw_index, settings, None) {
+            Ok(started_ms) => started_ms,
             Err(crate::can_communication::CanOpenError::PasswordRequired) => {
                 info!("Backend '{backend_name}' requires admin password to open channel {handle}");
                 let pw = manager.app_state.get_admin_password()?;
-                can.open(hw_index, settings, Some(&pw)).map_err(|e| e.to_string())?;
+                can.open(hw_index, settings, Some(&pw)).map_err(|e| e.to_string())?
             }
             Err(e) => return Err(e.to_string()),
-        }
+        };
+        manager.capture_start_ms.get_or_insert(started_ms);
 
         Ok(dbc.map(|d| (*d).clone()))
     }
@@ -893,6 +896,7 @@ impl CanManager {
     /// Used to give a reloading frontend a clean backend to rebuild from.
     pub fn reset(&mut self) {
         self.cancelled_socketcand.clear();
+        self.capture_start_ms = None;
         self.reset_registrations();
     }
 
@@ -941,6 +945,9 @@ impl CanManager {
             .map(|mut lock| std::mem::take(&mut lock.channels))
             .unwrap_or_default();
         self.reset_registrations();
+        if start_capture {
+            self.capture_start_ms = None;
+        }
         let first_frame_sequence = {
             let mut lock = self.shared.lock().map_err(|_| "Lock poisoned".to_string())?;
             lock.channels = channels;
@@ -1121,7 +1128,7 @@ impl CanManager {
     // ── Queries ───────────────────────────────────────────────────────────────
 
     pub fn capture_start_ms(&self) -> u64 {
-        self.cans.values().filter_map(Can::capture_start_ms).min().unwrap_or_else(now_ms)
+        self.capture_start_ms.unwrap_or_else(now_ms)
     }
 
     pub fn last_frame_sequence(&self) -> Result<u64, String> {

@@ -779,9 +779,11 @@ test("retained Trace plots use only history and live samples from their DBC revi
         historyRequests.push(args.dbcRevision);
         return [{ sequence: 2, timestamp_ms: 90, value: 500 }];
     };
-    await ctx.addSignalToPane(sidebarPane, 1, newSignal);
+    // The DBC can change while an earlier history lookup in a bulk add is pending.
+    await ctx.addSignalToPane(sidebarPane, 1, oldSignal);
     const [sidebarSeries] = sidebarPane.series.values();
     assert.deepEqual(historyRequests, [2]);
+    assert.equal(sidebarSeries.unit, "A");
     ctx.plotPanes.push(other);
 
     ctx.onCanFrameBatch([frame(4, 1, 3), frame(5, 2, 800)]);
@@ -1293,6 +1295,71 @@ for (const delayed of [false, true]) test(delayed
     assert.deepEqual(Array.from(ctx.traceLocalBuffer, frame => [frame.sequence, frame.cycleTimeMs]), [[4, 1], [3, 1]]);
     assert.deepEqual(Array.from(series.data, point => point.sequence), [2, 3, 4]);
     assert.deepEqual(Array.from(series.data, point => point.x), [0, 0.001, 0.002]);
+});
+
+test("dropping a message or signal resolves its current DBC definition", () => {
+    const messageId = 0x123;
+    const signal = { name: "Value", message_id: messageId, unit: "V" };
+    const message = { key: messageId, dlc: 8, signals: [signal] };
+    const channel = { dbc: { messages: { [messageId]: message } } };
+    const ctx = harness(["parseDragSignal", "parseDragMessage"], { channels: new Map([[1, channel]]) });
+    const drag = payload => ({ dataTransfer: { getData: () => JSON.stringify(payload) } });
+    const signalDrag = drag({ channel: 1, messageId, signalName: signal.name });
+    const messageDrag = drag({ channel: 1, messageId });
+    const editedSignal = { ...signal, unit: "A" };
+    const editedMessage = { ...message, dlc: 12, frame_format: "fd", signals: [editedSignal] };
+
+    channel.dbc = { messages: { [messageId]: editedMessage } };
+    assert.equal(ctx.parseDragSignal(signalDrag)?.sig, editedSignal);
+    assert.equal(ctx.parseDragMessage(messageDrag)?.msg, editedMessage);
+
+    channel.dbc = { messages: {} };
+    assert.equal(ctx.parseDragSignal(signalDrag), null);
+    assert.equal(ctx.parseDragMessage(messageDrag), null);
+});
+
+test("a channel that fails during startup keeps its captured frames and gets a recovery attempt", async () => {
+    const opened = deferred();
+    const failed = { info: { backend: "socketcan" }, open: true };
+    const healthy = { info: { backend: "socketcan" }, open: true };
+    const recovery = [];
+    const ctx = harness(["startApp", "finishStartingCapture", "onChannelError", "onCanFrameBatch"], {
+        channels: new Map([[1, failed], [2, healthy]]),
+        appRunning: false, appStartTime: 0, startingCapture: null, stoppingCapture: null,
+        startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(),
+        failedChannelCloses: new Map(), channelName: String,
+        closeFailedChannel: async () => {}, scheduleChannelRecovery: handle => recovery.push(handle),
+        traceMaxRows: 100, traceMode: "append", traceTabActive: false, traceLocalBuffer: [], traceFilterMsgNames: null, sidebarSnapshot: null,
+        traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(), traceSeenNoJ1939: false,
+        signalLastValues: new Map(), signalLastRaw: new Map(), signalMinValues: new Map(), signalMaxValues: new Map(),
+        signalValueEls: new Map(), signalRangeEls: new Map(), dbcMessageFor: () => null,
+        simEntries: new Map(), plotPanes: [],
+        document: { getElementById: () => ({ value: "", classList: { add() {} } }) },
+        openConfiguredChannels: () => opened.promise, restoreProjectEntries: async () => {},
+        clearTrace() {}, trimTraceRows() {}, updateTraceEmptyState() {}, reconcileSimMessages() {}, renderDbcTree() {},
+        updatePauseViewBtn() {}, updateSimTxStatus() {}, startScrollLoop() {}, startBusStatsPoll() {},
+        invoke: async command => {
+            assert.equal(command, "get_capture_start_ms");
+            return 100;
+        },
+    });
+    const frame = (sequence, channel_handle) => ({
+        sequence, channel_handle, can_id: 0x123, timestamp_ms: 100 + sequence,
+        format: "fd", dlc: 12, data: Array(12).fill(0), signals: [],
+    });
+
+    const starting = ctx.startApp();
+    ctx.onCanFrameBatch([frame(1, 1)]);
+    const handlingError = ctx.onChannelError({ channel_handle: 1, error: "adapter unplugged", fatal: true });
+    await ctx.failedChannelCloses.get(1);
+    assert.equal(failed.open, false);
+    assert.deepEqual(recovery, []);
+    ctx.onCanFrameBatch([frame(2, 2)]);
+    opened.resolve(true);
+    await Promise.all([starting, handlingError]);
+
+    assert.deepEqual(Array.from(ctx.traceLocalBuffer, entry => entry.sequence), [2, 1]);
+    assert.deepEqual(recovery, [1]);
 });
 
 test("clearing trace invalidates an in-flight fetch from the previous project", async () => {

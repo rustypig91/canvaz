@@ -1178,7 +1178,13 @@ async function loadPlotSeriesHistory(series: PlotSeries) {
 
 async function addSignalToPane(pane: PlotPane, handle: number, sig: DbcSignal, dbcRevision?: number) {
     const followsChannelDbc = dbcRevision === undefined;
-    dbcRevision ??= channels.get(handle)?.dbc?.revision;
+    if (followsChannelDbc) {
+        const dbc = channels.get(handle)?.dbc;
+        const currentSignal = dbc?.messages[sig.message_id]?.signals.find(signal => signal.name === sig.name);
+        if (!currentSignal) return;
+        sig = currentSignal;
+        dbcRevision = dbc?.revision;
+    }
     const key = plotKey(handle, sig.message_id, sig.name);
     if (pane.series.has(key)) return;
     const color = pickPlotColor(pane);
@@ -1547,19 +1553,13 @@ function renderDbcTree(filter = "") {
 
 // ── Drag & drop ───────────────────────────────────────────────────────────────
 
-interface DragSignal {
-    channel: number;
-    signalName: string;
-    messageName: string;
-    unit: string;
-    sig: DbcSignal;
-}
-
 interface DragMessage {
     channel: number;
     messageId: number;
-    messageName: string;
-    msg: DbcMessage;
+}
+
+interface DragSignal extends DragMessage {
+    signalName: string;
 }
 
 // A signal dragged off a plot pane's legend, to be moved to another pane.
@@ -1568,14 +1568,22 @@ interface DragPlotMove {
     key: string;
 }
 
-function parseDragSignal(e: DragEvent): DragSignal | null {
-    try { return JSON.parse(e.dataTransfer?.getData("application/can-signal") ?? "null"); }
-    catch { return null; }
+function parseDragSignal(e: DragEvent): { channel: number; sig: DbcSignal } | null {
+    try {
+        const data: DragSignal | null = JSON.parse(e.dataTransfer?.getData("application/can-signal") ?? "null");
+        if (!data) return null;
+        const sig = channels.get(data.channel)?.dbc?.messages[data.messageId]?.signals.find(signal => signal.name === data.signalName);
+        return sig ? { channel: data.channel, sig } : null;
+    } catch { return null; }
 }
 
-function parseDragMessage(e: DragEvent): DragMessage | null {
-    try { return JSON.parse(e.dataTransfer?.getData("application/can-message") ?? "null"); }
-    catch { return null; }
+function parseDragMessage(e: DragEvent): { channel: number; msg: DbcMessage } | null {
+    try {
+        const data: DragMessage | null = JSON.parse(e.dataTransfer?.getData("application/can-message") ?? "null");
+        if (!data) return null;
+        const msg = channels.get(data.channel)?.dbc?.messages[data.messageId];
+        return msg ? { channel: data.channel, msg } : null;
+    } catch { return null; }
 }
 
 function parsePlotMove(e: DragEvent): DragPlotMove | null {
@@ -1643,10 +1651,8 @@ function setupDbcTree() {
             if (!found) { e.preventDefault(); return; }
             const payload: DragSignal = {
                 channel: found.handle,
+                messageId: found.sig.message_id,
                 signalName: found.sig.name,
-                messageName: found.sig.message_name,
-                unit: found.sig.unit,
-                sig: found.sig,
             };
             e.dataTransfer!.setData("application/can-signal", JSON.stringify(payload));
             e.dataTransfer!.effectAllowed = "copy";
@@ -1659,8 +1665,6 @@ function setupDbcTree() {
             const payload: DragMessage = {
                 channel: found.handle,
                 messageId: found.msg.key ?? found.msg.id,
-                messageName: found.msg.name,
-                msg: found.msg,
             };
             e.dataTransfer!.setData("application/can-message", JSON.stringify(payload));
             e.dataTransfer!.effectAllowed = "copy";
@@ -2290,6 +2294,10 @@ async function onChannelError(ev: ChannelErrorEvent) {
         await closing;
     } finally {
         failedChannelCloses.delete(ev.channel_handle);
+    }
+    if (!appRunning && startingCapture) {
+        // A different channel may still be opening. Retry once capture is ready.
+        await startingCapture.catch(() => {});
     }
     if (appRunning) scheduleChannelRecovery(ev.channel_handle);
 }
@@ -4347,7 +4355,7 @@ async function finishStartingCapture(reportMissing: boolean) {
         bufferedFrames.add(latest);
     }
     const initialFrames = [...bufferedFrames]
-        .filter(frame => channels.get(frame.channel_handle)?.open)
+        .filter(frame => channels.has(frame.channel_handle))
         .sort((a, b) => a.sequence - b.sequence);
     signalLastValues.clear();
     signalLastRaw.clear();
@@ -4385,7 +4393,7 @@ async function finishStartingCapture(reportMissing: boolean) {
         // The Trace row limit can drop startup frames that existing plots still need.
         const overflowChannels = new Set([...startupEarlierFrames.values()].map(frame => frame.channel_handle));
         await Promise.all(plotPanes.map(async pane => {
-            const series = [...pane.series.values()].filter(s => overflowChannels.has(s.channel) && channels.get(s.channel)?.open);
+            const series = [...pane.series.values()].filter(s => overflowChannels.has(s.channel));
             if (series.length === 0) return;
             await Promise.all(series.map(loadPlotSeriesHistory));
             if (plotPanes.includes(pane)) syncDatasets(pane);
