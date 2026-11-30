@@ -5262,6 +5262,7 @@ type TraceSortCol = "ts" | "dir" | "channel" | "canId" | "pgn" | "prio" | "sa" |
 let traceSortCol: TraceSortCol = null;
 let traceSortDir: "asc" | "desc" = "asc";
 let traceLocalBuffer: TraceEntry[] = [];
+let tracePendingAppend: TraceEntry[] = [];
 const traceEntryRows = new WeakMap<TraceEntry, HTMLTableRowElement>();
 
 function traceKey(handle: number, canId: number, direction: "rx" | "tx" | "err", isExtended: boolean, format: FrameFormat = "classical", reassembled = false) {
@@ -5832,14 +5833,11 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
             signals: ev.signals,
         };
 
-        if (viewPaused) {
-            // Accumulate latest state per key; DOM stays frozen until resume.
-            if (traceMode === "overwrite") tracePendingOverwrite.set(key, entry);
-            continue;
+        if (traceMode === "overwrite") {
+            (viewPaused ? tracePendingOverwrite : latestOverwrite).set(key, entry);
+        } else {
+            appendEntries.push(entry);
         }
-
-        if (traceMode === "overwrite") latestOverwrite.set(key, entry);
-        else appendEntries.push(entry);
     }
 
     // Sidebar: one DOM write per signal per batch, from the latest values.
@@ -5878,7 +5876,7 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
 
     // Keep the user's column sort applied as rows arrive and update in place
     // (no-op when no sort is active or the order is already correct).
-    if (latestOverwrite.size > 0 || (traceTabActive && appendEntries.length > 0)) applyTraceSort();
+    if (latestOverwrite.size > 0 || (!viewPaused && traceTabActive && appendEntries.length > 0)) applyTraceSort();
     updateTraceEmptyState();
 }
 
@@ -5900,16 +5898,22 @@ function renderAppendTrace() {
 }
 
 function appendTraceEntries(entries: TraceEntry[]) {
-    const delayed = traceLocalBuffer.length > 0 && entries[0].sequence <= traceLocalBuffer[0].sequence;
+    const buffer = viewPaused ? tracePendingAppend : traceLocalBuffer;
+    const delayed = buffer.length > 0 && entries[0].sequence <= buffer[0].sequence;
     if (delayed) {
         // A history snapshot can contain some of the batched frames still in flight.
-        const seen = new Set(traceLocalBuffer.map(entry => entry.sequence));
+        const seen = new Set(buffer.map(entry => entry.sequence));
         entries = entries.filter(entry => !seen.has(entry.sequence));
         if (entries.length === 0) return;
     }
     const newestFirst = entries.slice().reverse();
-    traceLocalBuffer = newestFirst.concat(traceLocalBuffer);
-    if (delayed) traceLocalBuffer.sort((a, b) => b.sequence - a.sequence);
+    const merged = newestFirst.concat(buffer);
+    if (delayed) merged.sort((a, b) => b.sequence - a.sequence);
+    if (viewPaused) {
+        tracePendingAppend = merged.slice(0, traceMaxRows);
+        return;
+    }
+    traceLocalBuffer = merged;
     trimTraceRows();
     if (!traceTabActive) {
         traceAppendRenderPending = true;
@@ -6051,6 +6055,15 @@ async function loadTraceFrames() {
     return true;
 }
 
+async function refreshAppendTrace() {
+    if (traceAppendRenderPending && traceTabActive && !viewPaused) renderAppendTrace();
+    const loaded = await loadTraceFrames().catch(e => {
+        log("debug", `Could not refresh Trace history: ${e}`);
+        return false;
+    });
+    if (loaded) renderAppendTrace();
+}
+
 function clearTrace() {
     ++traceLoadGeneration;
     traceAppendRenderPending = false;
@@ -6069,6 +6082,7 @@ function clearTrace() {
     traceSeenDas.clear();
     traceSeenNoJ1939 = false;
     traceLocalBuffer = [];
+    tracePendingAppend = [];
     updateTraceEmptyState();
 }
 
@@ -7111,10 +7125,14 @@ function resumeFromPause() {
         applyTraceSort();
         updateTraceEmptyState();
     } else {
-        // Re-render visible rows from the backend (newest first after refresh).
-        loadTraceFrames().then(loaded => {
-            if (loaded) renderAppendTrace();
-        });
+        if (tracePendingAppend.length > 0) {
+            const pending = tracePendingAppend.reverse();
+            tracePendingAppend = [];
+            appendTraceEntries(pending);
+            if (traceTabActive) applyTraceSort();
+            updateTraceEmptyState();
+        }
+        void refreshAppendTrace();
     }
 
     // Bring all plot panes up to date with accumulated data; clear any zoom.
@@ -7447,7 +7465,7 @@ window.addEventListener("DOMContentLoaded", async () => {
             traceTabActive = btn.dataset.tab === "trace";
             if (plotTabActive && appRunning && !viewPaused) startScrollLoop();
             if (traceTabActive && traceMode === "append" && appRunning && !viewPaused) {
-                loadTraceFrames().then(loaded => { if (loaded) renderAppendTrace(); });
+                void refreshAppendTrace();
             } else if (traceTabActive && traceMode === "append" && traceAppendRenderPending && !viewPaused) {
                 renderAppendTrace();
             }

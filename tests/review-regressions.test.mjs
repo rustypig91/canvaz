@@ -15,7 +15,7 @@ function harness(names, globals = {}) {
     const code = ts.transpileModule([...constants, ...functions].map(n => n.getText(source)).join("\n").replaceAll("import.meta.env.DEV", "false"), {
         compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
     }).outputText;
-    const context = vm.createContext({ log() {}, firstCaptureFrameSequence: 0, startupFirstTimestamps: new Map(), traceAppendRenderPending: false, traceLastFrame: new Map(), traceSeenNoMsg: false, viewPaused: false, ...globals });
+    const context = vm.createContext({ log() {}, firstCaptureFrameSequence: 0, startupFirstTimestamps: new Map(), traceAppendRenderPending: false, tracePendingAppend: [], traceLastFrame: new Map(), traceSeenNoMsg: false, viewPaused: false, ...globals });
     vm.runInContext(code, context);
     return context;
 }
@@ -1015,6 +1015,45 @@ test("Trace history keeps displayed frames and accepts delayed frames outside th
     ]);
 });
 
+test("Append Trace retains paused frames after backend history expires", async () => {
+    const frame = sequence => ({
+        sequence, can_id: 0x123, channel_handle: 1, format: "fd", direction: "rx",
+        timestamp_ms: sequence * 10, dlc: 1, data: [sequence], signals: [],
+    });
+    const rendered = [];
+    const ctx = harness(["onCanFrameBatch", "traceKey", "resumeFromPause", "refreshAppendTrace", "loadTraceFrames"], {
+        invoke: async () => [frame(5)], traceMaxRows: 3, traceLoadGeneration: 0, traceLocalBuffer: [],
+        channels: new Map(), appRunning: true, appStartTime: 0, traceMode: "append", traceTabActive: false,
+        traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),
+        traceSeenNoJ1939: false, dbcMessageFor: () => null, interleaveFrameSignals: () => [],
+        sidebarSnapshot: null, document: { getElementById: () => ({}) }, plotPanes: [],
+        updateTraceEmptyState() {}, refreshSidebarValues() {}, startScrollLoop() {},
+        trimTraceRows() { ctx.traceLocalBuffer.splice(ctx.traceMaxRows); },
+        renderAppendTrace() {
+            rendered.push(Array.from(ctx.traceLocalBuffer, entry => entry.sequence));
+            ctx.traceAppendRenderPending = false;
+        },
+    });
+    ctx.onCanFrameBatch([frame(1)]);
+    ctx.viewPaused = true;
+    ctx.onCanFrameBatch([frame(2), frame(3), frame(4), frame(5)]);
+    assert.deepEqual(Array.from(ctx.traceLocalBuffer, entry => entry.sequence), [1]);
+    assert.deepEqual(Array.from(ctx.tracePendingAppend, entry => entry.sequence), [5, 4, 3]);
+    assert.deepEqual(rendered, []);
+
+    ctx.viewPaused = false;
+    ctx.resumeFromPause();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(rendered, [[5, 4, 3]]);
+    assert.equal(ctx.tracePendingAppend.length, 0);
+
+    ctx.onCanFrameBatch([frame(6)]);
+    ctx.traceTabActive = true;
+    ctx.invoke = async () => { throw new Error("history unavailable"); };
+    await ctx.refreshAppendTrace();
+    assert.deepEqual(rendered.at(-1), [6, 5, 4]);
+});
+
 test("Trace inserts delayed reconnect frames by sequence and renders frames captured on another tab", () => {
     const tbody = {
         rows: [],
@@ -1231,11 +1270,11 @@ test("lowering Max rows evicts displayed frames and any expanded details immedia
 test("a superseded resume fetch leaves the current trace view intact", async () => {
     const pending = deferred();
     const tbody = { innerHTML: "new project rows" };
-    const ctx = harness(["resumeFromPause"], {
+    const ctx = harness(["resumeFromPause", "refreshAppendTrace"], {
         sidebarSnapshot: {}, refreshSidebarValues() {},
         document: { getElementById: () => tbody },
         traceMode: "append", loadTraceFrames: () => pending.promise,
-        destroyAllTracePlots() { assert.fail("stale resume must not destroy current plots"); },
+        renderAppendTrace() { tbody.innerHTML = "stale rows"; },
         appStartTime: Date.now(), plotPanes: [], startScrollLoop() {},
     });
     ctx.resumeFromPause();
