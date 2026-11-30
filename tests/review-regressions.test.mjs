@@ -742,7 +742,7 @@ test("retained Trace plots use only history and live samples from their DBC revi
         plotPanes: [pane, sidebarPane], sigKeyCache: new Map(),
         tracePlotSigKeys: new Set([inline.sigKey]), tracePlots: new Map([[{}, inline]]),
         traceMode: "append", traceTabActive: false, viewPaused: false, appRunning: true, appStartTime: 0,
-        traceLocalBuffer: [], trimTraceRows() {},
+        traceLocalBuffer: [], traceMaxRows: 100, trimTraceRows() {},
         traceSeenChannels: new Set(), traceSeenCanIds: new Set(),
         traceSeenMsgNames: new Set(), traceSeenNoJ1939: false,
         signalLastValues: new Map(), signalLastRaw: new Map(), signalMinValues: new Map(), signalMaxValues: new Map(),
@@ -804,12 +804,20 @@ test("retained Trace plots use only history and live samples from their DBC revi
     const changedDbc = { revision: 3, messages: { [messageId]: { id: messageId, name: "Status", signals: [changedSignal] } } };
     channel.captureDbcs.set(2, newDbc);
     channel.dbc = changedDbc;
+    ctx.viewPaused = true;
+    const frozen = sidebarSeries.data.slice();
+    sidebarSeries.frozenData = frozen;
+    sidebarSeries.frozenUnit = sidebarSeries.unit;
     ctx.rebindChannelPlots(1, changedDbc, false);
     ctx.onCanFrameBatch([frame(6, 3, 900)]);
     assert.equal(plotted.dbcRevision, 1);
     assert.equal(sidebarSeries.unit, "mA");
     assert.deepEqual(Array.from(sidebarSeries.data, point => point.y), [900]);
+    assert.equal(sidebarSeries.frozenData, frozen);
+    assert.deepEqual(Array.from(frozen, point => point.y), [500, 750, 800]);
+    assert.equal(sidebarSeries.frozenUnit, "A");
 
+    ctx.viewPaused = false;
     ctx.rebindChannelPlots(1, newDbc, true);
     assert.equal(plotted.dbcRevision, 2);
     assert.equal(plotted.unit, "A");
@@ -1334,6 +1342,33 @@ test("the Trace Clear button keeps cleared CAN FD frames out of later history an
     ctx.renderAppendTrace = () => assert.fail("unchanged history should keep the existing Trace rows");
     await ctx.refreshAppendTrace();
     assert.equal(ctx.traceLocalBuffer, retained);
+
+    ctx.traceTabActive = false;
+    const opening = deferred();
+    const channel = { opening: { socketcandAttempt: 1, frames: [], finished: opening.promise } };
+    ctx.channels.set(1, channel);
+    const buffered = { ...frame(6), socketcand_attempt: 1 };
+    ctx.onCanFrameBatch([buffered]);
+    assert.deepEqual(channel.opening.frames, [buffered]);
+    handlers.get("btn-clear-trace:click")();
+    assert.equal(ctx.clearedTraceSequence, 6);
+
+    const waitingForDbc = { ...frame(7), dbc_revision: 2 };
+    ctx.invoke = async () => [buffered, waitingForDbc];
+    const loading = ctx.loadTraceFrames();
+    await new Promise(resolve => setImmediate(resolve));
+    handlers.get("btn-clear-trace:click")();
+    assert.equal(ctx.clearedTraceSequence, 7);
+    channel.socketcandAttempt = 1;
+    delete channel.opening;
+    opening.resolve();
+    assert.equal(await loading, false);
+
+    ctx.onCanFrameBatch([buffered, waitingForDbc]);
+    assert.equal(ctx.traceLocalBuffer.length, 0);
+    ctx.invoke = async () => [buffered, waitingForDbc, frame(8)];
+    assert.equal(await ctx.loadTraceFrames(), true);
+    assert.deepEqual(Array.from(ctx.traceLocalBuffer, entry => entry.sequence), [8]);
 });
 
 test("an older trace response cannot overwrite a newer load", async () => {

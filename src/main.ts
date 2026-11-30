@@ -271,6 +271,7 @@ interface PlotSeries extends PlotSamples {
     // Copy of `data` taken at pause time and shown while paused; null = not frozen.
     // A copy (not an index) so the live array keeps being pruned during long pauses.
     frozenData: { x: number; y: number }[] | null;
+    frozenUnit?: string;
 }
 
 interface PlotPane {
@@ -533,7 +534,7 @@ function updateCursorReadout(pane: PlotPane) {
         const vb = seriesValueAt(s, b);
         const f = (v: number | null) => v === null ? "—" : formatSigValue(v, "");
         const dv = va !== null && vb !== null
-            ? `${vb - va >= 0 ? "+" : ""}${formatSigValue(vb - va, s.unit)}`
+            ? `${vb - va >= 0 ? "+" : ""}${formatSigValue(vb - va, s.frozenUnit ?? s.unit)}`
             : "—";
         html += `<tr><td><span class="cr-dot" style="background:${s.color}"></span>${s.signalName}</td><td>${f(va)}</td><td>${f(vb)}</td><td>${dv}</td></tr>`;
     }
@@ -759,6 +760,7 @@ function snapshotPlotPanes() {
         for (let i = 0; i < seriesArray.length; i++) {
             const s = seriesArray[i];
             s.frozenData = s.data.slice();
+            s.frozenUnit = s.unit;
             // Point the chart at the frozen copy immediately. Later update()
             // calls during the pause (second zoom, mirrored ranges, mid-pan)
             // would otherwise re-read the live array, which pruning keeps
@@ -1251,7 +1253,7 @@ function rebindChannelPlots(handle: number, dbc: ParsedDbc, freshCapture: boolea
             series.unit = signal.unit;
             series.data.length = 0;
             series.lastValue = null;
-            series.frozenData = null;
+            // A paused plot keeps its previous samples and units until resume.
             changed = true;
         }
         if (changed) {
@@ -4364,7 +4366,12 @@ async function finishStartingCapture(reportMissing: boolean) {
     // Clear all plot pane data, reset zoom and X-axis bounds. Cursors are
     // dropped too: their positions belong to the previous capture's timeline.
     for (const pane of plotPanes) {
-        for (const s of pane.series.values()) { s.data.length = 0; s.lastValue = null; s.frozenData = null; }
+        for (const series of pane.series.values()) {
+            series.data.length = 0;
+            series.lastValue = null;
+            series.frozenData = null;
+            delete series.frozenUnit;
+        }
         setPaneCursors(pane, false);
         clearPaneZoom(pane);
         const xScale = (pane.chart.options.scales as any)["x"];
@@ -5743,6 +5750,8 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
     for (const ev of events) {
         // The previous capture's last batch may already be in flight at reset.
         if (ev.sequence < firstCaptureFrameSequence) continue;
+        // Clear also covers frames already received but waiting for their DBC.
+        lastTraceSequence = Math.max(lastTraceSequence, ev.sequence);
         const channel = channels.get(ev.channel_handle);
         if (ev.socketcand_attempt !== undefined) {
             if (channel?.socketcandAttempt !== ev.socketcand_attempt) {
@@ -5787,7 +5796,6 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
         }
 
         if (ev.sequence <= clearedTraceSequence) continue;
-        lastTraceSequence = Math.max(lastTraceSequence, ev.sequence);
 
         // Update seen sets for filter autocomplete. Error
         // frames only contribute their channel — their id 0 would pollute the
@@ -5998,6 +6006,7 @@ async function loadTraceFrames() {
     // their DBC. Wait for those opens before creating rows from the snapshot.
     const pendingDbcs = new Set<Promise<void>>();
     for (const frame of frames) {
+        lastTraceSequence = Math.max(lastTraceSequence, frame.sequence);
         if (frame.dbc_revision === undefined) continue;
         const channel = channels.get(frame.channel_handle);
         if (channel?.opening && channel.dbc?.revision !== frame.dbc_revision && !channel.captureDbcs?.has(frame.dbc_revision)) {
@@ -6012,7 +6021,6 @@ async function loadTraceFrames() {
     // Keep both sources, including events that arrived while the request was pending.
     const entriesBySequence = new Map(traceLocalBuffer.map(entry => [entry.sequence, entry]));
     for (const f of frames) {
-        lastTraceSequence = Math.max(lastTraceSequence, f.sequence);
         if (entriesBySequence.has(f.sequence)) continue;
         if (f.message_name) traceSeenMsgNames.add(f.message_name);
         traceSeenChannels.add(f.channel_handle);
@@ -7151,6 +7159,7 @@ function resumeFromPause() {
         const seriesArray = [...pane.series.values()];
         for (let i = 0; i < seriesArray.length; i++) {
             seriesArray[i].frozenData = null;
+            delete seriesArray[i].frozenUnit;
             const ds = pane.chart.data.datasets[i] as any;
             if (ds) ds.data = seriesArray[i].data;
         }
