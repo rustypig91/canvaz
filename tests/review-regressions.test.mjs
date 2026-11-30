@@ -728,15 +728,15 @@ test("retained Trace plots use only history and live samples from their DBC revi
     const oldDbc = { revision: 1, messages: { [messageId]: { id: messageId, name: "Status", signals: [oldSignal] } } };
     const newDbc = { revision: 2, messages: { [messageId]: { id: messageId, name: "Status", signals: [newSignal] } } };
     const pane = { series: new Map() };
-    const otherSeries = { dbcRevision: 2, data: [{ sequence: 2, x: 0.09, y: 700 }], lastSequence: 2, lastValue: 700 };
+    const otherSeries = { dbcRevision: 2, data: [{ sequence: 2, x: 0.09, y: 700 }], lastValue: 700 };
     const other = { series: new Map([[`1::${messageId}::Value`, otherSeries]]) };
     const sidebarPane = { series: new Map() };
     const channel = { dbc: newDbc, captureDbcs: new Map([[1, oldDbc]]) };
-    const inline = { sigKey: `dbc:1::1::${messageId}::Value`, data: [], lastSequence: 0 };
+    const inline = { sigKey: `dbc:1::1::${messageId}::Value`, data: [] };
     const pendingHistory = deferred();
     const ctx = harness([
         "addSignalToPane", "onCanFrameBatch", "sigKeysFor", "plotKey", "traceKey",
-        "dbcMessageFor", "updateSignalRange", "pushTracePlotPoint", "rebindChannelPlots", "appendPlotPoint", "mergePlotHistory",
+        "dbcMessageFor", "updateSignalRange", "pushTracePlotPoint", "rebindChannelPlots", "appendPlotPoint", "mergePlotHistory", "loadPlotSeriesHistory",
     ], {
         channels: new Map([[1, channel]]),
         plotPanes: [pane, sidebarPane], sigKeyCache: new Map(),
@@ -793,6 +793,12 @@ test("retained Trace plots use only history and live samples from their DBC revi
     assert.equal(ctx.signalLastValues.get(newKey), 800);
     assert.equal(ctx.signalMinValues.get(newKey), 800);
     assert.deepEqual(Array.from(sidebarSeries.data, point => point.y), [500, 800]);
+
+    // Hardware RX and software TX clocks can produce out-of-order timestamps.
+    const lateSample = { ...frame(6, 2, 750), timestamp_ms: 95 };
+    ctx.onCanFrameBatch([lateSample, lateSample]);
+    assert.deepEqual(Array.from(sidebarSeries.data, point => point.y), [500, 750, 800]);
+    assert.equal(sidebarSeries.lastValue, 800);
 
     const changedSignal = { ...newSignal, unit: "mA" };
     const changedDbc = { revision: 3, messages: { [messageId]: { id: messageId, name: "Status", signals: [changedSignal] } } };
@@ -1075,6 +1081,47 @@ for (const traceMode of ["append", "overwrite"]) test(`Trace keeps startup CAN F
         assert.equal(byId.get(0x123)?.sequence, 5);
     }
     assert.equal(ctx.appStartTime, 80);
+});
+
+test("capture startup retains plotted FD samples and cycle timing beyond the Trace row limit", async () => {
+    const opened = deferred();
+    const signal = { name: "Value", message_id: 0x123, message_name: "Status", unit: "V" };
+    const message = { id: 0x123, name: "Status", signals: [signal] };
+    const channel = { info: { backend: "socketcan" }, open: true, dbc: { revision: 1 } };
+    const series = { channel: 1, messageId: 0x123, signalName: "Value", dbcRevision: 1, data: [] };
+    const pane = { series: new Map([["1::291::Value", series]]), chart: { options: { scales: { x: {} } }, update() {} } };
+    const ctx = harness([
+        "startApp", "finishStartingCapture", "onCanFrameBatch", "traceKey", "plotKey", "sigKeysFor",
+        "appendPlotPoint", "mergePlotHistory", "loadPlotSeriesHistory", "updateSignalRange",
+    ], {
+        channels: new Map([[1, channel]]), appRunning: false, appStartTime: 0,
+        startingCapture: null, stoppingCapture: null, startupFrames: [], startupEarlierFrames: new Map(), firstCaptureFrameSequence: 2,
+        traceMaxRows: 2, traceMode: "append", traceTabActive: false, traceLocalBuffer: [], traceFilterMsgNames: null, sidebarSnapshot: null,
+        traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),
+        traceSeenNoJ1939: false,
+        signalLastValues: new Map(), signalLastRaw: new Map(), signalMinValues: new Map(), signalMaxValues: new Map(),
+        signalValueEls: new Map(), signalRangeEls: new Map(), sigKeyCache: new Map(), tracePlotSigKeys: new Set(),
+        simEntries: new Map(), plotPanes: [pane], windowSizeSec: 60,
+        document: { getElementById: () => ({ value: "", classList: { add() {} } }) },
+        openConfiguredChannels: () => opened.promise, restoreProjectEntries: async () => {},
+        dbcMessageFor: () => message, clearTrace() {}, trimTraceRows() {}, updateTraceEmptyState() {},
+        reconcileSimMessages() {}, renderDbcTree() {}, updatePauseViewBtn() {}, updateSimTxStatus() {},
+        setPaneCursors() {}, clearPaneZoom() {}, startScrollLoop() {}, startBusStatsPoll() {}, markPaneDirty() {}, syncDatasets() {},
+        invoke: async (command, args) => {
+            assert.equal(command, "get_signal_history");
+            assert.equal(args.dbcRevision, 1);
+            return [1, 2, 3, 4].map(sequence => ({ sequence, timestamp_ms: 100 + sequence, value: sequence }));
+        },
+    });
+    const starting = ctx.startApp();
+    ctx.onCanFrameBatch([2, 3, 4].map(sequence => ({
+        sequence, channel_handle: 1, can_id: 0x123, timestamp_ms: 100 + sequence, format: "fd",
+        direction: "rx", dlc: 12, data: Array(12).fill(0), signals: [sequence, sequence], dbc_revision: 1,
+    })));
+    opened.resolve(true);
+    await starting;
+    assert.deepEqual(Array.from(ctx.traceLocalBuffer, frame => [frame.sequence, frame.cycleTimeMs]), [[4, 1], [3, 1]]);
+    assert.deepEqual(Array.from(series.data, point => point.sequence), [2, 3, 4]);
 });
 
 test("clearing trace invalidates an in-flight fetch from the previous project", async () => {

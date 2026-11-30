@@ -254,7 +254,6 @@ interface PlotPoint {
 
 interface PlotSamples {
     data: PlotPoint[];
-    lastSequence: number;
 }
 
 interface PlotSeries extends PlotSamples {
@@ -1124,27 +1123,53 @@ function closePlotPane(id: string) {
 // ── Signal → pane ─────────────────────────────────────────────────────────────
 
 function appendPlotPoint(samples: PlotSamples, sequence: number, x: number, y: number): boolean {
-    const previous = samples.data[samples.data.length - 1];
-    if (sequence <= samples.lastSequence || (previous && x < previous.x)) return false;
-    samples.data.push({ sequence, x, y });
-    samples.lastSequence = sequence;
+    const { data } = samples;
+    const last = data[data.length - 1];
+    if (!last || x > last.x || (x === last.x && sequence > last.sequence)) {
+        data.push({ sequence, x, y });
+        return true;
+    }
+    // RX and TX timestamps can arrive out of order. Keep the chart sorted
+    // and use the capture sequence to distinguish samples in the same millisecond.
+    let start = 0;
+    let end = data.length;
+    while (start < end) {
+        const middle = Math.floor((start + end) / 2);
+        const point = data[middle];
+        if (point.x < x || (point.x === x && point.sequence < sequence)) start = middle + 1;
+        else end = middle;
+    }
+    if (data[start]?.sequence === sequence) return false;
+    data.splice(start, 0, { sequence, x, y });
     return true;
 }
 
-function mergePlotHistory(samples: PlotSamples, history: SignalSample[], captureStart: number) {
+function mergePlotHistory(samples: PlotSamples, history: SignalSample[], captureStart: number, firstSequence: number) {
     const liveSequences = new Set(samples.data.map(point => point.sequence));
     const points = samples.data.slice();
     for (const sample of history) {
-        if (liveSequences.has(sample.sequence)) continue;
+        if (sample.sequence < firstSequence || liveSequences.has(sample.sequence)) continue;
         points.push({
             sequence: sample.sequence,
             x: (sample.timestamp_ms - captureStart) / 1000,
             y: sample.value,
         });
-        samples.lastSequence = Math.max(samples.lastSequence, sample.sequence);
     }
     points.sort((a, b) => a.x - b.x || a.sequence - b.sequence);
     samples.data = points;
+}
+
+async function loadPlotSeriesHistory(series: PlotSeries) {
+    const captureStart = appStartTime;
+    const firstSequence = firstCaptureFrameSequence;
+    const { channel: handle, messageId, signalName, dbcRevision } = series;
+    try {
+        const history = await invoke<SignalSample[]>("get_signal_history", { handle, messageId, signalName, sinceMs: 0, dbcRevision });
+        if (captureStart === appStartTime && firstSequence === firstCaptureFrameSequence && series.dbcRevision === dbcRevision) {
+            mergePlotHistory(series, history, captureStart, firstSequence);
+            series.lastValue = series.data[series.data.length - 1]?.y ?? null;
+        }
+    } catch { /* History is best-effort. The series still receives live samples. */ }
 }
 
 async function addSignalToPane(pane: PlotPane, handle: number, sig: DbcSignal, dbcRevision?: number) {
@@ -1155,7 +1180,7 @@ async function addSignalToPane(pane: PlotPane, handle: number, sig: DbcSignal, d
     const color = pickPlotColor(pane);
     const series: PlotSeries = {
         signalName: sig.name, messageName: sig.message_name, messageId: sig.message_id, unit: sig.unit,
-        dbcRevision, followsChannelDbc, color, channel: handle, data: [], lastSequence: 0, lastValue: null, frozenData: null,
+        dbcRevision, followsChannelDbc, color, channel: handle, data: [], lastValue: null, frozenData: null,
     };
     // Register the series NOW so live signal-value events are captured immediately
     // while we await the history fetch below.
@@ -1169,27 +1194,13 @@ async function addSignalToPane(pane: PlotPane, handle: number, sig: DbcSignal, d
         const existing = other.series.get(key);
         if (existing && existing.dbcRevision === dbcRevision && existing.data.length > 0) {
             series.data = [...existing.data];
-            series.lastSequence = existing.lastSequence;
             series.lastValue = existing.lastValue;
             copiedFromExisting = true;
             break;
         }
     }
 
-    if (!copiedFromExisting) {
-        // History and in-flight live events can contain the same frame.
-        try {
-            const captureStart = appStartTime;
-            const firstSequence = firstCaptureFrameSequence;
-            const history = await invoke<SignalSample[]>(
-                "get_signal_history", { handle, messageId: sig.message_id, signalName: sig.name, sinceMs: 0, dbcRevision }
-            );
-            if (captureStart === appStartTime && firstSequence === firstCaptureFrameSequence && series.dbcRevision === dbcRevision) {
-                mergePlotHistory(series, history, captureStart);
-                series.lastValue = series.data[series.data.length - 1]?.y ?? null;
-            }
-        } catch { /* channel not open or no DBC yet — data will stream in via events */ }
-    }
+    if (!copiedFromExisting) await loadPlotSeriesHistory(series);
 
     // History loading yields to the UI; the pane may have been closed or
     // replaced by another project before the request completes.
@@ -1235,7 +1246,6 @@ function rebindChannelPlots(handle: number, dbc: ParsedDbc, freshCapture: boolea
             series.dbcRevision = dbc.revision;
             series.messageName = signal.message_name;
             series.unit = signal.unit;
-            series.lastSequence = 0;
             series.data.length = 0;
             series.lastValue = null;
             series.frozenData = null;
@@ -4343,7 +4353,7 @@ async function finishStartingCapture(reportMissing: boolean) {
     // Clear all plot pane data, reset zoom and X-axis bounds. Cursors are
     // dropped too: their positions belong to the previous capture's timeline.
     for (const pane of plotPanes) {
-        for (const s of pane.series.values()) { s.lastSequence = 0; s.data.length = 0; s.lastValue = null; s.frozenData = null; }
+        for (const s of pane.series.values()) { s.data.length = 0; s.lastValue = null; s.frozenData = null; }
         setPaneCursors(pane, false);
         clearPaneZoom(pane);
         const xScale = (pane.chart.options.scales as any)["x"];
@@ -4353,7 +4363,24 @@ async function finishStartingCapture(reportMissing: boolean) {
     }
 
     clearTrace();
+    if (traceMode === "append") {
+        for (const [key, [, frame]] of startupEarlierFrames) {
+            if (channels.get(frame.channel_handle)?.open) {
+                traceLastFrame.set(key, { sequence: frame.sequence, timestampMs: frame.timestamp_ms });
+            }
+        }
+    }
     if (initialFrames.length > 0) onCanFrameBatch(initialFrames);
+    if (startupEarlierFrames.size > 0) {
+        // The Trace row limit can drop startup frames that existing plots still need.
+        const overflowChannels = new Set([...startupEarlierFrames.values()].map(([, frame]) => frame.channel_handle));
+        await Promise.all(plotPanes.map(async pane => {
+            const series = [...pane.series.values()].filter(s => overflowChannels.has(s.channel) && channels.get(s.channel)?.open);
+            if (series.length === 0) return;
+            await Promise.all(series.map(loadPlotSeriesHistory));
+            if (plotPanes.includes(pane)) syncDatasets(pane);
+        }));
+    }
     await restoreProjectEntries();
 
     // Register backend periodics for all entries the user has marked as running
@@ -5672,13 +5699,11 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
                 startupFirstTimestamps.set(event.channel_handle, Math.min(firstTimestamp, event.timestamp_ms));
             }
             const evicted = startupFrames.splice(0, Math.max(0, startupFrames.length - traceMaxRows));
-            if (traceMode === "overwrite") {
-                // Keep sparse IDs visible and retain their preceding frame for cycle timing.
-                for (const event of evicted) {
-                    const key = traceKey(event.channel_handle, event.can_id, event.direction ?? "rx",
-                        event.is_extended, event.format, event.reassembled);
-                    startupEarlierFrames.set(key, [startupEarlierFrames.get(key)?.[1], event]);
-                }
+            // Keep a predecessor for cycle timing. Latest per ID also shows sparse IDs.
+            for (const event of evicted) {
+                const key = traceKey(event.channel_handle, event.can_id, event.direction ?? "rx",
+                    event.is_extended, event.format, event.reassembled);
+                startupEarlierFrames.set(key, [startupEarlierFrames.get(key)?.[1], event]);
             }
         }
         return;
@@ -5756,7 +5781,7 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
                     const series = pane.series.get(sigKey);
                     if (!series || series.dbcRevision !== ev.dbc_revision) continue;
                     if (!appendPlotPoint(series, ev.sequence, x, value)) continue;
-                    series.lastValue = value;
+                    series.lastValue = series.data[series.data.length - 1].y;
                     markPaneDirty(pane); // no-op while viewPaused; data accumulates in series
                 }
                 if (tracePlotSigKeys.has(traceSigKey)) pushTracePlotPoint(traceSigKey, ev.sequence, x, value);
@@ -6758,7 +6783,7 @@ async function toggleTracePlot(sigRow: HTMLTableRowElement, handle: number, msgI
     } as any);
 
     sigRow.classList.add("te-plotted");
-    const tp: TracePlot = { chart, sigKey, data, lastSequence: 0, sigRow };
+    const tp: TracePlot = { chart, sigKey, data, sigRow };
     tracePlots.set(plotTr, tp);
     rebuildTracePlotKeys();
     startTracePlotLoop();
@@ -6766,11 +6791,12 @@ async function toggleTracePlot(sigRow: HTMLTableRowElement, handle: number, msgI
     // Merge buffered history with any live points received during the request.
     try {
         const captureStart = appStartTime;
+        const firstSequence = firstCaptureFrameSequence;
         const history = await invoke<SignalSample[]>(
             "get_signal_history", { handle, messageId: msgId, signalName: sig.name, sinceMs: 0, dbcRevision },
         );
         if (tracePlots.get(plotTr) !== tp) return; // closed while awaiting
-        mergePlotHistory(tp, history, captureStart);
+        mergePlotHistory(tp, history, captureStart, firstSequence);
         tp.chart.data.datasets[0].data = tp.data;
         tp.chart.update("none");
     } catch {

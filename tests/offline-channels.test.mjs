@@ -323,7 +323,7 @@ test("history completion skips closed charts and continues restoring the remaini
     let finishHistory;
     const history = new Promise(resolve => { finishHistory = resolve; });
     const rendered = [];
-    const ctx = harness(["restoreProjectEntries", "addSignalToPane", "mergePlotHistory", "closePlotPane"], {
+    const ctx = harness(["restoreProjectEntries", "addSignalToPane", "mergePlotHistory", "loadPlotSeriesHistory", "closePlotPane"], {
         channels: new Map([[7, { dbc: { messages: { 123: { signals: [signal] } } } }]]),
         plotPanes: [first, second], pendingPaneSignals: [[saved], [saved]],
         idToHandle: () => 7, plotKey: () => "rpm", pickPlotColor: () => "red", appStartTime: 0,
