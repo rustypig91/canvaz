@@ -16,7 +16,7 @@ function harness(names, globals) {
     const code = ts.transpileModule([...constants, ...functions].map(n => n.getText(source)).join("\n"), {
         compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
     }).outputText;
-    const context = vm.createContext({ pendingPaneSignals: [], pendingSimMessages: [], startingCapture: null, startupFrames: [], stoppingCapture: null, ...globals });
+    const context = vm.createContext({ pendingPaneSignals: [], pendingSimMessages: [], startingCapture: null, startupFrames: [], firstCaptureFrameSequence: 0, stoppingCapture: null, ...globals });
     vm.runInContext(code, context);
     return context;
 }
@@ -80,7 +80,9 @@ test("hardware refresh preserves offline channel data and reconnects the same ha
     let available = false;
     const ctx = harness(["refreshHardware"], {
         channels: new Map([[7, ch]]), ghostChannels: [], simEntries: new Map(), renderChannelList: () => {},
-        invoke: async () => [{ old_handle: 7, new_handle: 7, backend: "kvaser", available }],
+        invoke: async () => ({
+            remapped: [{ old_handle: 7, new_handle: 7, backend: "kvaser", available }], first_frame_sequence: null,
+        }),
         log: () => assert.fail("Hardware refresh must not report missing interfaces as errors"),
     });
     assert.equal(await ctx.refreshHardware(), true);
@@ -365,14 +367,18 @@ test("Start preserves duplicate offline channels, dependent entries and saved ID
             updateSimTxStatus() {}, restoreProjectEntries: async () => {}, clearTrace: () => {}, startScrollLoop: () => {}, startBusStatsPoll: () => {}, log: () => {},
             openChannelByHandle: async handle => { opened.push(handle); return true; },
             invoke: async (command) => {
-                if (command === "reload_backends") return [
-                    { old_handle: 7, new_handle: 7, backend: "kvaser", available: true },
-                    { old_handle: 8, new_handle: reconnected ? 8 : 7, backend: reconnected ? "pcan" : "kvaser", available: true },
-                ];
+                if (command === "reload_backends") return {
+                    first_frame_sequence: 1,
+                    remapped: [
+                        { old_handle: 7, new_handle: 7, backend: "kvaser", available: true },
+                        { old_handle: 8, new_handle: reconnected ? 8 : 7, backend: reconnected ? "pcan" : "kvaser", available: true },
+                    ],
+                };
                 assert.fail(command);
             },
         });
         await ctx.startApp();
+        assert.equal(ctx.firstCaptureFrameSequence, 1);
         assert.deepEqual(opened, [7]);
         assert.equal(ctx.channels.size, 2);
         assert.equal(ctx.channels.get(7).config, original.config);
@@ -433,7 +439,9 @@ test("backend migration preserves pending entries until their DBC becomes readab
         ghostChannels: [], pendingPaneSignals: [[savedSignal, unrelated]], pendingSimMessages: [savedMessage],
         plotPanes: [{ id: 1 }], simEntries: new Map(), msgEntryCounter: 0,
         renderChannelList() {}, log: () => assert.fail("Refresh should succeed"),
-        invoke: async () => [{ old_handle: 7, new_handle: 7, backend: "pcan", available: true }],
+        invoke: async () => ({
+            remapped: [{ old_handle: 7, new_handle: 7, backend: "pcan", available: true }], first_frame_sequence: null,
+        }),
         addSignalToPane: async (...args) => added.push(args),
         document: { getElementById: () => ({ appendChild() {} }) },
         createSimEntryEl: () => ({}), renderSimEntries() {}, updateSignalHighlights() {},
@@ -469,7 +477,7 @@ test("raw simulation keeps a ghost channel id and reconnects when hardware appea
         sigKeyCache: new Map(), pgnMapCache: new Map(),
         renderChannelList() {}, renderSimEntries: () => { rendered++; }, log: () => assert.fail("Refresh should succeed"),
         invoke: async command => {
-            if (command === "reload_backends") return [];
+            if (command === "reload_backends") return { remapped: [], first_frame_sequence: null };
             if (command === "create_channel") return { handle: 8, backend: "pcan", available: true };
             assert.fail(command);
         },

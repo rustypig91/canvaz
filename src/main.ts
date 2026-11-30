@@ -357,6 +357,7 @@ function markPaneDirty(pane: PlotPane, force = false) {
 let appRunning = false;
 let startingCapture: Promise<void> | null = null;
 const startupFrames: CanFrameEvent[] = [];
+let firstCaptureFrameSequence = 0;
 let stoppingCapture: Promise<void> | null = null;
 let nextSocketcandAttempt = 0;
 let appStartTime = Date.now();
@@ -4099,7 +4100,12 @@ async function restoreProjectEntries() {
 async function refreshHardware(startCapture = false): Promise<boolean> {
     let remapped: { old_handle: number; new_handle: number; backend: string; available: boolean; capabilities?: ChannelCapabilities | null }[];
     try {
-        remapped = await invoke<{ old_handle: number; new_handle: number; backend: string; available: boolean; capabilities?: ChannelCapabilities | null }[]>("reload_backends", { startCapture });
+        const result = await invoke<{ remapped: typeof remapped; first_frame_sequence: number | null }>("reload_backends", { startCapture });
+        remapped = result.remapped;
+        if (result.first_frame_sequence !== null) {
+            firstCaptureFrameSequence = result.first_frame_sequence;
+            startupFrames.length = 0;
+        }
     } catch (e) {
         log("error", `Backend reload failed: ${e}`);
         return false;
@@ -5291,20 +5297,11 @@ function updateTraceEmptyState() {
 function applyTraceFilter() {
     updateClearFiltersBtn();
     scheduleAutoSave("trace filter changed");
-    const tbody = document.getElementById("trace-tbody") as HTMLTableSectionElement;
     if (traceMode === "append") {
-        // Rebuild DOM entirely from the in-memory buffer — never keep invisible rows in the DOM.
-        destroyAllTracePlots();
-        tbody.innerHTML = "";
-        for (const entry of traceLocalBuffer) {
-            if (traceRowVisible(entry.channelHandle, entry.canId, entry.data, entry.direction, entry.cycleTimeMs, entry.dlc, entry.messageName, entry.j1939)) {
-                tbody.appendChild(buildTraceRow(entry));
-            }
-        }
-        applyTraceSort();
-        updateTraceEmptyState();
+        renderAppendTrace();
         return;
     }
+    const tbody = document.getElementById("trace-tbody") as HTMLTableSectionElement;
     // Overwrite mode: toggle visibility on the fixed set of rows.
     for (const tr of Array.from(tbody.rows) as HTMLTableRowElement[]) {
         if ((tr as HTMLTableRowElement).dataset.expand) continue;
@@ -5613,7 +5610,9 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
     if (!appRunning) {
         // Local hardware can produce frames before startup has installed its DBCs.
         if (startingCapture) {
-            startupFrames.push(...events);
+            for (const event of events) {
+                if (event.sequence >= firstCaptureFrameSequence) startupFrames.push(event);
+            }
             startupFrames.splice(0, Math.max(0, startupFrames.length - traceMaxRows));
         }
         return;
@@ -5627,6 +5626,8 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
     const appendEntries: TraceEntry[] = [];
 
     for (const ev of events) {
+        // The previous capture's last batch may already be in flight at reset.
+        if (ev.sequence < firstCaptureFrameSequence) continue;
         const channel = channels.get(ev.channel_handle);
         if (ev.socketcand_attempt !== undefined) {
             if (channel?.socketcandAttempt !== ev.socketcand_attempt) {
@@ -5763,28 +5764,65 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
         }
     }
 
-    if (appendEntries.length > 0) {
-        // Keep incoming frames during a history request, including on another tab.
-        traceLocalBuffer = appendEntries.slice().reverse().concat(traceLocalBuffer);
-        trimTraceRows();
-    }
-    if (traceTabActive && appendEntries.length > 0) {
-        const tbody = document.getElementById("trace-tbody") as HTMLTableSectionElement;
-        // Events arrive oldest→newest; insert in reverse so the newest ends up on top.
-        const frag = document.createDocumentFragment();
-        for (let i = appendEntries.length - 1; i >= Math.max(0, appendEntries.length - traceMaxRows); i--) {
-            const e = appendEntries[i];
-            if (traceRowVisible(e.channelHandle, e.canId, e.data, e.direction, e.cycleTimeMs, e.dlc, e.messageName, e.j1939)) {
-                frag.appendChild(buildTraceRow(e));
-            }
-        }
-        tbody.insertBefore(frag, tbody.firstChild);
-    }
+    if (appendEntries.length > 0) appendTraceEntries(appendEntries);
 
     // Keep the user's column sort applied as rows arrive and update in place
     // (no-op when no sort is active or the order is already correct).
     if (latestOverwrite.size > 0 || (traceTabActive && appendEntries.length > 0)) applyTraceSort();
     updateTraceEmptyState();
+}
+
+let traceAppendRenderPending = false;
+
+function renderAppendTrace() {
+    traceAppendRenderPending = false;
+    destroyAllTracePlots();
+    const tbody = document.getElementById("trace-tbody") as HTMLTableSectionElement;
+    const frag = document.createDocumentFragment();
+    for (const entry of traceLocalBuffer) {
+        if (traceRowVisible(entry.channelHandle, entry.canId, entry.data, entry.direction, entry.cycleTimeMs, entry.dlc, entry.messageName, entry.j1939)) {
+            frag.appendChild(buildTraceRow(entry));
+        }
+    }
+    tbody.replaceChildren(frag);
+    applyTraceSort();
+    updateTraceEmptyState();
+}
+
+function appendTraceEntries(entries: TraceEntry[]) {
+    const delayed = entries[0].sequence < (traceLocalBuffer[0]?.sequence ?? 0);
+    const newestFirst = entries.slice().reverse();
+    traceLocalBuffer = newestFirst.concat(traceLocalBuffer);
+    if (delayed) traceLocalBuffer.sort((a, b) => b.sequence - a.sequence);
+    trimTraceRows();
+    if (!traceTabActive) {
+        traceAppendRenderPending = true;
+        return;
+    }
+
+    const tbody = document.getElementById("trace-tbody") as HTMLTableSectionElement;
+    const isVisible = (e: TraceEntry) => traceRowVisible(e.channelHandle, e.canId, e.data, e.direction, e.cycleTimeMs, e.dlc, e.messageName, e.j1939);
+    if (delayed) {
+        // A channel can release buffered frames after other channels have
+        // displayed newer traffic. Insert them in place to preserve expansions.
+        const incoming = new Set(entries);
+        let nextRow: HTMLTableRowElement | null = null;
+        for (let i = traceLocalBuffer.length - 1; i >= 0; i--) {
+            const entry = traceLocalBuffer[i];
+            const row = traceEntryRows.get(entry);
+            if (row?.parentElement === tbody) {
+                nextRow = row;
+            } else if (incoming.has(entry) && isVisible(entry)) {
+                nextRow = tbody.insertBefore(buildTraceRow(entry), nextRow);
+            }
+        }
+    } else {
+        const frag = document.createDocumentFragment();
+        for (const entry of newestFirst.slice(0, traceMaxRows)) {
+            if (isVisible(entry)) frag.appendChild(buildTraceRow(entry));
+        }
+        tbody.insertBefore(frag, tbody.firstChild);
+    }
 }
 
 // Rebuild the interleaved [value, raw] layout from get_frames' named signals.
@@ -5883,6 +5921,7 @@ async function loadTraceFrames() {
 function clearTrace() {
     ++traceLoadGeneration;
     traceHistorySequence = 0;
+    traceAppendRenderPending = false;
     destroyAllTracePlots();
     (document.getElementById("trace-tbody") as HTMLTableSectionElement).innerHTML = "";
     traceRowEls.clear();
@@ -6951,21 +6990,7 @@ function resumeFromPause() {
     } else {
         // Re-render visible rows from the backend (newest first after refresh).
         loadTraceFrames().then(loaded => {
-            if (!loaded) return;
-            destroyAllTracePlots();
-            tbody.innerHTML = "";
-            const frag = document.createDocumentFragment();
-            let count = 0;
-            for (const e of traceLocalBuffer) {
-                if (count >= traceMaxRows) break;
-                if (traceRowVisible(e.channelHandle, e.canId, e.data, e.direction, e.cycleTimeMs, e.dlc, e.messageName, e.j1939)) {
-                    frag.appendChild(buildTraceRow(e));
-                    count++;
-                }
-            }
-            tbody.appendChild(frag);
-            applyTraceSort();
-            updateTraceEmptyState();
+            if (loaded) renderAppendTrace();
         });
     }
 
@@ -7299,7 +7324,9 @@ window.addEventListener("DOMContentLoaded", async () => {
             traceTabActive = btn.dataset.tab === "trace";
             if (plotTabActive && appRunning && !viewPaused) startScrollLoop();
             if (traceTabActive && traceMode === "append" && appRunning && !viewPaused) {
-                loadTraceFrames().then(loaded => { if (loaded) applyTraceFilter(); });
+                loadTraceFrames().then(loaded => { if (loaded) renderAppendTrace(); });
+            } else if (traceTabActive && traceMode === "append" && traceAppendRenderPending && !viewPaused) {
+                renderAppendTrace();
             }
         });
     });

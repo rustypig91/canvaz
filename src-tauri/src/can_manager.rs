@@ -900,7 +900,7 @@ impl CanManager {
     /// the original when the channel name moved backends across the reload.
     /// On Kvaser this calls canUnloadLibrary()+canInitializeLibrary() which is the
     /// documented way to detect hardware connected after the initial library init.
-    pub fn reload_backends(&mut self, start_capture: bool) -> Vec<(u32, CreatedChannel)> {
+    pub fn reload_backends(&mut self, start_capture: bool) -> Result<(Vec<(u32, CreatedChannel)>, Option<u64>), String> {
         let previous: Vec<(u32, ChannelInfo)> = self
             .shared
             .lock()
@@ -916,15 +916,19 @@ impl CanManager {
             .map(|mut lock| std::mem::take(&mut lock.channels))
             .unwrap_or_default();
         self.reset_registrations();
-        if let Ok(mut lock) = self.shared.lock() {
+        let first_frame_sequence = {
+            let mut lock = self.shared.lock().map_err(|_| "Lock poisoned".to_string())?;
             lock.channels = channels;
-            if start_capture {
-                // Socketcand opens asynchronously once the new capture starts.
-                // Discard the previous capture before history can be queried.
-                lock.channels.values_mut().filter(|ch| ch.info.backend == "socketcand")
-                    .for_each(|ch| ch.prepare_capture(false));
-            }
-        }
+            start_capture.then(|| {
+                // Unavailable channels may never reach open_channel, and
+                // Socketcand can open after the frontend requests history.
+                for channel in lock.channels.values_mut() {
+                    channel.prepare_capture(false);
+                }
+                lock.pending_events.clear();
+                lock.next_frame_sequence
+            })
+        };
 
         // canUnloadLibrary() resets the "already initialised" flag inside CANlib
         // so the next canInitializeLibrary() performs a true hardware re-scan.
@@ -942,7 +946,7 @@ impl CanManager {
             }
         }
         info!("Reloaded backends; re-registered {}/{total} channels", remapped.len());
-        remapped
+        Ok((remapped, first_frame_sequence))
     }
 
     pub fn created_channels_info(&self) -> Vec<ChannelInfo> {

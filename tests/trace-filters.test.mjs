@@ -75,19 +75,21 @@ for (const focusedInSummary of [true, false]) {
 for (const mode of ["append", "overwrite"]) {
     test(`applying a filter refreshes controls and saves changes in ${mode} mode`, () => {
         const h = harness();
-        const applyCode = ts.transpileModule(source.statements.find(n => ts.isFunctionDeclaration(n) && n.name?.text === "applyTraceFilter").getText(source), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+        const traceFunctions = source.statements.filter(n => ts.isFunctionDeclaration(n) && ["applyTraceFilter", "renderAppendTrace"].includes(n.name?.text));
+        const applyCode = ts.transpileModule(traceFunctions.map(n => n.getText(source)).join("\n"), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
         const tbody = { rows: [], innerHTML: "" };
         let controlsUpdated = 0;
         let saves = 0;
         let emptyStateUpdated = 0;
         Object.assign(h, {
-            traceMode: mode, traceLocalBuffer: [],
-            document: { getElementById: () => tbody },
+            traceMode: mode, traceLocalBuffer: [], traceAppendRenderPending: false,
+            document: { getElementById: () => tbody, createDocumentFragment: () => ({}) },
             destroyAllTracePlots() {}, applyTraceSort() {},
             updateClearFiltersBtn() { controlsUpdated++; },
             scheduleAutoSave() { saves++; },
             updateTraceEmptyState() { emptyStateUpdated++; },
         });
+        tbody.replaceChildren = () => {};
         vm.runInContext(applyCode, h);
         h.traceFilterDir = new Set(["rx"]);
         const criterion = h.traceFilterCriteria()[0];

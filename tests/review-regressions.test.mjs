@@ -7,6 +7,7 @@ import ts from "typescript";
 const source = ts.createSourceFile("main.ts", readFileSync(new URL("../src/main.ts", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
 function harness(names, globals = {}) {
     names = [...new Set([...names, "defaultSimFormat", "restoreSimMessageTransmission", "simFormatControls", "simFormatError", "canRegisterSim"])];
+    if (names.includes("onCanFrameBatch")) names.push("appendTraceEntries");
     const constants = source.statements.filter(n => ts.isVariableStatement(n)
         && n.declarationList.declarations.some(d => d.name.getText(source) === "FD_LENGTHS"));
     const functions = source.statements.filter(n => ts.isFunctionDeclaration(n) && names.includes(n.name?.text));
@@ -14,7 +15,7 @@ function harness(names, globals = {}) {
     const code = ts.transpileModule([...constants, ...functions].map(n => n.getText(source)).join("\n").replaceAll("import.meta.env.DEV", "false"), {
         compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
     }).outputText;
-    const context = vm.createContext({ log() {}, traceHistorySequence: 0, traceSeenNoMsg: false, viewPaused: false, ...globals });
+    const context = vm.createContext({ log() {}, firstCaptureFrameSequence: 0, traceAppendRenderPending: false, traceHistorySequence: 0, traceSeenNoMsg: false, viewPaused: false, ...globals });
     vm.runInContext(code, context);
     return context;
 }
@@ -859,12 +860,55 @@ test("Trace merges in-flight CAN FD events with history without dropping equal-t
     assert.deepEqual(Array.from(ctx.traceLocalBuffer, f => f.sequence), [4, 3, 2]);
 });
 
+test("Trace inserts delayed reconnect frames by sequence and renders frames captured on another tab", () => {
+    const tbody = {
+        rows: [],
+        get firstChild() { return this.rows[0] ?? null; },
+        insertBefore(node, before) {
+            const rows = node.rows ?? [node];
+            for (const row of rows) row.parentElement = this;
+            this.rows.splice(before ? this.rows.indexOf(before) : this.rows.length, 0, ...rows);
+            return node;
+        },
+        replaceChildren(fragment) { this.rows = []; this.insertBefore(fragment, null); },
+    };
+    const ctx = harness(["appendTraceEntries", "trimTraceRows", "renderAppendTrace"], {
+        traceLocalBuffer: [], traceMaxRows: 3, traceTabActive: true, traceEntryRows: new WeakMap(), tipTarget: null,
+        document: {
+            getElementById: () => tbody,
+            createDocumentFragment: () => ({ rows: [], appendChild(row) { this.rows.push(row); } }),
+        },
+        traceRowVisible: () => true,
+        buildTraceRow: entry => {
+            const row = { sequence: entry.sequence, remove() { tbody.rows.splice(tbody.rows.indexOf(this), 1); } };
+            ctx.traceEntryRows.set(entry, row);
+            return row;
+        },
+        destroyAllTracePlots() {}, applyTraceSort() {}, updateTraceEmptyState() {},
+    });
+    const append = (...sequences) => ctx.appendTraceEntries(sequences.map(sequence => ({ sequence })));
+    append(3, 4);
+    const expansion = { sequence: "expanded" };
+    tbody.rows.splice(1, 0, expansion);
+    append(1, 2);
+    assert.deepEqual(Array.from(ctx.traceLocalBuffer, e => e.sequence), [4, 3, 2]);
+    assert.deepEqual(tbody.rows.map(row => row.sequence), [4, "expanded", 3, 2]);
+
+    ctx.traceTabActive = false;
+    append(5);
+    assert.equal(ctx.traceAppendRenderPending, true);
+    ctx.traceTabActive = true;
+    ctx.renderAppendTrace();
+    assert.deepEqual(tbody.rows.map(row => row.sequence), [5, 4, 3]);
+    assert.equal(ctx.traceAppendRenderPending, false);
+});
+
 test("Trace keeps startup CAN FD frames through local open and project restoration", async () => {
     const opened = deferred(), restore = deferred(), restoring = deferred();
-    const channel = { info: { backend: "socketcan" }, opening: {} };
+    const channel = { info: { backend: "socketcan" }, open: false };
     const ctx = harness(["startApp", "finishStartingCapture", "onCanFrameBatch", "traceKey"], {
         channels: new Map([[1, channel]]), appRunning: false, appStartTime: 0,
-        startingCapture: null, stoppingCapture: null, startupFrames: [],
+        startingCapture: null, stoppingCapture: null, startupFrames: [], firstCaptureFrameSequence: 1,
         traceMaxRows: 100, traceMode: "append", traceTabActive: false, traceLocalBuffer: [{ sequence: 0 }],
         traceLastTs: new Map(), traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),
         traceSeenNoJ1939: false, traceFilterMsgNames: null, sidebarSnapshot: null,
@@ -880,12 +924,15 @@ test("Trace keeps startup CAN FD frames through local open and project restorati
     const frame = sequence => ({ sequence, channel_handle: 1, can_id: 0x123, timestamp_ms: 100 + sequence,
         format: "fd", direction: "rx", dlc: 12, data: Array(12).fill(0), signals: [] });
     const starting = ctx.startApp();
+    ctx.onCanFrameBatch([frame(0)]); // an event from the previous capture
+    channel.opening = {};
     ctx.onCanFrameBatch([frame(1)]);
     assert.equal(ctx.traceLocalBuffer[0].sequence, 0);
     Object.assign(channel, { open: true, dbc: { revision: 1 } });
     delete channel.opening;
     opened.resolve(true);
     await restoring.promise;
+    ctx.onCanFrameBatch([frame(0)]);
     ctx.onCanFrameBatch([frame(2)]);
     restore.resolve();
     await starting;

@@ -5,7 +5,7 @@ import vm from "node:vm";
 import ts from "typescript";
 
 const source = ts.createSourceFile("main.ts", readFileSync(new URL("../src/main.ts", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
-const functions = source.statements.filter(n => ts.isFunctionDeclaration(n) && ["updateTraceEmptyState", "onCanFrameBatch", "applyTraceFilter", "openChannelByHandle", "rebindTracePlots", "interleaveFrameSignals", "trimTraceRows"].includes(n.name?.text));
+const functions = source.statements.filter(n => ts.isFunctionDeclaration(n) && ["updateTraceEmptyState", "onCanFrameBatch", "appendTraceEntries", "renderAppendTrace", "applyTraceFilter", "openChannelByHandle", "rebindTracePlots", "interleaveFrameSignals", "trimTraceRows"].includes(n.name?.text));
 const code = ts.transpileModule(functions.map(fn => fn.getText(source)).join("\n"), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
 
 function harness() {
@@ -16,7 +16,8 @@ function harness() {
         elements.set(id, { rows: [], hidden: false, textContent: "", click: () => clicks.push(id) });
     }
     const context = vm.createContext({ document: { getElementById: id => elements.get(id) },
-        channels: new Map(), ghostChannels: [], plotPanes: [], traceLocalBuffer: [], traceHistorySequence: 0, appRunning: false, viewPaused: false, tipTarget: null,
+        channels: new Map(), ghostChannels: [], plotPanes: [], traceLocalBuffer: [], traceAppendRenderPending: false,
+        traceHistorySequence: 0, firstCaptureFrameSequence: 0, appRunning: false, viewPaused: false, tipTarget: null,
         anyFilterActive: () => context.filtered, filtered: false });
     vm.runInContext(code, context);
     return { context, elements, clicks, title: () => elements.get("trace-empty-title").textContent,
@@ -159,7 +160,7 @@ for (const mode of ["overwrite", "append"]) {
         const tbody = h.elements.get("trace-tbody");
         tbody.appendChild = row => tbody.rows.push(row);
         tbody.insertBefore = fragment => tbody.rows.unshift(...fragment.rows);
-        Object.defineProperty(tbody, "innerHTML", { set: () => { tbody.rows = []; } });
+        tbody.replaceChildren = fragment => { tbody.rows = [...fragment.rows]; };
         h.context.document.createDocumentFragment = () => ({ rows: [], appendChild(row) { this.rows.push(row); } });
         Object.assign(h.context, {
             appRunning: true, traceMode: mode, traceTabActive: true, filtered: true,

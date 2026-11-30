@@ -175,10 +175,17 @@ struct RemappedChannel {
     available: bool,
 }
 
+#[derive(Serialize)]
+struct ReloadedBackends {
+    remapped: Vec<RemappedChannel>,
+    first_frame_sequence: Option<u64>,
+}
+
 #[tauri::command]
-fn reload_backends(start_capture: Option<bool>, state: State<'_, TauriState>) -> Result<Vec<RemappedChannel>, String> {
-    let remapped = state.can_manager.lock().map_err(|e| e.to_string())?.reload_backends(start_capture.unwrap_or(false));
-    Ok(remapped
+fn reload_backends(start_capture: Option<bool>, state: State<'_, TauriState>) -> Result<ReloadedBackends, String> {
+    let (remapped, first_frame_sequence) = state.can_manager.lock().map_err(|e| e.to_string())?
+        .reload_backends(start_capture.unwrap_or(false))?;
+    let remapped = remapped
         .into_iter()
         .map(|(old_handle, created)| RemappedChannel {
             old_handle,
@@ -187,7 +194,8 @@ fn reload_backends(start_capture: Option<bool>, state: State<'_, TauriState>) ->
             backend: created.backend,
             available: created.available,
         })
-        .collect())
+        .collect();
+    Ok(ReloadedBackends { remapped, first_frame_sequence })
 }
 
 /// Parse a DBC file from disk. Lets the frontend show a channel's signal tree
