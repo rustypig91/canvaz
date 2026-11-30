@@ -146,6 +146,7 @@ pub struct FrameSignal {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SignalSample {
+    pub sequence: u64,
     pub timestamp_ms: u64,
     pub value: f64,
 }
@@ -366,6 +367,7 @@ impl ChannelData {
             })
             .filter_map(|f| {
                 f.signals.iter().find(|s| s.name == signal_name).map(|s| SignalSample {
+                    sequence: f.sequence,
                     timestamp_ms: f.timestamp_ms,
                     value: s.value,
                 })
@@ -1674,6 +1676,9 @@ BA_ "VFrameFormat" BO_ 2147483939 1;
         assert_eq!(history[1].message_name.as_deref(), Some("FdMessage"));
         assert_eq!(history[1].signals[0].value, 42.0);
         assert_eq!(history[1].data.len(), 64);
+        let samples = channel.get_signal_history(message.key, "Late", 0, Some(dbc.revision));
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].sequence, history[1].sequence);
         let json = serde_json::to_value(&history[1]).unwrap();
         assert_eq!(json["sequence"], 2);
         assert_eq!(json["format"], "fd");

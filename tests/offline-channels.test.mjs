@@ -323,7 +323,7 @@ test("history completion skips closed charts and continues restoring the remaini
     let finishHistory;
     const history = new Promise(resolve => { finishHistory = resolve; });
     const rendered = [];
-    const ctx = harness(["restoreProjectEntries", "addSignalToPane", "closePlotPane"], {
+    const ctx = harness(["restoreProjectEntries", "addSignalToPane", "mergePlotHistory", "closePlotPane"], {
         channels: new Map([[7, { dbc: { messages: { 123: { signals: [signal] } } } }]]),
         plotPanes: [first, second], pendingPaneSignals: [[saved], [saved]],
         idToHandle: () => 7, plotKey: () => "rpm", pickPlotColor: () => "red", appStartTime: 0,
@@ -336,7 +336,7 @@ test("history completion skips closed charts and continues restoring the remaini
     });
     const restoring = ctx.restoreProjectEntries();
     ctx.closePlotPane("first");
-    finishHistory([{ timestamp_ms: 1000, value: 900 }]);
+    finishHistory([{ sequence: 1, timestamp_ms: 1000, value: 900 }]);
     await restoring;
     assert.deepEqual(rendered, ["second"]);
     assert.equal(second.series.get("rpm").lastValue, 900);
@@ -351,7 +351,7 @@ test("Start preserves duplicate offline channels, dependent entries and saved ID
         const entries = [[7, original], [8, duplicate]];
         const simulated = { kind: "message", channel: 8, messageId: 123, signals: [], running: false };
         const raw = { kind: "raw", channel: 8, running: false };
-        const plotted = { channel: 8, timestamps: [], data: [] };
+        const plotted = { channel: 8, data: [] };
         const pane = { series: new Map([["rpm", plotted]]), chart: { options: { scales: { x: {} } }, update: () => {} } };
         let reconnected = false;
         const opened = [];

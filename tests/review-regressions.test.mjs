@@ -728,14 +728,15 @@ test("retained Trace plots use only history and live samples from their DBC revi
     const oldDbc = { revision: 1, messages: { [messageId]: { id: messageId, name: "Status", signals: [oldSignal] } } };
     const newDbc = { revision: 2, messages: { [messageId]: { id: messageId, name: "Status", signals: [newSignal] } } };
     const pane = { series: new Map() };
-    const otherSeries = { dbcRevision: 2, timestamps: [90], data: [{ x: 0.09, y: 700 }], lastValue: 700 };
+    const otherSeries = { dbcRevision: 2, data: [{ sequence: 2, x: 0.09, y: 700 }], lastSequence: 2, lastValue: 700 };
     const other = { series: new Map([[`1::${messageId}::Value`, otherSeries]]) };
     const sidebarPane = { series: new Map() };
     const channel = { dbc: newDbc, captureDbcs: new Map([[1, oldDbc]]) };
-    const inline = { sigKey: `dbc:1::1::${messageId}::Value`, data: [], lastTs: 0 };
+    const inline = { sigKey: `dbc:1::1::${messageId}::Value`, data: [], lastSequence: 0 };
+    const pendingHistory = deferred();
     const ctx = harness([
         "addSignalToPane", "onCanFrameBatch", "sigKeysFor", "plotKey", "traceKey",
-        "dbcMessageFor", "updateSignalRange", "pushTracePlotPoint", "rebindChannelPlots",
+        "dbcMessageFor", "updateSignalRange", "pushTracePlotPoint", "rebindChannelPlots", "appendPlotPoint", "mergePlotHistory",
     ], {
         channels: new Map([[1, channel]]),
         plotPanes: [pane, sidebarPane], sigKeyCache: new Map(),
@@ -749,39 +750,46 @@ test("retained Trace plots use only history and live samples from their DBC revi
         invoke: async (command, args) => {
             assert.equal(command, "get_signal_history");
             assert.equal(args.dbcRevision, 1);
-            return [{ timestamp_ms: 95, value: 1 }];
+            return pendingHistory.promise;
         },
         pickPlotColor: () => "red", markPaneDirty() {}, syncDatasets() {}, updatePaneTitle() {},
         updateSignalHighlights() {}, scheduleAutoSave() {}, updateTraceEmptyState() {},
     });
-    await ctx.addSignalToPane(pane, 1, oldSignal, 1);
+    const frame = (sequence, revision, value) => ({
+        sequence, format: "fd",
+        channel_handle: 1, can_id: messageId, dbc_message_id: messageId, dbc_revision: revision,
+        timestamp_ms: 100, data: [1], dlc: 1, signals: [value, 1],
+    });
+    const loading = ctx.addSignalToPane(pane, 1, oldSignal, 1);
+    ctx.onCanFrameBatch([frame(3, 1, 2), frame(4, 1, 3)]);
+    pendingHistory.resolve([
+        { sequence: 1, timestamp_ms: 100, value: 1 },
+        { sequence: 3, timestamp_ms: 100, value: 2 },
+    ]);
+    await loading;
     const [plotted] = pane.series.values();
     assert.equal(plotted.unit, "V");
-    assert.equal(plotted.lastValue, 1);
+    assert.equal(plotted.lastValue, 3);
+    assert.deepEqual(Array.from(plotted.data, point => point.sequence), [1, 3, 4]);
 
     const historyRequests = [];
     ctx.invoke = async (_command, args) => {
         historyRequests.push(args.dbcRevision);
-        return [{ timestamp_ms: 90, value: 500 }];
+        return [{ sequence: 2, timestamp_ms: 90, value: 500 }];
     };
     await ctx.addSignalToPane(sidebarPane, 1, newSignal);
     const [sidebarSeries] = sidebarPane.series.values();
     assert.deepEqual(historyRequests, [2]);
     ctx.plotPanes.push(other);
 
-    const frame = (revision, value) => ({
-        sequence: revision,
-        channel_handle: 1, can_id: messageId, dbc_message_id: messageId, dbc_revision: revision,
-        timestamp_ms: 100 + revision, data: [1], dlc: 1, signals: [value, 1],
-    });
-    ctx.onCanFrameBatch([frame(1, 2), frame(2, 800)]);
-    assert.deepEqual(Array.from(plotted.data, point => point.y), [1, 2]);
+    ctx.onCanFrameBatch([frame(4, 1, 3), frame(5, 2, 800)]);
+    assert.deepEqual(Array.from(plotted.data, point => point.y), [1, 2, 3]);
     assert.deepEqual(otherSeries.data.map(point => point.y), [700, 800]);
-    assert.deepEqual(inline.data.map(point => point.y), [2]);
-    assert.equal(ctx.signalMaxValues.get(inline.sigKey), 2);
+    assert.deepEqual(inline.data.map(point => point.y), [2, 3]);
+    assert.equal(ctx.signalMaxValues.get(inline.sigKey), 3);
     // The DBC sidebar uses the same revision key as Trace signal ranges.
     const newKey = ctx.plotKey(1, messageId, oldSignal.name, 2);
-    assert.equal(ctx.signalLastValues.get(inline.sigKey), 2);
+    assert.equal(ctx.signalLastValues.get(inline.sigKey), 3);
     assert.equal(ctx.signalLastValues.get(newKey), 800);
     assert.equal(ctx.signalMinValues.get(newKey), 800);
     assert.deepEqual(Array.from(sidebarSeries.data, point => point.y), [500, 800]);
@@ -791,7 +799,7 @@ test("retained Trace plots use only history and live samples from their DBC revi
     channel.captureDbcs.set(2, newDbc);
     channel.dbc = changedDbc;
     ctx.rebindChannelPlots(1, changedDbc, false);
-    ctx.onCanFrameBatch([frame(3, 900)]);
+    ctx.onCanFrameBatch([frame(6, 3, 900)]);
     assert.equal(plotted.dbcRevision, 1);
     assert.equal(sidebarSeries.unit, "mA");
     assert.deepEqual(Array.from(sidebarSeries.data, point => point.y), [900]);
@@ -801,6 +809,30 @@ test("retained Trace plots use only history and live samples from their DBC revi
     assert.equal(plotted.unit, "A");
     assert.equal(plotted.lastValue, null);
     assert.equal(plotted.data.length, 0);
+});
+
+test("moving a plot signal preserves the source when the target has another DBC revision", () => {
+    const key = "1::291::Value";
+    const sourceSeries = { dbcRevision: 1 };
+    const targetSeries = { dbcRevision: 2 };
+    const source = { id: "source", series: new Map([[key, sourceSeries]]) };
+    const target = { id: "target", series: new Map([[key, targetSeries]]) };
+    const closed = [];
+    const ctx = harness(["moveSigBetweenPanes"], {
+        closePlotPane: id => { closed.push(id); },
+        syncDatasets() {}, updatePaneTitle() {}, updateSignalHighlights() {}, scheduleAutoSave() {},
+    });
+
+    ctx.moveSigBetweenPanes(source, target, key);
+    assert.equal(source.series.get(key), sourceSeries);
+    assert.equal(target.series.get(key), targetSeries);
+    assert.deepEqual(closed, []);
+
+    targetSeries.dbcRevision = 1;
+    ctx.moveSigBetweenPanes(source, target, key);
+    assert.equal(source.series.size, 0);
+    assert.equal(target.series.get(key), targetSeries);
+    assert.deepEqual(closed, ["source"]);
 });
 
 test("Trace updates a hovered signal tooltip and removes it when the mux signal becomes inactive", () => {
