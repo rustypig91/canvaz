@@ -947,6 +947,7 @@ impl CanManager {
         if let Ok(mut lock) = self.shared.lock() {
             if !keep_history {
                 lock.channels.clear();
+                lock.pending_events.clear();
             }
             lock.index_to_handle.clear();
             lock.handle_to_index.clear();
@@ -980,7 +981,6 @@ impl CanManager {
                 for channel in lock.channels.values_mut() {
                     channel.begin_capture();
                 }
-                lock.pending_events.clear();
                 lock.next_frame_sequence
             })
         };

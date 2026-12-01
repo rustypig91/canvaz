@@ -15,7 +15,7 @@ function harness(names, globals = {}) {
     const code = ts.transpileModule([...constants, ...functions].map(n => n.getText(source)).join("\n").replaceAll("import.meta.env.DEV", "false"), {
         compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
     }).outputText;
-    const context = vm.createContext({ log() {}, firstCaptureFrameSequence: 0, startupFirstFrameSequence: null, traceAppendRenderPending: false, tracePendingAppend: [], traceSeenNoMsg: false, lastTraceSequence: 0, clearedTraceSequence: 0, pendingTraceClear: null, viewPaused: false, signalLastSequences: new Map(), ...globals });
+    const context = vm.createContext({ log() {}, firstCaptureFrameSequence: 0, startupFirstFrameSequence: null, startupPreviousChannels: null, traceAppendRenderPending: false, tracePendingAppend: [], traceSeenNoMsg: false, lastTraceSequence: 0, clearedTraceSequence: 0, pendingTraceClear: null, viewPaused: false, signalLastSequences: new Map(), ...globals });
     vm.runInContext(code, context);
     return context;
 }
@@ -1312,7 +1312,7 @@ for (const delayed of [false, true]) test(delayed
         "appendPlotPoint", "mergePlotHistory", "loadPlotSeriesHistory", "updateSignalRange",
     ], {
         channels: new Map([[1, channel]]), appRunning: false, appStartTime: 0,
-        startingCapture: null, stoppingCapture: null, startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(), firstCaptureFrameSequence: 2,
+        startingCapture: null, stoppingCapture: null, startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(), startupFirstFrameSequence: 2,
         traceMaxRows: 2, traceMode: "append", traceTabActive: false, traceLocalBuffer: [], traceFilterMsgNames: null, sidebarSnapshot: null,
         traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),
         traceSeenNoJ1939: false,
@@ -1396,24 +1396,25 @@ test("paused sidebar actions reject stale definitions after a reconnect", () => 
     assert.deepEqual(lookup(), [editedSignal, editedMessage, editedSignal, editedMessage]);
 });
 
-test("Append Trace can reload the stopped capture while a restart is pending and then fails", async () => {
+test("the stopped capture can reload history and receive delayed batches across a failed restart", async () => {
+    const reload = deferred();
     const opening = deferred();
     const attempted = deferred();
     const previousFrame = { sequence: 12, channel_handle: 1, can_id: 0x123, data: [1], signals: [] };
-    const ctx = harness(["startApp", "finishStartingCapture", "openConfiguredChannels", "refreshHardware", "loadTraceFrames"], {
+    const ctx = harness(["startApp", "finishStartingCapture", "openConfiguredChannels", "refreshHardware", "loadTraceFrames", "onCanFrameBatch"], {
         firstCaptureFrameSequence: 10, appRunning: false, appStartTime: 100,
         startingCapture: null, stoppingCapture: null, startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(),
-        channels: new Map([[1, { info: { backend: "socketcan", name: "can0" }, config: {} }]]),
+        channels: new Map([[1, { info: { backend: "socketcan", name: "can0" }, config: {}, openedInCapture: true }],
+            [2, { info: { backend: "socketcand", name: "can://localhost/vcan0" }, config: {}, openedInCapture: true,
+                socketcandAttempt: 4, firstSocketcandAttempt: 3 }]]),
         ghostChannels: [], pendingPaneSignals: [], pendingSimMessages: [], simEntries: new Map(),
         traceLocalBuffer: [], traceLoadGeneration: 0, traceMaxRows: 100,
         traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(), traceSeenNoJ1939: false,
+        traceMode: "append", traceTabActive: false, trimTraceRows() {}, updateTraceEmptyState() {},
         renderChannelList() {}, dbcMessageFor: () => null, interleaveFrameSignals: () => [],
         openChannelByHandle: () => { attempted.resolve(); return opening.promise; },
         invoke: async command => {
-            if (command === "reload_backends") return {
-                first_frame_sequence: 13,
-                remapped: [{ old_handle: 1, new_handle: 1, backend: "socketcan", available: true }],
-            };
+            if (command === "reload_backends") return reload.promise;
             assert.equal(command, "get_frames", "a failed restart must not commit a new capture");
             return [previousFrame];
         },
@@ -1421,13 +1422,23 @@ test("Append Trace can reload the stopped capture while a restart is pending and
     });
 
     const restarting = ctx.startApp();
+    ctx.onCanFrameBatch([{ ...previousFrame, sequence: 10 }]);
+    reload.resolve({
+        first_frame_sequence: 14,
+        remapped: [{ old_handle: 1, new_handle: 1, backend: "socketcan", available: true },
+            { old_handle: 2, new_handle: 2, backend: "socketcand", available: false }],
+    });
     await attempted.promise;
+    ctx.onCanFrameBatch([{ ...previousFrame, sequence: 11, channel_handle: 2, socketcand_attempt: 3 }]);
+    assert.deepEqual(Array.from(ctx.traceLocalBuffer, frame => frame.sequence), [11, 10]);
     const loaded = await ctx.loadTraceFrames();
     opening.resolve(false);
     await restarting;
+    ctx.onCanFrameBatch([{ ...previousFrame, sequence: 13, channel_handle: 2, socketcand_attempt: 4 }]);
 
     assert.equal(loaded, true);
-    assert.deepEqual(Array.from(ctx.traceLocalBuffer, frame => frame.sequence), [12]);
+    assert.deepEqual(Array.from(ctx.traceLocalBuffer, frame => frame.sequence), [13, 12, 11, 10]);
+    assert.equal(ctx.channels.get(2).socketcandAttempt, 4);
     assert.equal(ctx.firstCaptureFrameSequence, 10);
     assert.equal(ctx.startupFirstFrameSequence, null);
     assert.equal(ctx.appStartTime, 100);
@@ -1614,7 +1625,8 @@ test("the only local channel can disconnect before its open response without abo
         sigKeyCache: new Map(), pgnMapCache: new Map(),
         simEntries: new Map(), plotPanes: [],
         document: { getElementById: () => ({ value: "", classList: { add() {} } }) },
-        refreshHardware: async () => true, renderChannelList() {}, restoreProjectEntries: async () => {},
+        refreshHardware: async () => { ctx.startupFirstFrameSequence = 1; return true; },
+        renderChannelList() {}, restoreProjectEntries: async () => {},
         clearTrace() {}, trimTraceRows() {}, updateTraceEmptyState() {}, reconcileSimMessages() {}, renderDbcTree() {},
         updatePauseViewBtn() {}, updateSimTxStatus() {}, startScrollLoop() {}, startBusStatsPoll() {},
         invoke: async command => {

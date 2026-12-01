@@ -380,6 +380,7 @@ const startupFrames: CanFrameEvent[] = [];
 const startupEarlierFrames = new Map<string, CanFrameEvent>();
 const startupSignalFrames = new Map<string, { min: CanFrameEvent; max: CanFrameEvent; latest: CanFrameEvent }>();
 let startupFirstFrameSequence: number | null = null;
+let startupPreviousChannels: Map<number, Channel> | null = null;
 let firstCaptureFrameSequence = 0;
 let stoppingCapture: Promise<void> | null = null;
 let nextSocketcandAttempt = 0;
@@ -4220,17 +4221,20 @@ async function refreshHardware(startCapture = false): Promise<boolean> {
     const renamedIds = new Map<string, string>();
     channels.clear();
     for (const [oldHandle, ch] of oldEntries) {
-        if (startCapture) ch.openedInCapture = false;
+        const reloaded = { ...ch, open: false,
+            openedInCapture: startCapture ? false : ch.openedInCapture,
+            socketcandAttempt: startCapture ? undefined : ch.socketcandAttempt,
+        };
         const remap = handleMap.get(oldHandle);
         if (remap !== undefined && remap.new_handle === oldHandle) {
             renamedIds.set(`${ch.info.backend}:${ch.info.name}`, `${remap.backend}:${ch.info.name}`);
             ch.config.backend = remap.backend;
-            channels.set(remap.new_handle, { ...ch, info: { ...ch.info, backend: remap.backend, capabilities: remap.capabilities }, open: false, socketcandAttempt: undefined, available: remap.available, error: null });
+            channels.set(remap.new_handle, { ...reloaded, info: { ...ch.info, backend: remap.backend, capabilities: remap.capabilities }, available: remap.available, error: null });
         } else {
             // The destination owns the hardware mapping. The original offline
             // registration still exists and can reconnect under its own backend
             // later, so preserve its DBC and every reference to its handle.
-            channels.set(oldHandle, { ...ch, open: false, socketcandAttempt: undefined, available: false, error: remap
+            channels.set(oldHandle, { ...reloaded, available: false, error: remap
                 ? "Resolves to an already-configured channel"
                 : "Not found after backend reload" });
         }
@@ -4300,10 +4304,22 @@ async function startApp(reportMissing = true) {
     if (stoppingCapture) await stoppingCapture;
     if (startingCapture) return startingCapture;
     if (appRunning) return;
+    const previousChannels = new Map(channels);
+    startupPreviousChannels = previousChannels;
     startingCapture = finishStartingCapture(reportMissing);
     try {
         await startingCapture;
     } finally {
+        if (!appRunning) {
+            for (const [handle, previous] of previousChannels) {
+                const channel = channels.get(handle);
+                if (!channel) continue;
+                channel.openedInCapture = previous.openedInCapture;
+                channel.firstSocketcandAttempt = previous.firstSocketcandAttempt;
+                channel.socketcandAttempt = previous.socketcandAttempt;
+            }
+        }
+        startupPreviousChannels = null;
         startupFirstFrameSequence = null;
         startupFrames.length = 0;
         startupEarlierFrames.clear();
@@ -5753,50 +5769,52 @@ function updateSignalRange(key: string, value: number) {
 
 function onCanFrameBatch(events: CanFrameEvent[]) {
     if (events.length === 0) return;
-    if (!appRunning) {
+    if (!appRunning && startingCapture && startupFirstFrameSequence !== null) {
         // Local hardware can produce frames before startup has installed its DBCs.
-        if (startingCapture) {
-            for (const event of events) {
-                if (event.sequence < (startupFirstFrameSequence ?? firstCaptureFrameSequence)) continue;
-                startupFrames.push(event);
-            }
-            const evicted = startupFrames.splice(0, Math.max(0, startupFrames.length - traceMaxRows));
-            // Keep the latest frame per identity so sparse IDs still appear.
-            for (const event of evicted) {
-                const key = traceKey(event.channel_handle, event.can_id, event.direction ?? "rx",
-                    event.is_extended, event.format, event.reassembled);
-                startupEarlierFrames.set(key, event);
+        // Frames from the stopped capture still belong to the visible Trace.
+        const previousFrames: CanFrameEvent[] = [];
+        for (const event of events) {
+            if (event.sequence < startupFirstFrameSequence) previousFrames.push(event);
+            else startupFrames.push(event);
+        }
+        const evicted = startupFrames.splice(0, Math.max(0, startupFrames.length - traceMaxRows));
+        // Keep the latest frame per identity so sparse IDs still appear.
+        for (const event of evicted) {
+            const key = traceKey(event.channel_handle, event.can_id, event.direction ?? "rx",
+                event.is_extended, event.format, event.reassembled);
+            startupEarlierFrames.set(key, event);
 
-                // Later frames of a multiplexed message can leave this signal inactive.
-                // Keep its last active value and range even after those rows are evicted.
-                if (event.dbc_message_id == null) continue;
-                for (let i = 0; i < event.signals.length; i += 2) {
-                    const value = event.signals[i];
-                    if (value == null) continue;
-                    const signalKey = `${event.channel_handle}::${event.dbc_revision}::${event.dbc_message_id}::${i}`;
-                    const samples = startupSignalFrames.get(signalKey);
-                    if (samples) {
-                        if (value < samples.min.signals[i]!) samples.min = event;
-                        if (value > samples.max.signals[i]!) samples.max = event;
-                        samples.latest = event;
-                    } else {
-                        startupSignalFrames.set(signalKey, { min: event, max: event, latest: event });
-                    }
+            // Later frames of a multiplexed message can leave this signal inactive.
+            // Keep its last active value and range even after those rows are evicted.
+            if (event.dbc_message_id == null) continue;
+            for (let i = 0; i < event.signals.length; i += 2) {
+                const value = event.signals[i];
+                if (value == null) continue;
+                const signalKey = `${event.channel_handle}::${event.dbc_revision}::${event.dbc_message_id}::${i}`;
+                const samples = startupSignalFrames.get(signalKey);
+                if (samples) {
+                    if (value < samples.min.signals[i]!) samples.min = event;
+                    if (value > samples.max.signals[i]!) samples.max = event;
+                    samples.latest = event;
+                } else {
+                    startupSignalFrames.set(signalKey, { min: event, max: event, latest: event });
                 }
             }
-            return;
         }
+        events = previousFrames;
+        if (events.length === 0) return;
     }
 
     // Signals touched in this batch; sidebar DOM is written once per signal per
     // batch (the maps below always hold the latest value) instead of per frame.
     const dirtySignals = new Set<string>();
     const traceEntries: TraceEntry[] = [];
+    const captureChannels = appRunning ? channels : startupPreviousChannels ?? channels;
 
     for (const ev of events) {
         // The previous capture's last batch may already be in flight at reset.
         if (ev.sequence < firstCaptureFrameSequence) continue;
-        const channel = channels.get(ev.channel_handle);
+        const channel = captureChannels.get(ev.channel_handle);
         // Batches already queued by the backend can arrive after Stop.
         if (!appRunning && !channel?.openedInCapture) continue;
         // Clear also covers frames already received but waiting for their DBC.
@@ -5811,7 +5829,7 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
                 if (channel?.opening?.socketcandAttempt === ev.socketcand_attempt) channel.opening.frames.push(ev);
                 continue;
             }
-        } else if (channel?.opening && !channel.open) {
+        } else if (appRunning && channel?.opening && !channel.open) {
             channel.opening.frames.push(ev);
             continue;
         }
