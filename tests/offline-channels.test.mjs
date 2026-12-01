@@ -189,7 +189,7 @@ test("saving and reopening with a partial DBC retains values and generators for 
     const ctx = harness(["restoreProjectEntries", "buildProject", "reconcileSimMessages"], {
         ...filters, channels: new Map([[7, channel]]), ghostChannels: [], simEntries: new Map(),
         plotPanes: [], msgEntryCounter: 0,
-        pendingSimMessages: [{ channel: "remote", message_id: 123, period_ms: 100, running: true, signals: [
+        pendingSimMessages: [{ channel: "remote", message_id: 123, message_is_extended: false, period_ms: 100, running: true, signals: [
             { name: "Keep", value: 3 }, { name: "Temporary", value: 12, generator },
         ] }],
         idToHandle: () => 7, handleToId: () => "remote",
@@ -361,7 +361,7 @@ test("Start preserves duplicate offline channels, dependent entries and saved ID
             simEntries: new Map([["message", simulated], ["raw", raw]]), plotPanes: [pane],
             document: { getElementById: () => element },
             appRunning: false, appStartTime: 0, traceFilterMsgNames: null,
-            signalLastValues: new Map(), signalLastRaw: new Map(), signalMinValues: new Map(), signalMaxValues: new Map(),
+            signalLastValues: new Map(), signalLastRaw: new Map(), signalLastSequences: new Map(), signalMinValues: new Map(), signalMaxValues: new Map(),
             viewPaused: false, sidebarSnapshot: null, windowSizeSec: 10,
             renderDbcTree: () => {}, updatePauseViewBtn: () => {}, setPaneCursors: () => {}, clearPaneZoom: () => {},
             updateSimTxStatus() {}, restoreProjectEntries: async () => {}, clearTrace: () => {}, startScrollLoop: () => {}, startBusStatsPoll: () => {}, log: () => {},

@@ -15,7 +15,7 @@ function harness(names, globals = {}) {
     const code = ts.transpileModule([...constants, ...functions].map(n => n.getText(source)).join("\n").replaceAll("import.meta.env.DEV", "false"), {
         compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
     }).outputText;
-    const context = vm.createContext({ log() {}, firstCaptureFrameSequence: 0, traceAppendRenderPending: false, tracePendingAppend: [], traceSeenNoMsg: false, lastTraceSequence: 0, clearedTraceSequence: 0, pendingTraceClear: null, viewPaused: false, ...globals });
+    const context = vm.createContext({ log() {}, firstCaptureFrameSequence: 0, traceAppendRenderPending: false, tracePendingAppend: [], traceSeenNoMsg: false, lastTraceSequence: 0, clearedTraceSequence: 0, pendingTraceClear: null, viewPaused: false, signalLastSequences: new Map(), ...globals });
     vm.runInContext(code, context);
     return context;
 }
@@ -204,20 +204,24 @@ test("restoring an armed DBC simulation preserves the identifier width", async (
     const both = { [std.key]: std, [ext.key]: ext };
     const cases = [
         { messages: { [ext.key]: ext }, savedWidth: false, signalName: "Shared" },
+        { messages: { [ext.key]: ext }, signalName: "Standard" },
+        { messages: { [std.key]: std }, signalName: "Extended" },
+        { messages: { [ext.key]: ext }, signalName: "Shared", otherSavedSignal: "Standard", plotExpected: ext },
         { messages: both, signalName: "Shared" },
         { messages: both, signalName: "Extended", expected: ext },
         { messages: both, savedWidth: false, signalName: "Shared", expected: std },
         { messages: both, savedWidth: true, signalName: "Shared", expected: ext },
         { messages: both, savedId: ext.key, savedWidth: true, signalName: "Shared", expected: ext },
     ];
-    for (const { messages, savedId = id, savedWidth, signalName, expected } of cases) {
+    for (const { messages, savedId = id, savedWidth, signalName, otherSavedSignal, expected, plotExpected = expected } of cases) {
         const reference = { channel: "test", message_id: savedId, message_is_extended: savedWidth };
         const plotted = [];
+        const signalNames = otherSavedSignal ? [signalName, otherSavedSignal] : [signalName];
         const ctx = harness(["restoreProjectEntries", "savedDbcMessage", "dbcMessageId"], {
             channels: new Map([[1, { dbc: { messages } }]]),
             pendingPaneSignals: [[{ ...reference, signal_name: signalName }]],
             pendingSimMessages: [{ ...reference, format: "classical", running: true, period_ms: 100,
-                signals: [{ name: signalName, value: 5 }] }],
+                signals: signalNames.map(name => ({ name, value: 5 })) }],
             plotPanes: [{}], simEntries: new Map(), msgEntryCounter: 0, idToHandle: () => 1,
             addSignalToPane: async (_pane, _handle, sig) => plotted.push(sig),
             simDefaultValue: () => 0,
@@ -227,9 +231,9 @@ test("restoring an armed DBC simulation preserves the identifier width", async (
         const [entry] = ctx.simEntries.values();
         assert.equal(entry?.messageId, expected?.key);
         assert.equal(entry?.running, expected ? true : undefined);
-        assert.equal(plotted[0], expected?.signals.find(s => s.name === signalName));
+        assert.equal(plotted[0], plotExpected?.signals.find(s => s.name === signalName));
         assert.equal(ctx.pendingSimMessages.length, expected ? 0 : 1);
-        assert.equal(ctx.pendingPaneSignals.length, expected ? 0 : 1);
+        assert.equal(ctx.pendingPaneSignals.length, plotExpected ? 0 : 1);
     }
 });
 
@@ -798,10 +802,16 @@ test("retained Trace plots use only history and live samples from their DBC revi
     assert.equal(ctx.signalMinValues.get(newKey), 800);
     assert.deepEqual(Array.from(sidebarSeries.data, point => point.y), [500, 800]);
 
+    // A buffered frame can reach the sidebar after a newer frame was displayed.
+    ctx.onCanFrameBatch([{ ...frame(3, 2, 850), timestamp_ms: 95, signals: [850, 17] }]);
+    assert.equal(ctx.signalLastValues.get(newKey), 800);
+    assert.equal(ctx.signalLastRaw.get(newKey), 1);
+    assert.equal(ctx.signalMaxValues.get(newKey), 850);
+
     // Hardware RX and software TX clocks can produce out-of-order timestamps.
-    const lateSample = { ...frame(6, 2, 750), timestamp_ms: 95 };
+    const lateSample = { ...frame(6, 2, 750), timestamp_ms: 96 };
     ctx.onCanFrameBatch([lateSample, lateSample]);
-    assert.deepEqual(Array.from(sidebarSeries.data, point => point.y), [500, 750, 800]);
+    assert.deepEqual(Array.from(sidebarSeries.data, point => point.y), [500, 850, 750, 800]);
     assert.equal(sidebarSeries.lastValue, 800);
 
     const changedSignal = { ...newSignal, unit: "mA" };
@@ -818,7 +828,7 @@ test("retained Trace plots use only history and live samples from their DBC revi
     assert.equal(sidebarSeries.unit, "mA");
     assert.deepEqual(Array.from(sidebarSeries.data, point => point.y), [900]);
     assert.equal(sidebarSeries.frozenData, frozen);
-    assert.deepEqual(Array.from(frozen, point => point.y), [500, 750, 800]);
+    assert.deepEqual(Array.from(frozen, point => point.y), [500, 850, 750, 800]);
     assert.equal(sidebarSeries.frozenUnit, "A");
 
     ctx.viewPaused = false;

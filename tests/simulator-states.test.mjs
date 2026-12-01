@@ -263,7 +263,7 @@ test("capture retries when the only Socketcand server is initially offline", asy
     Object.assign(h.ctx, {
         appRunning: false, appStartTime: 0, sidebarSnapshot: null,
         ghostChannels: [], refreshHardware: async () => true,
-        traceFilterMsgNames: null, signalLastValues: new Map(), signalLastRaw: new Map(),
+        traceFilterMsgNames: null, signalLastValues: new Map(), signalLastRaw: new Map(), signalLastSequences: new Map(),
         signalMinValues: new Map(), signalMaxValues: new Map(), renderDbcTree() {},
         plotPanes: [], restoreProjectEntries: async () => {}, clearTrace() {},
         startScrollLoop() {}, startBusStatsPoll() {},
@@ -307,7 +307,7 @@ test("Socketcand startup waits for the capture view, then leaves a slow handshak
             assert.equal(startCapture, true);
             return true;
         },
-        traceFilterMsgNames: null, signalLastValues: new Map(), signalLastRaw: new Map(),
+        traceFilterMsgNames: null, signalLastValues: new Map(), signalLastRaw: new Map(), signalLastSequences: new Map(),
         signalMinValues: new Map(), signalMaxValues: new Map(), renderDbcTree() {},
         plotPanes: [], restoreProjectEntries: async () => {}, clearTrace() { traceReady = true; },
         startScrollLoop() {}, startBusStatsPoll() {},

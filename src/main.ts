@@ -613,12 +613,11 @@ function savedDbcMessage(
     const exact = dbc?.messages[id];
     if (id > 0x7FF) return exact;
 
-    // A legacy bare ID can refer to either identifier width. If both exist,
-    // restore it only when the saved signal names identify one definition.
+    // A legacy bare ID can refer to either width. The original definition
+    // may have been removed, so check the saved signal names even if one remains.
     const extended = dbc?.messages[dbcMessageId(id, true)];
-    if (!exact || !extended) return exact ?? extended;
     const matches = [exact, extended].filter(msg =>
-        signalNames.length > 0 && signalNames.every(name => msg.signals.some(signal => signal.name === name))
+        msg && signalNames.every(name => msg.signals.some(signal => signal.name === name))
     );
     return matches.length === 1 ? matches[0] : undefined;
 }
@@ -1830,6 +1829,7 @@ function channelName(handle: number): string {
 }
 const signalLastValues = new Map<string, number>();
 const signalLastRaw = new Map<string, number>();
+const signalLastSequences = new Map<string, number>();
 const signalMinValues = new Map<string, number>();
 const signalMaxValues = new Map<string, number>();
 const signalValueEls = new Map<string, HTMLElement>();
@@ -3858,6 +3858,7 @@ async function newProject() {
         clearTrace();
         signalLastValues.clear();
         signalLastRaw.clear();
+        signalLastSequences.clear();
         signalMinValues.clear();
         signalMaxValues.clear();
 
@@ -3943,6 +3944,7 @@ async function applyProject(project: Project) {
     clearTrace();
     signalLastValues.clear();
     signalLastRaw.clear();
+    signalLastSequences.clear();
     signalMinValues.clear();
     signalMaxValues.clear();
     sigKeyCache.clear();
@@ -4377,6 +4379,7 @@ async function finishStartingCapture(reportMissing: boolean) {
         .sort((a, b) => a.sequence - b.sequence);
     signalLastValues.clear();
     signalLastRaw.clear();
+    signalLastSequences.clear();
     signalMinValues.clear();
     signalMaxValues.clear();
 
@@ -5801,8 +5804,11 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
                 if (value == null) continue; // inactive multiplexer group in this frame
                 const raw = ev.signals[2 * i + 1]!;
                 const { plot: sigKey, trace: traceSigKey } = keys[i];
-                signalLastValues.set(traceSigKey, value);
-                signalLastRaw.set(traceSigKey, raw);
+                if (ev.sequence > (signalLastSequences.get(traceSigKey) ?? -1)) {
+                    signalLastSequences.set(traceSigKey, ev.sequence);
+                    signalLastValues.set(traceSigKey, value);
+                    signalLastRaw.set(traceSigKey, raw);
+                }
                 updateSignalRange(traceSigKey, value);
                 dirtySignals.add(traceSigKey);
                 for (const pane of plotPanes) {
