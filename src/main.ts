@@ -167,7 +167,7 @@ interface CreatedChannel { handle: number; backend: string; available: boolean; 
 interface ChannelConfig { name: string; display_name?: string | null; backend: string; dbc_path: string | null; bitrate: number | null; mode?: FrameFormat; data_bitrate?: number | null; protocol: string | null; listen_only: boolean; }
 // Everything the app tracks about one channel, keyed by its u32 handle in `channels`.
 interface Channel {
-    opening?: { failed: boolean; attempt: number; frames: CanFrameEvent[]; finished: Promise<void> };
+    opening?: { failed: boolean; stopping?: boolean; attempt: number; frames: CanFrameEvent[]; finished: Promise<void> };
     openAttempt?: number;
     firstOpenAttempt?: number;
     info: ChannelInfo;       // backend + hardware name (immutable identity)
@@ -2261,12 +2261,12 @@ async function openChannelByHandle(handle: number, resumeCapture = false): Promi
         pgnMapCache.delete(handle);
         ch.openAttempt = opening.attempt;
         if (ch.dbc && !startupPending) rebindChannelPlots(handle, ch.dbc, freshCapture);
-        if (!opening.failed) {
+        if (!opening.failed && !opening.stopping) {
             ch.open = true;
             ch.error = null;
         }
     } catch (e) {
-        if (ch.opening !== opening) return false;
+        if (ch.opening !== opening || opening.stopping) return false;
         const msg = String(e);
         if (msg === "Sudo authentication cancelled") {
             log("warn", "Cancelled — sudo password required.");
@@ -4508,10 +4508,16 @@ async function finishStoppingCapture() {
     for (const [handle, ch] of channels) {
         const opening = ch.opening;
         if (ch.info.backend !== "socketcand" || !opening || opening.failed) continue;
-        delete ch.opening;
+        opening.stopping = true;
         channelRecoveryTasks.delete(handle);
-        cancelledOpens.push(invoke("close_channel", { channelHandle: handle, socketcandAttempt: opening.attempt })
-            .catch(e => log("debug", `Failed to cancel connection for ${ch.info.name}: ${e}`)));
+        cancelledOpens.push(invoke<boolean>("close_channel", { channelHandle: handle, socketcandAttempt: opening.attempt })
+            .then(async started => {
+                // A completed backend open can already have captured frames. Its
+                // response installs their DBC. A pending handshake can exit on its own.
+                if (started) await opening.finished;
+            })
+            .catch(e => log("debug", `Failed to cancel connection for ${ch.info.name}: ${e}`))
+            .finally(() => { if (ch.opening === opening) delete ch.opening; }));
     }
     await Promise.all(cancelledOpens);
     await Promise.allSettled(channelRecoveryTasks.values());
@@ -5815,8 +5821,10 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
         // The previous capture's last batch may already be in flight at reset.
         if (ev.sequence < firstCaptureFrameSequence) continue;
         const channel = captureChannels.get(ev.channel_handle);
-        // Batches already queued by the backend can arrive after Stop.
-        if (!appRunning && !channel?.openedInCapture) continue;
+        // A Socketcand open that finished on the backend just before Stop
+        // can still be waiting for its DBC and capture attempt on the frontend.
+        const opening = channel?.opening;
+        if (!appRunning && !channel?.openedInCapture && !(opening?.stopping && opening.attempt === ev.open_attempt)) continue;
         // Clear also covers frames already received but waiting for their DBC.
         lastTraceSequence = Math.max(lastTraceSequence, ev.sequence);
         if (ev.open_attempt !== undefined) {
@@ -5826,11 +5834,11 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
             // retry. They still belong to this capture and DBC.
             if (firstAttempt === undefined || activeAttempt === undefined ||
                 ev.open_attempt < firstAttempt || ev.open_attempt > activeAttempt) {
-                if (channel?.opening?.attempt === ev.open_attempt) channel.opening.frames.push(ev);
+                if (opening?.attempt === ev.open_attempt) opening.frames.push(ev);
                 continue;
             }
-        } else if (appRunning && channel?.opening && !channel.open) {
-            channel.opening.frames.push(ev);
+        } else if (appRunning && opening && !channel?.open) {
+            opening.frames.push(ev);
             continue;
         }
         const isError = ev.error != null;

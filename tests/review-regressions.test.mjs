@@ -1567,6 +1567,60 @@ test("stopping capture fills in the final frames before freezing Append Trace", 
     assert.deepEqual(Array.from(ctx.traceLocalBuffer, entry => entry.sequence), [2, 1]);
 });
 
+for (const connected of [true, false]) test(connected
+    ? "stopping a Socketcand open preserves frames captured before its response"
+    : "stopping a pending Socketcand handshake does not wait for the open response", async () => {
+    const openReply = deferred();
+    const closeReply = deferred();
+    const channel = { info: { backend: "socketcand", name: "can://localhost/vcan0" }, config: {}, open: false };
+    const dbc = { revision: 1, messages: {} };
+    const ctx = harness(["openChannelByHandle", "finishStoppingCapture", "onCanFrameBatch", "traceKey"], {
+        appRunning: true, startingCapture: null, channels: new Map([[1, channel]]),
+        traceMode: "overwrite", traceRowEls: new Map(), pendingTraceClear: [],
+        channelRecoveryTimers: new Map(), channelRecoveryTasks: new Map(), failedChannelCloses: new Map(),
+        sigKeyCache: new Map(), pgnMapCache: new Map(), simEntries: new Map(),
+        dbcMessageFor() { return channel.dbc === dbc ? { name: "Status" } : null; },
+        document: { getElementById: () => ({ classList: { remove() {} } }) },
+        rebindChannelPlots() {}, updateSimTxStatus() {}, updatePauseViewBtn() {}, stopBusStatsPoll() {}, renderChannelList() {},
+        invoke(command, args) {
+            if (command === "open_channel") return openReply.promise;
+            assert.equal(command, "close_channel");
+            assert.equal(args.socketcandAttempt, 1);
+            return closeReply.promise;
+        },
+    });
+    const frame = sequence => ({
+        sequence, open_attempt: 1, channel_handle: 1, can_id: 0x123, is_extended: false,
+        format: "fd", timestamp_ms: 100, dlc: 12, data: Array(12).fill(0), signals: [], dbc_revision: 1,
+    });
+
+    const opening = ctx.openChannelByHandle(1);
+    if (connected) ctx.onCanFrameBatch([frame(1)]);
+    const stopping = ctx.finishStoppingCapture();
+    closeReply.resolve(connected);
+    if (connected) {
+        let stopped = false;
+        void stopping.then(() => { stopped = true; });
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(stopped, false);
+        ctx.onCanFrameBatch([frame(2)]);
+        openReply.resolve(dbc);
+        await stopping;
+        assert.equal(await opening, true);
+        ctx.onCanFrameBatch([frame(3)]);
+        assert.deepEqual(Array.from(ctx.pendingTraceClear, entry => [entry.sequence, entry.messageName]), [
+            [1, "Status"], [2, "Status"], [3, "Status"],
+        ]);
+    } else {
+        await stopping;
+        openReply.reject(new Error("Socketcand open cancelled"));
+        assert.equal(await opening, false);
+        assert.equal(ctx.pendingTraceClear.length, 0);
+    }
+    assert.equal(channel.open, false);
+    assert.equal(channel.opening, undefined);
+});
+
 test("Latest Trace and plots retain the final CAN FD batch delivered after Stop", async () => {
     const channel = { open: true, openedInCapture: true, openAttempt: 4, firstOpenAttempt: 3,
         info: { name: "can0", backend: "socketcand" } };

@@ -145,7 +145,7 @@ async fn open_channel(
 }
 
 #[tauri::command]
-fn close_channel(channel_handle: u32, socketcand_attempt: Option<u32>, state: State<'_, TauriState>) -> Result<(), String> {
+fn close_channel(channel_handle: u32, socketcand_attempt: Option<u32>, state: State<'_, TauriState>) -> Result<bool, String> {
     debug!("Close channel request: handle={channel_handle}");
     state.can_manager.lock().map_err(|e| e.to_string())?.close_channel(channel_handle, socketcand_attempt)
 }

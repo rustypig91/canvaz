@@ -883,32 +883,32 @@ impl CanManager {
     }
 
     /// Close the hardware but keep the channel registered, so it can be reopened
-    /// on the next Start. Unregistering the handle is `remove_channel`'s job.
-    pub fn close_channel(&mut self, handle: u32, socketcand_attempt: Option<u32>) -> Result<(), String> {
+    /// on the next Start. Returns true if the channel had already started.
+    pub fn close_channel(&mut self, handle: u32, socketcand_attempt: Option<u32>) -> Result<bool, String> {
         let (backend_name, hw_index) = self.backend_index(handle)?;
         if let Some(attempt) = socketcand_attempt {
-            if backend_name != "socketcand" { return Ok(()); }
+            if backend_name != "socketcand" { return Ok(false); }
             // Stop can reach the manager before the open worker starts. Keep
             // the cancelled attempt number so that worker also declines to open.
             let cancelled = self.cancelled_socketcand.entry(handle).or_default();
             *cancelled = (*cancelled).max(attempt);
             if let Some(opening) = self.opening_socketcand.get(&handle) {
                 if opening.attempt == Some(attempt) { self.cancel_socketcand_open(handle); }
-                return Ok(());
+                return Ok(false);
             }
             let shared = self.shared.lock().map_err(|e| e.to_string())?;
             if shared.channels.get(&handle).and_then(|ch| ch.open_attempt) != Some(attempt) {
-                return Ok(());
+                return Ok(false);
             }
         }
         if self.cancel_socketcand_open(handle) {
-            return Ok(());
+            return Ok(false);
         }
         let can = self.cans.get_mut(&backend_name).ok_or("Backend not found")?;
         if socketcand_attempt.is_some() && !can.is_open(hw_index) {
-            return Ok(());
+            return Ok(false);
         }
-        can.close(hw_index)
+        can.close(hw_index).map(|()| true)
     }
 
     fn cancel_socketcand_open(&mut self, handle: u32) -> bool {
