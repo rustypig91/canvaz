@@ -166,6 +166,7 @@ mod tests {
     fn frame(timestamp_ms: u64) -> StoredFrame {
         StoredFrame {
             sequence: 1,
+            captured_at: std::time::Instant::now(),
             metadata: Default::default(),
             can_id: 0x123,
             is_extended: false,

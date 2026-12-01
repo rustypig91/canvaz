@@ -16,6 +16,8 @@ fn demo_channel(dbc: ParsedDbc, start_ms: u64) -> ChannelData {
     channel.bitrate = 500_000;
     channel.listen_only = true;
     channel.dbc = Some(Arc::new(dbc.clone()));
+    let captured_until = Instant::now();
+    let captured_from = captured_until.checked_sub(Duration::from_secs(30)).unwrap_or(captured_until);
     for tick in 0..=300 {
         let t = tick as f64 / 10.0;
         let wave = (t * 0.55).sin();
@@ -50,6 +52,7 @@ fn demo_channel(dbc: ParsedDbc, start_ms: u64) -> ChannelData {
             }, timestamp_ms);
             channel.frames.push_back(StoredFrame {
                 sequence: channel.frames.len() as u64 + 1,
+                captured_at: captured_from + Duration::from_millis(tick * 100),
                 metadata: Default::default(),
                 can_id: id,
                 is_extended: false,

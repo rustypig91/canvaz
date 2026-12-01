@@ -8,6 +8,7 @@ use std::sync::{
     atomic::{AtomicU32, Ordering},
     Arc, Mutex,
 };
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
@@ -203,6 +204,7 @@ struct StoredSignal {
 #[derive(Clone)]
 struct StoredFrame {
     sequence: u64,
+    captured_at: Instant,
     metadata: FrameMetadata,
     can_id: u32,
     is_extended: bool,
@@ -342,14 +344,16 @@ impl ChannelData {
     }
 
     /// Apply the rolling window to startup traffic independently of the visible capture.
-    fn push(&mut self, frame: StoredFrame, window_ms: u64) {
+    fn push(&mut self, frame: StoredFrame, window: Duration) {
         let frames = self.startup_frames.as_mut().unwrap_or(&mut self.frames);
-        Self::evict_before(frames, frame.timestamp_ms.saturating_sub(window_ms));
+        Self::evict_expired(frames, frame.captured_at, window);
         frames.push_back(frame);
     }
 
-    fn evict_before(frames: &mut VecDeque<StoredFrame>, cutoff: u64) {
-        while frames.front().is_some_and(|f| f.timestamp_ms < cutoff) {
+    fn evict_expired(frames: &mut VecDeque<StoredFrame>, now: Instant, window: Duration) {
+        // Device timestamps can jump or move backward. The deque is ordered
+        // by capture, so expire frames using the monotonic capture clock.
+        while frames.front().is_some_and(|f| now.saturating_duration_since(f.captured_at) > window) {
             frames.pop_front();
         }
     }
@@ -1230,11 +1234,12 @@ impl CanManager {
     pub fn set_window_ms(&self, ms: u64) -> Result<(), String> {
         let mut lock = self.shared.lock().map_err(|_| "Lock poisoned".to_string())?;
         lock.window_ms = ms;
-        let cutoff = now_ms().saturating_sub(ms);
+        let now = Instant::now();
+        let window = Duration::from_millis(ms);
         for ch in lock.channels.values_mut() {
-            ChannelData::evict_before(&mut ch.frames, cutoff);
+            ChannelData::evict_expired(&mut ch.frames, now, window);
             if let Some(frames) = &mut ch.startup_frames {
-                ChannelData::evict_before(frames, cutoff);
+                ChannelData::evict_expired(frames, now, window);
             }
         }
         Ok(())
@@ -1537,6 +1542,7 @@ fn ingest_frame(
     lock.next_frame_sequence += 1;
     let stored = StoredFrame {
         sequence,
+        captured_at: Instant::now(),
         metadata: raw.metadata,
         can_id: raw.can_id,
         is_extended: raw.is_extended,
@@ -1578,7 +1584,7 @@ fn ingest_frame(
         lock.recorder.record(&name, &stored);
     }
     if let Some(ch) = lock.channels.get_mut(&handle) {
-        ch.push(stored, window_ms);
+        ch.push(stored, Duration::from_millis(window_ms));
     }
     lock.pending_events.push(event);
 }
@@ -1662,6 +1668,7 @@ mod tests {
         ] {
             channel.frames.push_back(StoredFrame {
                 sequence: channel.frames.len() as u64 + 1,
+                captured_at: Instant::now(),
                 metadata: Default::default(),
                 can_id, is_extended: extended, data: vec![0; 8], timestamp_ms: 100, cycle_time_ms: None, direction: "rx",
                 message_name: Some("Message".into()), j1939: None, reassembled: false, error: None,
@@ -1699,15 +1706,26 @@ mod tests {
         assert_eq!(channel.stats.error_frames, 0);
         assert_eq!(channel.get_signal_history(0x123, "Value", 0, None).len(), 2);
 
-        // Startup traffic can exceed the row limit and age out old timestamps
-        // while a second channel is still opening.
+        // Startup traffic has its own retention window. A device clock jump
+        // cannot evict recent frames or keep expired ones in that window.
         channel.begin_capture();
-        for (sequence, timestamp_ms) in [(5, 1_000), (6, 1_200), (7, 1_201)] {
+        let now = Instant::now();
+        for (sequence, elapsed_ms, timestamp_ms) in [
+            (5, 0, 1_000),
+            (6, 20, 200_000),
+            (7, 50, 900),
+            (8, 110, 901),
+        ] {
             let mut startup = channel.frames[0].clone();
             startup.sequence = sequence;
+            startup.captured_at = now + Duration::from_millis(elapsed_ms);
             startup.timestamp_ms = timestamp_ms;
             startup.signals[0].value = 25.0;
-            channel.push(startup, 100);
+            channel.push(startup, Duration::from_millis(100));
+            if sequence == 7 {
+                let startup = channel.startup_frames.as_ref().unwrap();
+                assert_eq!(startup.iter().map(|frame| frame.sequence).collect::<Vec<_>>(), [5, 6, 7]);
+            }
         }
         let sequences = |channel: &ChannelData| {
             channel.get_frames(1, 2).into_iter().map(|frame| frame.sequence).collect::<Vec<_>>()
@@ -1716,10 +1734,14 @@ mod tests {
         assert_eq!(channel.get_signal_history(0x123, "Value", 0, None).len(), 2);
 
         channel.finish_capture();
-        assert_eq!(sequences(&channel), [6, 7]);
         let history = channel.get_signal_history(0x123, "Value", 0, None);
-        assert_eq!(history.len(), 2);
+        assert_eq!(
+            history.iter().map(|sample| (sample.sequence, sample.timestamp_ms)).collect::<Vec<_>>(),
+            [(6, 200_000), (7, 900), (8, 901)]
+        );
         assert_eq!(history[0].value, 25.0);
+        ChannelData::evict_expired(&mut channel.frames, now + Duration::from_millis(121), Duration::from_millis(100));
+        assert_eq!(sequences(&channel), [7, 8]);
     }
 
     #[test]
@@ -1778,6 +1800,7 @@ BA_ "VFrameFormat" BO_ 2147483939 1;
             let decoded = dbc.decode_frame(&raw);
             channel.push(StoredFrame {
                 sequence: channel.frames.len() as u64 + 1,
+                captured_at: Instant::now(),
                 metadata: raw.metadata, can_id: raw.can_id, is_extended: raw.is_extended,
                 data: raw.data, timestamp_ms: 100, cycle_time_ms: None, direction: "rx",
                 message_name: decoded.as_ref().map(|message| message.name.clone()),
@@ -1787,7 +1810,7 @@ BA_ "VFrameFormat" BO_ 2147483939 1;
                 signals: decoded.into_iter().flat_map(|message| message.signals).map(|signal| StoredSignal {
                     name: signal.name, value: signal.physical, raw: signal.raw, unit: signal.unit,
                 }).collect(),
-            }, 30_000);
+            }, Duration::from_secs(30));
         }
         let history = channel.get_frames(1, 2);
         assert_eq!(history[0].metadata.format, FrameFormat::Classical);
