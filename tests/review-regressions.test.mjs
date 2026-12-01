@@ -1434,6 +1434,46 @@ test("Append Trace can reload the stopped capture while a restart is pending and
     assert.equal(ctx.appRunning, false);
 });
 
+test("a local channel opening during restart keeps the stopped Trace's DBC and plot", async () => {
+    const oldMessage = { id: 0x123, signals: [{ name: "Value", unit: "V" }] };
+    const oldDbc = { revision: 1, messages: { 0x123: oldMessage } };
+    const newMessage = { id: 0x123, signals: [{ name: "Value", unit: "A" }] };
+    const newDbc = { revision: 2, messages: { 0x123: newMessage } };
+    const channel = { info: { backend: "socketcan" }, config: {}, dbc: oldDbc, captureDbcs: new Map([[1, oldDbc]]) };
+    const oldFrame = {
+        sequence: 4, channel_handle: 1, can_id: 0x123, dbc_message_id: 0x123, dbc_revision: 1,
+        data: [33], signals: [{ name: "Value", value: 33, raw: 33 }],
+    };
+    const ctx = harness(["openChannelByHandle", "loadTraceFrames", "dbcMessageFor", "interleaveFrameSignals"], {
+        channels: new Map([[1, channel]]), startupFirstFrameSequence: 5,
+        sigKeyCache: new Map(), pgnMapCache: new Map(),
+        rebindChannelPlots: () => assert.fail("the stopped plot must survive until the restart commits"),
+        invoke: async command => command === "open_channel" ? newDbc : [oldFrame],
+        traceMaxRows: 1, traceLoadGeneration: 0, traceLocalBuffer: [],
+        traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(), traceSeenNoJ1939: false,
+    });
+
+    assert.equal(await ctx.openChannelByHandle(1), true);
+    assert.equal(channel.dbc, newDbc);
+    assert.equal(await ctx.loadTraceFrames(), true);
+    assert.equal(ctx.traceLocalBuffer[0].dbcMessage, oldMessage);
+    assert.deepEqual(Array.from(ctx.traceLocalBuffer[0].signals), [33, 33]);
+});
+
+test("clearing the stopped Trace during restart preserves incoming startup frames", async () => {
+    const ctx = harness(["clearCapturedTrace"], {
+        startupFirstFrameSequence: 5, lastTraceSequence: 4,
+        invoke: async command => {
+            assert.equal(command, "get_last_frame_sequence");
+            return 8;
+        },
+        clearTrace() {}, applyTraceEntries() {},
+    });
+
+    await ctx.clearCapturedTrace();
+    assert.equal(ctx.clearedTraceSequence, 4);
+});
+
 test("the first Socketcand connection after a restart rebinds Trace plots even after a retry", async () => {
     const oldSignal = { name: "Value", message_id: 291, message_name: "Status", unit: "V" };
     const newSignal = { ...oldSignal, unit: "A" };
@@ -1462,6 +1502,7 @@ test("the first Socketcand connection after a restart rebinds Trace plots even a
 
     assert.equal(await ctx.openChannelByHandle(1), true);
     assert.equal(await ctx.refreshHardware(true), true);
+    ctx.startupFirstFrameSequence = null; // Remote attempts start after capture commits.
     const remapped = ctx.channels.get(1);
     response = null;
     assert.equal(await ctx.openChannelByHandle(1), false);

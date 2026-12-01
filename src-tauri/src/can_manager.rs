@@ -264,6 +264,7 @@ struct TraceFrameKey {
 
 struct ChannelData {
     frames: VecDeque<StoredFrame>,
+    startup_frames: Option<VecDeque<StoredFrame>>,
     last_frame_timestamps: HashMap<TraceFrameKey, u64>,
     dbc: Option<Arc<ParsedDbc>>,
     info: ChannelInfo,
@@ -297,15 +298,21 @@ impl ChannelData {
         }
     }
 
-    fn discard_frames_before(&mut self, first_sequence: u64) {
-        while self.frames.front().is_some_and(|frame| frame.sequence < first_sequence) {
-            self.frames.pop_front();
+    fn begin_capture(&mut self) {
+        self.prepare_capture(false);
+        self.startup_frames = Some(VecDeque::new());
+    }
+
+    fn finish_capture(&mut self) {
+        if let Some(frames) = self.startup_frames.take() {
+            self.frames = frames;
         }
     }
 
     fn new(info: ChannelInfo) -> Self {
         Self {
             frames: VecDeque::new(),
+            startup_frames: None,
             last_frame_timestamps: HashMap::new(),
             dbc: None,
             info,
@@ -332,18 +339,16 @@ impl ChannelData {
             .map(|previous| timestamp_ms as f64 - previous as f64)
     }
 
-    /// Push a frame, evicting frames older than `window_ms` first.
+    /// Apply the rolling window to startup traffic independently of the visible capture.
     fn push(&mut self, frame: StoredFrame, window_ms: u64) {
-        let cutoff = frame.timestamp_ms.saturating_sub(window_ms);
-        while self.frames.front().map_or(false, |f| f.timestamp_ms < cutoff) {
-            self.frames.pop_front();
-        }
-        self.frames.push_back(frame);
+        let frames = self.startup_frames.as_mut().unwrap_or(&mut self.frames);
+        Self::evict_before(frames, frame.timestamp_ms.saturating_sub(window_ms));
+        frames.push_back(frame);
     }
 
-    fn evict_before(&mut self, cutoff: u64) {
-        while self.frames.front().map_or(false, |f| f.timestamp_ms < cutoff) {
-            self.frames.pop_front();
+    fn evict_before(frames: &mut VecDeque<StoredFrame>, cutoff: u64) {
+        while frames.front().is_some_and(|f| f.timestamp_ms < cutoff) {
+            frames.pop_front();
         }
     }
 
@@ -406,7 +411,7 @@ impl ChannelData {
 
 // ── Shared state (accessed from RX/TX callbacks without holding the CanManager lock) ──
 
-struct ManagerShared {
+pub(crate) struct ManagerShared {
     app: AppHandle,
     window_ms: u64,
     channels: HashMap<u32, ChannelData>,
@@ -420,6 +425,24 @@ struct ManagerShared {
     pending_events: Vec<CanFrameEvent>,
     next_frame_sequence: u64,
     recorder: recording::Recorder,
+}
+
+impl ManagerShared {
+    pub(crate) fn last_frame_sequence(&self) -> u64 {
+        self.next_frame_sequence - 1
+    }
+
+    pub(crate) fn get_frames(&self, handle: Option<u32>, limit: usize) -> Vec<FrameInfo> {
+        if let Some(h) = handle {
+            self.channels.get(&h).map(|c| c.get_frames(h, limit)).unwrap_or_default()
+        } else {
+            let mut all: Vec<FrameInfo> = self.channels.iter().flat_map(|(&h, c)| c.get_frames(h, limit)).collect();
+            // Use the same capture order as live batches, even at equal timestamps.
+            all.sort_unstable_by_key(|f| f.sequence);
+            let skip = all.len().saturating_sub(limit);
+            all[skip..].to_vec()
+        }
+    }
 }
 
 /// How often the pending frame-event buffer is flushed to the webview. 33 ms
@@ -504,7 +527,6 @@ pub struct CanManager {
     shared: Arc<Mutex<ManagerShared>>,
     cans: BTreeMap<String, Can>,
     capture_start_ms: Option<u64>,
-    pending_capture_sequence: Option<u64>,
     opening_socketcand: HashMap<u32, OpeningSocketcand>,
     cancelled_socketcand: HashMap<u32, u32>,
 }
@@ -546,7 +568,7 @@ impl CanManager {
 
         let cans = build_cans(&shared);
         Self {
-            app_state, shared, cans, capture_start_ms: None, pending_capture_sequence: None,
+            app_state, shared, cans, capture_start_ms: None,
             opening_socketcand: HashMap::new(), cancelled_socketcand: HashMap::new(),
         }
     }
@@ -903,11 +925,10 @@ impl CanManager {
     pub fn reset(&mut self) {
         self.cancelled_socketcand.clear();
         self.capture_start_ms = None;
-        self.pending_capture_sequence = None;
-        self.reset_registrations();
+        self.reset_registrations(false);
     }
 
-    fn reset_registrations(&mut self) {
+    fn reset_registrations(&mut self, keep_history: bool) {
         for (_, opening) in self.opening_socketcand.drain() {
             opening.connection.cancel();
         }
@@ -924,7 +945,9 @@ impl CanManager {
             }
         }
         if let Ok(mut lock) = self.shared.lock() {
-            lock.channels.clear();
+            if !keep_history {
+                lock.channels.clear();
+            }
             lock.index_to_handle.clear();
             lock.handle_to_index.clear();
         }
@@ -946,31 +969,21 @@ impl CanManager {
 
         // Keep handles and offline data stable so plots and simulation entries
         // continue referring to the same channel after a hardware refresh.
-        let channels = self
-            .shared
-            .lock()
-            .map(|mut lock| std::mem::take(&mut lock.channels))
-            .unwrap_or_default();
-        self.reset_registrations();
+        self.reset_registrations(true);
         if start_capture {
             self.capture_start_ms = None;
         }
         let first_frame_sequence = {
             let mut lock = self.shared.lock().map_err(|_| "Lock poisoned".to_string())?;
-            lock.channels = channels;
             start_capture.then(|| {
-                // Reset cycle times before any channel can open. Retain the
-                // stopped capture's history in case every open attempt fails.
+                // Collect startup traffic separately until the restart commits.
                 for channel in lock.channels.values_mut() {
-                    channel.prepare_capture(false);
+                    channel.begin_capture();
                 }
                 lock.pending_events.clear();
                 lock.next_frame_sequence
             })
         };
-        if let Some(sequence) = first_frame_sequence {
-            self.pending_capture_sequence = Some(sequence);
-        }
 
         // canUnloadLibrary() resets the "already initialised" flag inside CANlib
         // so the next canInitializeLibrary() performs a true hardware re-scan.
@@ -1138,37 +1151,16 @@ impl CanManager {
     // ── Queries ───────────────────────────────────────────────────────────────
 
     pub fn finish_capture_start(&mut self) -> Result<u64, String> {
-        if let Some(first_sequence) = self.pending_capture_sequence {
-            let mut shared = self.shared.lock().map_err(|e| e.to_string())?;
-            // Startup workers may already have published frames. Discard only
-            // the previous capture, including on unavailable and remote channels.
-            for channel in shared.channels.values_mut() {
-                channel.discard_frames_before(first_sequence);
-            }
-            self.pending_capture_sequence = None;
+        let mut shared = self.shared.lock().map_err(|e| e.to_string())?;
+        for channel in shared.channels.values_mut() {
+            channel.finish_capture();
         }
         Ok(*self.capture_start_ms.get_or_insert_with(now_ms))
     }
 
-    pub fn last_frame_sequence(&self) -> Result<u64, String> {
-        let lock = self.shared.lock().map_err(|_| "Lock poisoned".to_string())?;
-        Ok(lock.next_frame_sequence - 1)
-    }
-
-    pub fn get_frames(&self, handle: Option<u32>, limit: usize) -> Vec<FrameInfo> {
-        let lock = match self.shared.lock() {
-            Ok(l) => l,
-            Err(_) => return Vec::new(),
-        };
-        if let Some(h) = handle {
-            lock.channels.get(&h).map(|c| c.get_frames(h, limit)).unwrap_or_default()
-        } else {
-            let mut all: Vec<FrameInfo> = lock.channels.iter().flat_map(|(&h, c)| c.get_frames(h, limit)).collect();
-            // Use the same capture order as live batches, even at equal timestamps.
-            all.sort_unstable_by_key(|f| f.sequence);
-            let skip = all.len().saturating_sub(limit);
-            all[skip..].to_vec()
-        }
+    /// Trace can read retained frames while a hardware open holds the manager lock.
+    pub(crate) fn capture_state(&self) -> Arc<Mutex<ManagerShared>> {
+        Arc::clone(&self.shared)
     }
 
     pub fn get_signal_history(&self, handle: u32, message_id: u32, signal_name: &str, since_ms: u64, dbc_revision: Option<u32>) -> Vec<SignalSample> {
@@ -1239,7 +1231,10 @@ impl CanManager {
         lock.window_ms = ms;
         let cutoff = now_ms().saturating_sub(ms);
         for ch in lock.channels.values_mut() {
-            ch.evict_before(cutoff);
+            ChannelData::evict_before(&mut ch.frames, cutoff);
+            if let Some(frames) = &mut ch.startup_frames {
+                ChannelData::evict_before(frames, cutoff);
+            }
         }
         Ok(())
     }
@@ -1701,15 +1696,26 @@ mod tests {
         assert_eq!(channel.stats.error_frames, 0);
         assert_eq!(channel.get_signal_history(0x123, "Value", 0, None).len(), 2);
 
-        // A successful restart removes old frames without dropping captures
-        // that arrived before the frontend finished starting.
-        let mut startup = channel.frames[0].clone();
-        startup.sequence = 5;
-        startup.signals[0].value = 25.0;
-        channel.frames.push_back(startup);
-        channel.discard_frames_before(5);
+        // Startup traffic can exceed the row limit and age out old timestamps
+        // while a second channel is still opening.
+        channel.begin_capture();
+        for (sequence, timestamp_ms) in [(5, 1_000), (6, 1_200), (7, 1_201)] {
+            let mut startup = channel.frames[0].clone();
+            startup.sequence = sequence;
+            startup.timestamp_ms = timestamp_ms;
+            startup.signals[0].value = 25.0;
+            channel.push(startup, 100);
+        }
+        let sequences = |channel: &ChannelData| {
+            channel.get_frames(1, 2).into_iter().map(|frame| frame.sequence).collect::<Vec<_>>()
+        };
+        assert_eq!(sequences(&channel), [3, 4]);
+        assert_eq!(channel.get_signal_history(0x123, "Value", 0, None).len(), 2);
+
+        channel.finish_capture();
+        assert_eq!(sequences(&channel), [6, 7]);
         let history = channel.get_signal_history(0x123, "Value", 0, None);
-        assert_eq!(history.len(), 1);
+        assert_eq!(history.len(), 2);
         assert_eq!(history[0].value, 25.0);
     }
 

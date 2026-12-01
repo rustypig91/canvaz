@@ -39,6 +39,7 @@ struct TauriState {
     demo_dir: tempfile::TempDir,
     app_state: Arc<AppState>,
     can_manager: ManagerState,
+    capture_state: Arc<Mutex<can_manager::ManagerShared>>,
     sys: Mutex<System>,
     // Cached on first system_resources call; None = not yet discovered.
     webkit_pids: Mutex<Option<Vec<Pid>>>,
@@ -381,21 +382,22 @@ fn finish_capture_start(state: State<'_, TauriState>) -> Result<u64, String> {
 
 #[tauri::command]
 async fn get_last_frame_sequence(state: State<'_, TauriState>) -> Result<u64, String> {
-    let manager = Arc::clone(&state.can_manager);
+    let capture = Arc::clone(&state.capture_state);
     tauri::async_runtime::spawn_blocking(move || {
-        manager.lock().map_err(|e| e.to_string())?.last_frame_sequence()
+        Ok(capture.lock().map_err(|e| e.to_string())?.last_frame_sequence())
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn get_frames(handle: Option<u32>, limit: Option<usize>, state: State<'_, TauriState>) -> Result<Vec<FrameInfo>, String> {
-    Ok(state
-        .can_manager
-        .lock()
-        .map_err(|e| e.to_string())?
-        .get_frames(handle, limit.unwrap_or(100)))
+async fn get_frames(handle: Option<u32>, limit: Option<usize>, state: State<'_, TauriState>) -> Result<Vec<FrameInfo>, String> {
+    let capture = Arc::clone(&state.capture_state);
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(capture.lock().map_err(|e| e.to_string())?.get_frames(handle, limit.unwrap_or(100)))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -644,6 +646,7 @@ pub fn run() {
                 #[cfg(feature = "demo")]
                 demo_dir: tempfile::tempdir()?,
                 app_state,
+                capture_state: manager.capture_state(),
                 can_manager: Arc::new(Mutex::new(manager)),
                 sys: Mutex::new(System::new()),
                 webkit_pids: Mutex::new(None),

@@ -2243,8 +2243,9 @@ async function openChannelByHandle(handle: number, resumeCapture = false): Promi
         // A Socketcand server may first come online on a recovery attempt.
         // Only a successful open associates this channel with the capture.
         const freshCapture = !ch.openedInCapture;
+        const startupPending = startupFirstFrameSequence !== null;
         if (freshCapture) {
-            ch.captureDbcs?.clear();
+            if (!startupPending) ch.captureDbcs?.clear();
             ch.firstSocketcandAttempt = opening.socketcandAttempt;
         }
         ch.openedInCapture = true;
@@ -2258,7 +2259,7 @@ async function openChannelByHandle(handle: number, resumeCapture = false): Promi
         sigKeyCache.delete(handle); // key tables are derived from the DBC just replaced
         pgnMapCache.delete(handle);
         ch.socketcandAttempt = opening.socketcandAttempt;
-        if (ch.dbc) rebindChannelPlots(handle, ch.dbc, freshCapture);
+        if (ch.dbc && !startupPending) rebindChannelPlots(handle, ch.dbc, freshCapture);
         if (!opening.failed) {
             ch.open = true;
             ch.error = null;
@@ -4380,6 +4381,12 @@ async function finishStartingCapture(reportMissing: boolean) {
     firstCaptureFrameSequence = startupFirstFrameSequence ?? firstCaptureFrameSequence;
     startupFirstFrameSequence = null;
     appRunning = true;
+    for (const [handle, ch] of channels) {
+        ch.captureDbcs?.clear();
+        if (!ch.openedInCapture || !ch.dbc) continue;
+        if (ch.dbc.revision !== undefined) ch.captureDbcs?.set(ch.dbc.revision, ch.dbc);
+        rebindChannelPlots(handle, ch.dbc, true);
+    }
     // Fold the Trace and signal summaries back into the startup stream once.
     const bufferedFrames = new Set(startupFrames);
     for (const frame of startupEarlierFrames.values()) bufferedFrames.add(frame);
@@ -6066,7 +6073,9 @@ async function clearCapturedTrace() {
     try {
         const lastCapturedSequence = await invoke<number>("get_last_frame_sequence");
         if (pendingTraceClear !== entries) return;
-        clearedTraceSequence = Math.max(clearedTraceSequence, lastCapturedSequence);
+        const lastVisibleSequence = startupFirstFrameSequence === null
+            ? lastCapturedSequence : Math.min(lastCapturedSequence, startupFirstFrameSequence - 1);
+        clearedTraceSequence = Math.max(clearedTraceSequence, lastVisibleSequence);
     } catch (error) {
         log("debug", `Could not read the Trace clear boundary: ${error}`);
     } finally {
