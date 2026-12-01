@@ -1427,8 +1427,9 @@ test("the first Socketcand connection after a restart rebinds Trace plots even a
         followsChannelDbc: false, data: [], lastValue: null };
     const channel = { info: { backend: "socketcand", name: "can://localhost/vcan0" }, config: {}, open: false, dbc: oldDbc };
     let response = oldDbc;
-    const ctx = harness(["refreshHardware", "openChannelByHandle", "rebindChannelPlots"], {
+    const ctx = harness(["refreshHardware", "openChannelByHandle", "rebindChannelPlots", "onCanFrameBatch"], {
         channels: new Map([[1, channel]]), firstCaptureFrameSequence: 10, nextSocketcandAttempt: 0,
+        appRunning: true, pendingTraceClear: [], dbcMessageFor: () => null,
         sigKeyCache: new Map(), pgnMapCache: new Map(), plotPanes: [{ series: new Map([["Value", series]]) }],
         ghostChannels: [], pendingPaneSignals: [], pendingSimMessages: [], simEntries: new Map(),
         startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(),
@@ -1461,6 +1462,16 @@ test("the first Socketcand connection after a restart rebinds Trace plots even a
     assert.equal(await ctx.openChannelByHandle(1, true), true);
     assert.equal(series.dbcRevision, 2);
     assert.deepEqual([...remapped.captureDbcs.keys()], [2, 3]);
+    assert.equal(remapped.firstSocketcandAttempt, 3);
+
+    // A previous connection's batch can arrive after the new open response.
+    // Keep frames from this capture, even if a newer attempt is already active.
+    const frame = (sequence, socketcand_attempt) => ({
+        sequence, socketcand_attempt, channel_handle: 1, can_id: 0x123, is_extended: false,
+        format: "fd", data: [sequence], dlc: 1, timestamp_ms: 100, signals: [],
+    });
+    ctx.onCanFrameBatch([frame(9, 1), frame(11, 3), frame(12, 4), frame(13, 5)]);
+    assert.deepEqual(ctx.pendingTraceClear.map(entry => entry.sequence), [11, 12]);
 });
 
 test("stopping capture fills in the final frames before freezing Append Trace", async () => {
@@ -1626,6 +1637,7 @@ test("the Trace Clear button discards in-flight frames up to the backend boundar
     await clear();
     assert.equal(ctx.clearedTraceSequence, 8);
     channel.socketcandAttempt = 1;
+    channel.firstSocketcandAttempt = 1;
     delete channel.opening;
     opening.resolve();
     assert.equal(await loading, false);

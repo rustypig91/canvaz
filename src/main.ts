@@ -169,6 +169,7 @@ interface ChannelConfig { name: string; display_name?: string | null; backend: s
 interface Channel {
     opening?: { failed: boolean; socketcandAttempt?: number; frames: CanFrameEvent[]; finished: Promise<void> };
     socketcandAttempt?: number;
+    firstSocketcandAttempt?: number;
     info: ChannelInfo;       // backend + hardware name (immutable identity)
     config: ChannelConfig;   // user settings: DBC path + bitrate
     dbc: ParsedDbc | null;   // DBC tree, parsed by open_channel; null until opened
@@ -2241,7 +2242,10 @@ async function openChannelByHandle(handle: number, resumeCapture = false): Promi
         // A Socketcand server may first come online on a recovery attempt.
         // Only a successful open associates this channel with the capture.
         const freshCapture = !ch.openedInCapture;
-        if (freshCapture) ch.captureDbcs?.clear();
+        if (freshCapture) {
+            ch.captureDbcs?.clear();
+            ch.firstSocketcandAttempt = opening.socketcandAttempt;
+        }
         ch.openedInCapture = true;
         if (dbc && dbc.revision !== undefined) {
             const captureDbcs = ch.captureDbcs ??= new Map();
@@ -5790,7 +5794,12 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
         lastTraceSequence = Math.max(lastTraceSequence, ev.sequence);
         const channel = channels.get(ev.channel_handle);
         if (ev.socketcand_attempt !== undefined) {
-            if (channel?.socketcandAttempt !== ev.socketcand_attempt) {
+            const activeAttempt = channel?.socketcandAttempt;
+            const firstAttempt = channel?.firstSocketcandAttempt;
+            // Events from an earlier connection can reach the webview after a
+            // retry has completed. They still belong to this capture and DBC.
+            if (firstAttempt === undefined || activeAttempt === undefined ||
+                ev.socketcand_attempt < firstAttempt || ev.socketcand_attempt > activeAttempt) {
                 if (channel?.opening?.socketcandAttempt === ev.socketcand_attempt) channel.opening.frames.push(ev);
                 continue;
             }
