@@ -58,7 +58,7 @@ struct CanFrameEvent {
     sequence: u64,
     channel_handle: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
-    socketcand_attempt: Option<u32>,
+    open_attempt: Option<u32>,
     can_id: u32,
     is_extended: bool,
     #[serde(flatten)]
@@ -1557,7 +1557,7 @@ fn ingest_frame(
         dbc_message_id: dbc_msg_id,
         dbc_revision,
         channel_handle: handle,
-        socketcand_attempt: lock.channels.get(&handle).filter(|ch| ch.info.backend == "socketcand").and_then(|ch| ch.open_attempt),
+        open_attempt: lock.channels.get(&handle).and_then(|ch| ch.open_attempt),
         can_id: raw.can_id,
         is_extended: raw.is_extended,
         dlc: raw.data.len() as u16,

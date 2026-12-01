@@ -105,7 +105,7 @@ test("Socketcand frames wait for their DBC and frames from a cancelled open are 
         invoke: () => new Promise(resolve => { openChannel = resolve; }),
         log: (_level, message) => assert.fail(message),
     });
-    const frame = (id, attempt) => ({ sequence: id, channel_handle: 1, socketcand_attempt: attempt, can_id: id,
+    const frame = (id, attempt) => ({ sequence: id, channel_handle: 1, open_attempt: attempt, can_id: id,
         timestamp_ms: id, data: [], dlc: 0, signals: [] });
     const opening = h.context.openChannelByHandle(1);
     h.context.onCanFrameBatch([frame(1, 1), frame(2, 2)]);
@@ -164,7 +164,7 @@ for (const backend of ["socketcan", "socketcand"]) {
             log: (_level, message) => assert.fail(message),
         });
         const frame = sequence => ({
-            sequence, channel_handle: 1, socketcand_attempt: backend === "socketcand" ? ch.opening.attempt : undefined,
+            sequence, channel_handle: 1, open_attempt: ch.opening.attempt,
             can_id: sequence, timestamp_ms: sequence, format: "fd", data: [], dlc: 0, signals: [],
         });
         const opening = h.context.openChannelByHandle(1, true);

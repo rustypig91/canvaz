@@ -126,7 +126,7 @@ interface CanFrameEvent {
     dbc_message_id?: number | null;
     dbc_revision?: number;
     channel_handle: number;
-    socketcand_attempt?: number;
+    open_attempt?: number;
     can_id: number;
     is_extended: boolean;
     dlc: number;
@@ -169,7 +169,7 @@ interface ChannelConfig { name: string; display_name?: string | null; backend: s
 interface Channel {
     opening?: { failed: boolean; attempt: number; frames: CanFrameEvent[]; finished: Promise<void> };
     openAttempt?: number;
-    firstSocketcandAttempt?: number;
+    firstOpenAttempt?: number;
     info: ChannelInfo;       // backend + hardware name (immutable identity)
     config: ChannelConfig;   // user settings: DBC path + bitrate
     dbc: ParsedDbc | null;   // DBC tree, parsed by open_channel; null until opened
@@ -2247,7 +2247,7 @@ async function openChannelByHandle(handle: number, resumeCapture = false): Promi
         const startupPending = startupFirstFrameSequence !== null;
         if (freshCapture) {
             if (!startupPending) ch.captureDbcs?.clear();
-            ch.firstSocketcandAttempt = ch.info.backend === "socketcand" ? opening.attempt : undefined;
+            ch.firstOpenAttempt = opening.attempt;
         }
         ch.openedInCapture = true;
         if (dbc && dbc.revision !== undefined) {
@@ -4315,7 +4315,7 @@ async function startApp(reportMissing = true) {
                 const channel = channels.get(handle);
                 if (!channel) continue;
                 channel.openedInCapture = previous.openedInCapture;
-                channel.firstSocketcandAttempt = previous.firstSocketcandAttempt;
+                channel.firstOpenAttempt = previous.firstOpenAttempt;
                 channel.openAttempt = previous.openAttempt;
             }
         }
@@ -5819,14 +5819,14 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
         if (!appRunning && !channel?.openedInCapture) continue;
         // Clear also covers frames already received but waiting for their DBC.
         lastTraceSequence = Math.max(lastTraceSequence, ev.sequence);
-        if (ev.socketcand_attempt !== undefined) {
+        if (ev.open_attempt !== undefined) {
             const activeAttempt = channel?.openAttempt;
-            const firstAttempt = channel?.firstSocketcandAttempt;
-            // Events from an earlier connection can reach the webview after a
-            // retry has completed. They still belong to this capture and DBC.
+            const firstAttempt = channel?.firstOpenAttempt;
+            // Events from an earlier connection can reach the webview during a
+            // retry. They still belong to this capture and DBC.
             if (firstAttempt === undefined || activeAttempt === undefined ||
-                ev.socketcand_attempt < firstAttempt || ev.socketcand_attempt > activeAttempt) {
-                if (channel?.opening?.attempt === ev.socketcand_attempt) channel.opening.frames.push(ev);
+                ev.open_attempt < firstAttempt || ev.open_attempt > activeAttempt) {
+                if (channel?.opening?.attempt === ev.open_attempt) channel.opening.frames.push(ev);
                 continue;
             }
         } else if (appRunning && channel?.opening && !channel.open) {

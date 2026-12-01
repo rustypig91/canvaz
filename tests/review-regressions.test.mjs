@@ -1406,7 +1406,7 @@ test("the stopped capture can reload history and receive delayed batches across 
         startingCapture: null, stoppingCapture: null, startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(),
         channels: new Map([[1, { info: { backend: "socketcan", name: "can0" }, config: {}, openedInCapture: true }],
             [2, { info: { backend: "socketcand", name: "can://localhost/vcan0" }, config: {}, openedInCapture: true,
-                openAttempt: 4, firstSocketcandAttempt: 3 }]]),
+                openAttempt: 4, firstOpenAttempt: 3 }]]),
         ghostChannels: [], pendingPaneSignals: [], pendingSimMessages: [], simEntries: new Map(),
         traceLocalBuffer: [], traceLoadGeneration: 0, traceMaxRows: 100,
         traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(), traceSeenNoJ1939: false,
@@ -1429,12 +1429,12 @@ test("the stopped capture can reload history and receive delayed batches across 
             { old_handle: 2, new_handle: 2, backend: "socketcand", available: false }],
     });
     await attempted.promise;
-    ctx.onCanFrameBatch([{ ...previousFrame, sequence: 11, channel_handle: 2, socketcand_attempt: 3 }]);
+    ctx.onCanFrameBatch([{ ...previousFrame, sequence: 11, channel_handle: 2, open_attempt: 3 }]);
     assert.deepEqual(Array.from(ctx.traceLocalBuffer, frame => frame.sequence), [11, 10]);
     const loaded = await ctx.loadTraceFrames();
     opening.resolve(false);
     await restarting;
-    ctx.onCanFrameBatch([{ ...previousFrame, sequence: 13, channel_handle: 2, socketcand_attempt: 4 }]);
+    ctx.onCanFrameBatch([{ ...previousFrame, sequence: 13, channel_handle: 2, open_attempt: 4 }]);
 
     assert.equal(loaded, true);
     assert.deepEqual(Array.from(ctx.traceLocalBuffer, frame => frame.sequence), [13, 12, 11, 10]);
@@ -1530,12 +1530,12 @@ test("the first Socketcand connection after a restart rebinds Trace plots even a
     assert.equal(await ctx.openChannelByHandle(1, true), true);
     assert.equal(series.dbcRevision, 2);
     assert.deepEqual([...remapped.captureDbcs.keys()], [2, 3]);
-    assert.equal(remapped.firstSocketcandAttempt, 3);
+    assert.equal(remapped.firstOpenAttempt, 3);
 
     // A previous connection's batch can arrive after the new open response.
     // Keep frames from this capture, even if a newer attempt is already active.
-    const frame = (sequence, socketcand_attempt) => ({
-        sequence, socketcand_attempt, channel_handle: 1, can_id: 0x123, is_extended: false,
+    const frame = (sequence, open_attempt) => ({
+        sequence, open_attempt, channel_handle: 1, can_id: 0x123, is_extended: false,
         format: "fd", data: [sequence], dlc: 1, timestamp_ms: 100, signals: [],
     });
     ctx.onCanFrameBatch([frame(9, 1), frame(11, 3), frame(12, 4), frame(13, 5)]);
@@ -1568,7 +1568,7 @@ test("stopping capture fills in the final frames before freezing Append Trace", 
 });
 
 test("Latest Trace and plots retain the final CAN FD batch delivered after Stop", async () => {
-    const channel = { open: true, openedInCapture: true, openAttempt: 4, firstSocketcandAttempt: 3,
+    const channel = { open: true, openedInCapture: true, openAttempt: 4, firstOpenAttempt: 3,
         info: { name: "can0", backend: "socketcand" } };
     const row = { dataset: { sequence: "10" } };
     const series = { dbcRevision: 1, data: [] };
@@ -1591,8 +1591,8 @@ test("Latest Trace and plots retain the final CAN FD batch delivered after Stop"
         applyTraceSort() {}, updateTraceEmptyState() {}, updateSignalRange() {}, markPaneDirty() {},
         invoke: async command => assert.equal(command, "close_channel"), requestAnimationFrame: () => 1,
     });
-    const frame = (sequence, socketcand_attempt, channel_handle = 1) => ({
-        sequence, socketcand_attempt, channel_handle, can_id: 0x123, format: "fd",
+    const frame = (sequence, open_attempt, channel_handle = 1) => ({
+        sequence, open_attempt, channel_handle, can_id: 0x123, format: "fd",
         timestamp_ms: 100 + sequence, dlc: 1, data: [sequence], dbc_revision: 1, signals: [sequence, sequence],
     });
 
@@ -1605,6 +1605,35 @@ test("Latest Trace and plots retain the final CAN FD batch delivered after Stop"
     ctx.tracePlotTick();
     ctx.tracePlotTick();
     assert.equal(inlineUpdates, 1);
+});
+
+test("a failed local reopen keeps delayed frames from the previous connection", async () => {
+    const opening = deferred();
+    const channel = {
+        info: { backend: "socketcan" }, config: { mode: "fd" }, open: false, openedInCapture: true,
+        firstOpenAttempt: 1, openAttempt: 1,
+    };
+    const rendered = [];
+    const ctx = harness(["openChannelByHandle", "onCanFrameBatch", "traceKey"], {
+        appRunning: true, channels: new Map([[1, channel]]), nextChannelOpenAttempt: 1,
+        traceMode: "overwrite", traceTabActive: true, traceRowEls: new Map(), traceSeenChannels: new Set(),
+        traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(), traceSeenNoJ1939: false,
+        dbcMessageFor: () => null, buildTraceRow: entry => entry,
+        document: { getElementById: () => ({ appendChild: entry => rendered.push(entry.sequence) }) },
+        applyTraceSort() {}, updateTraceEmptyState() {},
+        invoke: command => {
+            assert.equal(command, "open_channel");
+            return opening.promise;
+        },
+    });
+    const reopen = ctx.openChannelByHandle(1, true);
+    ctx.onCanFrameBatch([{
+        sequence: 10, channel_handle: 1, open_attempt: 1, can_id: 0x123,
+        format: "fd", timestamp_ms: 100, dlc: 12, data: Array(12).fill(0), signals: [],
+    }]);
+    opening.reject("device unavailable");
+    assert.equal(await reopen, false);
+    assert.deepEqual(rendered, [10]);
 });
 
 test("the only local channel can disconnect before its open response without aborting capture", async () => {
@@ -1732,7 +1761,7 @@ test("the Trace Clear button discards in-flight frames up to the backend boundar
     const opening = deferred();
     const channel = { opening: { attempt: 1, frames: [], finished: opening.promise } };
     ctx.channels.set(1, channel);
-    const buffered = { ...frame(7), socketcand_attempt: 1 };
+    const buffered = { ...frame(7), open_attempt: 1 };
     ctx.onCanFrameBatch([buffered]);
     assert.deepEqual(channel.opening.frames, [buffered]);
     ctx.invoke = async () => 7;
@@ -1746,7 +1775,7 @@ test("the Trace Clear button discards in-flight frames up to the backend boundar
     await clear();
     assert.equal(ctx.clearedTraceSequence, 8);
     channel.openAttempt = 1;
-    channel.firstSocketcandAttempt = 1;
+    channel.firstOpenAttempt = 1;
     delete channel.opening;
     opening.resolve();
     assert.equal(await loading, false);
