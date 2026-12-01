@@ -16,7 +16,7 @@ function harness(names, globals) {
     const code = ts.transpileModule([...constants, ...functions].map(n => n.getText(source)).join("\n"), {
         compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
     }).outputText;
-    const context = vm.createContext({ pendingPaneSignals: [], pendingSimMessages: [], startingCapture: null, startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(), firstCaptureFrameSequence: 0, stoppingCapture: null, traceMode: "overwrite", ...globals });
+    const context = vm.createContext({ pendingPaneSignals: [], pendingSimMessages: [], startingCapture: null, startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(), startupFirstFrameSequence: null, firstCaptureFrameSequence: 0, stoppingCapture: null, traceMode: "overwrite", ...globals });
     vm.runInContext(code, context);
     return context;
 }

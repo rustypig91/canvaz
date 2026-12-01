@@ -379,6 +379,7 @@ let startingCapture: Promise<void> | null = null;
 const startupFrames: CanFrameEvent[] = [];
 const startupEarlierFrames = new Map<string, CanFrameEvent>();
 const startupSignalFrames = new Map<string, { min: CanFrameEvent; max: CanFrameEvent; latest: CanFrameEvent }>();
+let startupFirstFrameSequence: number | null = null;
 let firstCaptureFrameSequence = 0;
 let stoppingCapture: Promise<void> | null = null;
 let nextSocketcandAttempt = 0;
@@ -4199,7 +4200,7 @@ async function refreshHardware(startCapture = false): Promise<boolean> {
         const result = await invoke<{ remapped: typeof remapped; first_frame_sequence: number | null }>("reload_backends", { startCapture });
         remapped = result.remapped;
         if (result.first_frame_sequence !== null) {
-            firstCaptureFrameSequence = result.first_frame_sequence;
+            startupFirstFrameSequence = result.first_frame_sequence;
             startupFrames.length = 0;
             startupEarlierFrames.clear();
             startupSignalFrames.clear();
@@ -4302,6 +4303,7 @@ async function startApp(reportMissing = true) {
     try {
         await startingCapture;
     } finally {
+        startupFirstFrameSequence = null;
         startupFrames.length = 0;
         startupEarlierFrames.clear();
         startupSignalFrames.clear();
@@ -4354,11 +4356,7 @@ function reconcileSimMessages(handle: number) {
 
 async function finishStartingCapture(reportMissing: boolean) {
     const requestedStartMs = Date.now();
-    const previousFirstSequence = firstCaptureFrameSequence;
-    if (!await openConfiguredChannels(reportMissing)) {
-        firstCaptureFrameSequence = previousFirstSequence;
-        return;
-    }
+    if (!await openConfiguredChannels(reportMissing)) return;
 
     for (const [handle, ch] of channels) {
         if (ch.info.backend !== "socketcand") reconcileSimMessages(handle);
@@ -4379,6 +4377,8 @@ async function finishStartingCapture(reportMissing: boolean) {
         log("debug", `Could not finalize capture startup: ${error}`);
         return requestedStartMs;
     });
+    firstCaptureFrameSequence = startupFirstFrameSequence ?? firstCaptureFrameSequence;
+    startupFirstFrameSequence = null;
     appRunning = true;
     // Fold the Trace and signal summaries back into the startup stream once.
     const bufferedFrames = new Set(startupFrames);
@@ -5751,7 +5751,7 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
         // Local hardware can produce frames before startup has installed its DBCs.
         if (startingCapture) {
             for (const event of events) {
-                if (event.sequence < firstCaptureFrameSequence) continue;
+                if (event.sequence < (startupFirstFrameSequence ?? firstCaptureFrameSequence)) continue;
                 startupFrames.push(event);
             }
             const evicted = startupFrames.splice(0, Math.max(0, startupFrames.length - traceMaxRows));
@@ -6084,7 +6084,10 @@ async function loadTraceFrames() {
     const history = await invoke<FrameInfo[]>("get_frames", { handle: null, limit: traceMaxRows });
     // A clear or newer load supersedes this response, including project switches.
     if (generation !== traceLoadGeneration || viewPaused) return false;
-    const frames = history.filter(frame => frame.sequence >= firstCaptureFrameSequence && frame.sequence > clearedTraceSequence);
+    // Keep the stopped capture visible until the pending startup commits.
+    const frames = history.filter(frame => frame.sequence >= firstCaptureFrameSequence
+        && frame.sequence > clearedTraceSequence
+        && (startupFirstFrameSequence === null || frame.sequence < startupFirstFrameSequence));
     // The backend can capture frames before the channel-open response installs
     // their DBC. Wait for those opens before creating rows from the snapshot.
     const pendingDbcs = new Set<Promise<void>>();

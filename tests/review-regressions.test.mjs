@@ -15,7 +15,7 @@ function harness(names, globals = {}) {
     const code = ts.transpileModule([...constants, ...functions].map(n => n.getText(source)).join("\n").replaceAll("import.meta.env.DEV", "false"), {
         compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
     }).outputText;
-    const context = vm.createContext({ log() {}, firstCaptureFrameSequence: 0, traceAppendRenderPending: false, tracePendingAppend: [], traceSeenNoMsg: false, lastTraceSequence: 0, clearedTraceSequence: 0, pendingTraceClear: null, viewPaused: false, signalLastSequences: new Map(), ...globals });
+    const context = vm.createContext({ log() {}, firstCaptureFrameSequence: 0, startupFirstFrameSequence: null, traceAppendRenderPending: false, tracePendingAppend: [], traceSeenNoMsg: false, lastTraceSequence: 0, clearedTraceSequence: 0, pendingTraceClear: null, viewPaused: false, signalLastSequences: new Map(), ...globals });
     vm.runInContext(code, context);
     return context;
 }
@@ -1239,7 +1239,7 @@ for (const traceMode of ["append", "overwrite"]) test(`Trace keeps startup CAN F
     const sparseMessage = { id: 0x456, name: "Sparse", signals: [{ name: "Value" }] };
     const ctx = harness(["startApp", "finishStartingCapture", "onCanFrameBatch", "traceKey", "updateSignalRange"], {
         channels: new Map([[1, channel]]), appRunning: false, appStartTime: 0,
-        startingCapture: null, stoppingCapture: null, startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(), firstCaptureFrameSequence: 1,
+        startingCapture: null, stoppingCapture: null, startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(),
         traceMaxRows: 2, traceMode, traceTabActive: false, traceLocalBuffer: [{ sequence: 0 }], traceRowEls: new Map(),
         traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),
         traceSeenNoJ1939: false, traceFilterMsgNames: null, sidebarSnapshot: null,
@@ -1251,7 +1251,7 @@ for (const traceMode of ["append", "overwrite"]) test(`Trace keeps startup CAN F
             assert.equal(command, "finish_capture_start");
             return 80;
         },
-        openConfiguredChannels: () => opened.promise,
+        openConfiguredChannels: () => { ctx.startupFirstFrameSequence = 1; return opened.promise; },
         restoreProjectEntries: () => { restoring.resolve(); return restore.promise; },
         clearTrace: () => { ctx.traceLocalBuffer = []; },
         dbcMessageFor: (_handle, canId) => { assert.equal(channel.dbc.revision, 1); return canId === 0x456 ? sparseMessage : null; },
@@ -1291,6 +1291,7 @@ for (const traceMode of ["append", "overwrite"]) test(`Trace keeps startup CAN F
         assert.equal(byId.get(0x123)?.sequence, 8);
     }
     assert.equal(ctx.appStartTime, 80);
+    assert.equal(ctx.firstCaptureFrameSequence, 1);
     assert.equal(ctx.signalLastValues.get("sparse"), 4);
     assert.equal(ctx.signalLastRaw.get("sparse"), 8);
     assert.equal(ctx.signalMinValues.get("sparse"), 1);
@@ -1395,27 +1396,42 @@ test("paused sidebar actions reject stale definitions after a reconnect", () => 
     assert.deepEqual(lookup(), [editedSignal, editedMessage, editedSignal, editedMessage]);
 });
 
-test("a failed restart leaves the stopped capture's history eligible for display", async () => {
-    const previousTrace = [{ sequence: 12 }];
-    const ctx = harness(["finishStartingCapture"], {
-        firstCaptureFrameSequence: 10,
-        appRunning: false,
-        appStartTime: 100,
-        traceLocalBuffer: previousTrace,
-        openConfiguredChannels: async () => {
-            ctx.firstCaptureFrameSequence = 13;
-            return false;
+test("Append Trace can reload the stopped capture while a restart is pending and then fails", async () => {
+    const opening = deferred();
+    const attempted = deferred();
+    const previousFrame = { sequence: 12, channel_handle: 1, can_id: 0x123, data: [1], signals: [] };
+    const ctx = harness(["startApp", "finishStartingCapture", "openConfiguredChannels", "refreshHardware", "loadTraceFrames"], {
+        firstCaptureFrameSequence: 10, appRunning: false, appStartTime: 100,
+        startingCapture: null, stoppingCapture: null, startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(),
+        channels: new Map([[1, { info: { backend: "socketcan", name: "can0" }, config: {} }]]),
+        ghostChannels: [], pendingPaneSignals: [], pendingSimMessages: [], simEntries: new Map(),
+        traceLocalBuffer: [], traceLoadGeneration: 0, traceMaxRows: 100,
+        traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(), traceSeenNoJ1939: false,
+        renderChannelList() {}, dbcMessageFor: () => null, interleaveFrameSignals: () => [],
+        openChannelByHandle: () => { attempted.resolve(); return opening.promise; },
+        invoke: async command => {
+            if (command === "reload_backends") return {
+                first_frame_sequence: 13,
+                remapped: [{ old_handle: 1, new_handle: 1, backend: "socketcan", available: true }],
+            };
+            assert.equal(command, "get_frames", "a failed restart must not commit a new capture");
+            return [previousFrame];
         },
-        invoke: async () => assert.fail("a failed restart must not commit a new capture"),
         clearTrace: () => assert.fail("the previous Trace must stay visible"),
     });
 
-    await ctx.finishStartingCapture(true);
+    const restarting = ctx.startApp();
+    await attempted.promise;
+    const loaded = await ctx.loadTraceFrames();
+    opening.resolve(false);
+    await restarting;
 
+    assert.equal(loaded, true);
+    assert.deepEqual(Array.from(ctx.traceLocalBuffer, frame => frame.sequence), [12]);
     assert.equal(ctx.firstCaptureFrameSequence, 10);
+    assert.equal(ctx.startupFirstFrameSequence, null);
     assert.equal(ctx.appStartTime, 100);
     assert.equal(ctx.appRunning, false);
-    assert.equal(ctx.traceLocalBuffer, previousTrace);
 });
 
 test("the first Socketcand connection after a restart rebinds Trace plots even after a retry", async () => {

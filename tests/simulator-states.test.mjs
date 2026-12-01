@@ -30,7 +30,7 @@ function harness(kind = "raw", invoke = async () => 42) {
     const row = { querySelector: selector => controls[selector] };
     const ctx = vm.createContext({
         channels: new Map([[1, ch]]), simEntries: new Map([["entry", entry]]), appRunning: true,
-        firstCaptureFrameSequence: 0,
+        firstCaptureFrameSequence: 0, startupFirstFrameSequence: null,
         startingCapture: null, startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(), stoppingCapture: null, nextSocketcandAttempt: 0, traceMode: "overwrite",
         document: { querySelector: () => row, getElementById: id => id === "sim-tx-status" ? footer : count },
         invoke: async (command, args) => command === "finish_capture_start" ? Date.now() : invoke(command, args),
