@@ -292,9 +292,14 @@ impl ChannelData {
             self.stats.last_query = None;
             self.stats.bus_status = None;
         } else {
-            self.frames.clear();
             self.last_frame_timestamps.clear();
             self.stats = ChannelStats::default();
+        }
+    }
+
+    fn discard_frames_before(&mut self, first_sequence: u64) {
+        while self.frames.front().is_some_and(|frame| frame.sequence < first_sequence) {
+            self.frames.pop_front();
         }
     }
 
@@ -499,6 +504,7 @@ pub struct CanManager {
     shared: Arc<Mutex<ManagerShared>>,
     cans: BTreeMap<String, Can>,
     capture_start_ms: Option<u64>,
+    pending_capture_sequence: Option<u64>,
     opening_socketcand: HashMap<u32, OpeningSocketcand>,
     cancelled_socketcand: HashMap<u32, u32>,
 }
@@ -540,7 +546,7 @@ impl CanManager {
 
         let cans = build_cans(&shared);
         Self {
-            app_state, shared, cans, capture_start_ms: None,
+            app_state, shared, cans, capture_start_ms: None, pending_capture_sequence: None,
             opening_socketcand: HashMap::new(), cancelled_socketcand: HashMap::new(),
         }
     }
@@ -897,6 +903,7 @@ impl CanManager {
     pub fn reset(&mut self) {
         self.cancelled_socketcand.clear();
         self.capture_start_ms = None;
+        self.pending_capture_sequence = None;
         self.reset_registrations();
     }
 
@@ -952,8 +959,8 @@ impl CanManager {
             let mut lock = self.shared.lock().map_err(|_| "Lock poisoned".to_string())?;
             lock.channels = channels;
             start_capture.then(|| {
-                // Unavailable channels may never reach open_channel, and
-                // Socketcand can open after the frontend requests history.
+                // Reset cycle times before any channel can open. Retain the
+                // stopped capture's history in case every open attempt fails.
                 for channel in lock.channels.values_mut() {
                     channel.prepare_capture(false);
                 }
@@ -961,6 +968,9 @@ impl CanManager {
                 lock.next_frame_sequence
             })
         };
+        if let Some(sequence) = first_frame_sequence {
+            self.pending_capture_sequence = Some(sequence);
+        }
 
         // canUnloadLibrary() resets the "already initialised" flag inside CANlib
         // so the next canInitializeLibrary() performs a true hardware re-scan.
@@ -1127,8 +1137,17 @@ impl CanManager {
 
     // ── Queries ───────────────────────────────────────────────────────────────
 
-    pub fn capture_start_ms(&self) -> u64 {
-        self.capture_start_ms.unwrap_or_else(now_ms)
+    pub fn finish_capture_start(&mut self) -> Result<u64, String> {
+        if let Some(first_sequence) = self.pending_capture_sequence {
+            let mut shared = self.shared.lock().map_err(|e| e.to_string())?;
+            // Startup workers may already have published frames. Discard only
+            // the previous capture, including on unavailable and remote channels.
+            for channel in shared.channels.values_mut() {
+                channel.discard_frames_before(first_sequence);
+            }
+            self.pending_capture_sequence = None;
+        }
+        Ok(*self.capture_start_ms.get_or_insert_with(now_ms))
     }
 
     pub fn last_frame_sequence(&self) -> Result<u64, String> {
@@ -1662,6 +1681,7 @@ mod tests {
         // A reconnect may keep old samples for the same key and signal name.
         channel.frames[0].dbc_revision = Some(1);
         let mut replacement = channel.frames[0].clone();
+        replacement.sequence = 4;
         replacement.dbc_revision = Some(2);
         replacement.timestamp_ms = 200;
         replacement.signals[0].value = 10.0;
@@ -1678,8 +1698,19 @@ mod tests {
         assert!(channel.stats.last_query.is_none());
 
         channel.prepare_capture(false);
-        assert!(channel.get_signal_history(0x123, "Value", 0, None).is_empty());
         assert_eq!(channel.stats.error_frames, 0);
+        assert_eq!(channel.get_signal_history(0x123, "Value", 0, None).len(), 2);
+
+        // A successful restart removes old frames without dropping captures
+        // that arrived before the frontend finished starting.
+        let mut startup = channel.frames[0].clone();
+        startup.sequence = 5;
+        startup.signals[0].value = 25.0;
+        channel.frames.push_back(startup);
+        channel.discard_frames_before(5);
+        let history = channel.get_signal_history(0x123, "Value", 0, None);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].value, 25.0);
     }
 
     #[test]

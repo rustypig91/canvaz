@@ -1248,7 +1248,7 @@ for (const traceMode of ["append", "overwrite"]) test(`Trace keeps startup CAN F
         sigKeysFor: () => [{ plot: "sparse", trace: "sparse" }],
         simEntries: new Map(), plotPanes: [], document: { getElementById: () => ({ value: "", classList: { add() {} }, appendChild() {} }) },
         invoke: async command => {
-            assert.equal(command, "get_capture_start_ms");
+            assert.equal(command, "finish_capture_start");
             return 80;
         },
         openConfiguredChannels: () => opened.promise,
@@ -1324,7 +1324,7 @@ for (const delayed of [false, true]) test(delayed
         reconcileSimMessages() {}, renderDbcTree() {}, updatePauseViewBtn() {}, updateSimTxStatus() {},
         setPaneCursors() {}, clearPaneZoom() {}, startScrollLoop() {}, startBusStatsPoll() {}, markPaneDirty() {}, syncDatasets() {},
         invoke: async (command, args) => {
-            if (command === "get_capture_start_ms") return 102;
+            if (command === "finish_capture_start") return 102;
             assert.equal(command, "get_signal_history");
             assert.equal(args.dbcRevision, 1);
             return [1, 2, 3, 4].map(sequence => ({ sequence, timestamp_ms: 100 + sequence, value: sequence }));
@@ -1395,6 +1395,29 @@ test("paused sidebar actions reject stale definitions after a reconnect", () => 
     assert.deepEqual(lookup(), [editedSignal, editedMessage, editedSignal, editedMessage]);
 });
 
+test("a failed restart leaves the stopped capture's history eligible for display", async () => {
+    const previousTrace = [{ sequence: 12 }];
+    const ctx = harness(["finishStartingCapture"], {
+        firstCaptureFrameSequence: 10,
+        appRunning: false,
+        appStartTime: 100,
+        traceLocalBuffer: previousTrace,
+        openConfiguredChannels: async () => {
+            ctx.firstCaptureFrameSequence = 13;
+            return false;
+        },
+        invoke: async () => assert.fail("a failed restart must not commit a new capture"),
+        clearTrace: () => assert.fail("the previous Trace must stay visible"),
+    });
+
+    await ctx.finishStartingCapture(true);
+
+    assert.equal(ctx.firstCaptureFrameSequence, 10);
+    assert.equal(ctx.appStartTime, 100);
+    assert.equal(ctx.appRunning, false);
+    assert.equal(ctx.traceLocalBuffer, previousTrace);
+});
+
 test("the only local channel can disconnect before its open response without aborting capture", async () => {
     const opened = deferred();
     const opening = deferred();
@@ -1421,7 +1444,7 @@ test("the only local channel can disconnect before its open response without abo
                 opening.resolve();
                 return opened.promise;
             }
-            assert.equal(command, "get_capture_start_ms");
+            assert.equal(command, "finish_capture_start");
             return 100;
         },
     });

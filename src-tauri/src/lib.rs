@@ -375,8 +375,8 @@ fn remove_periodic(cmd: RemovePeriodicCmd, state: State<'_, TauriState>) -> Resu
 // ── Query commands ────────────────────────────────────────────────────────────
 
 #[tauri::command]
-fn get_capture_start_ms(state: State<'_, TauriState>) -> Result<u64, String> {
-    Ok(state.can_manager.lock().map_err(|e| e.to_string())?.capture_start_ms())
+fn finish_capture_start(state: State<'_, TauriState>) -> Result<u64, String> {
+    state.can_manager.lock().map_err(|e| e.to_string())?.finish_capture_start()
 }
 
 #[tauri::command]
@@ -687,7 +687,7 @@ pub fn run() {
             update_periodic_message,
             update_periodic_frame,
             remove_periodic,
-            get_capture_start_ms,
+            finish_capture_start,
             get_last_frame_sequence,
             get_frames,
             get_signal_history,

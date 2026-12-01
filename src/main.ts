@@ -4344,7 +4344,11 @@ function reconcileSimMessages(handle: number) {
 
 async function finishStartingCapture(reportMissing: boolean) {
     const requestedStartMs = Date.now();
-    if (!await openConfiguredChannels(reportMissing)) return;
+    const previousFirstSequence = firstCaptureFrameSequence;
+    if (!await openConfiguredChannels(reportMissing)) {
+        firstCaptureFrameSequence = previousFirstSequence;
+        return;
+    }
 
     for (const [handle, ch] of channels) {
         if (ch.info.backend !== "socketcand") reconcileSimMessages(handle);
@@ -4361,8 +4365,8 @@ async function finishStartingCapture(reportMissing: boolean) {
     }
 
     // Hardware can receive frames before its first event batch reaches the webview.
-    appStartTime = await invoke<number>("get_capture_start_ms").catch(error => {
-        log("debug", `Could not read the capture start time: ${error}`);
+    appStartTime = await invoke<number>("finish_capture_start").catch(error => {
+        log("debug", `Could not finalize capture startup: ${error}`);
         return requestedStartMs;
     });
     appRunning = true;

@@ -367,7 +367,7 @@ test("Start preserves duplicate offline channels, dependent entries and saved ID
             updateSimTxStatus() {}, restoreProjectEntries: async () => {}, clearTrace: () => {}, startScrollLoop: () => {}, startBusStatsPoll: () => {}, log: () => {},
             openChannelByHandle: async handle => { opened.push(handle); return true; },
             invoke: async (command) => {
-                if (command === "get_capture_start_ms") return Date.now();
+                if (command === "finish_capture_start") return Date.now();
                 if (command === "reload_backends") return {
                     first_frame_sequence: 1,
                     remapped: [
