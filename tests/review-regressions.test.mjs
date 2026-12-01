@@ -1418,6 +1418,76 @@ test("a failed restart leaves the stopped capture's history eligible for display
     assert.equal(ctx.traceLocalBuffer, previousTrace);
 });
 
+test("the first Socketcand connection after a restart rebinds Trace plots even after a retry", async () => {
+    const oldSignal = { name: "Value", message_id: 291, message_name: "Status", unit: "V" };
+    const newSignal = { ...oldSignal, unit: "A" };
+    const oldDbc = { revision: 1, messages: { 291: { signals: [oldSignal] } } };
+    const newDbc = { revision: 2, messages: { 291: { signals: [newSignal] } } };
+    const series = { channel: 1, messageId: 291, signalName: "Value", unit: "V", dbcRevision: 1,
+        followsChannelDbc: false, data: [], lastValue: null };
+    const channel = { info: { backend: "socketcand", name: "can://localhost/vcan0" }, config: {}, open: false, dbc: oldDbc };
+    let response = oldDbc;
+    const ctx = harness(["refreshHardware", "openChannelByHandle", "rebindChannelPlots"], {
+        channels: new Map([[1, channel]]), firstCaptureFrameSequence: 10, nextSocketcandAttempt: 0,
+        sigKeyCache: new Map(), pgnMapCache: new Map(), plotPanes: [{ series: new Map([["Value", series]]) }],
+        ghostChannels: [], pendingPaneSignals: [], pendingSimMessages: [], simEntries: new Map(),
+        startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(),
+        renderChannelList() {}, syncDatasets() {}, updatePaneTitle() {},
+        invoke: async command => {
+            if (command === "reload_backends") {
+                return { first_frame_sequence: 10, remapped: [{ old_handle: 1, new_handle: 1, backend: "socketcand", available: true }] };
+            }
+            assert.equal(command, "open_channel");
+            if (!response) throw new Error("server unavailable");
+            return response;
+        },
+    });
+
+    assert.equal(await ctx.openChannelByHandle(1), true);
+    assert.equal(await ctx.refreshHardware(true), true);
+    const remapped = ctx.channels.get(1);
+    response = null;
+    assert.equal(await ctx.openChannelByHandle(1), false);
+
+    response = newDbc;
+    assert.equal(await ctx.openChannelByHandle(1, true), true);
+    assert.equal(series.dbcRevision, 2);
+    assert.equal(series.unit, "A");
+    assert.deepEqual([...remapped.captureDbcs.keys()], [2]);
+
+    // A later reconnect in the same capture should still retain historical definitions.
+    remapped.open = false;
+    response = { ...newDbc, revision: 3 };
+    assert.equal(await ctx.openChannelByHandle(1, true), true);
+    assert.equal(series.dbcRevision, 2);
+    assert.deepEqual([...remapped.captureDbcs.keys()], [2, 3]);
+});
+
+test("stopping capture fills in the final frames before freezing Append Trace", async () => {
+    const frame = { sequence: 2, channel_handle: 1, can_id: 0x123, format: "fd", dlc: 12,
+        timestamp_ms: 100, direction: "rx", data: Array(12).fill(0), signals: [] };
+    const channel = { open: true, info: { name: "vcan0" } };
+    const calls = [];
+    const ctx = harness(["finishStoppingCapture", "refreshAppendTrace", "loadTraceFrames"], {
+        traceMode: "append", traceTabActive: true, traceLoadGeneration: 0, traceMaxRows: 100,
+        traceLocalBuffer: [{ sequence: 1 }], appRunning: true, simEntries: new Map(), channels: new Map([[1, channel]]),
+        traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(), traceSeenNoJ1939: false,
+        channelRecoveryTimers: new Map(), channelRecoveryTasks: new Map(), failedChannelCloses: new Map(),
+        document: { getElementById: () => ({ classList: { remove() {} } }) },
+        dbcMessageFor: () => null, interleaveFrameSignals: () => [],
+        updateSimTxStatus() {}, updatePauseViewBtn() {}, stopBusStatsPoll() {}, renderChannelList() {},
+        renderAppendTrace() { calls.push("render"); },
+        invoke: async command => {
+            calls.push(command);
+            if (command === "get_frames") return [frame];
+        },
+    });
+
+    await ctx.finishStoppingCapture();
+    assert.deepEqual(calls, ["close_channel", "get_frames", "render"]);
+    assert.deepEqual(Array.from(ctx.traceLocalBuffer, entry => entry.sequence), [2, 1]);
+});
+
 test("the only local channel can disconnect before its open response without aborting capture", async () => {
     const opened = deferred();
     const opening = deferred();

@@ -173,6 +173,7 @@ interface Channel {
     config: ChannelConfig;   // user settings: DBC path + bitrate
     dbc: ParsedDbc | null;   // DBC tree, parsed by open_channel; null until opened
     captureDbcs?: Map<number, ParsedDbc>; // Definitions used by retained capture frames.
+    openedInCapture?: boolean;
     available: boolean;      // interface detected during the last hardware scan
     open: boolean;           // hardware currently open?
     error?: string | null;   // last fatal channel error; cleared on successful open
@@ -2237,7 +2238,11 @@ async function openChannelByHandle(handle: number, resumeCapture = false): Promi
             await failedChannelCloses.get(handle);
             if (ch.opening !== opening) return false;
         }
-        if (!resumeCapture) ch.captureDbcs?.clear();
+        // A Socketcand server may first come online on a recovery attempt.
+        // Only a successful open associates this channel with the capture.
+        const freshCapture = !ch.openedInCapture;
+        if (freshCapture) ch.captureDbcs?.clear();
+        ch.openedInCapture = true;
         if (dbc && dbc.revision !== undefined) {
             const captureDbcs = ch.captureDbcs ??= new Map();
             ch.dbc = captureDbcs.get(dbc.revision) ?? dbc;
@@ -2248,7 +2253,7 @@ async function openChannelByHandle(handle: number, resumeCapture = false): Promi
         sigKeyCache.delete(handle); // key tables are derived from the DBC just replaced
         pgnMapCache.delete(handle);
         ch.socketcandAttempt = opening.socketcandAttempt;
-        if (ch.dbc) rebindChannelPlots(handle, ch.dbc, !resumeCapture);
+        if (ch.dbc) rebindChannelPlots(handle, ch.dbc, freshCapture);
         if (!opening.failed) {
             ch.open = true;
             ch.error = null;
@@ -4209,6 +4214,7 @@ async function refreshHardware(startCapture = false): Promise<boolean> {
     const renamedIds = new Map<string, string>();
     channels.clear();
     for (const [oldHandle, ch] of oldEntries) {
+        if (startCapture) ch.openedInCapture = false;
         const remap = handleMap.get(oldHandle);
         if (remap !== undefined && remap.new_handle === oldHandle) {
             renamedIds.set(`${ch.info.backend}:${ch.info.name}`, `${remap.backend}:${ch.info.name}`);
@@ -4495,6 +4501,8 @@ async function finishStoppingCapture() {
         try { await invoke("close_channel", { channelHandle: handle }); }
         catch (e) { log("debug", `Failed to close channel ${ch.info.name}: ${e}`); }
     }
+    // The last batch can reach the webview after live updates have stopped.
+    if (traceMode === "append") await refreshAppendTrace();
     // Channels are closed so backend periodics are gone; preserve running intent so
     // entries auto-restart on next Start and the UI shows "Armed".
     for (const entry of simEntries.values()) {
@@ -6137,7 +6145,7 @@ async function loadTraceFrames() {
 async function refreshAppendTrace() {
     // The local buffer also holds the frozen rows while paused.
     if (traceAppendRenderPending && traceTabActive) renderAppendTrace();
-    if (viewPaused || !appRunning) return;
+    if (viewPaused) return;
     const loaded = await loadTraceFrames().catch(e => {
         log("debug", `Could not refresh Trace history: ${e}`);
         return false;
@@ -7168,6 +7176,7 @@ function setTraceMode(mode: TraceMode) {
     const clearing = pendingTraceClear;
     clearTrace();
     pendingTraceClear = clearing;
+    if (mode === "append") void refreshAppendTrace();
 }
 
 // Rewrite every rendered sidebar row from the latest value maps. Used on resume
