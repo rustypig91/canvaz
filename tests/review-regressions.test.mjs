@@ -727,6 +727,38 @@ test("both Trace plot actions pass the retained signal and DBC revision after a 
     assert.deepEqual(plots, [[signalRow, 1, messageId, original, 1], [1, original, 1]]);
 });
 
+test("a second plot loads retained history while the first plot has only live samples", async () => {
+    const signal = { name: "Value", message_id: 0x123, message_name: "Status", unit: "V" };
+    const dbc = { revision: 1, messages: { [signal.message_id]: { signals: [signal] } } };
+    const first = { series: new Map() };
+    const second = { series: new Map() };
+    const history = deferred();
+    const ctx = harness(["addSignalToPane", "loadPlotSeriesHistory", "mergePlotHistory", "plotKey", "appendPlotPoint"], {
+        channels: new Map([[1, { dbc }]]), plotPanes: [first, second], appStartTime: 100,
+        invoke: async command => {
+            assert.equal(command, "get_signal_history");
+            return history.promise;
+        },
+        pickPlotColor: () => "red", syncDatasets() {}, updatePaneTitle() {}, updateSignalHighlights() {}, scheduleAutoSave() {},
+    });
+
+    const firstLoad = ctx.addSignalToPane(first, 1, signal);
+    const [firstSeries] = first.series.values();
+    ctx.appendPlotPoint(firstSeries, 2, 0.02, 20);
+    const secondLoad = ctx.addSignalToPane(second, 1, signal);
+    const [secondSeries] = second.series.values();
+    ctx.appendPlotPoint(secondSeries, 2, 0.02, 20);
+    history.resolve([
+        { sequence: 1, timestamp_ms: 110, value: 10 },
+        { sequence: 2, timestamp_ms: 120, value: 20 },
+    ]);
+    await Promise.all([firstLoad, secondLoad]);
+
+    for (const series of [firstSeries, secondSeries]) {
+        assert.deepEqual(Array.from(series.data, point => point.sequence), [1, 2]);
+    }
+});
+
 test("retained Trace plots use only history and live samples from their DBC revision", async () => {
     const messageId = 0x123;
     const oldSignal = { name: "Value", message_id: messageId, message_name: "Status", unit: "V" };

@@ -1200,21 +1200,9 @@ async function addSignalToPane(pane: PlotPane, handle: number, sig: DbcSignal, d
     // while we await the history fetch below.
     pane.series.set(key, series);
 
-    // If another pane already loaded history for this signal, copy from it to
-    // avoid a redundant backend round-trip.
-    let copiedFromExisting = false;
-    for (const other of plotPanes) {
-        if (other === pane) continue;
-        const existing = other.series.get(key);
-        if (existing && existing.dbcRevision === dbcRevision && existing.data.length > 0) {
-            series.data = [...existing.data];
-            series.lastValue = existing.lastValue;
-            copiedFromExisting = true;
-            break;
-        }
-    }
-
-    if (!copiedFromExisting) await loadPlotSeriesHistory(series);
+    // Another pane can have live samples while its history is still loading,
+    // or have pruned samples that the backend still retains.
+    await loadPlotSeriesHistory(series);
 
     // History loading yields to the UI; the pane may have been closed or
     // replaced by another project before the request completes.

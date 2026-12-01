@@ -305,8 +305,10 @@ impl ChannelData {
         self.startup_frames = Some(VecDeque::new());
     }
 
-    fn finish_capture(&mut self) {
-        if let Some(frames) = self.startup_frames.take() {
+    fn finish_capture(&mut self, now: Instant, window: Duration) {
+        if let Some(mut frames) = self.startup_frames.take() {
+            // A quiet channel can stop receiving while other adapters are still opening.
+            Self::evict_expired(&mut frames, now, window);
             self.frames = frames;
         }
     }
@@ -1164,8 +1166,10 @@ impl CanManager {
 
     pub fn finish_capture_start(&mut self) -> Result<u64, String> {
         let mut shared = self.shared.lock().map_err(|e| e.to_string())?;
+        let now = Instant::now();
+        let window = Duration::from_millis(shared.window_ms);
         for channel in shared.channels.values_mut() {
-            channel.finish_capture();
+            channel.finish_capture(now, window);
         }
         Ok(*self.capture_start_ms.get_or_insert_with(now_ms))
     }
@@ -1728,15 +1732,17 @@ mod tests {
         };
         assert_eq!(sequences(&channel), [3, 4]);
         assert_eq!(channel.get_signal_history(0x123, "Value", 0, None).len(), 2);
+        let startup = channel.startup_frames.as_ref().unwrap();
+        assert_eq!(startup.iter().map(|frame| frame.sequence).collect::<Vec<_>>(), [6, 7, 8]);
 
-        channel.finish_capture();
+        // The channel went quiet while the rest of the capture was starting.
+        channel.finish_capture(now + Duration::from_millis(121), Duration::from_millis(100));
         let history = channel.get_signal_history(0x123, "Value", 0, None);
         assert_eq!(
             history.iter().map(|sample| (sample.sequence, sample.timestamp_ms)).collect::<Vec<_>>(),
-            [(6, 200_000), (7, 900), (8, 901)]
+            [(7, 900), (8, 901)]
         );
         assert_eq!(history[0].value, 25.0);
-        ChannelData::evict_expired(&mut channel.frames, now + Duration::from_millis(121), Duration::from_millis(100));
         assert_eq!(sequences(&channel), [7, 8]);
     }
 
