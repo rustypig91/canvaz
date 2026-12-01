@@ -5,7 +5,7 @@ import vm from "node:vm";
 import ts from "typescript";
 
 const source = ts.createSourceFile("main.ts", readFileSync(new URL("../src/main.ts", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
-const functions = source.statements.filter(n => ts.isFunctionDeclaration(n) && ["updateTraceEmptyState", "onCanFrameBatch", "applyTraceFilter", "openChannelByHandle", "interleaveFrameSignals"].includes(n.name?.text));
+const functions = source.statements.filter(n => ts.isFunctionDeclaration(n) && ["updateTraceEmptyState", "onCanFrameBatch", "applyTraceEntries", "appendTraceEntries", "renderAppendTrace", "applyTraceFilter", "openChannelByHandle", "rebindChannelPlots", "interleaveFrameSignals", "trimTraceRows"].includes(n.name?.text));
 const code = ts.transpileModule(functions.map(fn => fn.getText(source)).join("\n"), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
 
 function harness() {
@@ -16,7 +16,8 @@ function harness() {
         elements.set(id, { rows: [], hidden: false, textContent: "", click: () => clicks.push(id) });
     }
     const context = vm.createContext({ document: { getElementById: id => elements.get(id) },
-        channels: new Map(), ghostChannels: [], traceLocalBuffer: [], appRunning: false, viewPaused: false,
+        channels: new Map(), ghostChannels: [], plotPanes: [], traceLocalBuffer: [], traceMaxRows: 1000, traceAppendRenderPending: false,
+        firstCaptureFrameSequence: 0, startupFirstFrameSequence: null, nextChannelOpenAttempt: 0, lastTraceSequence: 0, clearedTraceSequence: 0, pendingTraceClear: null, appRunning: false, viewPaused: false, tipTarget: null,
         anyFilterActive: () => context.filtered, filtered: false });
     vm.runInContext(code, context);
     return { context, elements, clicks, title: () => elements.get("trace-empty-title").textContent,
@@ -98,13 +99,13 @@ test("Socketcand frames wait for their DBC and frames from a cancelled open are 
     Object.assign(h.context, {
         appRunning: true, traceMode: "append", traceTabActive: false,
         traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),
-        traceLastTs: new Map(), traceKey: (_handle, id) => id, traceSeenNoJ1939: false, traceSeenNoMsg: false,
+        traceLastFrame: new Map(), traceKey: (_handle, id) => id, traceSeenNoJ1939: false, traceSeenNoMsg: false,
         dbcMessageFor: () => { names.push(remote.dbc.name); return null; },
-        sigKeyCache: new Map(), pgnMapCache: new Map(), nextSocketcandAttempt: 1,
+        sigKeyCache: new Map(), pgnMapCache: new Map(), nextChannelOpenAttempt: 1,
         invoke: () => new Promise(resolve => { openChannel = resolve; }),
         log: (_level, message) => assert.fail(message),
     });
-    const frame = (id, attempt) => ({ channel_handle: 1, socketcand_attempt: attempt, can_id: id,
+    const frame = (id, attempt) => ({ sequence: id, channel_handle: 1, open_attempt: attempt, can_id: id,
         timestamp_ms: id, data: [], dlc: 0, signals: [] });
     const opening = h.context.openChannelByHandle(1);
     h.context.onCanFrameBatch([frame(1, 1), frame(2, 2)]);
@@ -116,6 +117,72 @@ test("Socketcand frames wait for their DBC and frames from a cancelled open are 
     h.context.onCanFrameBatch([frame(3, 1), frame(4, 2)]);
     assert.deepEqual([...h.context.traceSeenCanIds], [2, 4]);
 });
+
+test("local CAN FD frames wait for the DBC that decoded them during a reconnect", async () => {
+    const h = harness();
+    const local = channel({ info: { backend: "socketcan", name: "can0" }, dbc: { name: "Old" } });
+    h.context.channels.set(1, local);
+    let finishOpen;
+    const decoded = [];
+    Object.assign(h.context, {
+        appRunning: true, traceMode: "append", traceTabActive: false,
+        traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),
+        traceLastFrame: new Map(), traceKey: (_handle, id) => id, traceSeenNoJ1939: false, traceSeenNoMsg: false,
+        dbcMessageFor: (_handle, _canId, _isExtended, id) => { decoded.push([local.dbc.name, id]); return null; },
+        sigKeyCache: new Map(), pgnMapCache: new Map(),
+        invoke: () => new Promise(resolve => { finishOpen = resolve; }),
+        log: (_level, message) => assert.fail(message),
+    });
+    const opening = h.context.openChannelByHandle(1, true);
+    h.context.onCanFrameBatch([{
+        sequence: 1, channel_handle: 1, can_id: 0x123, dbc_message_id: 0x123, format: "fd", is_extended: true,
+        timestamp_ms: 1, data: Array(12).fill(0), dlc: 12, signals: [],
+    }]);
+    assert.deepEqual(decoded, []);
+    finishOpen({ name: "New" });
+    assert.equal(await opening, true);
+    assert.deepEqual(decoded, [["New", 0x123]]);
+    assert.deepEqual([...h.context.traceSeenCanIds], [0x123]);
+});
+
+for (const backend of ["socketcan", "socketcand"]) {
+    test(`${backend}: a failed reconnect retains frames received before its open response`, async () => {
+        const h = harness();
+        const ch = channel({ info: { backend, name: "can0" }, dbc: { name: "Old" } });
+        const decoded = [];
+        let finishOpen, finishClose;
+        const closing = new Promise(resolve => { finishClose = resolve; });
+        h.context.channels.set(1, ch);
+        Object.assign(h.context, {
+            appRunning: true, traceMode: "append", traceTabActive: false,
+            traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),
+            traceSeenNoJ1939: false, traceSeenNoMsg: false,
+            dbcMessageFor: (_handle, id) => { decoded.push([ch.dbc.name, id]); return null; },
+            sigKeyCache: new Map(), pgnMapCache: new Map(),
+            failedChannelCloses: new Map([[1, closing]]),
+            invoke: () => new Promise(resolve => { finishOpen = resolve; }),
+            log: (_level, message) => assert.fail(message),
+        });
+        const frame = sequence => ({
+            sequence, channel_handle: 1, open_attempt: ch.opening.attempt,
+            can_id: sequence, timestamp_ms: sequence, format: "fd", data: [], dlc: 0, signals: [],
+        });
+        const opening = h.context.openChannelByHandle(1, true);
+        h.context.onCanFrameBatch([frame(1)]);
+        ch.opening.failed = true;
+        ch.error = "Disconnected";
+        finishOpen({ name: "New" });
+        await new Promise(setImmediate);
+        h.context.onCanFrameBatch([frame(2)]);
+        assert.deepEqual(decoded, []);
+        finishClose();
+        assert.equal(await opening, true);
+        assert.equal(ch.open, false);
+        assert.equal(ch.error, "Disconnected");
+        assert.deepEqual(decoded, [["New", 1], ["New", 2]]);
+        assert.deepEqual([...h.context.traceSeenCanIds], [1, 2]);
+    });
+}
 
 test("retained frames follow signal names when the DBC changes during a reconnect", () => {
     const h = harness();
@@ -132,11 +199,11 @@ for (const mode of ["overwrite", "append"]) {
         const tbody = h.elements.get("trace-tbody");
         tbody.appendChild = row => tbody.rows.push(row);
         tbody.insertBefore = fragment => tbody.rows.unshift(...fragment.rows);
-        Object.defineProperty(tbody, "innerHTML", { set: () => { tbody.rows = []; } });
+        tbody.replaceChildren = fragment => { tbody.rows = [...fragment.rows]; };
         h.context.document.createDocumentFragment = () => ({ rows: [], appendChild(row) { this.rows.push(row); } });
         Object.assign(h.context, {
             appRunning: true, traceMode: mode, traceTabActive: true, filtered: true,
-            traceEntryRows: new WeakMap(), traceMaxRows: 2, traceSortCol: null, traceRowEls: new Map(), traceLastTs: new Map(),
+            traceEntryRows: new WeakMap(), traceMaxRows: 2, traceSortCol: null, traceRowEls: new Map(), traceLastFrame: new Map(),
             traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),
             traceSeenNoMsg: false, traceSeenNoJ1939: false,
             signalValueEls: new Map(), signalRangeEls: new Map(),
@@ -152,7 +219,7 @@ for (const mode of ["overwrite", "append"]) {
             applyTraceSort() {}, destroyAllTracePlots() {}, updateClearFiltersBtn() {}, scheduleAutoSave() {},
         });
         h.context.channels.set(1, channel({ open: true }));
-        const event = id => ({ channel_handle: 1, can_id: id, timestamp_ms: id, data: [], dlc: 0, signals: [] });
+        const event = id => ({ sequence: id, channel_handle: 1, can_id: id, timestamp_ms: id, data: [], dlc: 0, signals: [] });
         h.context.onCanFrameBatch([event(1)]);
         assert.equal(h.title(), "All frames are hidden by filters");
         h.context.onCanFrameBatch([event(2), event(3)]);

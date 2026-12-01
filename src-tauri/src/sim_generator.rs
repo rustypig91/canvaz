@@ -141,12 +141,13 @@ fn apply_generated(
 
 /// Build the per-tick payload closure for a periodic message with generators.
 /// `values` holds the constant (UI-entered) physical values; signals present in
-/// `gens` override or post-process them. Waveform phase and counter state start
-/// fresh — callers rebuild the source on every parameter change.
+/// `gens` override or post-process them. Checksums include any CAN FD padding.
+/// Waveform phase and counter state start fresh on every parameter change.
 pub fn build_frame_source(
     msg: ParsedMessage,
     values: HashMap<String, f64>,
     gens: HashMap<String, SignalGen>,
+    wire_len: usize,
 ) -> FrameDataSource {
     let start = Instant::now();
     let mut counters: HashMap<String, u64> = HashMap::new();
@@ -159,6 +160,7 @@ pub fn build_frame_source(
             }
         }
         let mut buf = msg.encode_signals(&vals);
+        buf.resize(wire_len, 0);
         apply_generated(&msg, &gens, &vals, &mut counters, &mut buf);
         buf
     })
@@ -215,7 +217,7 @@ mod tests {
         let msg = dbc.messages.get(&512).expect("message");
         let gens: HashMap<String, SignalGen> = [("Count".to_string(), SignalGen::Counter)].into();
         let values: HashMap<String, f64> = [("Speed".to_string(), 100.0)].into();
-        let mut source = build_frame_source(msg.clone(), values, gens);
+        let mut source = build_frame_source(msg.clone(), values, gens, 8);
 
         // 4-bit counter: values 0..=15 then wrap to 0.
         for expected in (0..18).map(|i| i % 16) {
@@ -240,7 +242,7 @@ mod tests {
         ]
         .into();
         let values: HashMap<String, f64> = [("Speed".to_string(), 250.0)].into();
-        let mut source = build_frame_source(msg.clone(), values, gens);
+        let mut source = build_frame_source(msg.clone(), values, gens, 8);
 
         let buf = source();
         let expected: u8 = buf[..7].iter().fold(0, |a, b| a ^ b);

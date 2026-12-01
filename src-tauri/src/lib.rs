@@ -21,6 +21,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use app_state::AppState;
+use can_communication::{ChannelCapabilities, ChannelSettings, FrameFormat, FrameUpdate, TxFormat};
 use can_manager::{CanManager, ChannelInfo, FrameInfo, ManagerState, SignalSample};
 use dbc_parser::ParsedDbc;
 use project::Project;
@@ -38,6 +39,7 @@ struct TauriState {
     demo_dir: tempfile::TempDir,
     app_state: Arc<AppState>,
     can_manager: ManagerState,
+    capture_state: Arc<Mutex<can_manager::ManagerShared>>,
     sys: Mutex<System>,
     // Cached on first system_resources call; None = not yet discovered.
     webkit_pids: Mutex<Option<Vec<Pid>>>,
@@ -109,20 +111,24 @@ fn created_channels(state: State<'_, TauriState>) -> Result<Vec<ChannelInfo>, St
 async fn open_channel(
     channel_handle: u32,
     bitrate: u32,
+    mode: Option<FrameFormat>,
+    data_bitrate: Option<u32>,
     listen_only: Option<bool>,
     dbc_path: Option<String>,
     protocol: Option<String>,
     resume_capture: Option<bool>,
-    socketcand_attempt: Option<u32>,
+    open_attempt: Option<u32>,
     state: State<'_, TauriState>,
 ) -> Result<Option<ParsedDbc>, String> {
     let can_manager = Arc::clone(&state.can_manager);
     let proto = can_manager::Protocol::from_config(protocol.as_deref());
-    let listen_only = listen_only.unwrap_or(false);
+    let settings = ChannelSettings {
+        bitrate, mode: mode.unwrap_or_default(), data_bitrate, listen_only: listen_only.unwrap_or(false),
+    };
     let result = tauri::async_runtime::spawn_blocking(move || {
         CanManager::open_channel(
-            &can_manager, channel_handle, bitrate, listen_only, dbc_path.as_deref(), proto,
-            resume_capture.unwrap_or(false), socketcand_attempt,
+            &can_manager, channel_handle, settings, dbc_path.as_deref(), proto,
+            resume_capture.unwrap_or(false), open_attempt,
         )
     })
     .await
@@ -139,7 +145,7 @@ async fn open_channel(
 }
 
 #[tauri::command]
-fn close_channel(channel_handle: u32, socketcand_attempt: Option<u32>, state: State<'_, TauriState>) -> Result<(), String> {
+fn close_channel(channel_handle: u32, socketcand_attempt: Option<u32>, state: State<'_, TauriState>) -> Result<bool, String> {
     debug!("Close channel request: handle={channel_handle}");
     state.can_manager.lock().map_err(|e| e.to_string())?.close_channel(channel_handle, socketcand_attempt)
 }
@@ -162,6 +168,7 @@ fn reset_backend(state: State<'_, TauriState>) -> Result<(), String> {
 #[derive(Serialize)]
 struct RemappedChannel {
     old_handle: u32,
+    capabilities: Option<ChannelCapabilities>,
     new_handle: u32,
     /// Backend the channel resolved to after the reload — may differ from the
     /// backend it had before when the name moved backends.
@@ -169,18 +176,27 @@ struct RemappedChannel {
     available: bool,
 }
 
+#[derive(Serialize)]
+struct ReloadedBackends {
+    remapped: Vec<RemappedChannel>,
+    first_frame_sequence: Option<u64>,
+}
+
 #[tauri::command]
-fn reload_backends(start_capture: Option<bool>, state: State<'_, TauriState>) -> Result<Vec<RemappedChannel>, String> {
-    let remapped = state.can_manager.lock().map_err(|e| e.to_string())?.reload_backends(start_capture.unwrap_or(false));
-    Ok(remapped
+fn reload_backends(start_capture: Option<bool>, state: State<'_, TauriState>) -> Result<ReloadedBackends, String> {
+    let (remapped, first_frame_sequence) = state.can_manager.lock().map_err(|e| e.to_string())?
+        .reload_backends(start_capture.unwrap_or(false))?;
+    let remapped = remapped
         .into_iter()
         .map(|(old_handle, created)| RemappedChannel {
             old_handle,
+            capabilities: created.capabilities,
             new_handle: created.handle,
             backend: created.backend,
             available: created.available,
         })
-        .collect())
+        .collect();
+    Ok(ReloadedBackends { remapped, first_frame_sequence })
 }
 
 /// Parse a DBC file from disk. Lets the frontend show a channel's signal tree
@@ -194,6 +210,8 @@ fn parse_dbc(path: String) -> Result<ParsedDbc, String> {
 
 #[derive(Deserialize)]
 struct SendMessageCmd {
+    #[serde(flatten)]
+    tx: TxFormat,
     channel_handle: u32,
     message_id: u32,
     signal_values: HashMap<String, f64>,
@@ -209,11 +227,13 @@ fn send_message(cmd: SendMessageCmd, state: State<'_, TauriState>) -> Result<(),
         .can_manager
         .lock()
         .map_err(|e| e.to_string())?
-        .send_message(cmd.channel_handle, cmd.message_id, &cmd.signal_values, &cmd.generators)
+        .send_message(cmd.channel_handle, cmd.message_id, &cmd.signal_values, &cmd.generators, cmd.tx)
 }
 
 #[derive(Deserialize)]
 struct SendFrameCmd {
+    #[serde(flatten)]
+    tx: TxFormat,
     channel_handle: u32,
     can_id: u32,
     data: Vec<u8>,
@@ -228,11 +248,13 @@ fn send_frame(cmd: SendFrameCmd, state: State<'_, TauriState>) -> Result<(), Str
         .can_manager
         .lock()
         .map_err(|e| e.to_string())?
-        .send_frame(cmd.channel_handle, cmd.can_id, cmd.data, cmd.is_extended)
+        .send_frame(cmd.channel_handle, cmd.can_id, cmd.data, cmd.is_extended, cmd.tx)
 }
 
 #[derive(Deserialize)]
 struct AddPeriodicFrameCmd {
+    #[serde(flatten)]
+    tx: TxFormat,
     channel_handle: u32,
     can_id: u32,
     data: Vec<u8>,
@@ -248,6 +270,7 @@ fn add_periodic_frame(cmd: AddPeriodicFrameCmd, state: State<'_, TauriState>) ->
     state.can_manager.lock().map_err(|e| e.to_string())?.add_periodic_frame(
         cmd.channel_handle,
         RawFrame {
+            metadata: cmd.tx.metadata(FrameFormat::Classical),
             can_id: cmd.can_id,
             is_extended: cmd.is_extended.unwrap_or(cmd.can_id > 0x7FF),
             data: cmd.data,
@@ -260,6 +283,8 @@ fn add_periodic_frame(cmd: AddPeriodicFrameCmd, state: State<'_, TauriState>) ->
 
 #[derive(Deserialize)]
 struct AddPeriodicMessageCmd {
+    #[serde(flatten)]
+    tx: TxFormat,
     channel_handle: u32,
     message_id: u32,
     signal_values: HashMap<String, f64>,
@@ -278,11 +303,14 @@ fn add_periodic_message(cmd: AddPeriodicMessageCmd, state: State<'_, TauriState>
         &cmd.signal_values,
         &cmd.generators,
         cmd.period_ms,
+        cmd.tx,
     )
 }
 
 #[derive(Deserialize)]
 struct UpdatePeriodicMessageCmd {
+    #[serde(flatten)]
+    tx: TxFormat,
     channel_handle: u32,
     periodic_handle: u64,
     message_id: u32,
@@ -303,25 +331,29 @@ fn update_periodic_message(cmd: UpdatePeriodicMessageCmd, state: State<'_, Tauri
         &cmd.signal_values,
         &cmd.generators,
         cmd.period_ms,
+        cmd.tx,
     )
 }
 
 #[derive(Deserialize)]
 struct UpdatePeriodicFrameCmd {
+    can_id: Option<u32>,
+    is_extended: Option<bool>,
+    #[serde(flatten)]
+    tx: TxFormat,
     channel_handle: u32,
     periodic_handle: u64,
     data: Vec<u8>,
     period_ms: u64,
 }
 
-/// Swap a running periodic raw frame's data/period in place (id and frame
-/// format changes still go through remove + add).
+/// Update a running periodic raw frame in place.
 #[tauri::command]
 fn update_periodic_frame(cmd: UpdatePeriodicFrameCmd, state: State<'_, TauriState>) -> Result<(), String> {
     state.can_manager.lock().map_err(|e| e.to_string())?.update_periodic_frame(
         cmd.channel_handle,
         cmd.periodic_handle,
-        cmd.data,
+        FrameUpdate { data: cmd.data, can_id: cmd.can_id, is_extended: cmd.is_extended, tx: cmd.tx },
         cmd.period_ms,
     )
 }
@@ -344,28 +376,48 @@ fn remove_periodic(cmd: RemovePeriodicCmd, state: State<'_, TauriState>) -> Resu
 // ── Query commands ────────────────────────────────────────────────────────────
 
 #[tauri::command]
-fn get_frames(handle: Option<u32>, limit: Option<usize>, state: State<'_, TauriState>) -> Result<Vec<FrameInfo>, String> {
-    Ok(state
-        .can_manager
-        .lock()
-        .map_err(|e| e.to_string())?
-        .get_frames(handle, limit.unwrap_or(100)))
+fn finish_capture_start(state: State<'_, TauriState>) -> Result<u64, String> {
+    state.can_manager.lock().map_err(|e| e.to_string())?.finish_capture_start()
 }
 
 #[tauri::command]
-fn get_signal_history(
+async fn get_last_frame_sequence(state: State<'_, TauriState>) -> Result<u64, String> {
+    let capture = Arc::clone(&state.capture_state);
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(capture.lock().map_err(|e| e.to_string())?.last_frame_sequence())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn get_frames(handle: Option<u32>, limit: Option<usize>, state: State<'_, TauriState>) -> Result<Vec<FrameInfo>, String> {
+    let capture = Arc::clone(&state.capture_state);
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(capture.lock().map_err(|e| e.to_string())?.get_frames(handle, limit.unwrap_or(100)))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn get_signal_history(
     handle: u32,
     message_id: u32,
     signal_name: String,
     since_ms: u64,
+    dbc_revision: Option<u32>,
     state: State<'_, TauriState>,
 ) -> Result<Vec<SignalSample>, String> {
     debug!("get_signal_history: handle={handle}, message_id={message_id:#x}, signal_name={signal_name}, since_ms={since_ms}");
-    Ok(state
-        .can_manager
-        .lock()
-        .map_err(|e| e.to_string())?
-        .get_signal_history(handle, message_id, &signal_name, since_ms))
+    // Retained plots are available while an adapter open waits for credentials.
+    let capture = Arc::clone(&state.capture_state);
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(capture.lock().map_err(|e| e.to_string())?
+            .get_signal_history(handle, message_id, &signal_name, since_ms, dbc_revision))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Per-channel bus statistics (frames/sec, bus load, error counters); polled
@@ -597,6 +649,7 @@ pub fn run() {
                 #[cfg(feature = "demo")]
                 demo_dir: tempfile::tempdir()?,
                 app_state,
+                capture_state: manager.capture_state(),
                 can_manager: Arc::new(Mutex::new(manager)),
                 sys: Mutex::new(System::new()),
                 webkit_pids: Mutex::new(None),
@@ -640,6 +693,8 @@ pub fn run() {
             update_periodic_message,
             update_periodic_frame,
             remove_periodic,
+            finish_capture_start,
+            get_last_frame_sequence,
             get_frames,
             get_signal_history,
             get_bus_stats,

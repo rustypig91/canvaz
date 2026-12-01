@@ -5,7 +5,7 @@ import vm from "node:vm";
 import ts from "typescript";
 
 const source = ts.createSourceFile("main.ts", readFileSync(new URL("../src/main.ts", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
-const names = ["traceFilterCriteria", "anyFilterActive", "clearAllFilters", "setupTraceHeaders"];
+const names = ["traceFilterCriteria", "anyFilterActive", "clearAllFilters", "parseByte", "setupTraceHeaders"];
 const code = ts.transpileModule(source.statements.filter(n => ts.isFunctionDeclaration(n) && names.includes(n.name?.text)).map(n => n.getText(source)).join("\n"), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
 function harness() {
     const context = vm.createContext({
@@ -36,7 +36,7 @@ test("summaries include empty selections, unnamed messages, J1939 and each range
     assert.equal(texts.msg, "Message: (no message), <Engine>");
     assert.equal(texts.pgn, "PGN: (non-J1939), 61444");
     assert.equal(texts.broadcast, "PGN type: Destination-specific");
-    assert.equal(texts["data-63"], "Data byte 63: 0xFF");
+    assert.equal(texts["data-63"], "Data byte 64: 0xFF");
     for (const criterion of criteria) {
         const before = h.traceFilterCriteria().length;
         criterion.clear();
@@ -53,6 +53,16 @@ test("clear all removes every criterion and preserves byte count", () => {
     assert.equal(h.traceFilterCriteria().length, 0);
     assert.equal(h.traceFilterData.length, 64);
     assert.equal(h.anyFilterActive(), false);
+});
+
+test("data byte filters distinguish decimal and hexadecimal and reject partial values", () => {
+    const h = harness();
+    for (const [input, value] of [["10", 10], ["0x10", 16], ["0X09", 9], ["FF", 255], ["255", 255]]) {
+        assert.equal(h.parseByte(input), value, input);
+    }
+    for (const input of ["", "0x", "0xGG", "1.5", "1 2", "12G", "-1", "256"]) {
+        assert.equal(h.parseByte(input), null, input);
+    }
 });
 
 for (const focusedInSummary of [true, false]) {
@@ -75,19 +85,21 @@ for (const focusedInSummary of [true, false]) {
 for (const mode of ["append", "overwrite"]) {
     test(`applying a filter refreshes controls and saves changes in ${mode} mode`, () => {
         const h = harness();
-        const applyCode = ts.transpileModule(source.statements.find(n => ts.isFunctionDeclaration(n) && n.name?.text === "applyTraceFilter").getText(source), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+        const traceFunctions = source.statements.filter(n => ts.isFunctionDeclaration(n) && ["applyTraceFilter", "renderAppendTrace"].includes(n.name?.text));
+        const applyCode = ts.transpileModule(traceFunctions.map(n => n.getText(source)).join("\n"), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
         const tbody = { rows: [], innerHTML: "" };
         let controlsUpdated = 0;
         let saves = 0;
         let emptyStateUpdated = 0;
         Object.assign(h, {
-            traceMode: mode, traceLocalBuffer: [],
-            document: { getElementById: () => tbody },
+            traceMode: mode, traceLocalBuffer: [], traceAppendRenderPending: false,
+            document: { getElementById: () => tbody, createDocumentFragment: () => ({}) },
             destroyAllTracePlots() {}, applyTraceSort() {},
             updateClearFiltersBtn() { controlsUpdated++; },
             scheduleAutoSave() { saves++; },
             updateTraceEmptyState() { emptyStateUpdated++; },
         });
+        tbody.replaceChildren = () => {};
         vm.runInContext(applyCode, h);
         h.traceFilterDir = new Set(["rx"]);
         const criterion = h.traceFilterCriteria()[0];

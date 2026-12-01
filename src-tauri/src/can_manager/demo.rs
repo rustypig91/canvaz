@@ -9,12 +9,15 @@ impl CanManager {
 
 fn demo_channel(dbc: ParsedDbc, start_ms: u64) -> ChannelData {
     let mut channel = ChannelData::new(ChannelInfo {
+        capabilities: None,
         backend: "CAN".into(),
         name: "Powertrain CAN".into(),
     });
     channel.bitrate = 500_000;
     channel.listen_only = true;
     channel.dbc = Some(Arc::new(dbc.clone()));
+    let captured_until = Instant::now();
+    let captured_from = captured_until.checked_sub(Duration::from_secs(30)).unwrap_or(captured_until);
     for tick in 0..=300 {
         let t = tick as f64 / 10.0;
         let wave = (t * 0.55).sin();
@@ -38,17 +41,31 @@ fn demo_channel(dbc: ParsedDbc, start_ms: u64) -> ChannelData {
             let message = &dbc.messages[&id];
             let data = message.encode_signals(&values);
             let decoded = message.decode_data(&data);
+            let timestamp_ms = start_ms + tick * 100;
+            let direction = if id == 768 { "tx" } else { "rx" };
+            let cycle_time_ms = channel.track_cycle_time(TraceFrameKey {
+                can_id: id,
+                is_extended: false,
+                format: FrameFormat::Classical,
+                direction,
+                reassembled: false,
+            }, timestamp_ms);
             channel.frames.push_back(StoredFrame {
+                sequence: channel.frames.len() as u64 + 1,
+                captured_at: captured_from + Duration::from_millis(tick * 100),
+                metadata: Default::default(),
                 can_id: id,
                 is_extended: false,
                 data,
-                timestamp_ms: start_ms + tick * 100,
-                direction: if id == 768 { "tx" } else { "rx" },
+                timestamp_ms,
+                cycle_time_ms,
+                direction,
                 message_name: Some(decoded.name),
                 j1939: None,
                 reassembled: false,
                 error: None,
                 dbc_msg_id: Some(id),
+                dbc_revision: Some(dbc.revision),
                 signals: decoded
                     .signals
                     .into_iter()
@@ -93,7 +110,7 @@ mod tests {
         assert_eq!(channel.frames.front().unwrap().timestamp_ms, 1000);
         assert_eq!(channel.frames.back().unwrap().timestamp_ms, 31000);
         assert!(channel.frames.iter().all(|f| f.message_name.is_some() && !f.signals.is_empty()));
-        let rpm = channel.get_signal_history(256, "EngineRPM", 0);
+        let rpm = channel.get_signal_history(256, "EngineRPM", 0, None);
         assert_eq!(rpm.len(), 301);
         assert!(rpm.iter().any(|sample| sample.value > 3500.0));
         assert!(rpm.iter().any(|sample| sample.value < 1500.0));

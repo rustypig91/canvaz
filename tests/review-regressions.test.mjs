@@ -6,12 +6,22 @@ import ts from "typescript";
 
 const source = ts.createSourceFile("main.ts", readFileSync(new URL("../src/main.ts", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
 function harness(names, globals = {}) {
+    names = [...new Set([...names, "defaultSimFormat", "restoreSimMessageTransmission", "simFormatControls", "simFormatError", "canRegisterSim"])];
+    if (names.includes("onCanFrameBatch")) names.push("applyTraceEntries", "appendTraceEntries");
+    if (names.includes("finishStoppingCapture") && !names.includes("plotWindowEnd")) names.push("plotWindowEnd");
+    const constants = source.statements.filter(n => ts.isVariableStatement(n)
+        && n.declarationList.declarations.some(d => d.name.getText(source) === "FD_LENGTHS"));
     const functions = source.statements.filter(n => ts.isFunctionDeclaration(n) && names.includes(n.name?.text));
     assert.equal(functions.length, names.length);
-    const code = ts.transpileModule(functions.map(n => n.getText(source)).join("\n").replaceAll("import.meta.env.DEV", "false"), {
+    const code = ts.transpileModule([...constants, ...functions].map(n => n.getText(source)).join("\n").replaceAll("import.meta.env.DEV", "false"), {
         compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
     }).outputText;
-    const context = vm.createContext({ log() {}, ...globals });
+    const context = vm.createContext({
+        log() {}, firstCaptureFrameSequence: 0, startupFirstFrameSequence: null, startupPreviousChannels: null,
+        nextChannelOpenAttempt: 0, traceAppendRenderPending: false, tracePendingAppend: [], traceSeenNoMsg: false,
+        lastTraceSequence: 0, clearedTraceSequence: 0, pendingTraceClear: null, viewPaused: false, signalLastSequences: new Map(),
+        appStartTime: 0, stoppedPlotWindowEnd: 0, plotPanes: [], tracePlots: new Map(), ...globals,
+    });
     vm.runInContext(code, context);
     return context;
 }
@@ -22,8 +32,8 @@ function deferred() {
 }
 function simHarness(invoke) {
     const entry = { kind: "raw", channel: 1, canId: 0x123, isExtended: false, dlc: 1, data: [0], periodMs: 100, running: false, periodicHandle: null };
-    const ctx = harness(["startSim", "stopSim", "queueSimOperation", "removeSimEntry", "updateRunningSim"], {
-        invoke, simEntries: new Map([["raw", entry]]), channels: new Map([[1, { open: true }]]), appRunning: true,
+    const ctx = harness(["startSim", "sendSimOnce", "stopSim", "queueSimOperation", "removeSimEntry", "updateRunningSim"], {
+        invoke, simEntries: new Map([["raw", entry]]), channels: new Map([[1, { open: true, config: { mode: "fd" } }]]), appRunning: true,
         document: { querySelector: () => null }, scheduleAutoSave() {}, updateSimTxStatus() {}, updateSignalHighlights() {},
     });
     return { ctx, entry };
@@ -189,8 +199,55 @@ test("standard and extended IDs have separate trace, decoding and plot identitie
     assert.notEqual(ctx.traceKey(1, std.id, "rx", false), ctx.traceKey(1, ext.id, "rx", true));
     assert.equal(ctx.dbcMessageFor(1, 0x123, false), std);
     assert.equal(ctx.dbcMessageFor(1, 0x123, true), ext);
-    assert.notEqual(ctx.sigKeysFor(1, std)[0], ctx.sigKeysFor(1, ext)[0]);
-    assert.equal(ctx.savedDbcMessage({ messages: { [ext.key]: ext } }, 0x123), ext, "legacy unambiguous references still resolve");
+    assert.notEqual(ctx.sigKeysFor(1, std)[0].plot, ctx.sigKeysFor(1, ext)[0].plot);
+    assert.equal(ctx.savedDbcMessage({ messages: { [ext.key]: ext } }, 0x123, undefined, ["Value"]), ext, "legacy unambiguous references still resolve");
+});
+
+test("restoring an armed DBC simulation preserves the identifier width", async () => {
+    const id = 0x123;
+    const std = { id, key: id, is_extended: false, dlc: 8, signals: [{ name: "Shared" }, { name: "Standard" }] };
+    const ext = { id, key: 0x80000123, is_extended: true, dlc: 8, signals: [{ name: "Shared" }, { name: "Extended" }] };
+    const both = { [std.key]: std, [ext.key]: ext };
+    const cases = [
+        { messages: { [ext.key]: ext }, savedWidth: false, signalName: "Shared" },
+        { messages: { [ext.key]: ext }, savedWidth: false, legacyDbcKey: true, signalName: "Shared", expected: ext, armed: false },
+        { messages: { [ext.key]: ext }, savedWidth: false, legacyDbcKey: true, signalName: "Standard" },
+        { messages: both, savedWidth: false, legacyDbcKey: true, signalName: "Shared", expected: std },
+        { messages: { [ext.key]: ext }, signalName: "Standard" },
+        { messages: { [std.key]: std }, signalName: "Extended" },
+        { messages: { [ext.key]: ext }, signalName: "Shared", otherSavedSignal: "Standard", plotExpected: ext },
+        { messages: both, signalName: "Shared" },
+        { messages: both, signalName: "Extended", expected: ext },
+        { messages: both, savedWidth: false, signalName: "Shared", expected: std },
+        { messages: both, savedWidth: true, signalName: "Shared", expected: ext },
+        { messages: both, savedId: ext.key, savedWidth: true, signalName: "Shared", expected: ext },
+    ];
+    for (const { messages, savedId = id, savedWidth, legacyDbcKey, signalName, otherSavedSignal, expected, plotExpected = expected, armed = true } of cases) {
+        const reference = { channel: "test", message_id: savedId, message_is_extended: savedWidth, legacy_dbc_key: legacyDbcKey };
+        const plotted = [];
+        const signalNames = otherSavedSignal ? [signalName, otherSavedSignal] : [signalName];
+        const ctx = harness(["restoreProjectEntries", "savedDbcMessage", "dbcMessageId"], {
+            channels: new Map([[1, { dbc: { messages } }]]),
+            pendingPaneSignals: [[{ ...reference, signal_name: signalName }]],
+            pendingSimMessages: [{ ...reference, format: "classical", running: true, period_ms: 100,
+                signals: signalNames.map(name => ({ name, value: 5 })) }],
+            plotPanes: [{}], simEntries: new Map(), msgEntryCounter: 0, idToHandle: () => 1,
+            addSignalToPane: async (_pane, _handle, sig) => plotted.push(sig),
+            simDefaultValue: () => 0,
+            document: { getElementById: () => ({ appendChild() {} }) }, createSimEntryEl() {}, renderSimEntries() {}, updateSignalHighlights() {},
+        });
+        await ctx.restoreProjectEntries();
+        const [entry] = ctx.simEntries.values();
+        assert.equal(entry?.messageId, expected?.key);
+        assert.equal(entry?.running, expected ? armed : undefined);
+        if (entry && !armed) {
+            assert.equal(entry.signals[0].value, 5);
+            assert.match(entry.txError, /Review the identifier/);
+        }
+        assert.equal(plotted[0], plotExpected?.signals.find(s => s.name === signalName));
+        assert.equal(ctx.pendingSimMessages.length, expected ? 0 : 1);
+        assert.equal(ctx.pendingPaneSignals.length, plotExpected ? 0 : 1);
+    }
 });
 
 test("legacy and new low extended IDs restore plots and simulator references", async () => {
@@ -248,7 +305,7 @@ test("raw frame edits and DBC period edits schedule persistence while stopped", 
     const el = ctx.createSimEntryEl("raw", raw);
     assert.match(el.innerHTML, /<option value="0"/);
     for (const [selector, event, value, checked] of [
-        [".sim-channel-sel", "change", "2"], [".sim-canid-input", "input", "321"],
+        [".sim-channel-sel", "change", "2"], [".sim-canid-input", "change", "321"],
         [".sim-ext-cb", "change", "", true], [".sim-dlc-sel", "change", "0"],
         [".sim-period", "input", "250"], [".sim-byte", "input", "AB"],
     ]) {
@@ -262,6 +319,16 @@ test("raw frame edits and DBC period edits schedule persistence while stopped", 
     assert.equal(raw.dlc, 0);
     assert.equal(el.querySelector(".sim-byte").disabled, true);
     assert.match(ctx.createSimEntryEl("restored", raw).innerHTML, /<option value="0" selected>/);
+    const beforeInvalidId = saved.length;
+    const canIdInput = el.querySelector(".sim-canid-input");
+    await canIdInput.fire("change", "");
+    await canIdInput.fire("change", "123Z");
+    await canIdInput.fire("change", "20000000");
+    assert.equal(raw.canId, 0x321);
+    assert.equal(canIdInput.value, "321");
+    assert.equal(saved.length, beforeInvalidId);
+    await canIdInput.fire("change", "0x1FFFFFFF");
+    assert.equal(raw.canId, 0x1FFFFFFF);
     const message = { kind: "message", channel: 1, messageId: 1, messageName: "Message", signals: [], periodMs: 100, running: false };
     const msgEl = ctx.createSimEntryEl("msg", message);
     const before = saved.length;
@@ -298,8 +365,9 @@ test("opening another project resets backend registrations and cached traffic be
     assert.deepEqual(calls, ["stop", "reset", "clear trace", "register new"]);
 });
 
-test("restored short raw payloads can grow from zero to eight bytes and transmit the chosen DLC", async () => {
-    for (const data of [[], [0xAB]]) {
+test("restored raw payloads transmit the chosen length and retain bytes beyond it", async () => {
+    const stagedFdData = Array.from({ length: 64 }, (_, i) => i + 1);
+    for (const [data, dlc] of [[[], 0], [[0xAB], 1], [stagedFdData, 8]]) {
         const caches = Object.fromEntries(["signalLastValues", "signalLastRaw", "signalMinValues", "signalMaxValues", "sigKeyCache", "pgnMapCache"].map(k => [k, new Map()]));
         const sent = [];
         const ctx = harness(["applyProject", "sendSimOnce", "startSim", "queueSimOperation", "updateRunningSim"], {
@@ -316,28 +384,1447 @@ test("restored short raw payloads can grow from zero to eight bytes and transmit
             restoreProjectEntries: async () => {}, updateSimTxStatus() {}, scheduleAutoSave() {},
         });
         await ctx.applyProject({ channels: [], plot_panes: [], simulate_raw_frames: [{
-            channel: "socketcand:can://localhost/vcan0", can_id: 0x123, is_extended: false,
-            dlc: data.length, data, period_ms: 100,
+            channel: "socketcan:vcan0", can_id: 0x123, is_extended: false,
+            dlc, data, period_ms: 100,
         }] });
         ctx.appRunning = true;
-        ctx.channels.set(1, { open: true, config: {} });
+        ctx.channels.set(1, { open: true, config: { mode: "fd" } });
         const [key, entry] = [...ctx.simEntries][0];
-        assert.equal(entry.data.length, 8, "restore all eight editable byte slots");
+        assert.equal(entry.data.length, Math.max(8, data.length));
         await ctx.sendSimOnce(key);
-        assert.deepEqual(sent.pop(), ["send_frame", data]);
+        assert.deepEqual(sent.pop(), ["send_frame", data.slice(0, dlc)]);
         entry.dlc = 8;
         const expected = Array.from({ length: 8 }, (_, i) => data[i] ?? 0);
         await ctx.sendSimOnce(key);
         await ctx.startSim(key);
         await ctx.updateRunningSim(key);
         assert.deepEqual(sent, [["send_frame", expected], ["add_periodic_frame", expected], ["update_periodic_frame", expected]]);
+        if (data === stagedFdData) {
+            entry.format = "fd";
+            entry.dlc = 64;
+            await ctx.sendSimOnce(key);
+            assert.deepEqual(sent.pop(), ["send_frame", stagedFdData]);
+        }
     }
+});
+
+test("FD raw editor offers legal lengths and delivers byte 64 to Send and Simulate", async () => {
+    class Element {
+        dataset = {};
+        handlers = new Map();
+        children = new Map();
+        addEventListener(event, callback) { this.handlers.set(event, callback); }
+        querySelector(selector) {
+            if (!this.children.has(selector)) this.children.set(selector, new Element());
+            return this.children.get(selector);
+        }
+        querySelectorAll() { return []; }
+        replaceWith(replacement) { this.replacement = replacement; }
+        focus() {}
+    }
+    const sent = [];
+    const ctx = harness(["createSimEntryEl", "escapeHtml", "sendSimOnce", "startSim", "queueSimOperation", "updateRunningSim"], {
+        channels: new Map([[1, { open: true, info: { backend: "socketcan", name: "vcan0" }, config: { mode: "fd" } }]]),
+        simEntries: new Map(), appRunning: true,
+        document: { createElement: () => new Element() }, updateSimEntryStatus() {},
+        updateSimTxStatus() {}, scheduleAutoSave() {},
+        invoke: async (command, { cmd }) => { sent.push([command, cmd]); return 42; },
+    });
+    const data = Array.from({ length: 64 }, (_, i) => i);
+    const entry = {
+        kind: "raw", channel: 1, canId: 0x123, isExtended: true, format: "fd", brs: true, dlc: 64,
+        data, periodMs: 100, running: false, periodicHandle: null,
+    };
+    ctx.simEntries.set("fd", entry);
+    const element = ctx.createSimEntryEl("fd", entry);
+    const editor = element.innerHTML;
+    assert.match(editor, /<option value="64" selected>/);
+    assert.doesNotMatch(editor, /<option value="63"/);
+    assert.match(editor, /Data byte 64 in hexadecimal/);
+    await ctx.sendSimOnce("fd");
+    await ctx.startSim("fd");
+    await ctx.updateRunningSim("fd");
+    assert.deepEqual(sent.map(([command]) => command), ["send_frame", "add_periodic_frame", "update_periodic_frame"]);
+    for (const [, command] of sent) {
+        assert.equal(command.format, "fd");
+        assert.equal(command.brs, true);
+        assert.equal(command.is_extended, true);
+        assert.deepEqual(Array.from(command.data), data);
+    }
+
+    const select = element.querySelector(".sim-format-sel");
+    await select.handlers.get("change")({ target: { value: "classical" } });
+    assert.equal(entry.dlc, 64);
+    assert.match(element.replacement.innerHTML, /Select length/);
+    assert.match(entry.txError, /Select a valid payload length/);
+    assert.equal(sent.length, 3, "changing format must not send a truncated payload");
+    await element.replacement.querySelector(".sim-format-sel").handlers.get("change")({ target: { value: "fd" } });
+    assert.equal(sent.at(-1)[0], "update_periodic_frame");
+    assert.equal(sent.at(-1)[1].format, "fd");
+    assert.deepEqual(Array.from(sent.at(-1)[1].data), data);
+});
+
+test("rejected FD simulator edits leave the running registration active", async () => {
+    const calls = [];
+    const { ctx, entry } = simHarness(async command => {
+        calls.push(command);
+        if (command === "add_periodic_frame") return 42;
+        throw new Error("Invalid CAN FD payload length");
+    });
+    entry.format = "fd";
+    await ctx.startSim("raw");
+    await ctx.updateRunningSim("raw");
+    assert.deepEqual(calls, ["add_periodic_frame", "update_periodic_frame"]);
+    assert.equal(entry.running, true);
+    assert.equal(entry.periodicHandle, 42);
+    assert.match(entry.txError, /Invalid CAN FD payload length/);
+});
+
+test("an armed FD simulation waits for an FD-enabled channel without disarming", async () => {
+    const calls = [];
+    const { ctx, entry } = simHarness(async command => {
+        calls.push(command);
+        return 42;
+    });
+    const channel = ctx.channels.get(1);
+    channel.config.mode = "classical";
+    entry.format = "fd";
+    entry.running = true;
+    await ctx.startSim("raw");
+    assert.deepEqual(calls, []);
+    assert.equal(entry.running, true);
+    assert.equal(entry.periodicHandle, null);
+
+    channel.config.mode = "fd";
+    await ctx.startSim("raw");
+    assert.deepEqual(calls, ["add_periodic_frame"]);
+    assert.equal(entry.periodicHandle, 42);
+});
+
+test("an armed DBC simulation resumes after its transmit format is resolved", async () => {
+    const sent = [];
+    const { ctx, entry } = simHarness(async (command, { cmd }) => {
+        sent.push([command, cmd.format]);
+        return 42;
+    });
+    ctx.simSignalValues = () => ({});
+    ctx.simGenerators = () => ({});
+    Object.assign(entry, { kind: "message", messageId: 0x123, dlc: 12, format: null, running: true });
+    await ctx.startSim("raw");
+    assert.deepEqual(sent, []);
+    assert.equal(entry.running, true);
+    assert.equal(entry.periodicHandle, null);
+
+    entry.format = "fd";
+    await ctx.updateRunningSim("raw");
+    assert.deepEqual(sent, [["add_periodic_message", "fd"]]);
+    assert.equal(entry.periodicHandle, 42);
+});
+
+test("an armed legacy DBC simulation needs confirmation before switching to FD", () => {
+    const { restoreSimMessageTransmission } = harness([]);
+    const msg = { dlc: 8, frame_format: "fd" };
+    for (const legacyFormat of [undefined, null, "classical"]) {
+        const restored = restoreSimMessageTransmission(msg, legacyFormat, false, true);
+        assert.equal(restored.format, "fd");
+        assert.equal(restored.running, false);
+        assert.match(restored.txError, /Review the format/);
+    }
+    const savedFd = restoreSimMessageTransmission(msg, "fd", true, true);
+    assert.equal(savedFd.running, true);
+    assert.equal(savedFd.brs, true);
+    assert.equal(restoreSimMessageTransmission({ dlc: 8 }, undefined, false, true).running, true);
+    assert.equal(restoreSimMessageTransmission({ dlc: 12 }, null, false, true).running, true);
+});
+
+test("a saved oversized raw length cannot silently transmit a shorter FD frame", async () => {
+    const sent = [];
+    const { ctx, entry } = simHarness(command => { sent.push(command); return 42; });
+    Object.assign(entry, { format: "fd", dlc: 65, data: Array(64).fill(0) });
+    await ctx.sendSimOnce("raw");
+    await ctx.startSim("raw");
+    assert.deepEqual(sent, []);
+    assert.equal(entry.running, true);
+    assert.equal(entry.periodicHandle, null);
+});
+
+test("Trace renders CAN FD ASCII payload characters as text", () => {
+    const ctx = harness(["buildTraceCellHtml", "fmtData", "escapeHtml"], { traceDataFormat: "ascii" });
+    const data = [...Array(60).fill(0x20), 0x3C, 0x26, 0x3E, 0x22];
+    assert.equal(ctx.buildTraceCellHtml("data", { direction: "rx", format: "fd", data }),
+        `<td data-col="data" class="td-data">${" ".repeat(60)}&lt;&amp;&gt;&quot;</td>`);
+});
+
+test("Trace can sort by format while the Format column is hidden", () => {
+    const ctx = harness(["traceRowSortKey", "traceFormatLabel", "compareSortKeys"]);
+    const rows = [
+        { format: "fd", brs: "1", dir: "tx" },
+        { format: "classical", reassembled: "1", dir: "rx" },
+        { format: "fd", esi: "1", dir: "rx" },
+        { format: "classical", dir: "err" },
+        { format: "fd", dir: "rx" },
+        { format: "classical", dir: "rx" },
+    ].map(dataset => ({ dataset, querySelector: () => null }));
+    const keys = rows.map(row => ctx.traceRowSortKey(row, "format"));
+    assert.deepEqual(keys.sort(ctx.compareSortKeys), [
+        "Classical CAN", "Error", "FD", "FD · BRS", "FD · ESI", "J1939 TP",
+    ]);
+});
+
+test("Trace keeps live FD flags and clipped payload tooltips current", () => {
+    const formatCell = { textContent: "FD", dataset: { tip: "CAN FD · BRS off · ESI clear (error active)" } };
+    const dataCell = { textContent: "00", dataset: { tip: "00", clipTip: "1" } };
+    Object.defineProperty(formatCell, "outerHTML", {
+        set() { assert.fail("A live flag update must keep the hovered cell in place"); },
+    });
+    const cells = { '[data-col="format"]': formatCell, '[data-col="data"]': dataCell };
+    const row = { dataset: {}, style: {}, classList: { toggle() {} }, querySelector: key => cells[key] };
+    const tooltipEl = { textContent: "" };
+    const ctx = harness(["updateTraceRowEl", "traceFormatLabel", "updateTraceDataCell", "fmtData"], {
+        traceDataFormat: "hex", traceRowDecoded: new WeakMap(), traceRowVisible: () => true,
+        tipTarget: formatCell, tooltipEl,
+    });
+    const entry = {
+        sequence: 10, format: "fd", direction: "rx", brs: true, esi: true, data: Array(64).fill(0xAB),
+        signals: [], timestampMs: 1, dlc: 64, messageName: null,
+    };
+
+    ctx.updateTraceRowEl(row, entry);
+    assert.equal(formatCell.textContent, "FD · BRS · ESI");
+    assert.equal(tooltipEl.textContent, "CAN FD · BRS on · ESI set (error passive)");
+    ctx.tipTarget = dataCell;
+    entry.data[63] = 0xCD;
+    entry.sequence = 11;
+    ctx.updateTraceRowEl(row, entry);
+    assert.equal(row.dataset.sequence, "11");
+    assert.equal(tooltipEl.textContent, `${"AB ".repeat(63)}CD`);
+});
+
+test("Trace closes expanded details when the latest FD frame is filtered out or its DBC is reloaded", () => {
+    const message = { id: 0x123, signals: [] };
+    for (const change of ["payload", "reload"]) {
+        const row = {
+            dataset: { msg: "FD message" }, style: {},
+            classList: { contains: name => name === "dbc-match", add() {} },
+            querySelector: () => null,
+            after(expansion) { this.nextElementSibling = expansion; },
+        };
+        const ctx = harness(["expandTraceRow", "updateTraceRowEl"], {
+            traceRowDecoded: new WeakMap(),
+            traceRowVisible: (_handle, _id, bytes) => bytes[63] === 0xAB,
+            visibleTraceCols: () => [],
+            document: { createElement: () => ({ dataset: {}, appendChild() {}, querySelectorAll: () => [] }) },
+            collapseTraceRow(parent, expansion) {
+                assert.equal(parent, row);
+                assert.equal(expansion, row.nextElementSibling);
+                row.nextElementSibling = null;
+            },
+        });
+        const entry = {
+            format: "fd", direction: "rx", dbcMessage: message, messageName: "FD message",
+            timestampMs: 1, dlc: 64, data: Array(64).fill(0xAB), signals: [],
+        };
+
+        ctx.updateTraceRowEl(row, entry);
+        ctx.expandTraceRow(row);
+        const expansion = row.nextElementSibling;
+        assert.ok(expansion);
+        ctx.updateTraceRowEl(row, entry);
+        assert.equal(row.nextElementSibling, expansion);
+
+        if (change === "payload") entry.data[63] = 0xCD;
+        else entry.dbcMessage = { ...message, signals: [{ name: "NewSignal" }] };
+        ctx.updateTraceRowEl(row, entry);
+        assert.equal(row.nextElementSibling, null, change);
+        assert.equal(row.style.display, change === "payload" ? "none" : "");
+    }
+});
+
+test("Trace reuses the CAN ID and message cells until the message changes", () => {
+    const replacements = [];
+    const canIdCell = { set outerHTML(_) { assert.fail("CAN ID is part of the overwrite key"); } };
+    const msgCell = { set outerHTML(html) { replacements.push(html); } };
+    const cells = { '[data-col="canId"]': canIdCell, '[data-col="msg"]': msgCell };
+    const row = {
+        dataset: { msg: "First" }, style: {},
+        classList: { toggle() {} }, querySelector: key => cells[key],
+    };
+    const ctx = harness(["updateTraceRowEl"], {
+        buildTraceCellHtml: (col, entry) => [col, entry.messageName, entry.error],
+        traceRowDecoded: new WeakMap(), traceRowVisible: () => true,
+    });
+    const entry = { data: [], signals: [], timestampMs: 1, dlc: 0, messageName: "First" };
+    ctx.updateTraceRowEl(row, entry);
+    assert.deepEqual(replacements, []);
+
+    ctx.updateTraceRowEl(row, { ...entry, messageName: "Second" });
+    assert.equal(row.dataset.msg, "Second");
+    assert.deepEqual(replacements, [["msg", "Second", undefined]]);
+
+    row.dataset.msg = "";
+    row.dataset.err = "First bus error";
+    const error = { ...entry, messageName: null, error: "Second bus error" };
+    ctx.updateTraceRowEl(row, error);
+    ctx.updateTraceRowEl(row, error);
+    assert.equal(row.dataset.err, "Second bus error");
+    assert.deepEqual(replacements.at(-1), ["msg", null, "Second bus error"]);
+    assert.equal(replacements.length, 2);
+});
+
+test("Trace expansion uses the definition that decoded the row's signals", () => {
+    const label = 'Low < High & "OK"';
+    const message = { id: 0, signals: [
+        { name: "OriginalSignal", unit: "V < Vmax", enum_values: [{ value: 11, description: label }] },
+    ] };
+    const replacement = { id: 0, signals: [{ name: "ReplacementSignal" }] };
+    const channel = { dbc: { messages: { 0: message } }, config: {} };
+    const ctx = harness(["buildTraceRow", "entryFromRow", "expandTraceRow", "dbcMessageFor", "escapeHtml", "enumLabelForRaw"], {
+        channels: new Map([[1, channel]]), traceEntryRows: new WeakMap(), traceRowDecoded: new WeakMap(),
+        traceRowVisible: () => true, visibleTraceCols: () => [],
+        plotKey: () => "signal", signalMinValues: new Map(), signalMaxValues: new Map(),
+        formatSigValue: String,
+        document: { createElement: () => ({
+            dataset: {}, classList: { add() {}, contains: name => name === "dbc-match" },
+            after(expansion) { this.expansion = expansion; },
+            appendChild(cell) { this.cell = cell; },
+        }) },
+    });
+    const entry = {
+        channelHandle: 1, canId: 0, isExtended: false, timestampMs: 100, format: "fd",
+        direction: "rx", messageName: null, dlc: 0, data: [], signals: [],
+    };
+    const unmatched = ctx.buildTraceRow({ ...entry, dbcMessage: ctx.dbcMessageFor(1, 0, false, null) });
+    assert.equal(ctx.entryFromRow(unmatched).dbcMessage, null);
+    ctx.expandTraceRow(unmatched);
+    assert.equal(unmatched.expansion, undefined);
+
+    const decoded = ctx.buildTraceRow({ ...entry, messageName: "FD message",
+        dbcMessage: ctx.dbcMessageFor(1, 0, false, 0), signals: [33, 11] });
+    channel.dbc.messages[0] = replacement;
+    assert.equal(ctx.entryFromRow(decoded).dbcMessage, message);
+    ctx.expandTraceRow(decoded);
+    assert.match(decoded.expansion.cell.innerHTML, /OriginalSignal/);
+    assert.match(decoded.expansion.cell.innerHTML, /data-tip="Raw: 11">33/);
+    assert.match(decoded.expansion.cell.innerHTML, /V &lt; Vmax<\/td>/);
+    assert.match(decoded.expansion.cell.innerHTML, /Low &lt; High &amp; &quot;OK&quot;<\/td>/);
+    assert.doesNotMatch(decoded.expansion.cell.innerHTML, /ReplacementSignal/);
+});
+
+test("both Trace plot actions pass the retained signal and DBC revision after a reload", () => {
+    const messageId = 0x80000123;
+    const original = { name: "Status", unit: "V" };
+    const current = { name: "Status", unit: "A" };
+    const frame = { dataset: { channelHandle: "1" } };
+    const expansion = { dataset: { expand: "1", handle: "1", msgid: String(messageId) }, previousElementSibling: frame };
+    const signalRow = {
+        dataset: { sig: original.name },
+        closest: selector => selector === "tr[data-expand]" ? expansion : { parentElement: expansion },
+    };
+    const target = { closest: () => signalRow };
+    const handlers = new Map();
+    const plots = [];
+    const ctx = harness(["setupTrace", "traceSignalForRow"], {
+        channels: new Map([[1, { dbc: { messages: { [messageId]: { signals: [current] } } } }]]),
+        traceRowDecoded: new WeakMap([[frame, { dbcMessage: { id: 0x123, key: messageId, signals: [original] }, dbcRevision: 1 }]]),
+        document: { getElementById: id => ({
+            addEventListener: (event, callback) => handlers.set(`${id}:${event}`, callback),
+        }) },
+        rebuildTraceColumns() {}, updateTraceEmptyState() {}, clearTrace() {}, updateTraceModeControls() {},
+        toggleTracePlot: (...args) => plots.push(args),
+        addSignalToNewPlotFromTrace: (...args) => plots.push(args),
+        showContextMenu: (_x, _y, items) => items[0].action(),
+    });
+    ctx.setupTrace();
+    handlers.get("trace-tbody:click")({ target });
+    handlers.get("trace-tbody:contextmenu")({ target, preventDefault() {} });
+    assert.deepEqual(plots, [[signalRow, 1, messageId, original, 1], [1, original, 1]]);
+});
+
+test("a second plot loads retained history while the first plot has only live samples", async () => {
+    const signal = { name: "Value", message_id: 0x123, message_name: "Status", unit: "V" };
+    const dbc = { revision: 1, messages: { [signal.message_id]: { signals: [signal] } } };
+    const first = { series: new Map() };
+    const second = { series: new Map() };
+    const history = deferred();
+    const ctx = harness(["addSignalToPane", "loadPlotSeriesHistory", "mergePlotHistory", "plotKey", "appendPlotPoint"], {
+        channels: new Map([[1, { dbc }]]), plotPanes: [first, second], appStartTime: 100,
+        invoke: async command => {
+            assert.equal(command, "get_signal_history");
+            return history.promise;
+        },
+        pickPlotColor: () => "red", syncDatasets() {}, updatePaneTitle() {}, updateSignalHighlights() {}, scheduleAutoSave() {},
+    });
+
+    const firstLoad = ctx.addSignalToPane(first, 1, signal);
+    const [firstSeries] = first.series.values();
+    ctx.appendPlotPoint(firstSeries, 2, 0.02, 20);
+    const secondLoad = ctx.addSignalToPane(second, 1, signal);
+    const [secondSeries] = second.series.values();
+    ctx.appendPlotPoint(secondSeries, 2, 0.02, 20);
+    history.resolve([
+        { sequence: 1, timestamp_ms: 110, value: 10 },
+        { sequence: 2, timestamp_ms: 120, value: 20 },
+    ]);
+    await Promise.all([firstLoad, secondLoad]);
+
+    for (const series of [firstSeries, secondSeries]) {
+        assert.deepEqual(Array.from(series.data, point => point.sequence), [1, 2]);
+    }
+});
+
+test("retained Trace plots use only history and live samples from their DBC revision", async () => {
+    const messageId = 0x123;
+    const oldSignal = { name: "Value", message_id: messageId, message_name: "Status", unit: "V" };
+    const newSignal = { ...oldSignal, unit: "A" };
+    const oldDbc = { revision: 1, messages: { [messageId]: { id: messageId, name: "Status", signals: [oldSignal] } } };
+    const newDbc = { revision: 2, messages: { [messageId]: { id: messageId, name: "Status", signals: [newSignal] } } };
+    const pane = { series: new Map() };
+    const otherSeries = { dbcRevision: 2, data: [{ sequence: 2, x: 0.09, y: 700 }], lastValue: 700 };
+    const other = { series: new Map([[`1::${messageId}::Value`, otherSeries]]) };
+    const sidebarPane = { series: new Map() };
+    const channel = { dbc: newDbc, captureDbcs: new Map([[1, oldDbc]]) };
+    const inline = { sigKey: `dbc:1::1::${messageId}::Value`, data: [] };
+    const pendingHistory = deferred();
+    const ctx = harness([
+        "addSignalToPane", "onCanFrameBatch", "sigKeysFor", "plotKey", "traceKey",
+        "dbcMessageFor", "updateSignalRange", "pushTracePlotPoint", "rebindChannelPlots", "appendPlotPoint", "mergePlotHistory", "loadPlotSeriesHistory",
+    ], {
+        channels: new Map([[1, channel]]),
+        plotPanes: [pane, sidebarPane], sigKeyCache: new Map(),
+        tracePlotSigKeys: new Set([inline.sigKey]), tracePlots: new Map([[{}, inline]]),
+        traceMode: "append", traceTabActive: false, viewPaused: false, appRunning: true, appStartTime: 0,
+        traceLocalBuffer: [], traceMaxRows: 100, trimTraceRows() {},
+        traceSeenChannels: new Set(), traceSeenCanIds: new Set(),
+        traceSeenMsgNames: new Set(), traceSeenNoJ1939: false,
+        signalLastValues: new Map(), signalLastRaw: new Map(), signalMinValues: new Map(), signalMaxValues: new Map(),
+        signalValueEls: new Map(), signalRangeEls: new Map(),
+        invoke: async (command, args) => {
+            assert.equal(command, "get_signal_history");
+            assert.equal(args.dbcRevision, 1);
+            return pendingHistory.promise;
+        },
+        pickPlotColor: () => "red", markPaneDirty() {}, syncDatasets() {}, updatePaneTitle() {},
+        updateSignalHighlights() {}, scheduleAutoSave() {}, updateTraceEmptyState() {},
+    });
+    const frame = (sequence, revision, value) => ({
+        sequence, format: "fd",
+        channel_handle: 1, can_id: messageId, dbc_message_id: messageId, dbc_revision: revision,
+        timestamp_ms: 100, data: [1], dlc: 1, signals: [value, 1],
+    });
+    const loading = ctx.addSignalToPane(pane, 1, oldSignal, 1);
+    ctx.onCanFrameBatch([frame(3, 1, 2), frame(4, 1, 3)]);
+    pendingHistory.resolve([
+        { sequence: 1, timestamp_ms: 100, value: 1 },
+        { sequence: 3, timestamp_ms: 100, value: 2 },
+    ]);
+    await loading;
+    const [plotted] = pane.series.values();
+    assert.equal(plotted.unit, "V");
+    assert.equal(plotted.lastValue, 3);
+    assert.deepEqual(Array.from(plotted.data, point => point.sequence), [1, 3, 4]);
+
+    const historyRequests = [];
+    ctx.invoke = async (_command, args) => {
+        historyRequests.push(args.dbcRevision);
+        return [{ sequence: 2, timestamp_ms: 90, value: 500 }];
+    };
+    // The DBC can change while an earlier history lookup in a bulk add is pending.
+    await ctx.addSignalToPane(sidebarPane, 1, oldSignal);
+    const [sidebarSeries] = sidebarPane.series.values();
+    assert.deepEqual(historyRequests, [2]);
+    assert.equal(sidebarSeries.unit, "A");
+    ctx.plotPanes.push(other);
+
+    ctx.onCanFrameBatch([frame(4, 1, 3), frame(5, 2, 800)]);
+    assert.deepEqual(Array.from(plotted.data, point => point.y), [1, 2, 3]);
+    assert.deepEqual(otherSeries.data.map(point => point.y), [700, 800]);
+    assert.deepEqual(inline.data.map(point => point.y), [2, 3]);
+    assert.equal(ctx.signalMaxValues.get(inline.sigKey), 3);
+    // The DBC sidebar uses the same revision key as Trace signal ranges.
+    const newKey = ctx.plotKey(1, messageId, oldSignal.name, 2);
+    assert.equal(ctx.signalLastValues.get(inline.sigKey), 3);
+    assert.equal(ctx.signalLastValues.get(newKey), 800);
+    assert.equal(ctx.signalMinValues.get(newKey), 800);
+    assert.deepEqual(Array.from(sidebarSeries.data, point => point.y), [500, 800]);
+
+    // A buffered frame can reach the sidebar after a newer frame was displayed.
+    ctx.onCanFrameBatch([{ ...frame(3, 2, 850), timestamp_ms: 95, signals: [850, 17] }]);
+    assert.equal(ctx.signalLastValues.get(newKey), 800);
+    assert.equal(ctx.signalLastRaw.get(newKey), 1);
+    assert.equal(ctx.signalMaxValues.get(newKey), 850);
+
+    // Hardware RX and software TX clocks can produce out-of-order timestamps.
+    const lateSample = { ...frame(6, 2, 750), timestamp_ms: 96 };
+    ctx.onCanFrameBatch([lateSample, lateSample]);
+    assert.deepEqual(Array.from(sidebarSeries.data, point => point.y), [500, 850, 750, 800]);
+    assert.equal(sidebarSeries.lastValue, 800);
+
+    const changedSignal = { ...newSignal, unit: "mA" };
+    const changedDbc = { revision: 3, messages: { [messageId]: { id: messageId, name: "Status", signals: [changedSignal] } } };
+    channel.captureDbcs.set(2, newDbc);
+    channel.dbc = changedDbc;
+    ctx.viewPaused = true;
+    const frozen = sidebarSeries.data.slice();
+    sidebarSeries.frozenData = frozen;
+    sidebarSeries.frozenUnit = sidebarSeries.unit;
+    ctx.rebindChannelPlots(1, changedDbc, false);
+    ctx.onCanFrameBatch([frame(6, 3, 900)]);
+    assert.equal(plotted.dbcRevision, 1);
+    assert.equal(sidebarSeries.unit, "mA");
+    assert.deepEqual(Array.from(sidebarSeries.data, point => point.y), [900]);
+    assert.equal(sidebarSeries.frozenData, frozen);
+    assert.deepEqual(Array.from(frozen, point => point.y), [500, 850, 750, 800]);
+    assert.equal(sidebarSeries.frozenUnit, "A");
+
+    ctx.viewPaused = false;
+    ctx.rebindChannelPlots(1, newDbc, true);
+    assert.equal(plotted.dbcRevision, 2);
+    assert.equal(plotted.unit, "A");
+    assert.equal(plotted.lastValue, null);
+    assert.equal(plotted.data.length, 0);
+});
+
+test("moving a plot signal preserves the source when the target has another DBC revision", () => {
+    const key = "1::291::Value";
+    const sourceSeries = { dbcRevision: 1 };
+    const targetSeries = { dbcRevision: 2 };
+    const source = { id: "source", series: new Map([[key, sourceSeries]]) };
+    const target = { id: "target", series: new Map([[key, targetSeries]]) };
+    const closed = [];
+    const ctx = harness(["moveSigBetweenPanes"], {
+        closePlotPane: id => { closed.push(id); },
+        syncDatasets() {}, updatePaneTitle() {}, updateSignalHighlights() {}, scheduleAutoSave() {},
+    });
+
+    ctx.moveSigBetweenPanes(source, target, key);
+    assert.equal(source.series.get(key), sourceSeries);
+    assert.equal(target.series.get(key), targetSeries);
+    assert.deepEqual(closed, []);
+
+    targetSeries.dbcRevision = 1;
+    ctx.moveSigBetweenPanes(source, target, key);
+    assert.equal(source.series.size, 0);
+    assert.equal(target.series.get(key), targetSeries);
+    assert.deepEqual(closed, ["source"]);
+});
+
+test("the paused DBC sidebar keeps its signal definitions and values across reconnects", () => {
+    const makeDbc = (revision, name, unit) => ({
+        revision, messages: { 291: { id: 291, name: "Status", signals: [{ name, message_id: 291, unit }] } },
+    });
+    const oldDbc = makeDbc(1, "Voltage", "V");
+    const newDbc = makeDbc(2, "Current", "A");
+    const channel = { dbc: oldDbc };
+    const makeElement = () => ({
+        dataset: {}, classList: { add() {} }, setAttribute() {}, addEventListener() {},
+        appendChild(el) { (this.children ??= []).push(el); }, querySelector() { return {}; },
+        set innerHTML(html) { this.html = html; this.children = []; }, get innerHTML() { return this.html; },
+    });
+    const tree = makeElement();
+    const ctx = harness(["snapshotPlotPanes", "renderDbcTree", "resumeFromPause", "plotKey"], {
+        channels: new Map([[1, channel]]), selectedChannel: 1, sidebarSnapshot: null, viewPaused: true, appStartTime: 0,
+        document: { createElement: makeElement, getElementById: id => id === "dbc-tree" ? tree : { value: "Status" } },
+        signalLastValues: new Map([["dbc:1::1::291::Voltage", 12]]), signalLastRaw: new Map(),
+        signalMinValues: new Map(), signalMaxValues: new Map(), signalValueEls: new Map(), signalRangeEls: new Map(),
+        signalEnums: new Map(), signalUnits: new Map(), plotPanes: [], traceMode: "overwrite", tracePendingOverwrite: new Map(),
+        updateSignalHighlights() {}, isKeyPlotted: () => false, escapeHtml: String,
+        sidebarValueText: (_key, value, _raw, unit) => `${value} ${unit}`,
+        refreshSidebarValues() {}, applyTraceSort() {}, updateTraceEmptyState() {}, startScrollLoop() {},
+    });
+
+    ctx.snapshotPlotPanes();
+    channel.dbc = newDbc;
+    ctx.signalLastValues.set("dbc:2::1::291::Current", 3);
+    ctx.renderDbcTree("Status");
+    assert.match(tree.children[0].children[1].innerHTML, /12 V/);
+    assert.ok(ctx.signalValueEls.has("dbc:1::1::291::Voltage"));
+
+    ctx.viewPaused = false;
+    ctx.resumeFromPause();
+    assert.match(tree.children[0].children[1].innerHTML, /3 A/);
+    assert.ok(ctx.signalValueEls.has("dbc:2::1::291::Current"));
+});
+
+test("Trace updates a hovered signal tooltip and removes it when the mux signal becomes inactive", () => {
+    const cell = { dataset: { tip: "Raw: 11" } };
+    const tooltipEl = { textContent: "Raw: 11", style: { display: "block" } };
+    const ctx = harness(["updateTraceSignalCell", "hideTooltip"], {
+        tooltipEl, tipTarget: cell, formatSigValue: String,
+    });
+    ctx.updateTraceSignalCell(cell, 42, 14);
+    assert.equal(cell.textContent, "42");
+    assert.equal(cell.dataset.tip, "Raw: 14");
+    assert.equal(tooltipEl.textContent, "Raw: 14");
+    ctx.updateTraceSignalCell(cell, undefined, undefined);
+    assert.equal(cell.textContent, "—");
+    assert.equal(cell.dataset.tip, undefined);
+    assert.equal(ctx.tipTarget, null);
+    assert.equal(tooltipEl.style.display, "none");
+});
+
+test("retained Trace rows resolve their original DBC after a reconnect", async () => {
+    const original = { id: 0x123, signals: [{ name: "OldSignal", unit: "V" }] };
+    const updated = { id: 0x123, signals: [{ name: "NewSignal", unit: "A" }] };
+    const oldDbc = { revision: 1, messages: { 0x123: original } };
+    const newDbc = { revision: 2, messages: { 0x123: updated } };
+    const channel = { dbc: null, info: { backend: "socketcan" }, config: {}, available: true };
+    const frame = {
+        sequence: 1, dbc_message_id: 0x123, dbc_revision: 1, can_id: 0x123, timestamp_ms: 100, direction: "rx",
+        channel_handle: 1, is_extended: false, format: "fd", message_name: "Status", data: [33], dlc: 1,
+        signals: [{ name: "OldSignal", value: 33, raw: 11, unit: "V" }],
+    };
+    const openedDbcs = [oldDbc, newDbc];
+    const ctx = harness(["openChannelByHandle", "loadTraceFrames", "traceKey", "dbcMessageFor", "interleaveFrameSignals"], {
+        channels: new Map([[1, channel]]), sigKeyCache: new Map(), pgnMapCache: new Map(),
+        rebindChannelPlots() {},
+        invoke: async command => command === "open_channel" ? openedDbcs.shift() : [frame],
+        traceMaxRows: 100, traceLoadGeneration: 0, traceLocalBuffer: [], traceSeenNoJ1939: false,
+        traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),
+    });
+    assert.equal(await ctx.openChannelByHandle(1), true);
+    channel.open = false;
+    assert.equal(await ctx.openChannelByHandle(1, true), true);
+    assert.equal(channel.dbc, newDbc);
+    assert.equal(await ctx.loadTraceFrames(), true);
+    const [entry] = ctx.traceLocalBuffer;
+    assert.equal(entry.dbcMessage, original);
+    assert.equal(entry.dbcRevision, 1);
+    assert.deepEqual(Array.from(entry.signals), [33, 11]);
+});
+
+test("Trace history waits for the reconnect response to install its DBC", async () => {
+    const opened = deferred();
+    const message = { id: 0x123, signals: [{ name: "Voltage", unit: "V" }] };
+    const dbc = { revision: 2, messages: { 0x123: message } };
+    const channel = { dbc: null, info: { backend: "socketcan" }, config: {} };
+    const frame = {
+        sequence: 1, dbc_message_id: 0x123, dbc_revision: 2, can_id: 0x123, timestamp_ms: 100,
+        direction: "rx", channel_handle: 1, is_extended: false, format: "fd", message_name: "Status",
+        data: [33], dlc: 1, signals: [{ name: "Voltage", value: 33, raw: 11, unit: "V" }],
+    };
+    const ctx = harness(["openChannelByHandle", "loadTraceFrames", "traceKey", "dbcMessageFor", "interleaveFrameSignals"], {
+        channels: new Map([[1, channel]]), sigKeyCache: new Map(), pgnMapCache: new Map(),
+        rebindChannelPlots() {},
+        invoke: command => command === "open_channel" ? opened.promise : [frame],
+        traceMaxRows: 100, traceLoadGeneration: 0, traceLocalBuffer: [], traceSeenNoJ1939: false,
+        traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),
+    });
+    const opening = ctx.openChannelByHandle(1, true);
+    const loading = ctx.loadTraceFrames();
+    await Promise.resolve();
+    assert.equal(ctx.traceLocalBuffer.length, 0);
+    opened.resolve(dbc);
+    assert.equal(await opening, true);
+    assert.equal(await loading, true);
+    const [entry] = ctx.traceLocalBuffer;
+    assert.equal(entry.dbcMessage, message);
+    assert.deepEqual(Array.from(entry.signals), [33, 11]);
+});
+
+test("Trace keeps separate cycle times for CAN FD and Classical frames across history and live capture", async () => {
+    const frames = [
+        { format: "fd", brs: true, esi: true, timestamp_ms: 100, cycle_time_ms: null, dlc: 8, data: Array(8).fill(0) },
+        { format: "classical", timestamp_ms: 103, cycle_time_ms: null, dlc: 8, data: Array(8).fill(0) },
+        { format: "fd", brs: true, timestamp_ms: 110, cycle_time_ms: 10, dlc: 64, data: Array(64).fill(0xAB) },
+        { format: "classical", timestamp_ms: 123, cycle_time_ms: 20, dlc: 8, data: Array(8).fill(0) },
+    ].map((frame, i) => ({ ...frame, sequence: i + 1, can_id: 0x123, is_extended: true, channel_handle: 1, direction: "rx" }));
+    const ctx = harness(["loadTraceFrames", "onCanFrameBatch", "traceKey"], {
+        invoke: async () => frames, traceMaxRows: 100, traceLoadGeneration: 0, traceLocalBuffer: [],
+        channels: new Map(), appRunning: true, traceMode: "append", traceTabActive: false,
+        traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),
+        traceSeenNoJ1939: false, dbcMessageFor: () => null, interleaveFrameSignals: () => [],
+        trimTraceRows() {}, updateTraceEmptyState() {},
+    });
+    const loading = ctx.loadTraceFrames();
+    ctx.onCanFrameBatch([{ ...frames[2], sequence: 5, timestamp_ms: 130, cycle_time_ms: 20, signals: [] }]);
+    assert.equal(await loading, true);
+    const [inFlightFd, classic, longFd, firstClassic, shortFd] = ctx.traceLocalBuffer;
+    assert.equal(inFlightFd.cycleTimeMs, 20);
+    assert.equal(classic.cycleTimeMs, 20);
+    assert.equal(longFd.cycleTimeMs, 10);
+    assert.equal(longFd.brs, true);
+    assert.equal(longFd.data[63], 0xAB);
+    assert.equal(firstClassic.cycleTimeMs, null);
+    assert.equal(shortFd.cycleTimeMs, null);
+    assert.equal(shortFd.esi, true);
+
+    // An older batched FD event can still be in flight when the snapshot arrives.
+    ctx.onCanFrameBatch([
+        { ...frames[0], signals: [] },
+        { ...frames[3], sequence: 6, timestamp_ms: 148, cycle_time_ms: 25, signals: [] },
+        { ...frames[2], sequence: 7, timestamp_ms: 150, cycle_time_ms: 20, signals: [] },
+    ]);
+    assert.deepEqual(Array.from(ctx.traceLocalBuffer.slice(0, 2), e => [e.format, e.cycleTimeMs]), [
+        ["fd", 20], ["classical", 25],
+    ]);
+});
+
+test("Trace merges in-flight CAN FD events with history without dropping equal-timestamp frames", async () => {
+    const pending = deferred();
+    const frame = sequence => ({
+        sequence, format: "fd", brs: true, dlc: 12, data: Array(12).fill(0),
+        can_id: 0x123, timestamp_ms: 100, cycle_time_ms: sequence === 1 ? null : 0, channel_handle: 1, direction: "rx", signals: [],
+    });
+    const ctx = harness(["loadTraceFrames", "onCanFrameBatch", "traceKey"], {
+        invoke: () => pending.promise, traceMaxRows: 3, traceLoadGeneration: 0, traceLocalBuffer: [],
+        channels: new Map(), appRunning: true, viewPaused: false, traceMode: "append", traceTabActive: false,
+        traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),
+        traceSeenNoJ1939: false, dbcMessageFor: () => null, interleaveFrameSignals: () => [],
+        trimTraceRows() {}, updateTraceEmptyState() {},
+    });
+    const loading = ctx.loadTraceFrames();
+    ctx.onCanFrameBatch([frame(1), frame(2), frame(3)]);
+    pending.resolve([frame(1), frame(2)]);
+    assert.equal(await loading, false);
+    assert.deepEqual(Array.from(ctx.traceLocalBuffer, f => f.sequence), [3, 2, 1]);
+    assert.equal(ctx.traceSeenNoMsg, true);
+
+    // A batch can also arrive after a later history response already included it.
+    const next = deferred();
+    ctx.invoke = () => next.promise;
+    const reloading = ctx.loadTraceFrames();
+    next.resolve([frame(2), frame(3), frame(4)]);
+    assert.equal(await reloading, true);
+    ctx.onCanFrameBatch([frame(4)]);
+    assert.deepEqual(Array.from(ctx.traceLocalBuffer, f => f.sequence), [4, 3, 2]);
+    assert.equal(ctx.traceLocalBuffer[2].cycleTimeMs, 0);
+
+    const paused = deferred();
+    ctx.invoke = () => paused.promise;
+    const pausing = ctx.loadTraceFrames();
+    ctx.viewPaused = true;
+    paused.resolve([frame(5)]);
+    assert.equal(await pausing, false);
+    assert.deepEqual(Array.from(ctx.traceLocalBuffer, f => f.sequence), [4, 3, 2]);
+});
+
+test("Trace history keeps exact cycle times when a same-ID frame arrives after the snapshot", async () => {
+    const frame = (sequence, timestamp, cycleTime) => ({
+        sequence, can_id: 0x123, channel_handle: 1, format: "fd", direction: "rx",
+        timestamp_ms: timestamp, cycle_time_ms: cycleTime, dlc: 1, data: [sequence], signals: [],
+    });
+    const [first, second, delayed, latest] = [frame(1, 10, null), frame(2, 20, 10), frame(3, 26, 6), frame(4, 40, 14)];
+    const ctx = harness(["loadTraceFrames", "onCanFrameBatch", "traceKey"], {
+        invoke: async () => [second, latest], traceMaxRows: 4, traceLoadGeneration: 0, traceLocalBuffer: [],
+        channels: new Map(), appRunning: true, traceMode: "append", traceTabActive: false,
+        traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),
+        traceSeenNoJ1939: false, dbcMessageFor: () => null, interleaveFrameSignals: () => [],
+        trimTraceRows() { ctx.traceLocalBuffer.splice(ctx.traceMaxRows); }, updateTraceEmptyState() {},
+    });
+    ctx.onCanFrameBatch([first, second]);
+    assert.equal(await ctx.loadTraceFrames(), true);
+    ctx.onCanFrameBatch([delayed, latest]);
+    assert.deepEqual(Array.from(ctx.traceLocalBuffer, frame => [frame.sequence, frame.cycleTimeMs]), [
+        [4, 14], [3, 6], [2, 10], [1, null],
+    ]);
+});
+
+test("Append Trace retains paused frames after backend history expires", async () => {
+    const frame = sequence => ({
+        sequence, can_id: 0x123, channel_handle: 1, format: "fd", direction: "rx",
+        timestamp_ms: sequence * 10, dlc: 1, data: [sequence], signals: [],
+    });
+    const rendered = [];
+    const ctx = harness(["onCanFrameBatch", "traceKey", "resumeFromPause", "refreshAppendTrace", "loadTraceFrames"], {
+        invoke: async () => [frame(5)], traceMaxRows: 3, traceLoadGeneration: 0, traceLocalBuffer: [],
+        channels: new Map(), appRunning: true, appStartTime: 0, traceMode: "append", traceTabActive: false,
+        traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),
+        traceSeenNoJ1939: false, dbcMessageFor: () => null, interleaveFrameSignals: () => [],
+        sidebarSnapshot: null, document: { getElementById: () => ({}) }, plotPanes: [],
+        updateTraceEmptyState() {}, refreshSidebarValues() {}, startScrollLoop() {},
+        trimTraceRows() { ctx.traceLocalBuffer.splice(ctx.traceMaxRows); },
+        renderAppendTrace() {
+            rendered.push(Array.from(ctx.traceLocalBuffer, entry => entry.sequence));
+            ctx.traceAppendRenderPending = false;
+        },
+    });
+    ctx.onCanFrameBatch([frame(1)]);
+    ctx.viewPaused = true;
+    ctx.onCanFrameBatch([frame(2), frame(3), frame(4), frame(5)]);
+    assert.deepEqual(Array.from(ctx.traceLocalBuffer, entry => entry.sequence), [1]);
+    assert.deepEqual(Array.from(ctx.tracePendingAppend, entry => entry.sequence), [5, 4, 3]);
+    assert.deepEqual(rendered, []);
+
+    ctx.viewPaused = false;
+    ctx.resumeFromPause();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(rendered, [[5, 4, 3]]);
+    assert.equal(ctx.tracePendingAppend.length, 0);
+
+    ctx.onCanFrameBatch([frame(6)]);
+    ctx.viewPaused = true;
+    ctx.onCanFrameBatch([frame(7)]);
+    ctx.traceTabActive = true;
+    let historyRequests = 0;
+    ctx.invoke = async () => { historyRequests++; throw new Error("history unavailable"); };
+    await ctx.refreshAppendTrace();
+    assert.deepEqual(rendered.at(-1), [6, 5, 4]);
+    assert.deepEqual(Array.from(ctx.tracePendingAppend, entry => entry.sequence), [7]);
+    assert.equal(historyRequests, 0);
+});
+
+test("Append Trace retains expanded rows across delayed frames and refreshes", () => {
+    const tbody = {
+        rows: [],
+        get firstChild() { return this.rows[0] ?? null; },
+        insertBefore(node, before) {
+            const rows = node.rows ?? [node];
+            for (const row of rows) row.parentElement = this;
+            this.rows.splice(before ? this.rows.indexOf(before) : this.rows.length, 0, ...rows);
+            return node;
+        },
+        replaceChildren(fragment) {
+            for (const row of this.rows) row.parentElement = null;
+            this.rows = [];
+            this.insertBefore(fragment, null);
+        },
+    };
+    const collapsed = [];
+    let dataFormat = "hex";
+    const ctx = harness(["appendTraceEntries", "trimTraceRows", "renderAppendTrace"], {
+        traceLocalBuffer: [], traceMaxRows: 3, traceTabActive: true, traceEntryRows: new WeakMap(), tipTarget: null,
+        document: {
+            getElementById: () => tbody,
+            createDocumentFragment: () => ({ rows: [], appendChild(row) { row.remove(); this.rows.push(row); } }),
+        },
+        traceRowVisible: () => true,
+        buildTraceRow: entry => {
+            const row = {
+                dataset: {}, sequence: entry.sequence, dataFormat,
+                get nextElementSibling() {
+                    const index = tbody.rows.indexOf(this);
+                    return index >= 0 ? tbody.rows[index + 1] : null;
+                },
+                remove() {
+                    const index = tbody.rows.indexOf(this);
+                    if (index >= 0) tbody.rows.splice(index, 1);
+                    this.parentElement = null;
+                },
+            };
+            ctx.traceEntryRows.set(entry, row);
+            return row;
+        },
+        collapseTraceRow(row, details) { collapsed.push(row.sequence); details.remove(); },
+        destroyAllTracePlots() {}, applyTraceSort() {}, updateTraceEmptyState() {},
+    });
+    const append = (...sequences) => ctx.appendTraceEntries(sequences.map(sequence => ({ sequence, canId: sequence })));
+    append(3, 4);
+    const expandedRow = tbody.rows[0];
+    const expansion = {
+        dataset: { expand: "1" }, sequence: "expanded",
+        remove() { tbody.rows.splice(tbody.rows.indexOf(this), 1); },
+    };
+    tbody.rows.splice(1, 0, expansion);
+    append(1, 2);
+    assert.deepEqual(Array.from(ctx.traceLocalBuffer, e => e.sequence), [4, 3, 2]);
+    assert.deepEqual(tbody.rows.map(row => row.sequence), [4, "expanded", 3, 2]);
+
+    ctx.traceTabActive = false;
+    append(5);
+    assert.equal(ctx.traceAppendRenderPending, true);
+    ctx.traceTabActive = true;
+    ctx.renderAppendTrace();
+    assert.deepEqual(tbody.rows.map(row => row.sequence), [5, 4, "expanded", 3]);
+    assert.equal(tbody.rows[1], expandedRow);
+    assert.equal(tbody.rows[2], expansion);
+    assert.equal(ctx.traceAppendRenderPending, false);
+
+    ctx.traceRowVisible = (_channel, canId) => canId !== 4;
+    ctx.renderAppendTrace();
+    assert.deepEqual(tbody.rows.map(row => row.sequence), [5, 3]);
+    assert.deepEqual(collapsed, [4]);
+
+    // Format changes only visit attached rows. A row hidden by the filter
+    // must use the current display settings when it reappears.
+    dataFormat = "ascii";
+    ctx.traceRowVisible = () => true;
+    ctx.renderAppendTrace();
+    assert.deepEqual(tbody.rows.map(row => row.sequence), [5, 4, 3]);
+    assert.equal(tbody.rows[1].dataFormat, "ascii");
+
+    const retainedRow = tbody.rows[0];
+    append(7, 5, 6, 6);
+    assert.deepEqual(Array.from(ctx.traceLocalBuffer, entry => entry.sequence), [7, 6, 5]);
+    assert.deepEqual(tbody.rows.map(row => row.sequence), [7, 6, 5]);
+    assert.equal(tbody.rows[2], retainedRow);
+});
+
+test("Append Trace sorts equal-format frames newest first after a delayed reconnect batch", () => {
+    const tbody = {
+        rows: [],
+        get firstChild() { return this.rows[0] ?? null; },
+        insertBefore(node, before) {
+            const rows = node.rows ?? [node];
+            for (const row of rows) row.parentElement = this;
+            this.rows.splice(before ? this.rows.indexOf(before) : this.rows.length, 0, ...rows);
+            return node;
+        },
+        appendChild(fragment) { this.rows = fragment.rows; },
+        querySelectorAll: () => [],
+    };
+    const ctx = harness(["appendTraceEntries", "applyTraceSort", "traceRowSortKey", "compareSortKeys", "traceFormatLabel"], {
+        traceMode: "append", traceSortCol: "format", traceSortDir: "asc",
+        traceLocalBuffer: [], traceMaxRows: 3, traceTabActive: true, traceEntryRows: new WeakMap(),
+        document: {
+            getElementById: () => tbody,
+            createDocumentFragment: () => ({ rows: [], appendChild(row) { this.rows.push(row); } }),
+        },
+        traceRowVisible: () => true,
+        buildTraceRow: entry => {
+            const row = { dataset: { format: entry.format, sequence: String(entry.sequence) } };
+            ctx.traceEntryRows.set(entry, row);
+            return row;
+        },
+        trimTraceRows() {},
+    });
+    ctx.appendTraceEntries([{ format: "classical", sequence: 2 }, { format: "fd", sequence: 4 }]);
+    ctx.applyTraceSort();
+    ctx.appendTraceEntries([{ format: "fd", sequence: 3 }]);
+    ctx.applyTraceSort();
+    assert.deepEqual(tbody.rows.map(row => row.dataset.sequence), ["2", "4", "3"]);
+});
+
+for (const traceMode of ["append", "overwrite"]) test(`Trace keeps startup CAN FD frames in ${traceMode} mode`, async () => {
+    const opened = deferred(), restore = deferred(), restoring = deferred();
+    const channel = { info: { backend: "socketcan" }, open: false };
+    const sparseMessage = { id: 0x456, name: "Sparse", signals: [{ name: "Value" }] };
+    const ctx = harness(["startApp", "finishStartingCapture", "onCanFrameBatch", "traceKey", "updateSignalRange"], {
+        channels: new Map([[1, channel]]), appRunning: false, appStartTime: 0,
+        startingCapture: null, stoppingCapture: null, startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(),
+        traceMaxRows: 2, traceMode, traceTabActive: false, traceLocalBuffer: [{ sequence: 0 }], traceRowEls: new Map(),
+        traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),
+        traceSeenNoJ1939: false, traceFilterMsgNames: null, sidebarSnapshot: null,
+        signalLastValues: new Map(), signalLastRaw: new Map(), signalMinValues: new Map(), signalMaxValues: new Map(),
+        signalValueEls: new Map(), signalRangeEls: new Map(), tracePlotSigKeys: new Set(),
+        sigKeysFor: () => [{ plot: "sparse", trace: "sparse" }],
+        simEntries: new Map(), plotPanes: [], document: { getElementById: () => ({ value: "", classList: { add() {} }, appendChild() {} }) },
+        invoke: async command => {
+            assert.equal(command, "finish_capture_start");
+            return 80;
+        },
+        openConfiguredChannels: () => { ctx.startupFirstFrameSequence = 1; return opened.promise; },
+        restoreProjectEntries: () => { restoring.resolve(); return restore.promise; },
+        clearTrace: () => { ctx.traceLocalBuffer = []; },
+        dbcMessageFor: (_handle, canId) => { assert.equal(channel.dbc.revision, 1); return canId === 0x456 ? sparseMessage : null; },
+        trimTraceRows() { ctx.traceLocalBuffer.splice(ctx.traceMaxRows); }, updateTraceEmptyState() {}, reconcileSimMessages() {}, renderDbcTree() {},
+        updatePauseViewBtn() {}, updateSimTxStatus() {}, startScrollLoop() {}, startBusStatsPoll() {},
+        buildTraceRow: entry => ({ ...entry }), updateTraceRowEl: Object.assign, applyTraceSort() {},
+    });
+    const frame = (sequence, canId = 0x123, timestamp = 100 + sequence) => ({ sequence, channel_handle: 1, can_id: canId, timestamp_ms: timestamp,
+        cycle_time_ms: sequence === 1 || sequence === 6 ? null : 1,
+        format: "fd", direction: "rx", dlc: 12, data: Array(12).fill(0), signals: canId === 0x456 ? [sequence, sequence * 2] : [] });
+    const starting = ctx.startApp();
+    ctx.onCanFrameBatch([frame(0)]); // an event from the previous capture
+    channel.opening = {};
+    ctx.onCanFrameBatch([
+        { ...frame(1, 0x456, 80), signals: [1, 2] },
+        { ...frame(2, 0x456, 81), signals: [8, 16] },
+        { ...frame(3, 0x456, 82), signals: [4, 8] },
+        { ...frame(4, 0x456, 83), signals: [null, null] },
+        { ...frame(5, 0x456, 84), signals: [null, null] },
+    ].map(event => ({ ...event, dbc_message_id: 0x456, dbc_revision: 1 })));
+    ctx.onCanFrameBatch([frame(6), frame(7)]);
+    assert.equal(ctx.traceLocalBuffer[0].sequence, 0);
+    Object.assign(channel, { open: true, dbc: { revision: 1 } });
+    delete channel.opening;
+    opened.resolve(true);
+    await restoring.promise;
+    ctx.onCanFrameBatch([frame(0)]);
+    ctx.onCanFrameBatch([frame(8)]);
+    restore.resolve();
+    await starting;
+    if (traceMode === "append") {
+        assert.deepEqual(Array.from(ctx.traceLocalBuffer, f => f.sequence), [8, 7]);
+    } else {
+        const byId = new Map([...ctx.traceRowEls.values()].map(row => [row.canId, row]));
+        assert.equal(byId.get(0x456)?.sequence, 5);
+        assert.equal(byId.get(0x456)?.cycleTimeMs, 1);
+        assert.equal(byId.get(0x123)?.sequence, 8);
+    }
+    assert.equal(ctx.appStartTime, 80);
+    assert.equal(ctx.firstCaptureFrameSequence, 1);
+    assert.equal(ctx.signalLastValues.get("sparse"), 4);
+    assert.equal(ctx.signalLastRaw.get("sparse"), 8);
+    assert.equal(ctx.signalMinValues.get("sparse"), 1);
+    assert.equal(ctx.signalMaxValues.get("sparse"), 8);
+});
+
+for (const delayed of [false, true]) test(delayed
+    ? "FD samples in the first delayed batch use the backend capture clock"
+    : "capture startup retains plotted FD samples and cycle timing beyond the Trace row limit", async () => {
+    const opened = deferred();
+    const signal = { name: "Value", message_id: 0x123, message_name: "Status", unit: "V" };
+    const message = { id: 0x123, name: "Status", signals: [signal] };
+    const channel = { info: { backend: "socketcan" }, open: true, dbc: { revision: 1 } };
+    const series = { channel: 1, messageId: 0x123, signalName: "Value", dbcRevision: 1, data: [] };
+    const pane = { series: new Map([["1::291::Value", series]]), chart: { options: { scales: { x: {} } }, update() {} } };
+    const ctx = harness([
+        "startApp", "finishStartingCapture", "onCanFrameBatch", "traceKey", "plotKey", "sigKeysFor",
+        "appendPlotPoint", "mergePlotHistory", "loadPlotSeriesHistory", "updateSignalRange",
+    ], {
+        channels: new Map([[1, channel]]), appRunning: false, appStartTime: 0,
+        startingCapture: null, stoppingCapture: null, startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(), startupFirstFrameSequence: 2,
+        traceMaxRows: 2, traceMode: "append", traceTabActive: false, traceLocalBuffer: [], traceFilterMsgNames: null, sidebarSnapshot: null,
+        traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),
+        traceSeenNoJ1939: false,
+        signalLastValues: new Map(), signalLastRaw: new Map(), signalMinValues: new Map(), signalMaxValues: new Map(),
+        signalValueEls: new Map(), signalRangeEls: new Map(), sigKeyCache: new Map(), tracePlotSigKeys: new Set(),
+        simEntries: new Map(), plotPanes: [pane], windowSizeSec: 60,
+        document: { getElementById: () => ({ value: "", classList: { add() {} } }) },
+        openConfiguredChannels: () => opened.promise, restoreProjectEntries: async () => {},
+        dbcMessageFor: () => message, clearTrace() {}, trimTraceRows() { ctx.traceLocalBuffer.splice(ctx.traceMaxRows); }, updateTraceEmptyState() {},
+        reconcileSimMessages() {}, renderDbcTree() {}, updatePauseViewBtn() {}, updateSimTxStatus() {},
+        setPaneCursors() {}, clearPaneZoom() {}, startScrollLoop() {}, startBusStatsPoll() {}, markPaneDirty() {}, syncDatasets() {},
+        invoke: async (command, args) => {
+            if (command === "finish_capture_start") return 102;
+            assert.equal(command, "get_signal_history");
+            assert.equal(args.dbcRevision, 1);
+            return [1, 2, 3, 4].map(sequence => ({ sequence, timestamp_ms: 100 + sequence, value: sequence }));
+        },
+    });
+    const batch = [2, 3, 4].map(sequence => ({
+        sequence, channel_handle: 1, can_id: 0x123, timestamp_ms: 100 + sequence, format: "fd",
+        direction: "rx", cycle_time_ms: sequence === 2 ? null : 1, dlc: 12, data: Array(12).fill(0), signals: [sequence, sequence], dbc_revision: 1,
+    }));
+    const starting = ctx.startApp();
+    if (!delayed) ctx.onCanFrameBatch(batch);
+    opened.resolve(true);
+    await starting;
+    if (delayed) ctx.onCanFrameBatch(batch);
+    assert.deepEqual(Array.from(ctx.traceLocalBuffer, frame => [frame.sequence, frame.cycleTimeMs]), [[4, 1], [3, 1]]);
+    assert.deepEqual(Array.from(series.data, point => point.sequence), [2, 3, 4]);
+    assert.deepEqual(Array.from(series.data, point => point.x), [0, 0.001, 0.002]);
+});
+
+test("dropping a message or signal resolves its current DBC definition", () => {
+    const messageId = 0x123;
+    const signal = { name: "Value", message_id: messageId, unit: "V" };
+    const message = { key: messageId, dlc: 8, signals: [signal] };
+    const channel = { dbc: { messages: { [messageId]: message } } };
+    const ctx = harness(["parseDragSignal", "parseDragMessage", "sidebarActionDbc"], { channels: new Map([[1, channel]]) });
+    const drag = payload => ({ dataTransfer: { getData: () => JSON.stringify(payload) } });
+    const signalDrag = drag({ channel: 1, messageId, signalName: signal.name });
+    const messageDrag = drag({ channel: 1, messageId });
+    const editedSignal = { ...signal, unit: "A" };
+    const editedMessage = { ...message, dlc: 12, frame_format: "fd", signals: [editedSignal] };
+
+    channel.dbc = { messages: { [messageId]: editedMessage } };
+    assert.equal(ctx.parseDragSignal(signalDrag)?.sig, editedSignal);
+    assert.equal(ctx.parseDragMessage(messageDrag)?.msg, editedMessage);
+
+    channel.dbc = { messages: {} };
+    assert.equal(ctx.parseDragSignal(signalDrag), null);
+    assert.equal(ctx.parseDragMessage(messageDrag), null);
+});
+
+test("paused sidebar actions reject stale definitions after a reconnect", () => {
+    const originalSignal = { name: "Value", message_id: 291, unit: "V" };
+    const originalMessage = { key: 291, signals: [originalSignal] };
+    const originalDbc = { revision: 1, messages: { 291: originalMessage } };
+    const editedSignal = { ...originalSignal, unit: "A" };
+    const editedMessage = { ...originalMessage, dlc: 12, frame_format: "fd", signals: [editedSignal] };
+    const channel = { dbc: originalDbc };
+    const warnings = [];
+    const ctx = harness(["sidebarActionDbc", "sigFromRow", "msgFromSummary", "parseDragSignal", "parseDragMessage"], {
+        channels: new Map([[1, channel]]), viewPaused: true,
+        sidebarSnapshot: { dbcs: new Map([[1, originalDbc]]) },
+        log: (_level, message) => warnings.push(message),
+    });
+    const row = { dataset: { channel: "1", messageId: "291", signal: "Value" } };
+    const summary = { closest: () => row };
+    const drag = { dataTransfer: { getData: () => JSON.stringify({ channel: 1, messageId: 291, signalName: "Value" }) } };
+    const lookup = () => [ctx.sigFromRow(row)?.sig, ctx.msgFromSummary(summary)?.msg,
+        ctx.parseDragSignal(drag)?.sig, ctx.parseDragMessage(drag)?.msg];
+
+    assert.deepEqual(lookup(), [originalSignal, originalMessage, originalSignal, originalMessage]);
+
+    channel.dbc = { revision: 2, messages: { 291: editedMessage } };
+    assert.deepEqual(lookup(), [undefined, undefined, undefined, undefined]);
+    assert.equal(warnings.length, 4);
+    assert.match(warnings[0], /Resume the view/);
+
+    ctx.viewPaused = false;
+    assert.deepEqual(lookup(), [editedSignal, editedMessage, editedSignal, editedMessage]);
+});
+
+test("the stopped capture can reload history and receive delayed batches across a failed restart", async () => {
+    const reload = deferred();
+    const opening = deferred();
+    const attempted = deferred();
+    const previousFrame = { sequence: 12, channel_handle: 1, can_id: 0x123, data: [1], signals: [] };
+    const ctx = harness(["startApp", "finishStartingCapture", "openConfiguredChannels", "refreshHardware", "loadTraceFrames", "onCanFrameBatch"], {
+        firstCaptureFrameSequence: 10, appRunning: false, appStartTime: 100,
+        startingCapture: null, stoppingCapture: null, startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(),
+        channels: new Map([[1, { info: { backend: "socketcan", name: "can0" }, config: {}, openedInCapture: true }],
+            [2, { info: { backend: "socketcand", name: "can://localhost/vcan0" }, config: {}, openedInCapture: true,
+                openAttempt: 4, firstOpenAttempt: 3 }]]),
+        ghostChannels: [], pendingPaneSignals: [], pendingSimMessages: [], simEntries: new Map(),
+        traceLocalBuffer: [], traceLoadGeneration: 0, traceMaxRows: 100,
+        traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(), traceSeenNoJ1939: false,
+        traceMode: "append", traceTabActive: false, trimTraceRows() {}, updateTraceEmptyState() {},
+        renderChannelList() {}, dbcMessageFor: () => null, interleaveFrameSignals: () => [],
+        openChannelByHandle: () => { attempted.resolve(); return opening.promise; },
+        invoke: async command => {
+            if (command === "reload_backends") return reload.promise;
+            assert.equal(command, "get_frames", "a failed restart must not commit a new capture");
+            return [previousFrame];
+        },
+        clearTrace: () => assert.fail("the previous Trace must stay visible"),
+    });
+
+    const restarting = ctx.startApp();
+    ctx.onCanFrameBatch([{ ...previousFrame, sequence: 10 }]);
+    reload.resolve({
+        first_frame_sequence: 14,
+        remapped: [{ old_handle: 1, new_handle: 1, backend: "socketcan", available: true },
+            { old_handle: 2, new_handle: 2, backend: "socketcand", available: false }],
+    });
+    await attempted.promise;
+    ctx.onCanFrameBatch([{ ...previousFrame, sequence: 11, channel_handle: 2, open_attempt: 3 }]);
+    assert.deepEqual(Array.from(ctx.traceLocalBuffer, frame => frame.sequence), [11, 10]);
+    const loaded = await ctx.loadTraceFrames();
+    opening.resolve(false);
+    await restarting;
+    ctx.onCanFrameBatch([{ ...previousFrame, sequence: 13, channel_handle: 2, open_attempt: 4 }]);
+
+    assert.equal(loaded, true);
+    assert.deepEqual(Array.from(ctx.traceLocalBuffer, frame => frame.sequence), [13, 12, 11, 10]);
+    assert.equal(ctx.channels.get(2).openAttempt, 4);
+    assert.equal(ctx.firstCaptureFrameSequence, 10);
+    assert.equal(ctx.startupFirstFrameSequence, null);
+    assert.equal(ctx.appStartTime, 100);
+    assert.equal(ctx.appRunning, false);
+});
+
+test("a local channel opening during restart keeps the stopped Trace's DBC and plot", async () => {
+    const oldMessage = { id: 0x123, signals: [{ name: "Value", unit: "V" }] };
+    const oldDbc = { revision: 1, messages: { 0x123: oldMessage } };
+    const newMessage = { id: 0x123, signals: [{ name: "Value", unit: "A" }] };
+    const newDbc = { revision: 2, messages: { 0x123: newMessage } };
+    const channel = { info: { backend: "socketcan" }, config: {}, dbc: oldDbc, captureDbcs: new Map([[1, oldDbc]]) };
+    const oldFrame = {
+        sequence: 4, channel_handle: 1, can_id: 0x123, dbc_message_id: 0x123, dbc_revision: 1,
+        data: [33], signals: [{ name: "Value", value: 33, raw: 33 }],
+    };
+    const ctx = harness(["openChannelByHandle", "loadTraceFrames", "dbcMessageFor", "interleaveFrameSignals"], {
+        channels: new Map([[1, channel]]), startupFirstFrameSequence: 5,
+        sigKeyCache: new Map(), pgnMapCache: new Map(),
+        rebindChannelPlots: () => assert.fail("the stopped plot must survive until the restart commits"),
+        invoke: async command => command === "open_channel" ? newDbc : [oldFrame],
+        traceMaxRows: 1, traceLoadGeneration: 0, traceLocalBuffer: [],
+        traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(), traceSeenNoJ1939: false,
+    });
+
+    assert.equal(await ctx.openChannelByHandle(1), true);
+    assert.equal(channel.dbc, newDbc);
+    assert.equal(await ctx.loadTraceFrames(), true);
+    assert.equal(ctx.traceLocalBuffer[0].dbcMessage, oldMessage);
+    assert.deepEqual(Array.from(ctx.traceLocalBuffer[0].signals), [33, 33]);
+});
+
+test("clearing the stopped Trace during restart preserves incoming startup frames", async () => {
+    const ctx = harness(["clearCapturedTrace"], {
+        startupFirstFrameSequence: 5, lastTraceSequence: 4,
+        invoke: async command => {
+            assert.equal(command, "get_last_frame_sequence");
+            return 8;
+        },
+        clearTrace() {}, applyTraceEntries() {},
+    });
+
+    await ctx.clearCapturedTrace();
+    assert.equal(ctx.clearedTraceSequence, 4);
+});
+
+test("the first Socketcand connection after a restart rebinds Trace plots even after a retry", async () => {
+    const oldSignal = { name: "Value", message_id: 291, message_name: "Status", unit: "V" };
+    const newSignal = { ...oldSignal, unit: "A" };
+    const oldDbc = { revision: 1, messages: { 291: { signals: [oldSignal] } } };
+    const newDbc = { revision: 2, messages: { 291: { signals: [newSignal] } } };
+    const series = { channel: 1, messageId: 291, signalName: "Value", unit: "V", dbcRevision: 1,
+        followsChannelDbc: false, data: [], lastValue: null };
+    const channel = { info: { backend: "socketcand", name: "can://localhost/vcan0" }, config: {}, open: false, dbc: oldDbc };
+    let response = oldDbc;
+    const ctx = harness(["refreshHardware", "openChannelByHandle", "rebindChannelPlots", "onCanFrameBatch"], {
+        channels: new Map([[1, channel]]), firstCaptureFrameSequence: 10,
+        appRunning: true, pendingTraceClear: [], dbcMessageFor: () => null,
+        sigKeyCache: new Map(), pgnMapCache: new Map(), plotPanes: [{ series: new Map([["Value", series]]) }],
+        ghostChannels: [], pendingPaneSignals: [], pendingSimMessages: [], simEntries: new Map(),
+        startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(),
+        renderChannelList() {}, syncDatasets() {}, updatePaneTitle() {},
+        invoke: async command => {
+            if (command === "reload_backends") {
+                return { first_frame_sequence: 10, remapped: [{ old_handle: 1, new_handle: 1, backend: "socketcand", available: true }] };
+            }
+            assert.equal(command, "open_channel");
+            if (!response) throw new Error("server unavailable");
+            return response;
+        },
+    });
+
+    assert.equal(await ctx.openChannelByHandle(1), true);
+    assert.equal(await ctx.refreshHardware(true), true);
+    ctx.startupFirstFrameSequence = null; // Remote attempts start after capture commits.
+    const remapped = ctx.channels.get(1);
+    response = null;
+    assert.equal(await ctx.openChannelByHandle(1), false);
+
+    response = newDbc;
+    assert.equal(await ctx.openChannelByHandle(1, true), true);
+    assert.equal(series.dbcRevision, 2);
+    assert.equal(series.unit, "A");
+    assert.deepEqual([...remapped.captureDbcs.keys()], [2]);
+
+    // A later reconnect in the same capture should still retain historical definitions.
+    remapped.open = false;
+    response = { ...newDbc, revision: 3 };
+    assert.equal(await ctx.openChannelByHandle(1, true), true);
+    assert.equal(series.dbcRevision, 2);
+    assert.deepEqual([...remapped.captureDbcs.keys()], [2, 3]);
+    assert.equal(remapped.firstOpenAttempt, 3);
+
+    // A previous connection's batch can arrive after the new open response.
+    // Keep frames from this capture, even if a newer attempt is already active.
+    const frame = (sequence, open_attempt) => ({
+        sequence, open_attempt, channel_handle: 1, can_id: 0x123, is_extended: false,
+        format: "fd", data: [sequence], dlc: 1, timestamp_ms: 100, signals: [],
+    });
+    ctx.onCanFrameBatch([frame(9, 1), frame(11, 3), frame(12, 4), frame(13, 5)]);
+    assert.deepEqual(ctx.pendingTraceClear.map(entry => entry.sequence), [11, 12]);
+});
+
+test("stopping capture fills in the final frames before freezing Append Trace", async () => {
+    const frame = { sequence: 2, channel_handle: 1, can_id: 0x123, format: "fd", dlc: 12,
+        timestamp_ms: 100, direction: "rx", data: Array(12).fill(0), signals: [] };
+    const channel = { open: true, info: { name: "vcan0" } };
+    const calls = [];
+    const ctx = harness(["finishStoppingCapture", "refreshAppendTrace", "loadTraceFrames"], {
+        traceMode: "append", traceTabActive: true, traceLoadGeneration: 0, traceMaxRows: 100,
+        traceLocalBuffer: [{ sequence: 1 }], appRunning: true, simEntries: new Map(), channels: new Map([[1, channel]]),
+        traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(), traceSeenNoJ1939: false,
+        channelRecoveryTimers: new Map(), channelRecoveryTasks: new Map(), failedChannelCloses: new Map(),
+        document: { getElementById: () => ({ classList: { remove() {} } }) },
+        dbcMessageFor: () => null, interleaveFrameSignals: () => [],
+        updateSimTxStatus() {}, updatePauseViewBtn() {}, stopBusStatsPoll() {}, renderChannelList() {},
+        renderAppendTrace() { calls.push("render"); },
+        invoke: async command => {
+            calls.push(command);
+            if (command === "get_frames") return [frame];
+        },
+    });
+
+    await ctx.finishStoppingCapture();
+    assert.deepEqual(calls, ["close_channel", "get_frames", "render"]);
+    assert.deepEqual(Array.from(ctx.traceLocalBuffer, entry => entry.sequence), [2, 1]);
+});
+
+for (const connected of [true, false]) test(connected
+    ? "stopping a Socketcand open preserves frames captured before its response"
+    : "stopping a pending Socketcand handshake does not wait for the open response", async () => {
+    const openReply = deferred();
+    const closeReply = deferred();
+    const channel = { info: { backend: "socketcand", name: "can://localhost/vcan0" }, config: {}, open: false };
+    const dbc = { revision: 1, messages: {} };
+    const ctx = harness(["openChannelByHandle", "finishStoppingCapture", "onCanFrameBatch", "traceKey"], {
+        appRunning: true, startingCapture: null, channels: new Map([[1, channel]]),
+        traceMode: "overwrite", traceRowEls: new Map(), pendingTraceClear: [],
+        channelRecoveryTimers: new Map(), channelRecoveryTasks: new Map(), failedChannelCloses: new Map(),
+        sigKeyCache: new Map(), pgnMapCache: new Map(), simEntries: new Map(),
+        dbcMessageFor() { return channel.dbc === dbc ? { name: "Status" } : null; },
+        document: { getElementById: () => ({ classList: { remove() {} } }) },
+        rebindChannelPlots() {}, updateSimTxStatus() {}, updatePauseViewBtn() {}, stopBusStatsPoll() {}, renderChannelList() {},
+        invoke(command, args) {
+            if (command === "open_channel") return openReply.promise;
+            assert.equal(command, "close_channel");
+            assert.equal(args.socketcandAttempt, 1);
+            return closeReply.promise;
+        },
+    });
+    const frame = sequence => ({
+        sequence, open_attempt: 1, channel_handle: 1, can_id: 0x123, is_extended: false,
+        format: "fd", timestamp_ms: 100, dlc: 12, data: Array(12).fill(0), signals: [], dbc_revision: 1,
+    });
+
+    const opening = ctx.openChannelByHandle(1);
+    if (connected) ctx.onCanFrameBatch([frame(1)]);
+    const stopping = ctx.finishStoppingCapture();
+    closeReply.resolve(connected);
+    if (connected) {
+        let stopped = false;
+        void stopping.then(() => { stopped = true; });
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(stopped, false);
+        ctx.onCanFrameBatch([frame(2)]);
+        openReply.resolve(dbc);
+        await stopping;
+        assert.equal(await opening, true);
+        ctx.onCanFrameBatch([frame(3)]);
+        assert.deepEqual(Array.from(ctx.pendingTraceClear, entry => [entry.sequence, entry.messageName]), [
+            [1, "Status"], [2, "Status"], [3, "Status"],
+        ]);
+    } else {
+        await stopping;
+        openReply.reject(new Error("Socketcand open cancelled"));
+        assert.equal(await opening, false);
+        assert.equal(ctx.pendingTraceClear.length, 0);
+    }
+    assert.equal(channel.open, false);
+    assert.equal(channel.opening, undefined);
+});
+
+test("Latest Trace and plots retain the final CAN FD batch delivered after Stop", async () => {
+    const channel = { open: true, openedInCapture: true, openAttempt: 4, firstOpenAttempt: 3,
+        info: { name: "can0", backend: "socketcand" } };
+    const row = { dataset: { sequence: "10" } };
+    const series = { dbcRevision: 1, data: [] };
+    let inlineUpdates = 0;
+    const axis = {};
+    const inline = { sigKey: "sample", data: [], chart: { options: { scales: { x: axis } }, update: () => { inlineUpdates++; } } };
+    let now = 120_100;
+    const ctx = harness(["finishStoppingCapture", "onCanFrameBatch", "traceKey", "pushTracePlotPoint", "tracePlotTick"], {
+        appRunning: true, appStartTime: 100, startingCapture: null, firstCaptureFrameSequence: 10,
+        Date: { now: () => now },
+        channels: new Map([[1, channel]]), simEntries: new Map(),
+        channelRecoveryTimers: new Map(), channelRecoveryTasks: new Map(), failedChannelCloses: new Map(),
+        traceMode: "overwrite", traceRowEls: new Map([["1::291::rx::std::fd", row]]),
+        traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(), traceSeenNoJ1939: false,
+        tracePlotSigKeys: new Set(["sample"]), plotPanes: [{ series: new Map([["plot", series]]) }],
+        tracePlots: new Map([[{ isConnected: true }, inline]]), tracePlotRaf: null, traceTabActive: true, windowSizeSec: 60,
+        signalLastValues: new Map(), signalLastRaw: new Map(), signalValueEls: new Map(), signalRangeEls: new Map(),
+        document: { getElementById: () => ({ classList: { remove() {} } }) },
+        dbcMessageFor: () => ({ name: "Status" }), sigKeysFor: () => [{ plot: "plot", trace: "sample" }],
+        appendPlotPoint: (target, sequence, x, y) => target.data.push({ sequence, x, y }),
+        updateTraceRowEl(tr, entry) { tr.dataset.sequence = String(entry.sequence); },
+        updateSimTxStatus() {}, updatePauseViewBtn() {}, stopBusStatsPoll() {}, renderChannelList() {},
+        applyTraceSort() {}, updateTraceEmptyState() {}, updateSignalRange() {}, markPaneDirty() {},
+        invoke: async command => {
+            assert.equal(command, "close_channel");
+            now += 1_000;
+        },
+        requestAnimationFrame: () => 1,
+    });
+    const frame = (sequence, open_attempt, channel_handle = 1) => ({
+        sequence, open_attempt, channel_handle, can_id: 0x123, format: "fd",
+        timestamp_ms: 120_100 + sequence, dlc: 1, data: [sequence], dbc_revision: 1, signals: [sequence, sequence],
+    });
+
+    await ctx.finishStoppingCapture();
+    ctx.onCanFrameBatch([frame(9, 3), frame(11, 3), frame(12, 4), frame(13, 5), frame(14, 4, 2)]);
+    assert.equal(row.dataset.sequence, "12");
+    assert.deepEqual(series.data.map(point => point.sequence), [11, 12]);
+    assert.equal(ctx.signalLastValues.get("sample"), 12);
+    assert.deepEqual(inline.data.map(point => point.sequence), [11, 12]);
+    now += 120_000;
+    ctx.tracePlotTick();
+    ctx.tracePlotTick();
+    assert.equal(inlineUpdates, 1);
+    assert.deepEqual(axis, { min: 61, max: 121 });
+});
+
+test("an inline plot opened after Stop shows samples in the stopped capture's window", async () => {
+    const makeElement = () => ({ dataset: {}, appendChild() {} });
+    const signalRow = { cells: [], classList: { add() {} }, after() {} };
+    let chart;
+    const ctx = harness(["toggleTracePlot", "plotWindowEnd", "mergePlotHistory"], {
+        appRunning: false, appStartTime: 100, stoppedPlotWindowEnd: 120, windowSizeSec: 60,
+        Date: { now: () => 300_100 }, traceMode: "overwrite", PLOT_COLORS: ["red"],
+        document: { createElement: makeElement }, plotKey: () => "sample",
+        Chart: class { constructor(_canvas, config) { Object.assign(this, config); chart = this; } update() {} },
+        invoke: async () => [{ sequence: 10, timestamp_ms: 100_100, value: 42 }],
+        rebuildTracePlotKeys() {}, startTracePlotLoop() {},
+    });
+    await ctx.toggleTracePlot(signalRow, 1, 0x123, { name: "Status" }, 2);
+    const { min, max } = chart.options.scales.x;
+    const [point] = chart.data.datasets[0].data;
+    assert.deepEqual([min, point.x, max], [60, 100, 120]);
+});
+
+test("a failed local reopen keeps delayed frames from the previous connection", async () => {
+    const opening = deferred();
+    const channel = {
+        info: { backend: "socketcan" }, config: { mode: "fd" }, open: false, openedInCapture: true,
+        firstOpenAttempt: 1, openAttempt: 1,
+    };
+    const rendered = [];
+    const ctx = harness(["openChannelByHandle", "onCanFrameBatch", "traceKey"], {
+        appRunning: true, channels: new Map([[1, channel]]), nextChannelOpenAttempt: 1,
+        traceMode: "overwrite", traceTabActive: true, traceRowEls: new Map(), traceSeenChannels: new Set(),
+        traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(), traceSeenNoJ1939: false,
+        dbcMessageFor: () => null, buildTraceRow: entry => entry,
+        document: { getElementById: () => ({ appendChild: entry => rendered.push(entry.sequence) }) },
+        applyTraceSort() {}, updateTraceEmptyState() {},
+        invoke: command => {
+            assert.equal(command, "open_channel");
+            return opening.promise;
+        },
+    });
+    const reopen = ctx.openChannelByHandle(1, true);
+    ctx.onCanFrameBatch([{
+        sequence: 10, channel_handle: 1, open_attempt: 1, can_id: 0x123,
+        format: "fd", timestamp_ms: 100, dlc: 12, data: Array(12).fill(0), signals: [],
+    }]);
+    opening.reject("device unavailable");
+    assert.equal(await reopen, false);
+    assert.deepEqual(rendered, [10]);
+});
+
+test("the only local channel can disconnect before its open response without aborting capture", async () => {
+    const opened = deferred();
+    const opening = deferred();
+    const channel = { info: { backend: "socketcan" }, config: { mode: "fd" }, available: true, open: false };
+    const recovery = [];
+    const ctx = harness(["startApp", "finishStartingCapture", "openConfiguredChannels", "openChannelByHandle", "onChannelError", "onCanFrameBatch"], {
+        channels: new Map([[1, channel]]), ghostChannels: [],
+        appRunning: false, appStartTime: 0, startingCapture: null, stoppingCapture: null,
+        startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(),
+        failedChannelCloses: new Map(), channelName: String,
+        closeFailedChannel: async () => {}, scheduleChannelRecovery: handle => recovery.push(handle),
+        traceMaxRows: 100, traceMode: "append", traceTabActive: false, traceLocalBuffer: [], traceFilterMsgNames: null, sidebarSnapshot: null,
+        traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(), traceSeenNoJ1939: false,
+        signalLastValues: new Map(), signalLastRaw: new Map(), signalMinValues: new Map(), signalMaxValues: new Map(),
+        signalValueEls: new Map(), signalRangeEls: new Map(), dbcMessageFor: () => null,
+        sigKeyCache: new Map(), pgnMapCache: new Map(),
+        simEntries: new Map(), plotPanes: [],
+        document: { getElementById: () => ({ value: "", classList: { add() {} } }) },
+        refreshHardware: async () => { ctx.startupFirstFrameSequence = 1; return true; },
+        renderChannelList() {}, restoreProjectEntries: async () => {},
+        clearTrace() {}, trimTraceRows() {}, updateTraceEmptyState() {}, reconcileSimMessages() {}, renderDbcTree() {},
+        updatePauseViewBtn() {}, updateSimTxStatus() {}, startScrollLoop() {}, startBusStatsPoll() {},
+        invoke: async command => {
+            if (command === "open_channel") {
+                opening.resolve();
+                return opened.promise;
+            }
+            assert.equal(command, "finish_capture_start");
+            return 100;
+        },
+    });
+    const frame = sequence => ({
+        sequence, channel_handle: 1, can_id: 0x123, timestamp_ms: 100 + sequence,
+        format: "fd", dlc: 12, data: Array(12).fill(0), signals: [],
+    });
+
+    const starting = ctx.startApp();
+    await opening.promise;
+    ctx.onCanFrameBatch([frame(1)]);
+    const handlingError = ctx.onChannelError({ channel_handle: 1, error: "adapter unplugged", fatal: true });
+    await ctx.failedChannelCloses.get(1);
+    assert.deepEqual(recovery, []);
+    ctx.onCanFrameBatch([frame(2)]);
+    opened.resolve(null);
+    await Promise.all([starting, handlingError]);
+
+    assert.equal(ctx.appRunning, true);
+    assert.equal(channel.open, false);
+    assert.equal(channel.error, "adapter unplugged");
+    assert.deepEqual(Array.from(ctx.traceLocalBuffer, entry => entry.sequence), [2, 1]);
+    assert.deepEqual(recovery, [1]);
 });
 
 test("clearing trace invalidates an in-flight fetch from the previous project", async () => {
     const pending = deferred();
     const caches = Object.fromEntries([
-        "traceRowEls", "tracePendingOverwrite", "traceLastTs", "traceSeenChannels",
+        "traceRowEls", "tracePendingOverwrite", "traceSeenChannels",
         "traceSeenCanIds", "traceSeenMsgNames", "traceSeenPgns", "traceSeenPrios",
         "traceSeenSas", "traceSeenDas",
     ].map(key => [key, new Map([["old", 1]])]));
@@ -357,30 +1844,162 @@ test("clearing trace invalidates an in-flight fetch from the previous project", 
     for (const cache of Object.values(caches)) assert.equal(cache.size, 0);
 });
 
+test("the Trace Clear button discards in-flight frames up to the backend boundary", async () => {
+    const handlers = new Map();
+    const boundary = deferred();
+    const frame = sequence => ({
+        sequence, channel_handle: 1, can_id: sequence, is_extended: false, format: "fd",
+        direction: "rx", timestamp_ms: sequence * 10, cycle_time_ms: null, dlc: 0, data: [], signals: [],
+    });
+    const ctx = harness(["setupTrace", "clearTrace", "clearCapturedTrace", "refreshAppendTrace", "loadTraceFrames", "onCanFrameBatch", "traceKey"], {
+        channels: new Map(), traceMode: "append", traceTabActive: false, appRunning: true,
+        traceLocalBuffer: [], traceLoadGeneration: 0, traceMaxRows: 10,
+        traceRowEls: new Map(), tracePendingOverwrite: new Map(),
+        traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(), traceSeenNoJ1939: false,
+        traceSeenPgns: new Set(), traceSeenPrios: new Set(), traceSeenSas: new Set(), traceSeenDas: new Set(),
+        document: { getElementById: id => ({ addEventListener: (event, fn) => handlers.set(`${id}:${event}`, fn) }) },
+        rebuildTraceColumns() {}, updateTraceEmptyState() {}, updateTraceModeControls() {},
+        destroyAllTracePlots() {}, trimTraceRows() {}, dbcMessageFor: () => null, interleaveFrameSignals: () => [],
+        invoke: async command => command === "get_last_frame_sequence" ? boundary.promise : [frame(1), frame(2), frame(3)],
+        renderAppendTrace() { ctx.traceAppendRenderPending = false; },
+    });
+    ctx.setupTrace();
+    ctx.onCanFrameBatch([frame(2)]);
+    assert.equal(await ctx.loadTraceFrames(), true);
+    const clear = handlers.get("btn-clear-trace:click");
+    const clearing = clear();
+    assert.equal(await ctx.loadTraceFrames(), false);
+    // Both frames arrive while Clear waits for IPC, but only 5 was captured
+    // after the backend processed Clear. Frame 4 had never reached the UI.
+    ctx.onCanFrameBatch([frame(4), frame(5)]);
+    assert.equal(ctx.traceLocalBuffer.length, 0);
+    boundary.resolve(4);
+    await clearing;
+    ctx.onCanFrameBatch([frame(3), frame(4)]);
+    ctx.invoke = async () => [frame(3), frame(4), frame(5), frame(6)];
+    assert.equal(await ctx.loadTraceFrames(), true);
+    assert.deepEqual(Array.from(ctx.traceLocalBuffer, entry => entry.sequence), [6, 5]);
+    assert.deepEqual([...ctx.traceSeenCanIds], [5, 6]);
+
+    // An overlapping snapshot leaves the already-rendered rows and plots alone.
+    ctx.traceTabActive = true;
+    ctx.traceAppendRenderPending = false;
+    const retained = ctx.traceLocalBuffer;
+    ctx.renderAppendTrace = () => assert.fail("unchanged history should keep the existing Trace rows");
+    await ctx.refreshAppendTrace();
+    assert.equal(ctx.traceLocalBuffer, retained);
+
+    ctx.traceTabActive = false;
+    const opening = deferred();
+    const channel = { opening: { attempt: 1, frames: [], finished: opening.promise } };
+    ctx.channels.set(1, channel);
+    const buffered = { ...frame(7), open_attempt: 1 };
+    ctx.onCanFrameBatch([buffered]);
+    assert.deepEqual(channel.opening.frames, [buffered]);
+    ctx.invoke = async () => 7;
+    await clear();
+    assert.equal(ctx.clearedTraceSequence, 7);
+
+    const waitingForDbc = { ...frame(8), dbc_revision: 2 };
+    ctx.invoke = async command => command === "get_last_frame_sequence" ? 8 : [buffered, waitingForDbc];
+    const loading = ctx.loadTraceFrames();
+    await new Promise(resolve => setImmediate(resolve));
+    await clear();
+    assert.equal(ctx.clearedTraceSequence, 8);
+    channel.openAttempt = 1;
+    channel.firstOpenAttempt = 1;
+    delete channel.opening;
+    opening.resolve();
+    assert.equal(await loading, false);
+
+    ctx.onCanFrameBatch([buffered, waitingForDbc]);
+    assert.equal(ctx.traceLocalBuffer.length, 0);
+    ctx.invoke = async () => [buffered, waitingForDbc, frame(9)];
+    assert.equal(await ctx.loadTraceFrames(), true);
+    assert.deepEqual(Array.from(ctx.traceLocalBuffer, entry => entry.sequence), [9]);
+});
+
+test("Latest Trace keeps the newest frame when batches arrive out of capture order", () => {
+    const row = { dataset: { sequence: "5" } };
+    const updates = [];
+    const ctx = harness(["applyTraceEntries", "traceKey"], {
+        traceMode: "overwrite", traceTabActive: true, traceRowEls: new Map([["1::291::rx::std::fd", row]]),
+        tracePendingOverwrite: new Map(), traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenNoJ1939: false,
+        document: { getElementById: () => ({}) }, applyTraceSort() {}, updateTraceEmptyState() {},
+        updateTraceRowEl(tr, entry) {
+            assert.equal(tr, row);
+            tr.dataset.sequence = String(entry.sequence);
+            updates.push(entry.sequence);
+        },
+    });
+    const frame = sequence => ({
+        sequence, channelHandle: 1, canId: 0x123, direction: "rx",
+        isExtended: false, format: "fd", error: null,
+    });
+    ctx.applyTraceEntries([frame(7), frame(6)]);
+    ctx.applyTraceEntries([frame(4)]);
+    assert.deepEqual(updates, [7]);
+    ctx.viewPaused = true;
+    ctx.applyTraceEntries([frame(9)]);
+    ctx.applyTraceEntries([frame(8)]);
+    assert.deepEqual([...ctx.tracePendingOverwrite.values()].map(entry => entry.sequence), [9]);
+});
+
 test("an older trace response cannot overwrite a newer load", async () => {
     const first = deferred(), second = deferred();
     const responses = [first.promise, second.promise];
-    const ctx = harness(["loadTraceFrames"], {
-        traceLoadGeneration: 0, traceMaxRows: 100, traceLocalBuffer: ["old"],
-        invoke: () => responses.shift(),
+    const ctx = harness(["loadTraceFrames", "traceKey"], {
+        traceLoadGeneration: 0, traceMaxRows: 100, traceLocalBuffer: [],
+        invoke: () => responses.shift(), channels: new Map(),
+        traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),
+        traceSeenNoJ1939: false, dbcMessageFor: () => null, interleaveFrameSignals: () => [],
     });
     const older = ctx.loadTraceFrames();
     const newer = ctx.loadTraceFrames();
-    second.resolve([]);
+    second.resolve([{ sequence: 2, channel_handle: 7, can_id: 123, direction: "rx", timestamp_ms: 20 }]);
     assert.equal(await newer, true);
-    first.resolve([{ channel_handle: 7, can_id: 123 }]);
+    first.resolve([{ sequence: 1, channel_handle: 7, can_id: 123, direction: "rx", timestamp_ms: 10 }]);
     assert.equal(await older, false);
-    assert.equal(ctx.traceLocalBuffer.length, 0);
+    assert.deepEqual(Array.from(ctx.traceLocalBuffer, frame => frame.sequence), [2]);
+});
+
+test("lowering Max rows evicts displayed frames and any expanded details immediately", () => {
+    const entries = Array.from({ length: 101 }, () => ({}));
+    const oldEntry = entries.at(-1);
+    const expansion = { dataset: { expand: "1" } };
+    const removed = [];
+    const hovered = {};
+    const row = { nextElementSibling: expansion, contains: el => el === hovered, remove: () => removed.push("frame") };
+    const handlers = new Map();
+    const ctx = harness(["setupTrace", "trimTraceRows"], {
+        traceMaxRows: entries.length, traceLocalBuffer: entries,
+        traceEntryRows: new WeakMap([[oldEntry, row]]),
+        tipTarget: hovered, hideTooltip: () => removed.push("tooltip"),
+        document: { getElementById: id => ({
+            addEventListener: (event, callback) => handlers.set(`${id}:${event}`, callback),
+        }) },
+        collapseTraceRow: (parent, details) => {
+            assert.equal(parent, row);
+            assert.equal(details, expansion);
+            removed.push("details");
+        },
+        rebuildTraceColumns() {}, updateTraceModeControls() {}, updateTraceEmptyState() {}, scheduleAutoSave() {}, clearTrace() {},
+    });
+    ctx.setupTrace();
+    handlers.get("input-trace-max:change")({ target: { valueAsNumber: 100, min: "100", max: "10000" } });
+    assert.equal(ctx.traceLocalBuffer.length, 100);
+    assert.ok(!ctx.traceLocalBuffer.includes(oldEntry));
+    assert.deepEqual(removed, ["details", "tooltip", "frame"]);
 });
 
 test("a superseded resume fetch leaves the current trace view intact", async () => {
     const pending = deferred();
     const tbody = { innerHTML: "new project rows" };
-    const ctx = harness(["resumeFromPause"], {
+    const ctx = harness(["resumeFromPause", "refreshAppendTrace"], {
         sidebarSnapshot: {}, refreshSidebarValues() {},
         document: { getElementById: () => tbody },
-        traceMode: "append", loadTraceFrames: () => pending.promise,
-        destroyAllTracePlots() { assert.fail("stale resume must not destroy current plots"); },
+        appRunning: true, traceMode: "append", loadTraceFrames: () => pending.promise,
+        renderAppendTrace() { tbody.innerHTML = "stale rows"; },
         appStartTime: Date.now(), plotPanes: [], startScrollLoop() {},
     });
     ctx.resumeFromPause();

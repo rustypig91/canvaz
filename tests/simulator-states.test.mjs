@@ -5,11 +5,13 @@ import vm from "node:vm";
 import ts from "typescript";
 
 const source = ts.createSourceFile("main.ts", readFileSync(new URL("../src/main.ts", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
-const names = ["simEntryStatus", "updateSimEntryStatus", "updateSimTxStatus", "queueSimOperation",
-    "startSim", "stopSim", "openConfiguredChannels", "startApp", "finishStartingCapture", "stopApp", "finishStoppingCapture",
-    "onChannelError", "closeFailedChannel", "openChannelByHandle",
-    "scheduleChannelRecovery", "attemptChannelRecovery", "recoverChannel", "reconcileSimMessages", "restoreProjectEntries", "simMessageSettings"];
-const code = ts.transpileModule(source.statements.filter(n => ts.isFunctionDeclaration(n) && names.includes(n.name?.text)).map(n => n.getText(source)).join("\n"), {
+const names = ["simEntryStatus", "simFormatError", "canRegisterSim", "updateSimEntryStatus", "updateSimTxStatus", "queueSimOperation",
+    "startSim", "stopSim", "openConfiguredChannels", "startApp", "finishStartingCapture", "stopApp", "finishStoppingCapture", "plotWindowEnd",
+    "onChannelError", "closeFailedChannel", "openChannelByHandle", "rebindChannelPlots",
+    "scheduleChannelRecovery", "attemptChannelRecovery", "recoverChannel", "reconcileSimMessages", "restoreProjectEntries", "simMessageSettings", "defaultSimFormat", "restoreSimMessageTransmission"];
+const declarations = source.statements.filter(n => (ts.isFunctionDeclaration(n) && names.includes(n.name?.text))
+    || (ts.isVariableStatement(n) && n.declarationList.declarations.some(d => d.name.getText(source) === "FD_LENGTHS")));
+const code = ts.transpileModule(declarations.map(n => n.getText(source)).join("\n"), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
 }).outputText;
 function element() {
@@ -28,11 +30,14 @@ function harness(kind = "raw", invoke = async () => 42) {
     const row = { querySelector: selector => controls[selector] };
     const ctx = vm.createContext({
         channels: new Map([[1, ch]]), simEntries: new Map([["entry", entry]]), appRunning: true,
-        startingCapture: null, stoppingCapture: null, nextSocketcandAttempt: 0,
+        firstCaptureFrameSequence: 0, startupFirstFrameSequence: null, startupPreviousChannels: null,
+        appStartTime: 0, stoppedPlotWindowEnd: 0, tracePlots: new Map(),
+        startingCapture: null, startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(), stoppingCapture: null, nextChannelOpenAttempt: 0, traceMode: "overwrite",
         document: { querySelector: () => row, getElementById: id => id === "sim-tx-status" ? footer : count },
-        invoke, scheduleAutoSave() {}, log() {}, channelName: () => "CAN 1", simSignalValues: () => ({}), simGenerators: () => [],
+        invoke: async (command, args) => command === "finish_capture_start" ? Date.now() : invoke(command, args),
+        scheduleAutoSave() {}, log() {}, channelName: () => "CAN 1", simSignalValues: () => ({}), simGenerators: () => [],
         viewPaused: false, updatePauseViewBtn() {}, stopBusStatsPoll() {}, renderChannelList() {},
-        sigKeyCache: new Map(), pgnMapCache: new Map(),
+        sigKeyCache: new Map(), pgnMapCache: new Map(), plotPanes: [],
         channelRecoveryTimers: new Map(), channelRecoveryTasks: new Map(), failedChannelCloses: new Map(),
         pendingSimMessages: [], handleToId: () => "socketcand:can://localhost/vcan0",
         CHANNEL_RECOVERY_INTERVAL_MS: 5000,
@@ -219,7 +224,7 @@ test("Stop cancels a Socketcand reconnect and lets capture restart before its re
         calls.push(command);
         if (command === "open_channel") {
             assert.equal(args.resumeCapture, true);
-            assert.equal(args.socketcandAttempt, 1);
+            assert.equal(args.openAttempt, 1);
             entered.resolve();
             return open.promise;
         }
@@ -260,7 +265,7 @@ test("capture retries when the only Socketcand server is initially offline", asy
     Object.assign(h.ctx, {
         appRunning: false, appStartTime: 0, sidebarSnapshot: null,
         ghostChannels: [], refreshHardware: async () => true,
-        traceFilterMsgNames: null, signalLastValues: new Map(), signalLastRaw: new Map(),
+        traceFilterMsgNames: null, signalLastValues: new Map(), signalLastRaw: new Map(), signalLastSequences: new Map(),
         signalMinValues: new Map(), signalMaxValues: new Map(), renderDbcTree() {},
         plotPanes: [], restoreProjectEntries: async () => {}, clearTrace() {},
         startScrollLoop() {}, startBusStatsPoll() {},
@@ -304,7 +309,7 @@ test("Socketcand startup waits for the capture view, then leaves a slow handshak
             assert.equal(startCapture, true);
             return true;
         },
-        traceFilterMsgNames: null, signalLastValues: new Map(), signalLastRaw: new Map(),
+        traceFilterMsgNames: null, signalLastValues: new Map(), signalLastRaw: new Map(), signalLastSequences: new Map(),
         signalMinValues: new Map(), signalMaxValues: new Map(), renderDbcTree() {},
         plotPanes: [], restoreProjectEntries: async () => {}, clearTrace() { traceReady = true; },
         startScrollLoop() {}, startBusStatsPoll() {},
@@ -346,7 +351,7 @@ test("Socketcand reconnect preserves missing message simulations until their DBC
     const generator = { mode: "counter" };
     const missing = { messages: {} };
     const restored = { messages: { 123: { id: 123, name: "Engine", dlc: 2, signals: [signal] } } };
-    const opens = [missing, missing, restored];
+    const opens = [null, missing, restored];
     let transmissions = 0;
     const h = harness("message", async command => {
         if (command === "open_channel") return opens.shift();
@@ -407,14 +412,14 @@ test("a Socketcand disconnect before the open response leaves the channel discon
     });
     h.ch.open = false;
     const opening = h.ctx.openChannelByHandle(1);
-    const error = h.ctx.onChannelError({ channel_handle: 1, socketcand_attempt: 1, fatal: true, error: "Socketcand disconnected" });
+    const error = h.ctx.onChannelError({ channel_handle: 1, open_attempt: 1, fatal: true, error: "Socketcand disconnected" });
     await closing.promise;
     open.resolve(null);
     await Promise.resolve();
     assert.equal(h.ch.open, false);
     assert.equal(h.ch.error, "Socketcand disconnected");
     close.resolve();
-    assert.equal(await opening, false);
+    assert.equal(await opening, true);
     await error;
     assert.equal(h.timers.size, 1);
 });
@@ -457,21 +462,50 @@ test("Socketcand reconnect retains missing signal settings through repeated relo
 test("a stale Socketcand error cannot close a replacement connection", async () => {
     const calls = [];
     const h = harness("raw", async (command, args) => {
-        calls.push([command, args.socketcandAttempt]);
+        calls.push([command, args.openAttempt ?? args.socketcandAttempt]);
         return null;
     });
     h.ch.open = false;
-    h.ctx.nextSocketcandAttempt = 1;
+    h.ctx.nextChannelOpenAttempt = 1;
     const opening = h.ctx.openChannelByHandle(1);
-    const oldError = { channel_handle: 1, socketcand_attempt: 1, fatal: true, error: "Socketcand disconnected" };
+    const oldError = { channel_handle: 1, open_attempt: 1, fatal: true, error: "Socketcand disconnected" };
     await h.ctx.onChannelError(oldError);
     assert.equal(await opening, true);
     await h.ctx.onChannelError(oldError);
     assert.equal(h.ch.open, true);
     assert.deepEqual(calls, [["open_channel", 2]]);
-    await h.ctx.onChannelError({ ...oldError, socketcand_attempt: 2 });
+    await h.ctx.onChannelError({ ...oldError, open_attempt: 2 });
     assert.equal(h.ch.open, false);
     assert.deepEqual(calls, [["open_channel", 2], ["close_channel", 2]]);
+});
+
+test("a delayed local driver error cannot close a channel after capture restarts", async () => {
+    const reopened = deferred();
+    const calls = [];
+    let opens = 0;
+    const h = harness("raw", async (command, args) => {
+        calls.push([command, args.openAttempt]);
+        if (command === "open_channel" && ++opens === 2) return reopened.promise;
+        return null;
+    });
+    h.ch.info = { name: "can0", backend: "socketcan" };
+    h.ch.open = false;
+    assert.equal(await h.ctx.openChannelByHandle(1), true);
+    await h.ctx.stopApp();
+    h.ctx.appRunning = true;
+    const opening = h.ctx.openChannelByHandle(1);
+    const oldError = { channel_handle: 1, open_attempt: 1, fatal: true, error: "device unplugged" };
+
+    await h.ctx.onChannelError(oldError);
+    reopened.resolve(null);
+    assert.equal(await opening, true);
+    await h.ctx.onChannelError(oldError);
+    assert.equal(h.ch.open, true);
+    assert.deepEqual(calls, [["open_channel", 1], ["close_channel", undefined], ["open_channel", 2]]);
+
+    await h.ctx.onChannelError({ ...oldError, open_attempt: 2 });
+    assert.equal(h.ch.open, false);
+    assert.equal(h.timers.size, 1);
 });
 
 test("channel failure replaces a stale removal error with Disconnected", async () => {

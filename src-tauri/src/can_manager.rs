@@ -8,13 +8,14 @@ use std::sync::{
     atomic::{AtomicU32, Ordering},
     Arc, Mutex,
 };
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
 use crate::app_state::AppState;
-use crate::can_communication::{BusStatus, Can, CanFrame, FrameDataSource};
-use crate::dbc_parser::{message_key, ParsedDbc};
+use crate::can_communication::{BusStatus, Can, CanFrame, ChannelCapabilities, ChannelSettings, FrameDataSource, FrameFormat, FrameMetadata, FrameUpdate, TxFormat};
+use crate::dbc_parser::{message_key, ParsedDbc, ParsedMessage};
 use crate::j1939::{self, J1939Info, TpReassembler};
 use crate::sim_generator::{build_frame_source, SignalGen};
 
@@ -55,16 +56,23 @@ impl Protocol {
 
 #[derive(Debug, Clone, Serialize)]
 struct CanFrameEvent {
+    sequence: u64,
     channel_handle: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
-    socketcand_attempt: Option<u32>,
+    open_attempt: Option<u32>,
     can_id: u32,
     is_extended: bool,
+    #[serde(flatten)]
+    metadata: FrameMetadata,
     /// u16: reassembled J1939 transport messages carry up to 1785 data bytes.
     dlc: u16,
     data: Vec<u8>,
     timestamp_ms: u64,
+    cycle_time_ms: Option<f64>,
     direction: &'static str,
+    dbc_message_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dbc_revision: Option<u32>,
     /// J1939 breakdown of the identifier; only set on J1939 channels.
     #[serde(skip_serializing_if = "Option::is_none")]
     j1939: Option<J1939Info>,
@@ -97,21 +105,28 @@ fn is_false(b: &bool) -> bool {
 struct ChannelErrorEvent {
     channel_handle: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
-    socketcand_attempt: Option<u32>,
+    open_attempt: Option<u32>,
     error: String,
     fatal: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FrameInfo {
+    pub sequence: u64,
     pub channel_handle: u32,
     pub can_id: u32,
     pub is_extended: bool,
+    #[serde(flatten)]
+    pub metadata: FrameMetadata,
     pub dlc: u16,
     pub data: Vec<u8>,
     pub timestamp_ms: u64,
+    pub cycle_time_ms: Option<f64>,
     pub direction: &'static str,
     pub message_name: Option<String>,
+    pub dbc_message_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dbc_revision: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub j1939: Option<J1939Info>,
     /// True if this row is a synthetic frame reassembled from a J1939 TP.CM /
@@ -134,12 +149,15 @@ pub struct FrameSignal {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SignalSample {
+    pub sequence: u64,
     pub timestamp_ms: u64,
     pub value: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChannelInfo {
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<ChannelCapabilities>,
     pub backend: String,
     pub name: String,
 }
@@ -148,6 +166,7 @@ pub struct ChannelInfo {
 /// channel name was actually found in (which may differ from the hint).
 #[derive(Debug, Clone, Serialize)]
 pub struct CreatedChannel {
+    pub capabilities: Option<ChannelCapabilities>,
     pub handle: u32,
     pub backend: String,
     pub available: bool,
@@ -184,10 +203,14 @@ struct StoredSignal {
 
 #[derive(Clone)]
 struct StoredFrame {
+    sequence: u64,
+    captured_at: Instant,
+    metadata: FrameMetadata,
     can_id: u32,
     is_extended: bool,
     data: Vec<u8>,
     timestamp_ms: u64,
+    cycle_time_ms: Option<f64>,
     direction: &'static str,
     message_name: Option<String>,
     j1939: Option<J1939Info>,
@@ -200,6 +223,7 @@ struct StoredFrame {
     /// differ from `can_id` (PGN match ignores priority/source-address bits);
     /// signal-history queries key on it.
     dbc_msg_id: Option<u32>,
+    dbc_revision: Option<u32>,
     signals: Vec<StoredSignal>,
 }
 
@@ -231,15 +255,26 @@ fn estimate_frame_bits(dlc: usize, extended: bool) -> u64 {
     fixed + data_bits + stuffable / 5
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct TraceFrameKey {
+    can_id: u32,
+    is_extended: bool,
+    format: FrameFormat,
+    direction: &'static str,
+    reassembled: bool,
+}
+
 struct ChannelData {
     frames: VecDeque<StoredFrame>,
+    startup_frames: Option<VecDeque<StoredFrame>>,
+    last_frame_timestamps: HashMap<TraceFrameKey, u64>,
     dbc: Option<Arc<ParsedDbc>>,
     info: ChannelInfo,
     /// User-chosen display name used in CSV exports; `info.name` stays the
     /// hardware identity used for lookup.
     display_name: Option<String>,
     protocol: Protocol,
-    socketcand_attempt: Option<u32>,
+    open_attempt: Option<u32>,
     tp: TpReassembler,
     /// Set by the last `open_channel` call. When true, TX entry points refuse
     /// to send so the bus stays undisturbed rather than the frame silently
@@ -260,19 +295,34 @@ impl ChannelData {
             self.stats.last_query = None;
             self.stats.bus_status = None;
         } else {
-            self.frames.clear();
+            self.last_frame_timestamps.clear();
             self.stats = ChannelStats::default();
+        }
+    }
+
+    fn begin_capture(&mut self) {
+        self.prepare_capture(false);
+        self.startup_frames = Some(VecDeque::new());
+    }
+
+    fn finish_capture(&mut self, now: Instant, window: Duration) {
+        if let Some(mut frames) = self.startup_frames.take() {
+            // A quiet channel can stop receiving while other adapters are still opening.
+            Self::evict_expired(&mut frames, now, window);
+            self.frames = frames;
         }
     }
 
     fn new(info: ChannelInfo) -> Self {
         Self {
             frames: VecDeque::new(),
+            startup_frames: None,
+            last_frame_timestamps: HashMap::new(),
             dbc: None,
             info,
             display_name: None,
             protocol: Protocol::None,
-            socketcand_attempt: None,
+            open_attempt: None,
             tp: TpReassembler::default(),
             listen_only: false,
             bitrate: 0,
@@ -286,18 +336,27 @@ impl ChannelData {
         self.display_name.as_deref().unwrap_or(if self.info.backend == "none" { "Unassigned" } else { &self.info.name })
     }
 
-    /// Push a frame, evicting frames older than `window_ms` first.
-    fn push(&mut self, frame: StoredFrame, window_ms: u64) {
-        let cutoff = frame.timestamp_ms.saturating_sub(window_ms);
-        while self.frames.front().map_or(false, |f| f.timestamp_ms < cutoff) {
-            self.frames.pop_front();
-        }
-        self.frames.push_back(frame);
+    // Measure against the preceding captured frame even if it is later evicted
+    // or the webview receives the history and live batches in a different order.
+    fn track_cycle_time(&mut self, key: TraceFrameKey, timestamp_ms: u64) -> Option<f64> {
+        self.last_frame_timestamps.insert(key, timestamp_ms)
+            // A reanchored device or adjusted server clock starts a new interval.
+            .and_then(|previous| timestamp_ms.checked_sub(previous))
+            .map(|elapsed| elapsed as f64)
     }
 
-    fn evict_before(&mut self, cutoff: u64) {
-        while self.frames.front().map_or(false, |f| f.timestamp_ms < cutoff) {
-            self.frames.pop_front();
+    /// Apply the rolling window to startup traffic independently of the visible capture.
+    fn push(&mut self, frame: StoredFrame, window: Duration) {
+        let frames = self.startup_frames.as_mut().unwrap_or(&mut self.frames);
+        Self::evict_expired(frames, frame.captured_at, window);
+        frames.push_back(frame);
+    }
+
+    fn evict_expired(frames: &mut VecDeque<StoredFrame>, now: Instant, window: Duration) {
+        // Device timestamps can jump or move backward. The deque is ordered
+        // by capture, so expire frames using the monotonic capture clock.
+        while frames.front().is_some_and(|f| now.saturating_duration_since(f.captured_at) > window) {
+            frames.pop_front();
         }
     }
 
@@ -307,17 +366,22 @@ impl ChannelData {
             .iter()
             .skip(skip)
             .map(|f| FrameInfo {
+                sequence: f.sequence,
                 channel_handle: handle,
                 can_id: f.can_id,
                 is_extended: f.is_extended,
+                metadata: f.metadata,
                 dlc: f.data.len() as u16,
                 j1939: f.j1939,
                 reassembled: f.reassembled,
                 error: f.error.clone(),
                 data: f.data.clone(),
                 timestamp_ms: f.timestamp_ms,
+                cycle_time_ms: f.cycle_time_ms,
                 direction: f.direction,
                 message_name: f.message_name.clone(),
+                dbc_message_id: f.dbc_msg_id,
+                dbc_revision: f.dbc_revision,
                 signals: f
                     .signals
                     .iter()
@@ -332,14 +396,19 @@ impl ChannelData {
             .collect()
     }
 
-    fn get_signal_history(&self, can_id: u32, signal_name: &str, since_ms: u64) -> Vec<SignalSample> {
+    fn get_signal_history(&self, can_id: u32, signal_name: &str, since_ms: u64, dbc_revision: Option<u32>) -> Vec<SignalSample> {
         self.frames
             .iter()
             // Match the decoded identity, not just the wire ID: standard and
             // extended frames may share an ID, and J1939 priority/DA may vary.
-            .filter(|f| f.timestamp_ms >= since_ms && f.dbc_msg_id == Some(can_id))
+            .filter(|f| {
+                f.timestamp_ms >= since_ms
+                    && f.dbc_msg_id == Some(can_id)
+                    && dbc_revision.is_none_or(|revision| f.dbc_revision == Some(revision))
+            })
             .filter_map(|f| {
                 f.signals.iter().find(|s| s.name == signal_name).map(|s| SignalSample {
+                    sequence: f.sequence,
                     timestamp_ms: f.timestamp_ms,
                     value: s.value,
                 })
@@ -350,7 +419,7 @@ impl ChannelData {
 
 // ── Shared state (accessed from RX/TX callbacks without holding the CanManager lock) ──
 
-struct ManagerShared {
+pub(crate) struct ManagerShared {
     app: AppHandle,
     window_ms: u64,
     channels: HashMap<u32, ChannelData>,
@@ -362,7 +431,33 @@ struct ManagerShared {
     /// and a flusher thread drains it every FLUSH_INTERVAL_MS as one batched
     /// "can-frame-batch" event — one IPC message per tick instead of per frame.
     pending_events: Vec<CanFrameEvent>,
+    next_frame_sequence: u64,
     recorder: recording::Recorder,
+}
+
+impl ManagerShared {
+    pub(crate) fn last_frame_sequence(&self) -> u64 {
+        self.next_frame_sequence - 1
+    }
+
+    pub(crate) fn get_signal_history(&self, handle: u32, message_id: u32, signal_name: &str, since_ms: u64, dbc_revision: Option<u32>) -> Vec<SignalSample> {
+        self.channels
+            .get(&handle)
+            .map(|channel| channel.get_signal_history(message_id, signal_name, since_ms, dbc_revision))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn get_frames(&self, handle: Option<u32>, limit: usize) -> Vec<FrameInfo> {
+        if let Some(h) = handle {
+            self.channels.get(&h).map(|c| c.get_frames(h, limit)).unwrap_or_default()
+        } else {
+            let mut all: Vec<FrameInfo> = self.channels.iter().flat_map(|(&h, c)| c.get_frames(h, limit)).collect();
+            // Use the same capture order as live batches, even at equal timestamps.
+            all.sort_unstable_by_key(|f| f.sequence);
+            let skip = all.len().saturating_sub(limit);
+            all[skip..].to_vec()
+        }
+    }
 }
 
 /// How often the pending frame-event buffer is flushed to the webview. 33 ms
@@ -422,7 +517,7 @@ fn build_cans(shared: &Arc<Mutex<ManagerShared>>) -> BTreeMap<String, Can> {
         cans.insert(
             "socketcan".to_string(),
             Can::new(
-                SocketCanBackend,
+                SocketCanBackend::default(),
                 make_frame_callback("socketcan".into(), Arc::clone(shared), "rx"),
                 make_frame_callback("socketcan".into(), Arc::clone(shared), "tx"),
                 make_error_callback("socketcan".into(), Arc::clone(shared)),
@@ -446,6 +541,7 @@ pub struct CanManager {
     app_state: Arc<AppState>,
     shared: Arc<Mutex<ManagerShared>>,
     cans: BTreeMap<String, Can>,
+    capture_start_ms: Option<u64>,
     opening_socketcand: HashMap<u32, OpeningSocketcand>,
     cancelled_socketcand: HashMap<u32, u32>,
 }
@@ -464,6 +560,7 @@ impl CanManager {
             index_to_handle: HashMap::new(),
             handle_to_index: HashMap::new(),
             pending_events: Vec::new(),
+            next_frame_sequence: 1,
             recorder: recording::Recorder::default(),
         }));
 
@@ -486,7 +583,7 @@ impl CanManager {
 
         let cans = build_cans(&shared);
         Self {
-            app_state, shared, cans,
+            app_state, shared, cans, capture_start_ms: None,
             opening_socketcand: HashMap::new(), cancelled_socketcand: HashMap::new(),
         }
     }
@@ -512,9 +609,10 @@ impl CanManager {
     pub fn list_channels(&self) -> Result<Vec<ChannelInfo>, String> {
         let mut out = Vec::new();
         for (backend_name, can) in &self.cans {
-            for ch in can.list_channels() {
+            for (index, ch) in can.list_channels() {
                 debug!("Found channel '{ch}' on backend '{backend_name}'");
                 out.push(ChannelInfo {
+                    capabilities: Some(can.capabilities(index)),
                     backend: backend_name.clone(),
                     name: ch,
                 });
@@ -547,6 +645,7 @@ impl CanManager {
             })
         };
         let available = found.is_some();
+        let capabilities = found.as_ref().and_then(|(backend, index)| Some(self.cans.get(backend)?.capabilities(*index)));
         let hinted_backend = backend_name;
         let backend_name = found.as_ref().map(|(name, _)| name.as_str()).unwrap_or(backend_name).to_string();
 
@@ -555,7 +654,7 @@ impl CanManager {
         if let Some((backend, index)) = &found {
             if backend == "socketcand" {
                 if let Some(&handle) = lock.index_to_handle.get(&(backend.clone(), *index)) {
-                    return Ok(CreatedChannel { handle, backend: backend.clone(), available: true });
+                    return Ok(CreatedChannel { handle, capabilities, backend: backend.clone(), available: true });
                 }
             }
         }
@@ -573,6 +672,7 @@ impl CanManager {
             .map(|(&handle, _)| handle)
             .unwrap_or_else(|| NEXT_CHANNEL_HANDLE.fetch_add(1, Ordering::Relaxed));
         let info = ChannelInfo {
+            capabilities,
             backend: backend_name.clone(),
             name: channel_name.to_string(),
         };
@@ -587,6 +687,7 @@ impl CanManager {
         info!("Created {backend_name} channel {channel_name} (handle: {handle})");
         Ok(CreatedChannel {
             handle,
+            capabilities,
             backend: backend_name,
             available,
         })
@@ -645,7 +746,7 @@ impl CanManager {
             }
             let channel = lock.channels.get_mut(&handle).unwrap();
             channel.info = info;
-            channel.socketcand_attempt = None;
+            channel.open_attempt = None;
         }
         Ok(resolved.iter().map(Option::is_some).collect())
     }
@@ -715,41 +816,47 @@ impl CanManager {
     pub fn open_channel(
         manager: &Mutex<Self>,
         handle: u32,
-        bitrate: u32,
-        listen_only: bool,
+        settings: ChannelSettings,
         dbc_path: Option<&str>,
         protocol: Protocol,
         resume_capture: bool,
-        socketcand_attempt: Option<u32>,
+        open_attempt: Option<u32>,
     ) -> Result<Option<ParsedDbc>, String> {
         use crate::can_communication::{SocketcandBackend, SocketcandConnect, SOCKETCAND_OPEN_CANCELLED};
 
         let mut guard = manager.lock().map_err(|e| e.to_string())?;
         let (backend_name, hw_index) = guard.backend_index(handle)?;
         let remote = backend_name == "socketcand";
-        if let Some(attempt) = socketcand_attempt {
-            if !remote || guard.cancelled_socketcand.get(&handle).is_some_and(|&cancelled| attempt <= cancelled) {
-                return Err(SOCKETCAND_OPEN_CANCELLED.into());
-            }
+        if remote && open_attempt.is_some_and(|attempt| {
+            guard.cancelled_socketcand.get(&handle).is_some_and(|&cancelled| attempt <= cancelled)
+        }) {
+            return Err(SOCKETCAND_OPEN_CANCELLED.into());
         }
-        guard.cans.get(&backend_name).ok_or("Backend not found")?
-            .ensure_closed(hw_index).map_err(|e| e.to_string())?;
+        let can = guard.cans.get(&backend_name).ok_or("Backend not found")?;
+        can.ensure_closed(hw_index).map_err(|e| e.to_string())?;
+        let capabilities = can.capabilities(hw_index);
+        capabilities.validate(settings)?;
         if guard.opening_socketcand.contains_key(&handle) {
             return Err("Socketcand channel is already connecting".into());
         }
 
         // Parse the DBC before touching hardware so a bad path fails fast.
-        let dbc = dbc_path.map(|p| ParsedDbc::new(p).map(Arc::new)).transpose()?;
+        let mut dbc = dbc_path.map(|p| ParsedDbc::new(p).map(Arc::new)).transpose()?;
 
         let endpoint = {
             let mut lock = guard.shared.lock().map_err(|_| "Lock poisoned".to_string())?;
             let ch = lock.channels.get_mut(&handle).ok_or("Channel not found")?;
             ch.prepare_capture(resume_capture);
+            if let Some(previous) = ch.dbc.as_ref().filter(|old| dbc.as_ref().is_some_and(|new| old.same_source(new))) {
+                dbc = Some(Arc::clone(previous));
+            }
             ch.dbc = dbc.clone();
             ch.protocol = protocol;
-            ch.listen_only = listen_only;
-            // Socketcand uses the server's bitrate, which RAW mode does not report.
-            ch.bitrate = if remote { 0 } else { bitrate };
+            ch.listen_only = settings.listen_only;
+            // Use this attempt for any errors emitted before open_channel returns.
+            ch.open_attempt = open_attempt;
+            // Bus load is available for Classical CAN with a known bit rate.
+            ch.bitrate = if capabilities.external_timing || settings.mode == FrameFormat::Fd { 0 } else { settings.bitrate };
             remote.then(|| ch.info.name.clone())
         };
 
@@ -757,67 +864,66 @@ impl CanManager {
             // Resolve and negotiate without blocking IPC or TX on other channels.
             let opening = Arc::new(SocketcandConnect::default());
             guard.opening_socketcand.insert(handle, OpeningSocketcand {
-                attempt: socketcand_attempt,
+                attempt: open_attempt,
                 connection: Arc::clone(&opening),
             });
             drop(guard);
-            let connection = SocketcandBackend::connect(&endpoint, listen_only, &opening);
+            let connection = SocketcandBackend::connect(&endpoint, settings, &opening);
             let mut guard = manager.lock().map_err(|e| e.to_string())?;
             if !guard.opening_socketcand.get(&handle).is_some_and(|current| Arc::ptr_eq(&current.connection, &opening)) {
                 return Err(SOCKETCAND_OPEN_CANCELLED.into());
             }
             guard.opening_socketcand.remove(&handle);
             let (tx, rx) = connection.map_err(|e| e.to_string())?;
-            guard.shared.lock().map_err(|_| "Lock poisoned".to_string())?
-                .channels.get_mut(&handle).ok_or("Channel not found")?
-                .socketcand_attempt = socketcand_attempt;
             let can = guard.cans.get_mut(&backend_name).ok_or("Backend not found")?;
-            can.start_channel(hw_index, tx, rx);
+            let started_ms = can.start_channel(hw_index, settings, tx, rx);
+            guard.capture_start_ms.get_or_insert(started_ms);
             return Ok(dbc.map(|d| (*d).clone()));
         }
 
         let manager = &mut *guard;
         let can = manager.cans.get_mut(&backend_name).ok_or("Backend not found")?;
-        match can.open(hw_index, bitrate, listen_only, None) {
-            Ok(()) => {}
+        let started_ms = match can.open(hw_index, settings, None) {
+            Ok(started_ms) => started_ms,
             Err(crate::can_communication::CanOpenError::PasswordRequired) => {
                 info!("Backend '{backend_name}' requires admin password to open channel {handle}");
                 let pw = manager.app_state.get_admin_password()?;
-                can.open(hw_index, bitrate, listen_only, Some(&pw)).map_err(|e| e.to_string())?;
+                can.open(hw_index, settings, Some(&pw)).map_err(|e| e.to_string())?
             }
             Err(e) => return Err(e.to_string()),
-        }
+        };
+        manager.capture_start_ms.get_or_insert(started_ms);
 
         Ok(dbc.map(|d| (*d).clone()))
     }
 
     /// Close the hardware but keep the channel registered, so it can be reopened
-    /// on the next Start. Unregistering the handle is `remove_channel`'s job.
-    pub fn close_channel(&mut self, handle: u32, socketcand_attempt: Option<u32>) -> Result<(), String> {
+    /// on the next Start. Returns true if the channel had already started.
+    pub fn close_channel(&mut self, handle: u32, socketcand_attempt: Option<u32>) -> Result<bool, String> {
         let (backend_name, hw_index) = self.backend_index(handle)?;
         if let Some(attempt) = socketcand_attempt {
-            if backend_name != "socketcand" { return Ok(()); }
+            if backend_name != "socketcand" { return Ok(false); }
             // Stop can reach the manager before the open worker starts. Keep
             // the cancelled attempt number so that worker also declines to open.
             let cancelled = self.cancelled_socketcand.entry(handle).or_default();
             *cancelled = (*cancelled).max(attempt);
             if let Some(opening) = self.opening_socketcand.get(&handle) {
                 if opening.attempt == Some(attempt) { self.cancel_socketcand_open(handle); }
-                return Ok(());
+                return Ok(false);
             }
             let shared = self.shared.lock().map_err(|e| e.to_string())?;
-            if shared.channels.get(&handle).and_then(|ch| ch.socketcand_attempt) != Some(attempt) {
-                return Ok(());
+            if shared.channels.get(&handle).and_then(|ch| ch.open_attempt) != Some(attempt) {
+                return Ok(false);
             }
         }
         if self.cancel_socketcand_open(handle) {
-            return Ok(());
+            return Ok(false);
         }
         let can = self.cans.get_mut(&backend_name).ok_or("Backend not found")?;
         if socketcand_attempt.is_some() && !can.is_open(hw_index) {
-            return Ok(());
+            return Ok(false);
         }
-        can.close(hw_index)
+        can.close(hw_index).map(|()| true)
     }
 
     fn cancel_socketcand_open(&mut self, handle: u32) -> bool {
@@ -832,10 +938,11 @@ impl CanManager {
     /// Used to give a reloading frontend a clean backend to rebuild from.
     pub fn reset(&mut self) {
         self.cancelled_socketcand.clear();
-        self.reset_registrations();
+        self.capture_start_ms = None;
+        self.reset_registrations(false);
     }
 
-    fn reset_registrations(&mut self) {
+    fn reset_registrations(&mut self, keep_history: bool) {
         for (_, opening) in self.opening_socketcand.drain() {
             opening.connection.cancel();
         }
@@ -852,7 +959,10 @@ impl CanManager {
             }
         }
         if let Ok(mut lock) = self.shared.lock() {
-            lock.channels.clear();
+            if !keep_history {
+                lock.channels.clear();
+                lock.pending_events.clear();
+            }
             lock.index_to_handle.clear();
             lock.handle_to_index.clear();
         }
@@ -864,7 +974,7 @@ impl CanManager {
     /// the original when the channel name moved backends across the reload.
     /// On Kvaser this calls canUnloadLibrary()+canInitializeLibrary() which is the
     /// documented way to detect hardware connected after the initial library init.
-    pub fn reload_backends(&mut self, start_capture: bool) -> Vec<(u32, CreatedChannel)> {
+    pub fn reload_backends(&mut self, start_capture: bool) -> Result<(Vec<(u32, CreatedChannel)>, Option<u64>), String> {
         let previous: Vec<(u32, ChannelInfo)> = self
             .shared
             .lock()
@@ -874,21 +984,20 @@ impl CanManager {
 
         // Keep handles and offline data stable so plots and simulation entries
         // continue referring to the same channel after a hardware refresh.
-        let channels = self
-            .shared
-            .lock()
-            .map(|mut lock| std::mem::take(&mut lock.channels))
-            .unwrap_or_default();
-        self.reset_registrations();
-        if let Ok(mut lock) = self.shared.lock() {
-            lock.channels = channels;
-            if start_capture {
-                // Socketcand opens asynchronously once the new capture starts.
-                // Discard the previous capture before history can be queried.
-                lock.channels.values_mut().filter(|ch| ch.info.backend == "socketcand")
-                    .for_each(|ch| ch.prepare_capture(false));
-            }
+        self.reset_registrations(true);
+        if start_capture {
+            self.capture_start_ms = None;
         }
+        let first_frame_sequence = {
+            let mut lock = self.shared.lock().map_err(|_| "Lock poisoned".to_string())?;
+            start_capture.then(|| {
+                // Collect startup traffic separately until the restart commits.
+                for channel in lock.channels.values_mut() {
+                    channel.begin_capture();
+                }
+                lock.next_frame_sequence
+            })
+        };
 
         // canUnloadLibrary() resets the "already initialised" flag inside CANlib
         // so the next canInitializeLibrary() performs a true hardware re-scan.
@@ -906,7 +1015,7 @@ impl CanManager {
             }
         }
         info!("Reloaded backends; re-registered {}/{total} channels", remapped.len());
-        remapped
+        Ok((remapped, first_frame_sequence))
     }
 
     pub fn created_channels_info(&self) -> Vec<ChannelInfo> {
@@ -931,12 +1040,13 @@ impl CanManager {
     /// `is_extended: None` falls back to inferring the frame format from the id
     /// value (> 0x7FF ⇒ extended); pass an explicit value to send e.g. a 29-bit
     /// frame whose id fits in 11 bits.
-    pub fn send_frame(&self, handle: u32, can_id: u32, data: Vec<u8>, is_extended: Option<bool>) -> Result<(), String> {
+    pub fn send_frame(&self, handle: u32, can_id: u32, data: Vec<u8>, is_extended: Option<bool>, tx: TxFormat) -> Result<(), String> {
         self.ensure_not_listen_only(handle)?;
         let (backend_name, hw_index) = self.backend_index(handle)?;
         self.cans.get(&backend_name).ok_or("Backend not found")?.send_once(
             hw_index,
             CanFrame {
+                metadata: tx.metadata(FrameFormat::Classical),
                 can_id,
                 is_extended: is_extended.unwrap_or(can_id > 0x7FF),
                 data,
@@ -952,50 +1062,16 @@ impl CanManager {
         msg_id: u32,
         signal_values: &HashMap<String, f64>,
         generators: &HashMap<String, SignalGen>,
+        tx: TxFormat,
     ) -> Result<(), String> {
         self.ensure_not_listen_only(handle)?;
         let (backend_name, hw_index) = self.backend_index(handle)?;
-        // Evaluate generators once at t=0 so a one-shot send of an E2E message
-        // still carries a valid checksum (and counter 0).
-        let (data, is_extended, source) = self.message_payload(handle, msg_id, signal_values, generators)?;
-        let data = match source {
-            Some(mut src) => src(),
-            None => data,
-        };
-        self.cans.get(&backend_name).ok_or("Backend not found")?.send_once(
-            hw_index,
-            CanFrame {
-                can_id: msg_id & 0x1FFF_FFFF,
-                is_extended,
-                data,
-                timestamp_ms: None,
-                error: None,
-            },
-        )
-    }
-
-    /// Encode `signal_values` against the channel's DBC message and return the
-    /// data plus the message's frame format. The format comes from the DBC's
-    /// extended-id flag, not from the id value — a 29-bit message with an id
-    /// ≤ 0x7FF must still go out as an extended frame.
-    fn encode_dbc_message(
-        &self,
-        handle: u32,
-        msg_id: u32,
-        signal_values: &HashMap<String, f64>,
-    ) -> Result<(Vec<u8>, bool), String> {
-        let dbc = {
-            let lock = self.shared.lock().map_err(|_| "Lock poisoned".to_string())?;
-            lock.channels
-                .get(&handle)
-                .and_then(|c| c.dbc.clone())
-                .ok_or_else(|| "No DBC loaded for this channel".to_string())?
-        };
-        let msg = dbc
-            .messages
-            .get(&msg_id)
-            .ok_or_else(|| format!("Message 0x{msg_id:X} not in DBC"))?;
-        Ok((msg.encode_signals(signal_values), msg.is_extended))
+        let (mut frame, source) = self.message_payload(handle, msg_id, signal_values, generators, tx)?;
+        // Evaluate generators once at t=0 for checksums and counters.
+        if let Some(mut source) = source {
+            frame.data = source();
+        }
+        self.cans.get(&backend_name).ok_or("Backend not found")?.send_once(hw_index, frame)
     }
 
     pub fn add_periodic_frame(&self, handle: u32, frame: CanFrame, period_ms: u64) -> Result<u64, String> {
@@ -1007,20 +1083,20 @@ impl CanManager {
             .add_periodic(hw_index, frame, period_ms, None)
     }
 
-    /// Swap a periodic raw frame's data and period in place — no transmission
-    /// gap or phase reset (frame id/format changes still need remove + add).
+    /// Update a periodic raw frame while preserving its next deadline.
     pub fn update_periodic_frame(
         &self,
         handle: u32,
         periodic_handle: u64,
-        data: Vec<u8>,
+        replacement: FrameUpdate,
         period_ms: u64,
     ) -> Result<(), String> {
+        self.ensure_not_listen_only(handle)?;
         let (backend_name, hw_index) = self.backend_index(handle)?;
         self.cans
             .get(&backend_name)
             .ok_or("Backend not found")?
-            .update_periodic(hw_index, periodic_handle, data, None, period_ms)
+            .update_periodic(hw_index, periodic_handle, replacement, None, period_ms)
     }
 
     pub fn remove_periodic(&self, handle: u32, periodic_handle: u64) -> Result<(), String> {
@@ -1031,30 +1107,21 @@ impl CanManager {
             .remove_periodic(hw_index, periodic_handle)
     }
 
-    /// Encoded payload plus, when any generators are declared, the per-tick
-    /// data source evaluated by the TX loop.
+    /// Encode a DBC message and zero-fill from its declared size to the next
+    /// legal CAN FD wire length before applying any checksum generators.
     fn message_payload(
         &self,
         handle: u32,
         msg_id: u32,
         signal_values: &HashMap<String, f64>,
         generators: &HashMap<String, SignalGen>,
-    ) -> Result<(Vec<u8>, bool, Option<FrameDataSource>), String> {
-        let (data, is_extended) = self.encode_dbc_message(handle, msg_id, signal_values)?;
-        let source = if generators.is_empty() {
-            None
-        } else {
-            let lock = self.shared.lock().map_err(|_| "Lock poisoned".to_string())?;
-            let msg = lock
-                .channels
-                .get(&handle)
-                .and_then(|c| c.dbc.as_ref())
-                .and_then(|d| d.messages.get(&msg_id))
-                .cloned()
-                .ok_or_else(|| format!("Message 0x{msg_id:X} not in DBC"))?;
-            Some(build_frame_source(msg, signal_values.clone(), generators.clone()))
-        };
-        Ok((data, is_extended, source))
+        tx: TxFormat,
+    ) -> Result<(CanFrame, Option<FrameDataSource>), String> {
+        let dbc = self.shared.lock().map_err(|_| "Lock poisoned".to_string())?
+            .channels.get(&handle).and_then(|channel| channel.dbc.clone())
+            .ok_or("No DBC loaded for this channel")?;
+        let msg = dbc.messages.get(&msg_id).ok_or_else(|| format!("Message 0x{msg_id:X} not in DBC"))?;
+        encode_dbc_transmission(msg, signal_values, generators, tx)
     }
 
     pub fn add_periodic_message(
@@ -1064,28 +1131,14 @@ impl CanManager {
         signal_values: &HashMap<String, f64>,
         generators: &HashMap<String, SignalGen>,
         period_ms: u64,
+        tx: TxFormat,
     ) -> Result<u64, String> {
         self.ensure_not_listen_only(handle)?;
         let (backend_name, hw_index) = self.backend_index(handle)?;
-        let (data, is_extended, source) = self.message_payload(handle, msg_id, signal_values, generators)?;
-        self.cans.get(&backend_name).ok_or("Backend not found")?.add_periodic(
-            hw_index,
-            CanFrame {
-                can_id: msg_id & 0x1FFF_FFFF,
-                is_extended,
-                data,
-                timestamp_ms: None,
-                error: None,
-            },
-            period_ms,
-            source,
-        )
+        let (frame, source) = self.message_payload(handle, msg_id, signal_values, generators, tx)?;
+        self.cans.get(&backend_name).ok_or("Backend not found")?.add_periodic(hw_index, frame, period_ms, source)
     }
 
-    /// Re-encode a running periodic DBC message with new values/generators and
-    /// swap it in place. The entry's send deadline is preserved (no gap);
-    /// generator phase and counter state restart, since the payload closure is
-    /// rebuilt.
     pub fn update_periodic_message(
         &self,
         handle: u32,
@@ -1094,41 +1147,36 @@ impl CanManager {
         signal_values: &HashMap<String, f64>,
         generators: &HashMap<String, SignalGen>,
         period_ms: u64,
+        tx: TxFormat,
     ) -> Result<(), String> {
+        self.ensure_not_listen_only(handle)?;
         let (backend_name, hw_index) = self.backend_index(handle)?;
-        let (data, _, source) = self.message_payload(handle, msg_id, signal_values, generators)?;
-        self.cans
-            .get(&backend_name)
-            .ok_or("Backend not found")?
-            .update_periodic(hw_index, periodic_handle, data, source, period_ms)
+        let (frame, source) = self.message_payload(handle, msg_id, signal_values, generators, tx)?;
+        let replacement = FrameUpdate {
+            data: frame.data,
+            can_id: Some(frame.can_id),
+            is_extended: Some(frame.is_extended),
+            tx: TxFormat { format: Some(frame.metadata.format), brs: Some(frame.metadata.brs) },
+        };
+        self.cans.get(&backend_name).ok_or("Backend not found")?
+            .update_periodic(hw_index, periodic_handle, replacement, source, period_ms)
     }
 
     // ── Queries ───────────────────────────────────────────────────────────────
 
-    pub fn get_frames(&self, handle: Option<u32>, limit: usize) -> Vec<FrameInfo> {
-        let lock = match self.shared.lock() {
-            Ok(l) => l,
-            Err(_) => return Vec::new(),
-        };
-        if let Some(h) = handle {
-            lock.channels.get(&h).map(|c| c.get_frames(h, limit)).unwrap_or_default()
-        } else {
-            let mut all: Vec<FrameInfo> = lock.channels.iter().flat_map(|(&h, c)| c.get_frames(h, limit)).collect();
-            all.sort_unstable_by_key(|f| f.timestamp_ms);
-            let skip = all.len().saturating_sub(limit);
-            all[skip..].to_vec()
+    pub fn finish_capture_start(&mut self) -> Result<u64, String> {
+        let mut shared = self.shared.lock().map_err(|e| e.to_string())?;
+        let now = Instant::now();
+        let window = Duration::from_millis(shared.window_ms);
+        for channel in shared.channels.values_mut() {
+            channel.finish_capture(now, window);
         }
+        Ok(*self.capture_start_ms.get_or_insert_with(now_ms))
     }
 
-    pub fn get_signal_history(&self, handle: u32, message_id: u32, signal_name: &str, since_ms: u64) -> Vec<SignalSample> {
-        match self.shared.lock() {
-            Ok(lock) => lock
-                .channels
-                .get(&handle)
-                .map(|c| c.get_signal_history(message_id, signal_name, since_ms))
-                .unwrap_or_default(),
-            Err(_) => Vec::new(),
-        }
+    /// Trace can read retained frames while a hardware open holds the manager lock.
+    pub(crate) fn capture_state(&self) -> Arc<Mutex<ManagerShared>> {
+        Arc::clone(&self.shared)
     }
 
     /// Per-channel bus statistics for every currently open channel. Rates are
@@ -1186,9 +1234,13 @@ impl CanManager {
     pub fn set_window_ms(&self, ms: u64) -> Result<(), String> {
         let mut lock = self.shared.lock().map_err(|_| "Lock poisoned".to_string())?;
         lock.window_ms = ms;
-        let cutoff = now_ms().saturating_sub(ms);
+        let now = Instant::now();
+        let window = Duration::from_millis(ms);
         for ch in lock.channels.values_mut() {
-            ch.evict_before(cutoff);
+            ChannelData::evict_expired(&mut ch.frames, now, window);
+            if let Some(frames) = &mut ch.startup_frames {
+                ChannelData::evict_expired(frames, now, window);
+            }
         }
         Ok(())
     }
@@ -1200,18 +1252,18 @@ impl CanManager {
 
         let lock = self.shared.lock().map_err(|_| "Lock poisoned".to_string())?;
 
-        let mut frames: Vec<(u64, &str, &StoredFrame)> = lock
+        let mut frames: Vec<(&str, &StoredFrame)> = lock
             .channels
             .values()
-            .flat_map(|ch| ch.frames.iter().map(move |f| (f.timestamp_ms, ch.display_name(), f)))
+            .flat_map(|ch| ch.frames.iter().map(move |frame| (ch.display_name(), frame)))
             .collect();
-        frames.sort_unstable_by_key(|r| r.0);
+        frames.sort_unstable_by_key(|(_, frame)| (frame.timestamp_ms, frame.sequence));
 
         let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
         let mut writer = BufWriter::new(file);
 
         writer.write_all(recording::HEADER.as_bytes()).map_err(|e| e.to_string())?;
-        for (_, ch_name, frame) in &frames {
+        for (ch_name, frame) in &frames {
             recording::write_frame(&mut writer, ch_name, frame, start_ms).map_err(|e| e.to_string())?;
         }
 
@@ -1294,6 +1346,28 @@ impl CanManager {
     }
 }
 
+fn encode_dbc_transmission(
+    msg: &ParsedMessage,
+    signal_values: &HashMap<String, f64>,
+    generators: &HashMap<String, SignalGen>,
+    tx: TxFormat,
+) -> Result<(CanFrame, Option<FrameDataSource>), String> {
+    if msg.dlc > 8 && msg.wire_format().is_none() && tx.format.is_none() {
+        return Err(format!("Select a transmit frame format for {}", msg.name));
+    }
+    let metadata = tx.metadata(msg.wire_format().unwrap_or_default());
+    let wire_len = msg.transmit_length(metadata.format)?;
+    let mut data = msg.encode_signals(signal_values);
+    data.resize(wire_len, 0);
+    let source = (!generators.is_empty()).then(|| {
+        build_frame_source(msg.clone(), signal_values.clone(), generators.clone(), wire_len)
+    });
+    let frame = CanFrame {
+        metadata, can_id: msg.id, is_extended: msg.is_extended, data, timestamp_ms: None, error: None,
+    };
+    Ok((frame, source))
+}
+
 // ── Callback factories ────────────────────────────────────────────────────────
 
 fn make_frame_callback(
@@ -1326,7 +1400,7 @@ fn make_frame_callback(
         // than 8 bytes) ingested right after the raw frame that completed it.
         // Error frames have no identifier and are never J1939 traffic.
         let mut completed: Option<CanFrame> = None;
-        if protocol == Protocol::J1939 && raw.is_extended && raw.error.is_none() {
+        if protocol == Protocol::J1939 && raw.metadata.format == FrameFormat::Classical && raw.is_extended && raw.error.is_none() {
             let pgn = j1939::decode_id(raw.can_id).pgn;
             if pgn == j1939::PGN_TP_CM || pgn == j1939::PGN_TP_DT {
                 if let Some(ch) = lock.channels.get_mut(&handle) {
@@ -1366,16 +1440,16 @@ fn make_error_callback(backend: String, shared: Arc<Mutex<ManagerShared>>) -> im
             lock.index_to_handle
                 .get(&(backend.clone(), hw_index))
                 .map(|&handle| {
-                    let attempt = lock.channels.get(&handle).and_then(|ch| ch.socketcand_attempt);
+                    let attempt = lock.channels.get(&handle).and_then(|ch| ch.open_attempt);
                     (handle, attempt, lock.app.clone())
                 })
         };
-        let Some((handle, socketcand_attempt, app)) = resolved else { return };
+        let Some((handle, open_attempt, app)) = resolved else { return };
         let _ = app.emit(
             "channel-error",
             &ChannelErrorEvent {
                 channel_handle: handle,
-                socketcand_attempt,
+                open_attempt,
                 error,
                 fatal,
             },
@@ -1402,7 +1476,7 @@ fn ingest_frame(
 
     // Traffic stats. Synthetic reassembled frames never appeared on the wire
     // in this form (their TP.DT frames were already counted individually).
-    if let Some(ch) = lock.channels.get_mut(&handle) {
+    let cycle_time_ms = lock.channels.get_mut(&handle).and_then(|ch| {
         if is_error {
             ch.stats.error_frames += 1;
         } else if !reassembled {
@@ -1410,16 +1484,25 @@ fn ingest_frame(
                 "tx" => ch.stats.tx_frames += 1,
                 _ => ch.stats.rx_frames += 1,
             }
-            ch.stats.wire_bits += estimate_frame_bits(raw.data.len(), raw.is_extended);
+            if raw.metadata.format == FrameFormat::Classical {
+                ch.stats.wire_bits += estimate_frame_bits(raw.data.len(), raw.is_extended);
+            }
         }
-    }
+        ch.track_cycle_time(TraceFrameKey {
+            can_id: raw.can_id,
+            is_extended: raw.is_extended,
+            format: raw.metadata.format,
+            direction,
+            reassembled,
+        }, ts)
+    });
 
-    let j1939_info = (protocol == Protocol::J1939 && raw.is_extended && !is_error).then(|| j1939::decode_id(raw.can_id));
+    let j1939_info = (protocol == Protocol::J1939 && raw.metadata.format == FrameFormat::Classical && raw.is_extended && !is_error).then(|| j1939::decode_id(raw.can_id));
 
     // Error frames carry no decodable payload.
     let decoded = match protocol {
         _ if is_error => None,
-        Protocol::J1939 => dbc.and_then(|d| d.decode_frame_j1939(&raw)),
+        Protocol::J1939 => dbc.and_then(|d| d.decode_frame_j1939(&raw, reassembled)),
         Protocol::None => dbc.and_then(|d| d.decode_frame(&raw)).map(|m| (m, message_key(raw.can_id, raw.is_extended))),
     };
     let (decoded_msg, dbc_msg_id) = match decoded {
@@ -1427,6 +1510,7 @@ fn ingest_frame(
         None => (None, None),
     };
     let message_name = decoded_msg.as_ref().map(|m| m.name.clone());
+    let dbc_revision = dbc.filter(|_| dbc_msg_id.is_some()).map(|dbc| dbc.revision);
 
     // Interleaved [value, raw] pairs covering *every* signal of the DBC message
     // (decode preserves order), so the frontend's position-based name lookup
@@ -1454,28 +1538,40 @@ fn ingest_frame(
         }
     }
 
+    let sequence = lock.next_frame_sequence;
+    lock.next_frame_sequence += 1;
     let stored = StoredFrame {
+        sequence,
+        captured_at: Instant::now(),
+        metadata: raw.metadata,
         can_id: raw.can_id,
         is_extended: raw.is_extended,
         data: raw.data.clone(),
         timestamp_ms: ts,
+        cycle_time_ms,
         direction,
         message_name,
         j1939: j1939_info,
         reassembled,
         error: raw.error.clone(),
         dbc_msg_id,
+        dbc_revision,
         signals: stored_signals,
     };
 
     let event = CanFrameEvent {
+        sequence,
+        metadata: raw.metadata,
+        dbc_message_id: dbc_msg_id,
+        dbc_revision,
         channel_handle: handle,
-        socketcand_attempt: lock.channels.get(&handle).and_then(|ch| ch.socketcand_attempt),
+        open_attempt: lock.channels.get(&handle).and_then(|ch| ch.open_attempt),
         can_id: raw.can_id,
         is_extended: raw.is_extended,
         dlc: raw.data.len() as u16,
         data: raw.data,
         timestamp_ms: ts,
+        cycle_time_ms,
         direction,
         j1939: j1939_info,
         reassembled,
@@ -1488,7 +1584,7 @@ fn ingest_frame(
         lock.recorder.record(&name, &stored);
     }
     if let Some(ch) = lock.channels.get_mut(&handle) {
-        ch.push(stored, window_ms);
+        ch.push(stored, Duration::from_millis(window_ms));
     }
     lock.pending_events.push(event);
 }
@@ -1517,7 +1613,7 @@ mod tests {
     #[test]
     fn duplicate_assignment_handles_are_rejected() {
         let info = ChannelInfo {
-            backend: "test".into(),
+            capabilities: None, backend: "test".into(),
             name: "CAN 1".into(),
         };
         let assignments = vec![(7, info.clone()), (7, info)];
@@ -1529,36 +1625,218 @@ mod tests {
     }
 
     #[test]
+    fn trace_cycle_times_follow_frame_identity_and_capture_boundaries() {
+        let info = ChannelInfo { capabilities: None, backend: "test".into(), name: "test".into() };
+        let mut channel = ChannelData::new(info);
+        let fd = TraceFrameKey {
+            can_id: 0x123,
+            is_extended: false,
+            format: FrameFormat::Fd,
+            direction: "rx",
+            reassembled: false,
+        };
+        let classic = TraceFrameKey { format: FrameFormat::Classical, ..fd };
+        let extended = TraceFrameKey { is_extended: true, ..fd };
+        let transmitted = TraceFrameKey { direction: "tx", ..fd };
+        let reassembled = TraceFrameKey { reassembled: true, ..classic };
+
+        assert_eq!(channel.track_cycle_time(fd, 10), None);
+        assert_eq!(channel.track_cycle_time(classic, 11), None);
+        assert_eq!(channel.track_cycle_time(extended, 12), None);
+        assert_eq!(channel.track_cycle_time(transmitted, 13), None);
+        assert_eq!(channel.track_cycle_time(reassembled, 14), None);
+        assert_eq!(channel.track_cycle_time(fd, 20), Some(10.0));
+        assert_eq!(channel.track_cycle_time(fd, 26), Some(6.0));
+        assert_eq!(channel.track_cycle_time(classic, 30), Some(19.0));
+
+        channel.prepare_capture(true);
+        assert_eq!(channel.track_cycle_time(fd, 40), Some(14.0));
+        assert_eq!(channel.track_cycle_time(fd, 40), Some(0.0));
+        assert_eq!(channel.track_cycle_time(fd, 35), None);
+        assert_eq!(channel.track_cycle_time(fd, 42), Some(7.0));
+        channel.prepare_capture(false);
+        assert_eq!(channel.track_cycle_time(fd, 55), None);
+    }
+
+    #[test]
     fn signal_history_separates_frame_formats_and_keeps_j1939_matching() {
-        let mut channel = ChannelData::new(ChannelInfo { backend: "test".into(), name: "test".into() });
+        let mut channel = ChannelData::new(ChannelInfo { capabilities: None, backend: "test".into(), name: "test".into() });
         for (can_id, extended, dbc_id, value) in [
             (0x123, false, 0x123, 1.0),
             (0x123, true, message_key(0x123, true), 2.0),
             (0x18F00400, true, 0x0CF00400, 3.0),
         ] {
             channel.frames.push_back(StoredFrame {
-                can_id, is_extended: extended, data: vec![0; 8], timestamp_ms: 100, direction: "rx",
+                sequence: channel.frames.len() as u64 + 1,
+                captured_at: Instant::now(),
+                metadata: Default::default(),
+                can_id, is_extended: extended, data: vec![0; 8], timestamp_ms: 100, cycle_time_ms: None, direction: "rx",
                 message_name: Some("Message".into()), j1939: None, reassembled: false, error: None,
                 dbc_msg_id: Some(dbc_id),
+                dbc_revision: None,
                 signals: vec![StoredSignal { name: "Value".into(), value, raw: value as i64, unit: String::new() }],
             });
         }
         for (id, expected) in [(0x123, 1.0), (message_key(0x123, true), 2.0), (0x0CF00400, 3.0)] {
-            let samples = channel.get_signal_history(id, "Value", 0);
+            let samples = channel.get_signal_history(id, "Value", 0, None);
             assert_eq!(samples.len(), 1);
             assert_eq!(samples[0].value, expected);
         }
 
+        // A reconnect may keep old samples for the same key and signal name.
+        channel.frames[0].dbc_revision = Some(1);
+        let mut replacement = channel.frames[0].clone();
+        replacement.sequence = 4;
+        replacement.dbc_revision = Some(2);
+        replacement.timestamp_ms = 200;
+        replacement.signals[0].value = 10.0;
+        channel.frames.push_back(replacement);
+        assert_eq!(channel.get_signal_history(0x123, "Value", 0, Some(1))[0].value, 1.0);
+        assert_eq!(channel.get_signal_history(0x123, "Value", 0, Some(2))[0].value, 10.0);
+        assert!(channel.get_signal_history(0x123, "Value", 150, Some(1)).is_empty());
+
         channel.stats.error_frames = 2;
         channel.stats.last_query = Some((std::time::Instant::now(), 3, 0, 0));
         channel.prepare_capture(true);
-        assert_eq!(channel.get_signal_history(0x123, "Value", 0).len(), 1);
+        assert_eq!(channel.get_signal_history(0x123, "Value", 0, None).len(), 2);
         assert_eq!(channel.stats.error_frames, 2);
         assert!(channel.stats.last_query.is_none());
 
         channel.prepare_capture(false);
-        assert!(channel.get_signal_history(0x123, "Value", 0).is_empty());
         assert_eq!(channel.stats.error_frames, 0);
+        assert_eq!(channel.get_signal_history(0x123, "Value", 0, None).len(), 2);
+
+        // Startup traffic has its own retention window. A device clock jump
+        // cannot evict recent frames or keep expired ones in that window.
+        channel.begin_capture();
+        let now = Instant::now();
+        for (sequence, elapsed_ms, timestamp_ms) in [
+            (5, 0, 1_000),
+            (6, 20, 200_000),
+            (7, 50, 900),
+            (8, 110, 901),
+        ] {
+            let mut startup = channel.frames[0].clone();
+            startup.sequence = sequence;
+            startup.captured_at = now + Duration::from_millis(elapsed_ms);
+            startup.timestamp_ms = timestamp_ms;
+            startup.signals[0].value = 25.0;
+            channel.push(startup, Duration::from_millis(100));
+            if sequence == 7 {
+                let startup = channel.startup_frames.as_ref().unwrap();
+                assert_eq!(startup.iter().map(|frame| frame.sequence).collect::<Vec<_>>(), [5, 6, 7]);
+            }
+        }
+        let sequences = |channel: &ChannelData| {
+            channel.get_frames(1, 2).into_iter().map(|frame| frame.sequence).collect::<Vec<_>>()
+        };
+        assert_eq!(sequences(&channel), [3, 4]);
+        assert_eq!(channel.get_signal_history(0x123, "Value", 0, None).len(), 2);
+        let startup = channel.startup_frames.as_ref().unwrap();
+        assert_eq!(startup.iter().map(|frame| frame.sequence).collect::<Vec<_>>(), [6, 7, 8]);
+
+        // The channel went quiet while the rest of the capture was starting.
+        channel.finish_capture(now + Duration::from_millis(121), Duration::from_millis(100));
+        let history = channel.get_signal_history(0x123, "Value", 0, None);
+        assert_eq!(
+            history.iter().map(|sample| (sample.sequence, sample.timestamp_ms)).collect::<Vec<_>>(),
+            [(7, 900), (8, 901)]
+        );
+        assert_eq!(history[0].value, 25.0);
+        assert_eq!(sequences(&channel), [7, 8]);
+    }
+
+    #[test]
+    fn mixed_capture_preserves_fd_metadata_and_decodes_late_signals() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fd.dbc");
+        std::fs::write(&path, r#"VERSION ""
+
+NS_ :
+
+BS_:
+
+BU_:
+
+BO_ 2147483939 FdMessage: 10 Vector__XXX
+ SG_ Late : 72|8@1+ (1,0) [0|255] "" Vector__XXX
+ SG_ Crc : 0|8@1+ (1,0) [0|255] "" Vector__XXX
+
+BA_DEF_ BO_ "VFrameFormat" ENUM "StandardCAN","ExtendedCAN_FD";
+BA_ "VFrameFormat" BO_ 2147483939 1;
+"#).unwrap();
+        let dbc = Arc::new(ParsedDbc::new(path.to_str().unwrap()).unwrap());
+        let mut channel = ChannelData::new(ChannelInfo { backend: "test".into(), name: "test".into(), capabilities: None });
+        channel.dbc = Some(dbc);
+        let dbc = channel.dbc.clone().unwrap();
+        let message = &dbc.messages[&message_key(0x123, true)];
+        let values = HashMap::from([("Late".into(), 42.0)]);
+        let tx = TxFormat { format: None, brs: Some(true) };
+        let (outgoing, source) = encode_dbc_transmission(message, &values, &HashMap::new(), tx).unwrap();
+        assert!(source.is_none());
+        assert_eq!(outgoing.metadata, FrameMetadata::fd(true, false));
+        assert!(outgoing.is_extended);
+        assert_eq!(outgoing.data, [0, 0, 0, 0, 0, 0, 0, 0, 0, 42, 0, 0]);
+        let generators = HashMap::from([("Late".into(), SignalGen::Counter)]);
+        let (_, source) = encode_dbc_transmission(message, &values, &generators, tx).unwrap();
+        let mut source = source.unwrap();
+        assert_eq!(&source()[9..], &[0, 0, 0]);
+        assert_eq!(&source()[9..], &[1, 0, 0]);
+
+        let generators = HashMap::from([("Crc".into(), SignalGen::Checksum {
+            algorithm: crate::sim_generator::ChecksumAlgorithm::Crc8Sae,
+        })]);
+        let (_, source) = encode_dbc_transmission(message, &values, &generators, tx).unwrap();
+        let mut source = source.unwrap();
+        assert_eq!(source(), [0x8C, 0, 0, 0, 0, 0, 0, 0, 0, 42, 0, 0]);
+
+        let mut fd = CanFrame {
+            metadata: FrameMetadata::fd(true, true), can_id: 0x123, is_extended: true,
+            data: vec![0; 64], timestamp_ms: None, error: None,
+        };
+        fd.data[9] = 42;
+        let mut classic = fd.clone();
+        classic.metadata = FrameMetadata::default();
+        classic.data.truncate(8);
+        for raw in [classic, fd] {
+            let decoded = dbc.decode_frame(&raw);
+            channel.push(StoredFrame {
+                sequence: channel.frames.len() as u64 + 1,
+                captured_at: Instant::now(),
+                metadata: raw.metadata, can_id: raw.can_id, is_extended: raw.is_extended,
+                data: raw.data, timestamp_ms: 100, cycle_time_ms: None, direction: "rx",
+                message_name: decoded.as_ref().map(|message| message.name.clone()),
+                j1939: None, reassembled: false, error: None,
+                dbc_msg_id: decoded.as_ref().map(|_| message_key(raw.can_id, raw.is_extended)),
+                dbc_revision: decoded.as_ref().map(|_| dbc.revision),
+                signals: decoded.into_iter().flat_map(|message| message.signals).map(|signal| StoredSignal {
+                    name: signal.name, value: signal.physical, raw: signal.raw, unit: signal.unit,
+                }).collect(),
+            }, Duration::from_secs(30));
+        }
+        let history = channel.get_frames(1, 2);
+        assert_eq!(history[0].metadata.format, FrameFormat::Classical);
+        assert!(history[0].message_name.is_none());
+        assert_eq!(history[1].metadata, FrameMetadata::fd(true, true));
+        assert_eq!(history[1].message_name.as_deref(), Some("FdMessage"));
+        assert_eq!(history[1].signals[0].value, 42.0);
+        assert_eq!(history[1].data.len(), 64);
+        let samples = channel.get_signal_history(message.key, "Late", 0, Some(dbc.revision));
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].sequence, history[1].sequence);
+        let json = serde_json::to_value(&history[1]).unwrap();
+        assert_eq!(json["sequence"], 2);
+        assert_eq!(json["format"], "fd");
+        assert_eq!(json["dbc_revision"], dbc.revision);
+        assert_eq!(json["brs"], true);
+        assert_eq!(json["esi"], true);
+        assert_eq!(json["dlc"], 64);
+        let mut csv = Vec::new();
+        for frame in &channel.frames { recording::write_frame(&mut csv, "test", frame, 100).unwrap(); }
+        let csv = String::from_utf8(csv).unwrap();
+        assert!(csv.lines().next().unwrap().ends_with(",classical,0,0"));
+        assert!(csv.lines().nth(1).unwrap().ends_with(",fd,1,1"));
+        assert_eq!(csv.lines().nth(1).unwrap().split(',').nth(3), Some("00000123"));
     }
 
     #[test]

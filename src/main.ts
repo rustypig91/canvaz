@@ -54,11 +54,16 @@ interface SignalEnumValue {
     description: string;
 }
 
+type FrameFormat = "classical" | "fd";
+const FD_LENGTHS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64];
+type DbcFrameFormat = FrameFormat | "j1939";
+
 interface DbcMessage {
     key?: number;
     id: number;
     name: string;
     dlc: number;
+    frame_format?: DbcFrameFormat;
     // 29-bit (extended) frame format, from bit 31 of the DBC's raw id. The
     // backend uses it when encoding sends; kept here for display parity.
     is_extended?: boolean;
@@ -73,6 +78,7 @@ interface DbcMessage {
 
 interface ParsedDbc {
     path: string;
+    revision: number;
     // Keyed by CAN id (matches the Rust HashMap serialization).
     messages: Record<number, DbcMessage>;
     // All BU_ nodes declared in the DBC, including ones with no messages.
@@ -88,12 +94,19 @@ interface FrameSignal {
 }
 
 interface FrameInfo {
+    sequence: number;
+    format?: FrameFormat;
+    brs?: boolean;
+    esi?: boolean;
+    dbc_message_id?: number | null;
+    dbc_revision?: number;
     channel_handle: number;
     can_id: number;
     is_extended: boolean;
     dlc: number;
     data: number[];
     timestamp_ms: number;
+    cycle_time_ms: number | null;
     direction: "rx" | "tx" | "err";
     message_name: string | null;
     j1939?: J1939Info | null;
@@ -106,13 +119,20 @@ interface FrameInfo {
 }
 
 interface CanFrameEvent {
+    sequence: number;
+    format?: FrameFormat;
+    brs?: boolean;
+    esi?: boolean;
+    dbc_message_id?: number | null;
+    dbc_revision?: number;
     channel_handle: number;
-    socketcand_attempt?: number;
+    open_attempt?: number;
     can_id: number;
     is_extended: boolean;
     dlc: number;
     data: number[];
     timestamp_ms: number;
+    cycle_time_ms: number | null;
     direction: "rx" | "tx" | "err";
     // J1939 breakdown of the identifier; only present on J1939 channels.
     j1939?: J1939Info | null;
@@ -131,26 +151,32 @@ interface CanFrameEvent {
 
 interface J1939Info { pgn: number; priority: number; sa: number; da: number; }
 
-interface PlotSignalEntry { signal_name: string; channel: string; message_id?: number; }
+interface PlotSignalEntry {
+    signal_name: string; channel: string; message_id?: number; message_is_extended?: boolean; legacy_dbc_key?: boolean;
+}
 interface PlotPaneConfig {
     signals: PlotSignalEntry[]; interpolation?: string; show_points?: boolean;
     // Manual Y-axis lock; both set = locked, absent = auto-scale.
     y_min?: number | null; y_max?: number | null;
 }
-interface ChannelInfo { backend: string; name: string; }
+interface ChannelCapabilities { fd: boolean | null; external_timing: boolean; fd_limitation?: string | null; }
+interface ChannelInfo { backend: string; name: string; capabilities?: ChannelCapabilities | null; }
 // create_channel result: the backend is where the name was actually found —
 // the backend searches all of them, so it can differ from the hint we sent.
-interface CreatedChannel { handle: number; backend: string; available: boolean; }
+interface CreatedChannel { handle: number; backend: string; available: boolean; capabilities?: ChannelCapabilities | null; }
 // `display_name` is the user-chosen operating name (shown in the UI, trace and
 // CSV exports); `name` stays the hardware identity used for lookup.
-interface ChannelConfig { name: string; display_name?: string | null; backend: string; dbc_path: string | null; bitrate: number | null; protocol: string | null; listen_only: boolean; }
+interface ChannelConfig { name: string; display_name?: string | null; backend: string; dbc_path: string | null; bitrate: number | null; mode?: FrameFormat; data_bitrate?: number | null; protocol: string | null; listen_only: boolean; }
 // Everything the app tracks about one channel, keyed by its u32 handle in `channels`.
 interface Channel {
-    opening?: { failed: boolean; socketcandAttempt?: number; frames: CanFrameEvent[] };
-    socketcandAttempt?: number;
+    opening?: { failed: boolean; stopping?: boolean; attempt: number; frames: CanFrameEvent[]; finished: Promise<void> };
+    openAttempt?: number;
+    firstOpenAttempt?: number;
     info: ChannelInfo;       // backend + hardware name (immutable identity)
     config: ChannelConfig;   // user settings: DBC path + bitrate
     dbc: ParsedDbc | null;   // DBC tree, parsed by open_channel; null until opened
+    captureDbcs?: Map<number, ParsedDbc>; // Definitions used by retained capture frames.
+    openedInCapture?: boolean;
     available: boolean;      // interface detected during the last hardware scan
     open: boolean;           // hardware currently open?
     error?: string | null;   // last fatal channel error; cleared on successful open
@@ -158,14 +184,19 @@ interface Channel {
 
 // Backend "channel-error" event: fatal means the RX loop died and the channel
 // no longer receives; non-fatal is a TX send failure on a live channel.
-interface ChannelErrorEvent { channel_handle: number; socketcand_attempt?: number; error: string; fatal: boolean; }
+interface ChannelErrorEvent { channel_handle: number; open_attempt?: number; error: string; fatal: boolean; }
 // One simulated message instance; the same message can appear multiple times.
 interface SimMessageConfig {
-    channel: string; message_id: number; period_ms: number; running?: boolean;
+    format?: FrameFormat | null;
+    brs?: boolean;
+    channel: string; message_id: number; message_is_extended?: boolean; period_ms: number; running?: boolean;
+    legacy_dbc_key?: boolean;
     signals: { name: string; value: number; generator?: SimGen | null }[];
 }
 
 interface SimRawFrameConfig {
+    format?: FrameFormat | null;
+    brs?: boolean;
     channel: string; can_id: number; is_extended: boolean;
     dlc: number; data: number[]; period_ms: number; running?: boolean;
 }
@@ -216,19 +247,36 @@ const PLOT_COLORS = [
     "#8b5cf6", "#06b6d4", "#f97316", "#ec4899",
 ];
 
-interface PlotSeries {
+interface SignalSample {
+    sequence: number;
+    timestamp_ms: number;
+    value: number;
+}
+
+interface PlotPoint {
+    sequence: number;
+    x: number;
+    y: number;
+}
+
+interface PlotSamples {
+    data: PlotPoint[];
+}
+
+interface PlotSeries extends PlotSamples {
     signalName: string;
     messageName: string;
     messageId: number;
+    dbcRevision?: number;
+    followsChannelDbc: boolean; // Trace plots stay with their frame's DBC until a fresh capture.
     unit: string;
     color: string;
     channel: number;
-    timestamps: number[];       // absolute ms, used for pruning
-    data: { x: number; y: number }[];  // x = elapsed seconds from appStartTime
     lastValue: number | null;
     // Copy of `data` taken at pause time and shown while paused; null = not frozen.
     // A copy (not an index) so the live array keeps being pruned during long pauses.
     frozenData: { x: number; y: number }[] | null;
+    frozenUnit?: string;
 }
 
 interface PlotPane {
@@ -306,7 +354,7 @@ let rafPending = false;
 function markPaneDirty(pane: PlotPane, force = false) {
     if (!force && viewPaused) return; // data ingestion is suppressed while paused; force=true for user-driven changes
     if (!plotTabActive) return; // don't render when plot tab is not visible
-    if (scrollRafId !== null) return; // scroll loop redraws every frame
+    if (appRunning && scrollRafId !== null) return; // scroll loop redraws while capturing
     // Fallback: one-shot update used when the scroll loop is not running
     // (app stopped, or interactive edits while paused).
     dirtyPanes.add(pane);
@@ -316,8 +364,8 @@ function markPaneDirty(pane: PlotPane, force = false) {
             rafPending = false;
             for (const p of dirtyPanes) {
                 dirtyPanes.delete(p);
-                if (appRunning && !p.zoomed && !viewPaused) {
-                    const now = (Date.now() - appStartTime) / 1000;
+                if (!p.zoomed && !viewPaused) {
+                    const now = plotWindowEnd();
                     const xScale = (p.chart.options.scales as any)["x"];
                     xScale.min = Math.max(0, now - windowSizeSec);
                     xScale.max = Math.max(windowSizeSec, now);
@@ -331,11 +379,22 @@ function markPaneDirty(pane: PlotPane, force = false) {
 
 let appRunning = false;
 let startingCapture: Promise<void> | null = null;
+const startupFrames: CanFrameEvent[] = [];
+const startupEarlierFrames = new Map<string, CanFrameEvent>();
+const startupSignalFrames = new Map<string, { min: CanFrameEvent; max: CanFrameEvent; latest: CanFrameEvent }>();
+let startupFirstFrameSequence: number | null = null;
+let startupPreviousChannels: Map<number, Channel> | null = null;
+let firstCaptureFrameSequence = 0;
 let stoppingCapture: Promise<void> | null = null;
-let nextSocketcandAttempt = 0;
+let nextChannelOpenAttempt = 0;
 let appStartTime = Date.now();
+let stoppedPlotWindowEnd = 0;
 let demoMode = false;
 let plotTabActive = false; // trace tab is the default active tab (see index.html)
+
+function plotWindowEnd(): number {
+    return appRunning ? (Date.now() - appStartTime) / 1000 : stoppedPlotWindowEnd;
+}
 
 // Saved entries restored after project channels and their DBCs are loaded.
 let pendingPaneSignals: PlotSignalEntry[][] = [];
@@ -486,7 +545,7 @@ function updateCursorReadout(pane: PlotPane) {
         const vb = seriesValueAt(s, b);
         const f = (v: number | null) => v === null ? "—" : formatSigValue(v, "");
         const dv = va !== null && vb !== null
-            ? `${vb - va >= 0 ? "+" : ""}${formatSigValue(vb - va, s.unit)}`
+            ? `${vb - va >= 0 ? "+" : ""}${formatSigValue(vb - va, s.frozenUnit ?? s.unit)}`
             : "—";
         html += `<tr><td><span class="cr-dot" style="background:${s.color}"></span>${s.signalName}</td><td>${f(va)}</td><td>${f(vb)}</td><td>${dv}</td></tr>`;
     }
@@ -556,27 +615,46 @@ function dbcMessageId(canId: number, isExtended: boolean): number {
     return isExtended && canId <= 0x7FF ? canId + 0x80000000 : canId;
 }
 
-// Old projects used a bare numeric ID for low extended messages. Resolve those
-// references when unambiguous; new saves retain the format-aware key.
-function savedDbcMessage(dbc: ParsedDbc | null | undefined, id: number): DbcMessage | undefined {
-    return dbc?.messages[id] ?? (id <= 0x7FF ? dbc?.messages[dbcMessageId(id, true)] : undefined);
+function savedDbcMessage(
+    dbc: ParsedDbc | null | undefined, id: number, isExtended: boolean | undefined, signalNames: readonly string[],
+    legacyDbcKey = false,
+): DbcMessage | undefined {
+    if (isExtended !== undefined) {
+        const match = dbc?.messages[dbcMessageId(id, isExtended)];
+        if (match && !!match.is_extended === isExtended) return match;
+        if (!legacyDbcKey || isExtended) return undefined;
+    }
+    const exact = dbc?.messages[id];
+    if (id > 0x7FF) return exact;
+
+    // A legacy bare ID can refer to either width. The original definition
+    // may have been removed, so check the saved signal names even if one remains.
+    const extended = dbc?.messages[dbcMessageId(id, true)];
+    const matches = [exact, extended].filter(msg =>
+        msg && signalNames.every(name => msg.signals.some(signal => signal.name === name))
+    );
+    return matches.length === 1 ? matches[0] : undefined;
 }
 
-function plotKey(channel: number, messageId: number, signalName: string) {
-    return `${channel}::${messageId}::${signalName}`;
+function plotKey(channel: number, messageId: number, signalName: string, dbcRevision?: number) {
+    const key = `${channel}::${messageId}::${signalName}`;
+    return dbcRevision === undefined ? key : `dbc:${dbcRevision}::${key}`;
 }
 
 // plotKey strings for every signal of a message, built once per (channel,
 // message) and reused. Building them per signal per frame dominated GC churn at
 // high frame rates. Invalidated whenever a channel's DBC is (re)loaded.
-const sigKeyCache = new Map<number, Map<number, string[]>>();
-function sigKeysFor(handle: number, msg: DbcMessage): string[] {
+const sigKeyCache = new Map<number, WeakMap<DbcMessage, { plot: string; trace: string }[]>>();
+function sigKeysFor(handle: number, msg: DbcMessage, dbcRevision?: number) {
     let byMsg = sigKeyCache.get(handle);
-    if (!byMsg) { byMsg = new Map(); sigKeyCache.set(handle, byMsg); }
-    let keys = byMsg.get(msg.key ?? msg.id);
+    if (!byMsg) { byMsg = new WeakMap(); sigKeyCache.set(handle, byMsg); }
+    let keys = byMsg.get(msg);
     if (!keys) {
-        keys = msg.signals.map(s => plotKey(handle, msg.key ?? msg.id, s.name));
-        byMsg.set(msg.key ?? msg.id, keys);
+        keys = msg.signals.map(s => ({
+            plot: plotKey(handle, msg.key ?? msg.id, s.name),
+            trace: plotKey(handle, msg.key ?? msg.id, s.name, dbcRevision),
+        }));
+        byMsg.set(msg, keys);
     }
     return keys;
 }
@@ -618,9 +696,15 @@ function j1939MatchKey(canId: number): number {
 
 // DBC message for a frame: exact id match first, then (on J1939 channels) by
 // PGN + source address.
-function dbcMessageFor(handle: number, canId: number, isExtended: boolean): DbcMessage | null {
+function dbcMessageFor(handle: number, canId: number, isExtended: boolean, decodedId?: number | null, revision?: number): DbcMessage | null {
     const ch = channels.get(handle);
-    const dbc = ch?.dbc;
+    const current = ch?.dbc;
+    if (decodedId !== undefined) {
+        if (decodedId === null) return null;
+        const dbc = revision === undefined || current?.revision === revision ? current : ch?.captureDbcs?.get(revision);
+        return dbc?.messages[decodedId] ?? null;
+    }
+    const dbc = current;
     if (!dbc) return null;
     const exact = dbc.messages[dbcMessageId(canId, isExtended)];
     if (exact && !!exact.is_extended === isExtended) return exact;
@@ -670,7 +754,7 @@ function clearPaneZoom(pane: PlotPane) {
 // plugin saved its pre-zoom range); mirrored panes must be restored explicitly.
 function resetAllZoom() {
     const restore = preZoomX;
-    const now = (Date.now() - appStartTime) / 1000;
+    const now = plotWindowEnd();
     const min = restore ? restore.min : Math.max(0, now - windowSizeSec);
     const max = restore ? restore.max : Math.max(windowSizeSec, now);
     for (const pane of plotPanes) {
@@ -688,6 +772,7 @@ function snapshotPlotPanes() {
         for (let i = 0; i < seriesArray.length; i++) {
             const s = seriesArray[i];
             s.frozenData = s.data.slice();
+            s.frozenUnit = s.unit;
             // Point the chart at the frozen copy immediately. Later update()
             // calls during the pause (second zoom, mirrored ranges, mid-pan)
             // would otherwise re-read the live array, which pruning keeps
@@ -708,6 +793,7 @@ function snapshotPlotPanes() {
     // Freeze the sidebar value maps too, so signal rows built during the pause
     // match the frozen view instead of showing live values.
     sidebarSnapshot = {
+        dbcs: new Map([...channels].map(([handle, channel]) => [handle, channel.dbc])),
         values: new Map(signalLastValues),
         raw: new Map(signalLastRaw),
         min: new Map(signalMinValues),
@@ -733,14 +819,19 @@ function pickPlotColor(pane: PlotPane): string {
 }
 
 // Moves a signal from one pane's legend to another (drag-and-drop between
-// plots). A no-op if source and target are the same pane, or the signal is
-// already present in the target (the source copy is just dropped).
+// plots). When the target already has the same signal and DBC revision,
+// keep the target's copy.
 function moveSigBetweenPanes(source: PlotPane, target: PlotPane, key: string) {
     if (source === target) return;
     const series = source.series.get(key);
     if (!series) return;
+    const existing = target.series.get(key);
+    if (existing && existing.dbcRevision !== series.dbcRevision) {
+        log("warn", "The destination plot already has this signal from a different DBC revision.");
+        return;
+    }
     source.series.delete(key);
-    if (!target.series.has(key)) {
+    if (!existing) {
         series.color = pickPlotColor(target);
         target.series.set(key, series);
     }
@@ -923,6 +1014,7 @@ function createPlotPane(): PlotPane {
         }
     });
 
+    const now = plotWindowEnd();
     const chart = new Chart(canvas, {
         type: "line",
         data: { datasets: [] },
@@ -979,8 +1071,8 @@ function createPlotPane(): PlotPane {
             scales: {
                 x: {
                     type: "linear" as const,
-                    min: 0,
-                    max: windowSizeSec,
+                    min: Math.max(0, now - windowSizeSec),
+                    max: Math.max(windowSizeSec, now),
                     afterBuildTicks: (axis: any) => {
                         const range = axis.max - axis.min;
                         const rawStep = range / 6;
@@ -1049,50 +1141,79 @@ function closePlotPane(id: string) {
 
 // ── Signal → pane ─────────────────────────────────────────────────────────────
 
-async function addSignalToPane(pane: PlotPane, handle: number, sig: DbcSignal) {
+function appendPlotPoint(samples: PlotSamples, sequence: number, x: number, y: number): boolean {
+    const { data } = samples;
+    const last = data[data.length - 1];
+    if (!last || x > last.x || (x === last.x && sequence > last.sequence)) {
+        data.push({ sequence, x, y });
+        return true;
+    }
+    // RX and TX timestamps can arrive out of order. Keep the chart sorted
+    // and use the capture sequence to distinguish samples in the same millisecond.
+    let start = 0;
+    let end = data.length;
+    while (start < end) {
+        const middle = Math.floor((start + end) / 2);
+        const point = data[middle];
+        if (point.x < x || (point.x === x && point.sequence < sequence)) start = middle + 1;
+        else end = middle;
+    }
+    if (data[start]?.sequence === sequence) return false;
+    data.splice(start, 0, { sequence, x, y });
+    return true;
+}
+
+function mergePlotHistory(samples: PlotSamples, history: SignalSample[], captureStart: number, firstSequence: number) {
+    const liveSequences = new Set(samples.data.map(point => point.sequence));
+    const points = samples.data.slice();
+    for (const sample of history) {
+        if (sample.sequence < firstSequence || liveSequences.has(sample.sequence)) continue;
+        points.push({
+            sequence: sample.sequence,
+            x: (sample.timestamp_ms - captureStart) / 1000,
+            y: sample.value,
+        });
+    }
+    points.sort((a, b) => a.x - b.x || a.sequence - b.sequence);
+    samples.data = points;
+}
+
+async function loadPlotSeriesHistory(series: PlotSeries) {
+    const captureStart = appStartTime;
+    const firstSequence = firstCaptureFrameSequence;
+    const { channel: handle, messageId, signalName, dbcRevision } = series;
+    try {
+        const history = await invoke<SignalSample[]>("get_signal_history", { handle, messageId, signalName, sinceMs: 0, dbcRevision });
+        if (captureStart === appStartTime && firstSequence === firstCaptureFrameSequence && series.dbcRevision === dbcRevision) {
+            mergePlotHistory(series, history, captureStart, firstSequence);
+            series.lastValue = series.data[series.data.length - 1]?.y ?? null;
+        }
+    } catch { /* History is best-effort. The series still receives live samples. */ }
+}
+
+async function addSignalToPane(pane: PlotPane, handle: number, sig: DbcSignal, dbcRevision?: number) {
+    const followsChannelDbc = dbcRevision === undefined;
+    if (followsChannelDbc) {
+        const dbc = channels.get(handle)?.dbc;
+        const currentSignal = dbc?.messages[sig.message_id]?.signals.find(signal => signal.name === sig.name);
+        if (!currentSignal) return;
+        sig = currentSignal;
+        dbcRevision = dbc?.revision;
+    }
     const key = plotKey(handle, sig.message_id, sig.name);
     if (pane.series.has(key)) return;
     const color = pickPlotColor(pane);
     const series: PlotSeries = {
         signalName: sig.name, messageName: sig.message_name, messageId: sig.message_id, unit: sig.unit,
-        color, channel: handle, timestamps: [], data: [], lastValue: null, frozenData: null,
+        dbcRevision, followsChannelDbc, color, channel: handle, data: [], lastValue: null, frozenData: null,
     };
     // Register the series NOW so live signal-value events are captured immediately
     // while we await the history fetch below.
     pane.series.set(key, series);
 
-    // If another pane already loaded history for this signal, copy from it to
-    // avoid a redundant backend round-trip.
-    let copiedFromExisting = false;
-    for (const other of plotPanes) {
-        if (other === pane) continue;
-        const existing = other.series.get(key);
-        if (existing && existing.timestamps.length > 0) {
-            series.timestamps = [...existing.timestamps];
-            series.data = [...existing.data];
-            series.lastValue = existing.lastValue;
-            copiedFromExisting = true;
-            break;
-        }
-    }
-
-    if (!copiedFromExisting) {
-        // Load history from the backend. Live events that arrived while we awaited
-        // are already in series.timestamps (pushed by onSignalValue). Prepend only
-        // historical samples that are older than the first live sample.
-        try {
-            const history = await invoke<Array<{ timestamp_ms: number; value: number }>>(
-                "get_signal_history", { handle, messageId: sig.message_id, signalName: sig.name, sinceMs: 0 }
-            );
-            const liveStart = series.timestamps[0] ?? Infinity;
-            const toInsert = history.filter(s => s.timestamp_ms < liveStart);
-            if (toInsert.length > 0) {
-                series.timestamps = [...toInsert.map(s => s.timestamp_ms), ...series.timestamps];
-                series.data = [...toInsert.map(s => ({ x: (s.timestamp_ms - appStartTime) / 1000, y: s.value })), ...series.data];
-            }
-            if (series.data.length > 0) series.lastValue = series.data[series.data.length - 1].y;
-        } catch { /* channel not open or no DBC yet — data will stream in via events */ }
-    }
+    // Another pane can have live samples while its history is still loading,
+    // or have pruned samples that the backend still retains.
+    await loadPlotSeriesHistory(series);
 
     // History loading yields to the UI; the pane may have been closed or
     // replaced by another project before the request completes.
@@ -1119,10 +1240,35 @@ async function addMessageToNewPane(handle: number, msg: DbcMessage) {
 // "Add to Plot" from the trace window's signal context menu: always opens a
 // fresh pane rather than reusing an existing one, since the user picked a
 // specific signal out of a live frame rather than dragging onto a target.
-async function addSignalToNewPlotFromTrace(handle: number, sig: DbcSignal) {
+async function addSignalToNewPlotFromTrace(handle: number, sig: DbcSignal, dbcRevision?: number) {
     const pane = createPlotPane();
-    await addSignalToPane(pane, handle, sig);
+    await addSignalToPane(pane, handle, sig, dbcRevision);
     flashPlotTabButton();
+}
+
+// When a channel reconnects, sidebar plots follow its current DBC. Trace plots
+// keep their original definition until the previous capture is discarded.
+function rebindChannelPlots(handle: number, dbc: ParsedDbc, freshCapture: boolean) {
+    for (const pane of plotPanes) {
+        let changed = false;
+        for (const series of pane.series.values()) {
+            if (series.channel !== handle || series.dbcRevision === dbc.revision) continue;
+            if (!freshCapture && !series.followsChannelDbc) continue;
+            const signal = dbc.messages[series.messageId]?.signals.find(sig => sig.name === series.signalName);
+            if (!signal) continue;
+            series.dbcRevision = dbc.revision;
+            series.messageName = signal.message_name;
+            series.unit = signal.unit;
+            series.data.length = 0;
+            series.lastValue = null;
+            // A paused plot keeps its previous samples and units until resume.
+            changed = true;
+        }
+        if (changed) {
+            syncDatasets(pane);
+            updatePaneTitle(pane);
+        }
+    }
 }
 
 // Briefly pulses the Plot tab button with a green hue so a signal added from
@@ -1264,7 +1410,10 @@ function renderDbcTree(filter = "") {
     signalEnums.clear();
     signalUnits.clear();
 
-    const dbc = selectedChannel !== null ? (channels.get(selectedChannel)?.dbc ?? null) : null;
+    const snapshot = viewPaused ? sidebarSnapshot : null;
+    const dbc = selectedChannel === null ? null : snapshot
+        ? snapshot.dbcs.get(selectedChannel) ?? null
+        : channels.get(selectedChannel)?.dbc ?? null;
     if (!dbc) {
         tree.innerHTML = `<div style="padding:8px 12px;color:var(--text-muted);font-size:11px">${selectedChannel !== null ? "No DBC loaded for this channel" : "Select a channel"
             }</div>`;
@@ -1284,7 +1433,7 @@ function renderDbcTree(filter = "") {
         row.dataset.signal = sig.name;
         row.dataset.messageId = String(sig.message_id);
         row.dataset.channel = String(selectedChannel!);
-        const key = plotKey(selectedChannel!, sig.message_id, sig.name);
+        const key = plotKey(selectedChannel!, sig.message_id, sig.name, dbc.revision);
         if (sig.enum_values?.length) signalEnums.set(key, sig.enum_values);
         signalUnits.set(key, sig.unit);
         // While paused, build from the pause-time snapshot so lazily expanded
@@ -1296,13 +1445,13 @@ function renderDbcTree(filter = "") {
         const mx = (snap?.max ?? signalMaxValues).get(key);
         const rangeText = mn !== undefined ? `↓${formatSigValue(mn, "")} ↑${formatSigValue(mx!, "")}` : "↓— ↑—";
         row.innerHTML = `
-        <span class="sig-name">${sig.name}</span>
-        <span class="sig-value${lastVal == null ? " sig-value--empty" : ""}">${valText}</span>
+        <span class="sig-name">${escapeHtml(sig.name)}</span>
+        <span class="sig-value${lastVal == null ? " sig-value--empty" : ""}">${escapeHtml(valText)}</span>
         <span class="sig-range${mn === undefined ? " sig-value--empty" : ""}">${rangeText}</span>`;
         signalValueEls.set(key, row.querySelector<HTMLElement>(".sig-value")!);
         signalRangeEls.set(key, row.querySelector<HTMLElement>(".sig-range")!);
         if (sig.comment) row.title = sig.comment;
-        if (isKeyPlotted(key)) row.classList.add("in-plot");
+        if (isKeyPlotted(plotKey(selectedChannel!, sig.message_id, sig.name))) row.classList.add("in-plot");
         row.setAttribute("draggable", "true");
         // Drag / double-click behaviour is delegated on #dbc-tree (setupDbcTree).
         return row;
@@ -1325,7 +1474,7 @@ function renderDbcTree(filter = "") {
         const summary = document.createElement("summary");
         const emptyHint = noSignals ? `<span class="msg-empty-hint">(no signals)</span>` : "";
         const cycleBadge = msg.cycle_time_ms ? `<span class="msg-cycle-badge">${msg.cycle_time_ms}ms</span>` : "";
-        summary.innerHTML = `${msg.name}${emptyHint}<span class="msg-id-badge">0x${msg.id.toString(16).toUpperCase().padStart(3, "0")}</span>${cycleBadge}`;
+        summary.innerHTML = `${escapeHtml(msg.name)}${emptyHint}<span class="msg-id-badge">0x${msg.id.toString(16).toUpperCase().padStart(3, "0")}</span>${cycleBadge}`;
         if (msg.comment) summary.title = msg.comment;
         // Drag / double-click behaviour is delegated on #dbc-tree (setupDbcTree).
         summary.setAttribute("draggable", "true");
@@ -1410,19 +1559,13 @@ function renderDbcTree(filter = "") {
 
 // ── Drag & drop ───────────────────────────────────────────────────────────────
 
-interface DragSignal {
-    channel: number;
-    signalName: string;
-    messageName: string;
-    unit: string;
-    sig: DbcSignal;
-}
-
 interface DragMessage {
     channel: number;
     messageId: number;
-    messageName: string;
-    msg: DbcMessage;
+}
+
+interface DragSignal extends DragMessage {
+    signalName: string;
 }
 
 // A signal dragged off a plot pane's legend, to be moved to another pane.
@@ -1431,14 +1574,32 @@ interface DragPlotMove {
     key: string;
 }
 
-function parseDragSignal(e: DragEvent): DragSignal | null {
-    try { return JSON.parse(e.dataTransfer?.getData("application/can-signal") ?? "null"); }
-    catch { return null; }
+// Actions from a frozen sidebar must still refer to the displayed definition.
+function sidebarActionDbc(handle: number): ParsedDbc | null {
+    const dbc = channels.get(handle)?.dbc ?? null;
+    if (viewPaused && sidebarSnapshot && (sidebarSnapshot.dbcs.get(handle) ?? null) !== dbc) {
+        log("warn", "The DBC changed while the view was paused. Resume the view to use the updated messages and signals.");
+        return null;
+    }
+    return dbc;
 }
 
-function parseDragMessage(e: DragEvent): DragMessage | null {
-    try { return JSON.parse(e.dataTransfer?.getData("application/can-message") ?? "null"); }
-    catch { return null; }
+function parseDragSignal(e: DragEvent): { channel: number; sig: DbcSignal } | null {
+    try {
+        const data: DragSignal | null = JSON.parse(e.dataTransfer?.getData("application/can-signal") ?? "null");
+        if (!data) return null;
+        const sig = sidebarActionDbc(data.channel)?.messages[data.messageId]?.signals.find(signal => signal.name === data.signalName);
+        return sig ? { channel: data.channel, sig } : null;
+    } catch { return null; }
+}
+
+function parseDragMessage(e: DragEvent): { channel: number; msg: DbcMessage } | null {
+    try {
+        const data: DragMessage | null = JSON.parse(e.dataTransfer?.getData("application/can-message") ?? "null");
+        if (!data) return null;
+        const msg = sidebarActionDbc(data.channel)?.messages[data.messageId];
+        return msg ? { channel: data.channel, msg } : null;
+    } catch { return null; }
 }
 
 function parsePlotMove(e: DragEvent): DragPlotMove | null {
@@ -1451,7 +1612,7 @@ function parsePlotMove(e: DragEvent): DragPlotMove | null {
 function sigFromRow(row: HTMLElement): { handle: number; sig: DbcSignal } | null {
     const handle = parseInt(row.dataset.channel ?? "");
     const msgId = parseInt(row.dataset.messageId ?? "");
-    const sig = channels.get(handle)?.dbc?.messages[msgId]?.signals.find(s => s.name === row.dataset.signal);
+    const sig = sidebarActionDbc(handle)?.messages[msgId]?.signals.find(s => s.name === row.dataset.signal);
     return sig ? { handle, sig } : null;
 }
 
@@ -1462,7 +1623,7 @@ function msgFromSummary(summary: HTMLElement): { handle: number; msg: DbcMessage
     if (!details) return null;
     const handle = parseInt(details.dataset.channel ?? "");
     const msgId = parseInt(details.dataset.messageId ?? "");
-    const msg = channels.get(handle)?.dbc?.messages[msgId];
+    const msg = sidebarActionDbc(handle)?.messages[msgId];
     return msg ? { handle, msg } : null;
 }
 
@@ -1506,10 +1667,8 @@ function setupDbcTree() {
             if (!found) { e.preventDefault(); return; }
             const payload: DragSignal = {
                 channel: found.handle,
+                messageId: found.sig.message_id,
                 signalName: found.sig.name,
-                messageName: found.sig.message_name,
-                unit: found.sig.unit,
-                sig: found.sig,
             };
             e.dataTransfer!.setData("application/can-signal", JSON.stringify(payload));
             e.dataTransfer!.effectAllowed = "copy";
@@ -1522,8 +1681,6 @@ function setupDbcTree() {
             const payload: DragMessage = {
                 channel: found.handle,
                 messageId: found.msg.key ?? found.msg.id,
-                messageName: found.msg.name,
-                msg: found.msg,
             };
             e.dataTransfer!.setData("application/can-message", JSON.stringify(payload));
             e.dataTransfer!.effectAllowed = "copy";
@@ -1675,6 +1832,7 @@ function channelName(handle: number): string {
 }
 const signalLastValues = new Map<string, number>();
 const signalLastRaw = new Map<string, number>();
+const signalLastSequences = new Map<string, number>();
 const signalMinValues = new Map<string, number>();
 const signalMaxValues = new Map<string, number>();
 const signalValueEls = new Map<string, HTMLElement>();
@@ -1684,10 +1842,11 @@ const signalRangeEls = new Map<string, HTMLElement>();
 const signalEnums = new Map<string, SignalEnumValue[]>();
 // Unit per sidebar-visible signal (plotKey → unit); frame events no longer carry it.
 const signalUnits = new Map<string, string>();
-// Copies of the signal value maps taken when the view is paused. Signal rows
+// Copies of the DBCs and signal value maps taken when the view is paused. Signal rows
 // built while paused (the tree populates lazily on expand) read from these so
 // they show pause-time values; live tracking continues in the maps above.
 interface SidebarSnapshot {
+    dbcs: Map<number, ParsedDbc | null>;
     values: Map<string, number>;
     raw: Map<string, number>;
     min: Map<string, number>;
@@ -1776,8 +1935,8 @@ function setDbcLabel(path: string | null) {
 
 function getBitrateFromDialog(): number | null {
     const sel = (document.getElementById("select-bitrate") as HTMLSelectElement).value;
-    if (sel === "vcan") return null;
-    if (sel === "custom") return parseInt((document.getElementById("input-bitrate-custom") as HTMLInputElement).value) || null;
+    if (dialogExternalTiming) return null;
+    if (sel === "custom") return (document.getElementById("input-bitrate-custom") as HTMLInputElement).valueAsNumber || null;
     return parseInt(sel);
 }
 
@@ -1797,35 +1956,55 @@ function setListenOnlyInDialog(listenOnly: boolean) {
     (document.getElementById("input-listen-only") as HTMLInputElement).checked = listenOnly;
 }
 
-function setBitrateInDialog(bitrate: number | null, isVcan: boolean) {
+function setBitrateInDialog(bitrate: number | null) {
     const sel = document.getElementById("select-bitrate") as HTMLSelectElement;
     const custom = document.getElementById("input-bitrate-custom") as HTMLInputElement;
-    if (isVcan) {
-        sel.value = "vcan";
-        custom.style.display = "none";
-    } else if (bitrate != null && ["125000", "250000", "500000", "1000000"].includes(String(bitrate))) {
-        sel.value = String(bitrate);
-        custom.style.display = "none";
-    } else if (bitrate != null) {
-        sel.value = "custom";
-        custom.value = String(bitrate);
-        custom.style.display = "";
-    } else {
-        sel.value = "500000";
-        custom.style.display = "none";
-    }
+    const rate = String(bitrate ?? 500_000);
+    const preset = ["125000", "250000", "500000", "1000000"].includes(rate);
+    sel.value = preset ? rate : "custom";
+    custom.value = preset ? "" : rate;
 }
 
-function updateChannelInterfaceInDialog(backend: string, name: string) {
+let dialogExternalTiming = false;
+let dialogCanMode: FrameFormat = "classical";
+
+function setChannelTimingInDialog(config?: ChannelConfig) {
+    dialogCanMode = config?.mode ?? "classical";
+    (document.getElementById("select-can-mode") as HTMLSelectElement).value = dialogCanMode;
+    (document.getElementById("input-data-bitrate") as HTMLInputElement).value = String(config?.data_bitrate ?? 2_000_000);
+}
+
+function updateChannelTimingInDialog() {
+    const nominal = document.getElementById("select-bitrate") as HTMLSelectElement;
+    const custom = document.getElementById("input-bitrate-custom") as HTMLInputElement;
+    const showCustom = !dialogExternalTiming && nominal.value === "custom";
+    nominal.disabled = dialogExternalTiming;
+    custom.disabled = !showCustom;
+    custom.style.display = showCustom ? "" : "none";
+    const mode = document.getElementById("select-can-mode") as HTMLSelectElement;
+    const hidden = mode.value !== "fd" || mode.options[1].disabled || dialogExternalTiming;
+    document.getElementById("row-data-bitrate")!.hidden = hidden;
+    (document.getElementById("input-data-bitrate") as HTMLInputElement).disabled = hidden;
+    document.getElementById("error-can-timing")!.textContent = "";
+}
+
+function updateChannelInterfaceInDialog(backend: string, name: string, capabilities?: ChannelCapabilities | null, preserveConfiguredFd = false) {
     const remote = backend === "socketcand";
-    document.getElementById("row-bitrate")!.style.display = remote ? "none" : "";
-    (document.getElementById("input-bitrate-custom") as HTMLInputElement).disabled = remote;
+    const virtual = backend === "socketcan" && (capabilities?.external_timing ?? name.startsWith("vcan"));
+    dialogExternalTiming = remote || virtual;
+    document.getElementById("row-bitrate")!.style.display = dialogExternalTiming ? "none" : "";
+    const mode = document.getElementById("select-can-mode") as HTMLSelectElement;
+    if (!mode.options[1].disabled) dialogCanMode = mode.value === "fd" ? "fd" : "classical";
+    mode.options[1].disabled = capabilities?.fd === false && !preserveConfiguredFd;
+    mode.value = mode.options[1].disabled ? "classical" : dialogCanMode;
+    document.getElementById("hint-can-mode")!.textContent = capabilities?.fd_limitation
+        ?? (remote ? "Timing is configured by the server. CAN FD requires a Socketcand server and bus with FD support."
+            : virtual ? "Virtual interface. Timing is managed by the operating system." : "");
     document.getElementById("label-listen-only")!.textContent = remote
-        ? "Receive only — send & simulate disabled; server ACK settings unchanged"
-        : "Silent — no ACKs, no error flags, send & simulate disabled";
-    // Remote channels leave local hardware settings intact, so switching back
-    // restores the chosen bitrate and does not silently enable listen-only.
-    if (!remote) setBitrateInDialog(getBitrateFromDialog(), name.startsWith("vcan"));
+        ? "Receive only · Send and Simulate disabled, server ACK settings unchanged"
+        : virtual ? "Receive only · Send and Simulate disabled"
+            : "Silent · no ACKs or error flags, Send and Simulate disabled";
+    updateChannelTimingInDialog();
 }
 
 function setSocketcandAddressError(message: string) {
@@ -1861,7 +2040,8 @@ async function openChannelDialog(mode: DialogMode, handle?: number) {
         sel.onchange = null;
         dialogPendingDbc = null;
         setDbcLabel(null);
-        setBitrateInDialog(500000, false);
+        setBitrateInDialog(500000);
+        setChannelTimingInDialog();
         setProtocolInDialog(null);
         setListenOnlyInDialog(false);
         nameInput.value = "";
@@ -1871,27 +2051,25 @@ async function openChannelDialog(mode: DialogMode, handle?: number) {
 
         // Filter out interfaces already configured.
         const configured = new Set([...channels.values()].map(c => `${c.info.backend}:${c.info.name}`));
-        const available = ifaces.filter(i => !configured.has(`${i.backend}:${i.name}`));
-
-        // Group remaining interfaces by backend into <optgroup> elements
+        // Keep each option tied to its backend, even when interface names coincide.
         const byBackend = new Map<string, string[]>();
-        for (const i of available) {
-            const group = byBackend.get(i.backend) ?? [];
-            group.push(i.name);
-            byBackend.set(i.backend, group);
+        for (const [index, iface] of ifaces.entries()) {
+            if (configured.has(`${iface.backend}:${iface.name}`)) continue;
+            const group = byBackend.get(iface.backend) ?? [];
+            group.push(`<option value="${index}">${escapeHtml(iface.name)}</option>`);
+            byBackend.set(iface.backend, group);
         }
         sel.innerHTML = [...byBackend.entries()]
-            .map(([backend, names]) =>
-                `<optgroup label="${escapeHtml(backend)}">${names.map(n => `<option value="${escapeHtml(n)}">${escapeHtml(n)}</option>`).join("")}</optgroup>`
-            ).join("");
+            .map(([backend, options]) => `<optgroup label="${escapeHtml(backend)}">${options.join("")}</optgroup>`)
+            .join("");
 
         sel.insertAdjacentHTML("beforeend", '<option value="__socketcand__">Socketcand (TCP)...</option>');
         const updateSocketcand = () => {
             const remote = sel.value === "__socketcand__";
             document.getElementById("row-socketcand")!.style.display = remote ? "" : "none";
             if (!remote) setSocketcandAddressError("");
-            const iface = available.find(i => i.name === sel.value);
-            updateChannelInterfaceInDialog(remote ? "socketcand" : iface?.backend ?? "", sel.value);
+            const iface = sel.value === "" ? undefined : ifaces[Number(sel.value)];
+            updateChannelInterfaceInDialog(remote ? "socketcand" : iface?.backend ?? "", iface?.name ?? "", iface?.capabilities);
         };
         sel.onchange = updateSocketcand;
         updateSocketcand();
@@ -1918,12 +2096,17 @@ async function openChannelDialog(mode: DialogMode, handle?: number) {
             socketcandInput.value = selectedSocketcand === undefined
                 ? "" : socketcandDrafts.get(selectedSocketcand) ?? iface?.name ?? "";
             setSocketcandAddressError("");
-            updateChannelInterfaceInDialog(backend, iface?.name ?? "");
+            // Driver support can change after a project was saved. Keep an
+            // existing FD configuration editable when its assignment is unchanged.
+            const preserveConfiguredFd = ch?.config.mode === "fd"
+                && ch.info.backend === backend && ch.info.name === iface?.name;
+            updateChannelInterfaceInDialog(backend, iface?.name ?? "", iface?.capabilities, preserveConfiguredFd);
         };
         sel.onchange = updateAssignment;
         dialogPendingDbc = ch?.config.dbc_path ?? null;
         setDbcLabel(dialogPendingDbc);
-        setBitrateInDialog(ch?.config.bitrate ?? null, hwName.startsWith("vcan"));
+        setBitrateInDialog(ch?.config.bitrate ?? null);
+        setChannelTimingInDialog(ch?.config);
         setProtocolInDialog(ch?.config.protocol ?? null);
         setListenOnlyInDialog(ch?.config.listen_only ?? false);
         updateAssignment();
@@ -2012,7 +2195,7 @@ async function registerChannel(config: ChannelConfig): Promise<RegisterResult> {
         return { error: `'${config.name}' resolves to already-configured channel ${existing.info.backend}:${existing.info.name}` };
     }
     config.backend = created.backend;
-    channels.set(created.handle, { info: { backend: created.backend, name: config.name }, config, dbc: null, open: false, available: created.available });
+    channels.set(created.handle, { info: { backend: created.backend, name: config.name, capabilities: created.capabilities }, config, dbc: null, open: false, available: created.available });
     // Push the custom name to the backend so CSV exports use it too.
     if (config.display_name) {
         await invoke("set_channel_display_name", { channelHandle: created.handle, displayName: config.display_name })
@@ -2029,10 +2212,13 @@ async function registerChannel(config: ChannelConfig): Promise<RegisterResult> {
 async function openChannelByHandle(handle: number, resumeCapture = false): Promise<boolean> {
     const ch = channels.get(handle);
     if (!ch || ch.opening) return false;
+    let completeOpening!: () => void;
+    const finished = new Promise<void>(resolve => { completeOpening = resolve; });
     const opening: NonNullable<Channel["opening"]> = {
         failed: false,
-        socketcandAttempt: ch.info.backend === "socketcand" ? ++nextSocketcandAttempt : undefined,
+        attempt: ++nextChannelOpenAttempt,
         frames: [],
+        finished,
     };
     ch.opening = opening;
     try {
@@ -2041,29 +2227,45 @@ async function openChannelByHandle(handle: number, resumeCapture = false): Promi
         const dbc = await invoke<ParsedDbc | null>("open_channel", {
             channelHandle: handle,
             bitrate: ch.config.bitrate ?? 500000,
+            mode: ch.config.mode ?? "classical",
+            dataBitrate: ch.config.data_bitrate ?? null,
             listenOnly: ch.config.listen_only ?? false,
             dbcPath: ch.config.dbc_path ?? null,
             protocol: ch.config.protocol ?? null,
             resumeCapture,
-            socketcandAttempt: opening.socketcandAttempt,
+            openAttempt: opening.attempt,
         });
         if (ch.opening !== opening) return false;
-        ch.dbc = dbc ?? null;
-        sigKeyCache.delete(handle); // key tables are derived from the DBC just replaced
-        pgnMapCache.delete(handle);
-        ch.socketcandAttempt = opening.socketcandAttempt;
-        // RX can emit frames before the open response reaches the webview.
-        // Apply them only after installing the DBC that decoded their signals.
-        if (opening.frames.length) onCanFrameBatch(opening.frames);
         if (opening.failed) {
             await failedChannelCloses.get(handle);
-            return false;
+            if (ch.opening !== opening) return false;
         }
-        ch.open = true;
-        ch.error = null;
-        return true;
+        // A Socketcand server may first come online on a recovery attempt.
+        // Only a successful open associates this channel with the capture.
+        const freshCapture = !ch.openedInCapture;
+        const startupPending = startupFirstFrameSequence !== null;
+        if (freshCapture) {
+            if (!startupPending) ch.captureDbcs?.clear();
+            ch.firstOpenAttempt = opening.attempt;
+        }
+        ch.openedInCapture = true;
+        if (dbc && dbc.revision !== undefined) {
+            const captureDbcs = ch.captureDbcs ??= new Map();
+            ch.dbc = captureDbcs.get(dbc.revision) ?? dbc;
+            captureDbcs.set(dbc.revision, ch.dbc);
+        } else {
+            ch.dbc = dbc ?? null;
+        }
+        sigKeyCache.delete(handle); // key tables are derived from the DBC just replaced
+        pgnMapCache.delete(handle);
+        ch.openAttempt = opening.attempt;
+        if (ch.dbc && !startupPending) rebindChannelPlots(handle, ch.dbc, freshCapture);
+        if (!opening.failed && !opening.stopping) {
+            ch.open = true;
+            ch.error = null;
+        }
     } catch (e) {
-        if (ch.opening !== opening) return false;
+        if (ch.opening !== opening || opening.stopping) return false;
         const msg = String(e);
         if (msg === "Sudo authentication cancelled") {
             log("warn", "Cancelled — sudo password required.");
@@ -2074,7 +2276,13 @@ async function openChannelByHandle(handle: number, resumeCapture = false): Promi
         return false;
     } finally {
         if (ch.opening === opening) delete ch.opening;
+        completeOpening();
     }
+    // RX can emit frames before the open response reaches the webview.
+    // Release them after installing their DBC, even if RX has since failed.
+    if (opening.frames.length) onCanFrameBatch(opening.frames);
+    // Startup can retain frames and recover even if RX has already stopped.
+    return true;
 }
 
 // ── Channel error handling / recovery ─────────────────────────────────────────
@@ -2090,9 +2298,8 @@ const CHANNEL_RECOVERY_INTERVAL_MS = 5000;
 
 async function onChannelError(ev: ChannelErrorEvent) {
     const ch = channels.get(ev.channel_handle);
-    if (!ch) return;
-    if (ev.socketcand_attempt !== undefined &&
-        ev.socketcand_attempt !== (ch.opening?.socketcandAttempt ?? ch.socketcandAttempt)) return;
+    if (!ch || (!appRunning && !startingCapture)) return;
+    if (ev.open_attempt !== undefined && ev.open_attempt !== (ch.opening?.attempt ?? ch.openAttempt)) return;
     const name = channelName(ev.channel_handle);
     if (!ev.fatal) {
         // Debug only: bus trouble is continuously visible in the footer's
@@ -2109,12 +2316,17 @@ async function onChannelError(ev: ChannelErrorEvent) {
     // closing, so a late IPC response cannot restore a dead periodic handle.
     ch.open = false;
     updateSimTxStatus();
-    const closing = closeFailedChannel(ev.channel_handle, ev.socketcand_attempt);
+    const socketcandAttempt = ch.info.backend === "socketcand" ? ev.open_attempt : undefined;
+    const closing = closeFailedChannel(ev.channel_handle, socketcandAttempt);
     failedChannelCloses.set(ev.channel_handle, closing);
     try {
         await closing;
     } finally {
         failedChannelCloses.delete(ev.channel_handle);
+    }
+    if (!appRunning && startingCapture) {
+        // A different channel may still be opening. Retry once capture is ready.
+        await startingCapture.catch(() => {});
     }
     if (appRunning) scheduleChannelRecovery(ev.channel_handle);
 }
@@ -2169,12 +2381,12 @@ async function recoverChannel(handle: number, resumeCapture: boolean) {
     await failedChannelCloses.get(handle);
     const ch = channels.get(handle);
     if (!appRunning || !ch || ch.open) return;
-    if (!await openChannelByHandle(handle, resumeCapture) || !appRunning) return;
+    if (!await openChannelByHandle(handle, resumeCapture) || !ch.open || !appRunning) return;
     if (resumeCapture) log("info", `Channel ${channelName(handle)} recovered`);
     renderChannelList();
-    if (ch.info.backend === "socketcand" && ch.dbc) {
-        reconcileSimMessages(handle);
-        renderDbcTree((document.getElementById("signal-search") as HTMLInputElement).value);
+    reconcileSimMessages(handle);
+    if (ch.dbc) {
+        if (!viewPaused) renderDbcTree((document.getElementById("signal-search") as HTMLInputElement).value);
         await restoreProjectEntries();
     }
     // Re-register simulations the user kept armed while disconnected.
@@ -2225,6 +2437,28 @@ async function applyChannelDialog() {
 async function saveChannelDialog() {
     const dialog = document.getElementById("dialog-channel") as HTMLDialogElement;
     const bitrate = getBitrateFromDialog();
+    const modeSelect = document.getElementById("select-can-mode") as HTMLSelectElement;
+    const mode: FrameFormat = modeSelect.value === "fd" ? "fd" : "classical";
+    if (mode === "fd" && modeSelect.options[1].disabled) {
+        modeSelect.focus();
+        return;
+    }
+    const dataInput = document.getElementById("input-data-bitrate") as HTMLInputElement;
+    const dataBitrate = mode === "fd" && !dialogExternalTiming ? dataInput.valueAsNumber : null;
+    const timingError = document.getElementById("error-can-timing")!;
+    timingError.textContent = "";
+    if (!dialogExternalTiming) {
+        if (bitrate === null || !Number.isInteger(bitrate) || bitrate < 1 || bitrate > 0xFFFFFFFF) {
+            timingError.textContent = "Enter a whole-number nominal bitrate from 1 to 4,294,967,295.";
+            document.getElementById("input-bitrate-custom")!.focus();
+            return;
+        }
+        if (dataBitrate !== null && (!Number.isInteger(dataBitrate) || dataBitrate < bitrate || dataBitrate > 0xFFFFFFFF)) {
+            timingError.textContent = "Enter a whole-number data bitrate up to 4,294,967,295, at least as high as the nominal bitrate.";
+            dataInput.focus();
+            return;
+        }
+    }
     const protocol = getProtocolFromDialog();
     const listenOnly = getListenOnlyFromDialog();
     const customName = (document.getElementById("input-channel-name") as HTMLInputElement).value.trim() || null;
@@ -2234,20 +2468,21 @@ async function saveChannelDialog() {
         const selected = ifaceSelect.value;
         const socketcandInput = selected === "__socketcand__"
             ? document.getElementById("input-socketcand") as HTMLInputElement : null;
-        const name = socketcandInput ? socketcandInput.value.trim() : selected;
+        const iface = selected === "" ? undefined : availableIfaces[Number(selected)];
+        const name = socketcandInput ? socketcandInput.value.trim() : iface?.name;
         if (!name) {
             if (socketcandInput) setSocketcandAddressError("Enter a Socketcand address.");
             else log("error", "Channel name not set");
             return;
         };
-        if (ghostChannels.some(g => g.config.name === name)) {
+        const backend = socketcandInput ? "socketcand" : iface!.backend;
+        if (ghostChannels.some(g => g.config.backend === backend && g.config.name === name)) {
             const error = `Channel '${name}' is already added (hardware not available)`;
             if (socketcandInput) setSocketcandAddressError(error);
             else log("error", error);
             return;
         }
-        const backend = socketcandInput ? "socketcand" : availableIfaces.find(i => i.name === name)?.backend ?? "socketcan";
-        const config: ChannelConfig = { name, display_name: customName, backend, dbc_path: dialogPendingDbc, bitrate: backend === "socketcand" ? null : bitrate, protocol, listen_only: listenOnly };
+        const config: ChannelConfig = { name, display_name: customName, backend, dbc_path: dialogPendingDbc, bitrate: dialogExternalTiming ? null : bitrate, mode, data_bitrate: dataBitrate, protocol, listen_only: listenOnly };
         // Register channel with backend (allocates handle); hardware opens (and
         // the DBC is loaded) on Start. If the name exists in no backend the
         // channel is still added, as a ghost — same as a project channel whose
@@ -2300,13 +2535,16 @@ async function saveChannelDialog() {
             if (!await changeChannelAssignment(h, target, remote ? setSocketcandAddressError : undefined)) return;
             ch.config.display_name = customName;
             ch.config.dbc_path = dialogPendingDbc;
-            ch.config.bitrate = ch.info.backend === "socketcand" ? null : bitrate;
+            ch.config.bitrate = dialogExternalTiming ? null : bitrate;
+            ch.config.mode = mode;
+            ch.config.data_bitrate = dataBitrate;
             ch.config.protocol = protocol;
             ch.config.listen_only = listenOnly;
             // Sync (or clear) the custom name backend-side so CSV exports match.
             await invoke("set_channel_display_name", { channelHandle: h, displayName: ch.config.display_name })
                 .catch(e => log("error", `Failed to set channel name: ${e}`));
             await loadChannelDbc(h);
+            reconcileSimMessages(h);
             await restoreProjectEntries();
         }
         const name = ch ? channelName(h) : String(h);
@@ -2428,9 +2666,13 @@ document.addEventListener("mouseout", (e) => {
     // hide once the pointer leaves it (and isn't entering another tipped element
     // — that case re-fires mouseover and swaps the text instantly).
     if (related && related.closest("[data-tip]") === tipTarget) return;
+    hideTooltip();
+});
+
+function hideTooltip() {
     tipTarget = null;
     if (tooltipEl) tooltipEl.style.display = "none";
-});
+}
 
 function showFilterMenu(
     x: number, y: number,
@@ -2588,17 +2830,19 @@ async function renderChannelList() {
             ? `${ch.config.display_name ? `${escapeHtml(ch.config.display_name)} ` : ""}<span class="ch-unassigned">Unassigned</span>`
             : `${escapeHtml(name)}<span class="ch-backend label-muted"> ${escapeHtml(backend)}</span>`;
         const isSelected = h === selectedChannel;
-        const bitrateLabel = backend === "socketcand" ? "—" : hwName.startsWith("vcan") ? "vcan" : (bitrate ? `${(bitrate / 1000).toFixed(0)}k` : "—");
+        const virtual = backend === "socketcan" && (ch.info.capabilities?.external_timing ?? hwName.startsWith("vcan"));
+        const bitrateLabel = backend === "socketcand" ? "—" : virtual ? "vcan" : (bitrate ? `${(bitrate / 1000).toFixed(0)}k` : "—");
+        const modeLabel = ch.config.mode === "fd" ? " · FD" : "";
         const protoLabel = ch.config.protocol === "j1939" ? " · J1939" : "";
-        const listenOnlyLabel = ch.config.listen_only ? ` · <span title="Listen-only — send &amp; simulate disabled">${backend === "socketcand" ? "receive-only" : "silent"}</span>` : "";
+        const listenOnlyLabel = ch.config.listen_only ? ` · <span title="Listen-only — send &amp; simulate disabled">${backend === "socketcand" || virtual ? "receive-only" : "silent"}</span>` : "";
         const item = document.createElement("div");
         item.className = `channel-item${isSelected ? " selected" : ""}`;
         item.dataset.channelHandle = String(h);
         item.innerHTML = `
       <span class="dot${ch.open ? "" : ch.error || (!ch.available && ch.info.backend !== "none") ? " error" : " closed"}"${ch.error ? ` title="${escapeHtml(ch.error)}"` : !ch.available ? ` title="${ch.info.backend === "none" ? "No hardware channel assigned" : "Disconnected"}"` : ""}></span>
       <button type="button" class="ch-name" aria-pressed="${isSelected}" title="${escapeHtml(channelLabel)}" aria-label="${escapeHtml(channelLabel)}">${nameMarkup}</button>
-      <span class="ch-dbc"${dbcPath ? ` title="${dbcPath}"` : ""}>${dbcPath ? dbcPath.replace(/.*[/\\]/, "") : "No DBC"}</span>
-      <span class="ch-baud label-muted">${bitrateLabel}${protoLabel}${listenOnlyLabel}</span>
+      <span class="ch-dbc"${dbcPath ? ` title="${escapeHtml(dbcPath)}"` : ""}>${dbcPath ? escapeHtml(dbcPath.replace(/.*[/\\]/, "")) : "No DBC"}</span>
+      <span class="ch-baud label-muted">${bitrateLabel}${modeLabel}${protoLabel}${listenOnlyLabel}</span>
       <button class="btn-edit-ch btn btn-sm" type="button" aria-label="Configure ${escapeHtml(name)}">Edit</button>
       <button class="btn-close-ch" aria-label="Remove channel" title="Remove channel">×</button>
     `;
@@ -2637,15 +2881,16 @@ async function renderChannelList() {
         const bitrate = config.bitrate;
         const ghostName = config.display_name || config.name;
         const bitrateLabel = config.backend === "socketcand" ? "—" : config.name.startsWith("vcan") ? "vcan" : (bitrate ? `${(bitrate / 1000).toFixed(0)}k` : "—");
+        const modeLabel = config.mode === "fd" ? " · FD" : "";
         const protoLabel = config.protocol === "j1939" ? " · J1939" : "";
         const listenOnlyLabel = config.listen_only ? ` · <span title="Listen-only — send &amp; simulate disabled">${config.backend === "socketcand" ? "receive-only" : "silent"}</span>` : "";
         const item = document.createElement("div");
         item.className = "channel-item";
         item.innerHTML = `
-      <span class="dot error" title="${error}"></span>
-      <span class="ch-name" title="${escapeHtml(ghostName === config.name ? ghostName : `${ghostName} (${config.name})`)}">${escapeHtml(ghostName)}<span class="ch-backend label-muted"> ${config.backend}</span></span>
-      <span class="ch-dbc"${dbcPath ? ` title="${dbcPath}"` : ""}>${dbcPath ? dbcPath.replace(/.*[/\\]/, "") : "No DBC"}</span>
-      <span class="ch-baud label-muted">${bitrateLabel}${protoLabel}${listenOnlyLabel}</span>
+      <span class="dot error" title="${escapeHtml(error)}"></span>
+      <span class="ch-name" title="${escapeHtml(ghostName === config.name ? ghostName : `${ghostName} (${config.name})`)}">${escapeHtml(ghostName)}<span class="ch-backend label-muted"> ${escapeHtml(config.backend)}</span></span>
+      <span class="ch-dbc"${dbcPath ? ` title="${escapeHtml(dbcPath)}"` : ""}>${dbcPath ? escapeHtml(dbcPath.replace(/.*[/\\]/, "")) : "No DBC"}</span>
+      <span class="ch-baud label-muted">${bitrateLabel}${modeLabel}${protoLabel}${listenOnlyLabel}</span>
       <button class="btn-close-ch" title="Remove channel" aria-label="Remove channel">×</button>
     `;
         item.querySelector(".btn-close-ch")!.addEventListener("click", (e) => {
@@ -2780,10 +3025,13 @@ interface SimGen {
 }
 
 interface SimMessageEntry {
+    format: FrameFormat | null;
+    brs: boolean;
     kind: "message";
     channel: number;
     messageId: number;
     messageName: string;
+    dbcFormat?: DbcFrameFormat;
     dlc: number;
     signals: { def: DbcSignal; value: number; gen: SimGen | null }[];
     // Retain settings for signals temporarily missing from a reloaded DBC.
@@ -2798,6 +3046,8 @@ interface SimMessageEntry {
 }
 
 interface SimRawEntry {
+    format: FrameFormat;
+    brs: boolean;
     kind: "raw";
     channel: number;
     // Stable persisted id retained while a duplicate/offline channel has no
@@ -2830,6 +3080,40 @@ function isChannelListenOnly(handle: number): boolean {
     return channels.get(handle)?.config.listen_only ?? false;
 }
 
+function defaultSimFormat(msg: DbcMessage): FrameFormat | null {
+    if (msg.frame_format === "fd") return "fd";
+    return msg.dlc > 8 && !msg.frame_format ? null : "classical";
+}
+
+function restoreSimMessageTransmission(msg: DbcMessage, savedFormat: FrameFormat | null | undefined, savedBrs: boolean | undefined, armed: boolean | undefined) {
+    const defaultFormat = defaultSimFormat(msg);
+    const format = msg.frame_format ? defaultFormat : savedFormat ?? defaultFormat;
+    // Projects saved before CAN FD only transmitted Classical CAN.
+    const formatChanged = !!msg.frame_format && format !== (savedFormat ?? "classical");
+    return {
+        format,
+        brs: format === "fd" && !formatChanged && (savedBrs ?? false),
+        running: !formatChanged && (armed ?? false),
+        ...(formatChanged && armed ? { txError: "The DBC frame format changed. Review the format before starting transmission." } : {}),
+    };
+}
+
+function simFormatControls(entry: SimEntry): string {
+    const fd = entry.format === "fd";
+    const declared = entry.kind === "message" && entry.dbcFormat;
+    const bytes = entry.kind === "message" && entry.format !== null
+        ? (fd ? FD_LENGTHS.find(len => len >= entry.dlc) : entry.dlc <= 8 ? entry.dlc : undefined) : undefined;
+    return `<label class="label-muted">Frame
+        <select class="sim-format-sel" aria-label="Transmit frame format"${declared ? ' disabled title="Defined by the DBC"' : ""}>
+            ${entry.format === null ? '<option value="" disabled selected>Select format</option>' : ""}
+            <option value="classical"${entry.format === "classical" ? " selected" : ""}>Classical CAN</option>
+            <option value="fd"${fd ? " selected" : ""}>CAN FD</option>
+        </select>
+    </label>
+    <label class="sim-ext-label label-muted" title="Bit rate switch"><input type="checkbox" class="sim-brs-cb" aria-label="Bit rate switch"${entry.brs ? " checked" : ""}${fd ? "" : " disabled"}> BRS</label>
+    ${bytes !== undefined ? `<span class="label-muted">${bytes} bytes</span>` : ""}`;
+}
+
 function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
     const el = document.createElement("div");
     el.className = "sim-group";
@@ -2852,7 +3136,7 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
         el.innerHTML = `
       <div class="sim-group-header">
         <span class="sim-kind-badge kind-msg">MSG</span>
-        <span class="sim-msg-name">${entry.messageName}</span>
+        <span class="sim-msg-name">${escapeHtml(entry.messageName)}</span>
         <span class="label-muted sim-msg-id">${idHex}</span>
         <span class="ch-badge">${escapeHtml(channelName(entry.channel))}</span>
         <span class="label-muted">Period</span>
@@ -2866,6 +3150,7 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
         </div>
       </div>
       <div class="sim-group-body${hasEnums ? " has-enums" : ""}">
+        <div class="sim-raw-data-row">${simFormatControls(entry)}</div>
         ${entry.signals.map((s, i) => {
             const { phys, raw } = normalizeSignalValue(s.def, s.value);
             const rr = signalRawRange(s.def);
@@ -2879,12 +3164,12 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
             const enumSel = enums.length ? `
             <select class="sim-enum-sel" aria-label="${escapeHtml(s.def.name)}: Named signal value" data-idx="${i}" title="Named values"${generated ? " disabled" : ""}>
               <option value="" hidden disabled${enums.some(e => e.value === raw) ? "" : " selected"}>—</option>
-              ${enums.map(e => `<option value="${e.value}"${e.value === raw ? " selected" : ""}>${e.description} (${e.value})</option>`).join("")}
+              ${enums.map(e => `<option value="${e.value}"${e.value === raw ? " selected" : ""}>${escapeHtml(e.description)} (${e.value})</option>`).join("")}
             </select>` : "";
             const muxBadge = s.def.multiplexor
                 ? `<span class="sim-mux-badge" title="Multiplexor switch">M</span>`
                 : s.def.mux_value != null
-                    ? `<span class="sim-mux-badge" title="Active when ${muxDef?.name ?? "switch"} = ${s.def.mux_value}">m${s.def.mux_value}</span>`
+                    ? `<span class="sim-mux-badge" title="Active when ${escapeHtml(muxDef?.name ?? "switch")} = ${s.def.mux_value}">m${s.def.mux_value}</span>`
                     : "";
             const inactive = s.def.mux_value != null && s.def.mux_value !== muxRaw0;
             const genVal = simGenSelValue(s.gen);
@@ -2895,10 +3180,10 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
             const wave = isWaveformGen(s.gen);
             return `
           <div class="sim-signal-row${inactive ? " sim-sig-inactive" : ""}">
-            <span class="sim-sig-name" title="${rangeTitle}">${s.def.name}${muxBadge}</span>
+            <span class="sim-sig-name" title="${rangeTitle}">${escapeHtml(s.def.name)}${muxBadge}</span>
             ${genSel}
-            <input type="number" class="sim-phys-input" aria-label="${escapeHtml(s.def.name)}: Physical signal value" data-idx="${i}" value="${fmtNum(phys)}" step="${physStep}"${rangeTitle ? ` min="${s.def.min}" max="${s.def.max}"` : ""}${generated ? " disabled" : ""} title="Physical value${isFloat ? "" : ` — step ${fmtNum(Math.abs(s.def.factor))}`}${s.def.unit ? " " + s.def.unit : ""}${rangeTitle ? " — " + rangeTitle : ""}">
-            <span class="sim-sig-unit label-muted">${s.def.unit || ""}</span>
+            <input type="number" class="sim-phys-input" aria-label="${escapeHtml(s.def.name)}: Physical signal value" data-idx="${i}" value="${fmtNum(phys)}" step="${physStep}"${rangeTitle ? ` min="${s.def.min}" max="${s.def.max}"` : ""}${generated ? " disabled" : ""} title="Physical value${isFloat ? "" : ` — step ${fmtNum(Math.abs(s.def.factor))}`}${s.def.unit ? " " + escapeHtml(s.def.unit) : ""}${rangeTitle ? " — " + rangeTitle : ""}">
+            <span class="sim-sig-unit label-muted">${escapeHtml(s.def.unit || "")}</span>
             <input type="number" class="sim-raw-input" aria-label="${escapeHtml(s.def.name)}: Raw signal value" data-idx="${i}" value="${isFloat ? fmtNum(raw) : raw}"${generated ? " disabled" : ""}${isFloat ? ` step="any" title="Unscaled IEEE float value"` : ` step="1" min="${rr.min}" max="${rr.max}" title="Raw value — range ${rr.min} … ${rr.max}"`}>
             <span class="sim-sig-raw-lbl label-muted">raw</span>
             ${enumSel}
@@ -3025,6 +3310,7 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
 
     } else {
         const idHex = entry.canId.toString(16).toUpperCase().padStart(3, "0");
+        const lengths = entry.format === "fd" ? FD_LENGTHS : FD_LENGTHS.slice(0, 9);
         const pendingChannelOption = entry.pendingChannelId
             ? `<option value="" selected disabled>${escapeHtml(entry.pendingChannelId)}</option>`
             : "";
@@ -3048,17 +3334,19 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
       <div class="sim-group-body">
         <div class="sim-raw-data-row">
           <span class="label-muted">ID</span>
-          <input type="text" class="sim-canid-input small-input" aria-label="CAN ID in hexadecimal" value="${idHex}" maxlength="8" placeholder="hex">
+          <input type="text" class="sim-canid-input small-input" aria-label="CAN ID in hexadecimal" value="${idHex}" maxlength="10" placeholder="hex">
           <label class="sim-ext-label label-muted"><input type="checkbox" class="sim-ext-cb"${entry.isExtended ? " checked" : ""}> Ext</label>
+          ${simFormatControls(entry)}
         </div>
         <div class="sim-raw-data-row">
-          <span class="label-muted">DLC</span>
+          <span class="label-muted">Bytes</span>
           <select class="sim-dlc-sel" aria-label="Data length">
-            ${[0, 1, 2, 3, 4, 5, 6, 7, 8].map(n => `<option value="${n}"${n === entry.dlc ? " selected" : ""}>${n}</option>`).join("")}
+            ${lengths.includes(entry.dlc) ? "" : '<option value="" disabled selected>Select length</option>'}
+            ${lengths.map(n => `<option value="${n}"${n === entry.dlc ? " selected" : ""}>${n}</option>`).join("")}
           </select>
           <span class="label-muted">Data</span>
           <div class="sim-bytes">
-            ${entry.data.map((b, i) => `<input type="text" class="sim-byte" aria-label="Data byte ${i + 1} in hexadecimal" data-idx="${i}" value="${b.toString(16).toUpperCase().padStart(2, "0")}" maxlength="2"${i >= entry.dlc ? " disabled" : ""}>`).join("")}
+            ${entry.data.slice(0, entry.format === "fd" ? 64 : 8).map((b, i) => `<input type="text" class="sim-byte" aria-label="Data byte ${i + 1} in hexadecimal" data-idx="${i}" value="${b.toString(16).toUpperCase().padStart(2, "0")}" maxlength="2"${i >= entry.dlc ? " disabled" : ""}>`).join("")}
           </div>
         </div>
       </div>`;
@@ -3073,10 +3361,17 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
             if (wasRunning && !listenOnly) await startSim(key);
             updateSimTxStatus();
         });
-        el.querySelector<HTMLInputElement>(".sim-canid-input")!.addEventListener("input", async (e) => {
-            const wasRunning = entry.running;
-            await stopSim(key);
-            entry.canId = parseInt((e.target as HTMLInputElement).value, 16) || 0;
+        el.querySelector<HTMLInputElement>(".sim-canid-input")!.addEventListener("change", async (e) => {
+            const input = e.target as HTMLInputElement;
+            const typedId = input.value.trim();
+            const canId = /^(?:0x)?[0-9a-f]{1,8}$/i.test(typedId) ? parseInt(typedId, 16) : NaN;
+            if (!Number.isInteger(canId) || canId > 0x1FFFFFFF) {
+                input.value = entry.canId.toString(16).toUpperCase().padStart(3, "0");
+                log("warn", "Enter a hexadecimal CAN ID from 0 to 1FFFFFFF");
+                return;
+            }
+            entry.canId = canId;
+            input.value = canId.toString(16).toUpperCase().padStart(3, "0");
             // An id that doesn't fit in 11 bits can only be an extended frame;
             // reflect that in the checkbox so the UI matches what will be sent.
             if (entry.canId > 0x7FF && !entry.isExtended) {
@@ -3084,7 +3379,7 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
                 el.querySelector<HTMLInputElement>(".sim-ext-cb")!.checked = true;
             }
             scheduleAutoSave("sim CAN ID changed");
-            if (wasRunning) await startSim(key);
+            await updateRunningSim(key);
         });
         el.querySelector<HTMLInputElement>(".sim-ext-cb")!.addEventListener("change", async (e) => {
             const cb = e.target as HTMLInputElement;
@@ -3095,8 +3390,7 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
             }
             entry.isExtended = cb.checked;
             scheduleAutoSave("sim frame format changed");
-            // Re-register a running periodic so the new frame format takes effect.
-            if (entry.running) { await stopSim(key); await startSim(key); }
+            await updateRunningSim(key);
         });
         el.querySelector<HTMLSelectElement>(".sim-dlc-sel")!.addEventListener("change", async (e) => {
             entry.dlc = parseInt((e.target as HTMLSelectElement).value);
@@ -3105,6 +3399,7 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
                 inp.disabled = i >= entry.dlc;
             });
             await updateRunningSim(key);
+            updateSimTxStatus();
         });
         el.querySelector<HTMLInputElement>(".sim-period")!.addEventListener("input", async (e) => {
             entry.periodMs = parseInt((e.target as HTMLInputElement).value) || 100;
@@ -3113,6 +3408,7 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
         });
         el.querySelectorAll<HTMLInputElement>(".sim-byte").forEach(inp => {
             inp.addEventListener("input", async () => {
+                inp.value = inp.value.replace(/[^a-f0-9]/gi, "");
                 entry.data[parseInt(inp.dataset.idx ?? "0")] = parseInt(inp.value, 16) || 0;
                 scheduleAutoSave("sim data changed");
                 await updateRunningSim(key);
@@ -3127,6 +3423,24 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
         });
     }
 
+    el.querySelector<HTMLSelectElement>(".sim-format-sel")!.addEventListener("change", async e => {
+        entry.format = (e.target as HTMLSelectElement).value === "fd" ? "fd" : "classical";
+        if (entry.format === "classical") entry.brs = false;
+        if (entry.kind === "raw" && entry.format === "fd" && entry.data.length < 64) {
+            entry.data = Array.from({ length: 64 }, (_, i) => entry.data[i] ?? 0);
+        }
+        const replacement = createSimEntryEl(key, entry);
+        el.replaceWith(replacement);
+        replacement.querySelector<HTMLSelectElement>(".sim-format-sel")!.focus();
+        await updateRunningSim(key);
+        updateSimTxStatus();
+        scheduleAutoSave("sim transmit format changed");
+    });
+    el.querySelector<HTMLInputElement>(".sim-brs-cb")!.addEventListener("change", async e => {
+        entry.brs = (e.target as HTMLInputElement).checked;
+        await updateRunningSim(key);
+        scheduleAutoSave("sim BRS changed");
+    });
     el.querySelector(".sim-toggle")!.addEventListener("click", async () => {
         try {
             entry.running || entry.periodicHandle !== null ? await stopSim(key) : await startSim(key);
@@ -3150,6 +3464,25 @@ function renderSimEntries() {
 
 // ── Sim actions ───────────────────────────────────────────────────────────────
 
+function simFormatError(entry: SimEntry, channelMode?: FrameFormat): string {
+    if (entry.format === null) return "Select a transmit frame format";
+    if (entry.format === "fd" && channelMode !== "fd") return "Enable CAN FD on this channel";
+
+    if (entry.kind === "raw") {
+        const validLength = FD_LENGTHS.includes(entry.dlc) && (entry.format === "fd" || entry.dlc <= 8);
+        if (!validLength) return "Select a valid payload length";
+    } else {
+        if (entry.format === "classical" && entry.dlc > 8) return "Message exceeds the Classical CAN frame limit";
+        if (entry.format === "fd" && entry.dlc > 64) return "Message exceeds the CAN FD frame limit";
+    }
+    return "";
+}
+
+function canRegisterSim(entry: SimEntry): boolean {
+    const channel = channels.get(entry.channel);
+    return appRunning && !!channel?.open && !channel.config.listen_only && !simFormatError(entry, channel.config.mode);
+}
+
 // Use the same confirmed registration as the footer, including while removal is pending.
 function simEntryStatus(entry: SimEntry) {
     const ch = channels.get(entry.channel);
@@ -3158,6 +3491,7 @@ function simEntryStatus(entry: SimEntry) {
     const unavailable = !ch || ch.available === false ? "Channel disconnected; reconnect it and start capture"
         : ch.config.listen_only ? "Channel is listen-only; sending is disabled"
         : ch.error && !ch.open ? `Channel unavailable: ${ch.error}` : "";
+    const formatError = simFormatError(entry, ch?.config.mode);
     let label = "Idle", detail = "";
     if (entry.pendingStops) {
         label = "Stopping";
@@ -3173,6 +3507,9 @@ function simEntryStatus(entry: SimEntry) {
     } else if (unavailable) {
         label = ch?.config.listen_only ? "Listen-only" : "Disconnected";
         detail = `${unavailable}${entry.running ? "; armed" : ""}`;
+    } else if (formatError) {
+        label = "Error";
+        detail = formatError;
     } else if (entry.running) {
         label = "Armed";
         detail = "Waiting for capture to start";
@@ -3181,9 +3518,9 @@ function simEntryStatus(entry: SimEntry) {
     return {
         label, detail, active,
         action: stopping ? (active ? "Stop" : "Disarm") : entry.txError ? "Retry" : appRunning && ch?.open ? "Start" : "Arm",
-        toggleDisabled: busy || (!stopping && !!unavailable),
-        sendDisabled: busy || !!unavailable || !appRunning || !ch?.open,
-        reason: unavailable || (!appRunning || !ch?.open ? "Start capture before sending" : ""),
+        toggleDisabled: busy || (!stopping && !!(unavailable || formatError)),
+        sendDisabled: busy || !!(unavailable || formatError) || !appRunning || !ch?.open,
+        reason: unavailable || formatError || (!appRunning || !ch?.open ? "Start capture before sending" : ""),
     };
 }
 
@@ -3253,7 +3590,8 @@ function addSimMessage(handle: number, msg: DbcMessage) {
 
     const entry: SimMessageEntry = {
         kind: "message", channel: handle,
-        messageId: msg.key ?? msg.id, messageName: msg.name, dlc: msg.dlc,
+        messageId: msg.key ?? msg.id, messageName: msg.name, dlc: msg.dlc, dbcFormat: msg.frame_format,
+        format: defaultSimFormat(msg), brs: false,
         signals: msg.signals.map(s => ({ def: s, value: simDefaultValue(s), gen: null })),
         periodMs: msg.cycle_time_ms ?? 100, running: false, periodicHandle: null,
     };
@@ -3268,7 +3606,7 @@ function addRawFrame() {
     const entry: SimRawEntry = {
         kind: "raw",
         channel: channels.size ? channels.keys().next().value as number : 0,
-        canId: 0x100, isExtended: false, dlc: 8,
+        canId: 0x100, isExtended: false, dlc: 8, format: "classical", brs: false,
         data: new Array(8).fill(0),
         periodMs: 100, running: false, periodicHandle: null,
     };
@@ -3289,15 +3627,21 @@ async function removeSimEntry(key: string) {
 async function sendSimOnce(key: string) {
     const entry = simEntries.get(key);
     if (!entry) return;
-    if (!channels.get(entry.channel)?.open) {
+    const channel = channels.get(entry.channel);
+    if (!appRunning || !channel?.open) {
         log("warn", "Cannot send: start capture with this channel connected first");
+        return;
+    }
+    const formatError = simFormatError(entry, channel.config.mode);
+    if (formatError) {
+        log("warn", formatError);
         return;
     }
     try {
         if (entry.kind === "message") {
-            await invoke("send_message", { cmd: { channel_handle: entry.channel, message_id: entry.messageId, signal_values: simSignalValues(entry), generators: simGenerators(entry) } });
+            await invoke("send_message", { cmd: { format: entry.format, brs: entry.brs, channel_handle: entry.channel, message_id: entry.messageId, signal_values: simSignalValues(entry), generators: simGenerators(entry) } });
         } else {
-            await invoke("send_frame", { cmd: { channel_handle: entry.channel, can_id: entry.canId, data: entry.data.slice(0, entry.dlc), is_extended: entry.isExtended } });
+            await invoke("send_frame", { cmd: { format: entry.format, brs: entry.brs, channel_handle: entry.channel, can_id: entry.canId, data: entry.data.slice(0, entry.dlc), is_extended: entry.isExtended } });
         }
     } catch (e) { log("error", `Send error: ${e}`); }
 }
@@ -3328,12 +3672,12 @@ async function startSim(key: string) {
     scheduleAutoSave("sim started");
     await queueSimOperation(entry, async () => {
         if (simEntries.get(key) !== entry || !entry.running || entry.periodicHandle !== null) return;
-        if (!appRunning || !channels.get(entry.channel)?.open || channels.get(entry.channel)?.config?.listen_only) return;
+        if (!canRegisterSim(entry)) return;
         try {
             if (entry.kind === "message") {
-                entry.periodicHandle = await invoke<number>("add_periodic_message", { cmd: { channel_handle: entry.channel, message_id: entry.messageId, signal_values: simSignalValues(entry), generators: simGenerators(entry), period_ms: entry.periodMs } });
+                entry.periodicHandle = await invoke<number>("add_periodic_message", { cmd: { format: entry.format, brs: entry.brs, channel_handle: entry.channel, message_id: entry.messageId, signal_values: simSignalValues(entry), generators: simGenerators(entry), period_ms: entry.periodMs } });
             } else {
-                entry.periodicHandle = await invoke<number>("add_periodic_frame", { cmd: { channel_handle: entry.channel, can_id: entry.canId, data: entry.data.slice(0, entry.dlc), period_ms: entry.periodMs, is_extended: entry.isExtended } });
+                entry.periodicHandle = await invoke<number>("add_periodic_frame", { cmd: { format: entry.format, brs: entry.brs, channel_handle: entry.channel, can_id: entry.canId, data: entry.data.slice(0, entry.dlc), period_ms: entry.periodMs, is_extended: entry.isExtended } });
             }
             updateSimTxStatus();
         } catch (e) {
@@ -3371,26 +3715,33 @@ async function stopSim(key: string) {
 
 // Push an edited entry's current values/generators/period to its running
 // backend periodic in place — the send deadline is preserved, so there is no
-// transmission gap or phase reset (unlike stop + start). No-op when the entry
-// isn't registered (app stopped); falls back to a restart if the in-place
-// update fails (e.g. the handle went stale with a channel recovery).
+// transmission gap or phase reset. Rejected edits leave the last valid
+// registration active so users can correct the entry and try again.
 async function updateRunningSim(key: string) {
     const entry = simEntries.get(key);
     if (!entry) return;
+    if (entry.running && entry.periodicHandle === null && !entry.pendingStarts && !entry.pendingStops && canRegisterSim(entry)) {
+        await startSim(key);
+        return;
+    }
     try {
         await queueSimOperation(entry, async () => {
             if (simEntries.get(key) !== entry || !entry.running || entry.periodicHandle === null) return;
+            const formatError = simFormatError(entry, channels.get(entry.channel)?.config?.mode);
+            if (formatError) throw new Error(formatError);
             if (entry.kind === "message") {
-                await invoke("update_periodic_message", { cmd: { channel_handle: entry.channel, periodic_handle: entry.periodicHandle, message_id: entry.messageId, signal_values: simSignalValues(entry), generators: simGenerators(entry), period_ms: entry.periodMs } });
+                await invoke("update_periodic_message", { cmd: { format: entry.format, brs: entry.brs, channel_handle: entry.channel, periodic_handle: entry.periodicHandle, message_id: entry.messageId, signal_values: simSignalValues(entry), generators: simGenerators(entry), period_ms: entry.periodMs } });
             } else {
-                await invoke("update_periodic_frame", { cmd: { channel_handle: entry.channel, periodic_handle: entry.periodicHandle, data: entry.data.slice(0, entry.dlc), period_ms: entry.periodMs } });
+                await invoke("update_periodic_frame", { cmd: { format: entry.format, brs: entry.brs, channel_handle: entry.channel, periodic_handle: entry.periodicHandle, can_id: entry.canId, is_extended: entry.isExtended, data: entry.data.slice(0, entry.dlc), period_ms: entry.periodMs } });
             }
+            delete entry.txError;
+            updateSimTxStatus();
         });
     } catch (e) {
         if (!entry.running || simEntries.get(key) !== entry) return;
-        log("warn", `In-place sim update failed (${e}); restarting entry`);
-        await stopSim(key);
-        await startSim(key);
+        entry.txError = `Update failed: ${e}`;
+        log("warn", entry.txError);
+        updateSimTxStatus();
     }
 }
 
@@ -3412,7 +3763,7 @@ function idToHandle(id: string): number | undefined {
 
 function buildProject(): Project {
     return {
-        version: 2,
+        version: 3,
         channels: [
             ...[...channels.values()].map(ch => ({
                 name: ch.info.name,
@@ -3420,6 +3771,8 @@ function buildProject(): Project {
                 backend: ch.info.backend,
                 dbc_path: ch.config.dbc_path,
                 bitrate: ch.config.bitrate,
+                mode: ch.config.mode,
+                data_bitrate: ch.config.data_bitrate,
                 protocol: ch.config.protocol,
                 listen_only: ch.config.listen_only,
             })),
@@ -3429,12 +3782,17 @@ function buildProject(): Project {
                 backend: g.config.backend,
                 dbc_path: g.config.dbc_path,
                 bitrate: g.config.bitrate,
+                mode: g.config.mode,
+                data_bitrate: g.config.data_bitrate,
                 protocol: g.config.protocol,
                 listen_only: g.config.listen_only,
             })),
         ],
         plot_panes: plotPanes.map((pane, index) => ({
-            signals: [...(pendingPaneSignals[index] ?? []), ...[...pane.series.values()].map(s => ({ signal_name: s.signalName, channel: handleToId(s.channel), message_id: s.messageId }))],
+            signals: [...(pendingPaneSignals[index] ?? []), ...[...pane.series.values()].map(s => ({
+                signal_name: s.signalName, channel: handleToId(s.channel), message_id: s.messageId,
+                message_is_extended: s.messageId > 0x7FF,
+            }))],
             interpolation: pane.interpolation,
             show_points: pane.showPoints,
             y_min: pane.yLock?.min ?? null,
@@ -3445,13 +3803,15 @@ function buildProject(): Project {
             .map(e => ({
                 channel: handleToId(e.channel),
                 message_id: e.messageId,
+                message_is_extended: e.messageId > 0x7FF,
+                format: e.format, brs: e.brs,
                 period_ms: e.periodMs,
                 running: e.running,
                 signals: simMessageSettings(e),
             }))],
         simulate_raw_frames: [...simEntries.values()]
             .filter((e): e is SimRawEntry => e.kind === "raw")
-            .map(e => ({ channel: e.pendingChannelId ?? handleToId(e.channel), can_id: e.canId, is_extended: e.isExtended, dlc: e.dlc, data: e.data, period_ms: e.periodMs, running: e.running })),
+            .map(e => ({ channel: e.pendingChannelId ?? handleToId(e.channel), can_id: e.canId, is_extended: e.isExtended, format: e.format, brs: e.brs, dlc: e.dlc, data: e.data, period_ms: e.periodMs, running: e.running })),
         trace_filters: {
             channels: traceFilterChannels ? [...traceFilterChannels].map(handleToId) : null,
             can_ids: traceFilterCanIds ? [...traceFilterCanIds] : null,
@@ -3506,9 +3866,11 @@ async function newProject() {
         }
         document.getElementById("sim-entries")!.innerHTML = "";
 
+        stoppedPlotWindowEnd = 0;
         clearTrace();
         signalLastValues.clear();
         signalLastRaw.clear();
+        signalLastSequences.clear();
         signalMinValues.clear();
         signalMaxValues.clear();
 
@@ -3591,9 +3953,11 @@ async function applyProject(project: Project) {
     if (appRunning || startingCapture || stoppingCapture) await stopApp();
     // Remove old hardware registrations before reusing any channel identities.
     await invoke("reset_backend");
+    stoppedPlotWindowEnd = 0;
     clearTrace();
     signalLastValues.clear();
     signalLastRaw.clear();
+    signalLastSequences.clear();
     signalMinValues.clear();
     signalMaxValues.clear();
     sigKeyCache.clear();
@@ -3605,7 +3969,7 @@ async function applyProject(project: Project) {
     for (const ch of project.channels) {
         const backend = ch.backend ?? "socketcan";
         const bitrate = ch.bitrate ?? null;
-        const config: ChannelConfig = { name: ch.name, display_name: ch.display_name ?? null, backend, dbc_path: ch.dbc_path ?? null, bitrate, protocol: ch.protocol ?? null, listen_only: ch.listen_only ?? false };
+        const config: ChannelConfig = { name: ch.name, display_name: ch.display_name ?? null, backend, dbc_path: ch.dbc_path ?? null, bitrate, mode: ch.mode ?? "classical", data_bitrate: ch.data_bitrate ?? null, protocol: ch.protocol ?? null, listen_only: ch.listen_only ?? false };
         // Any failure keeps the saved config as a ghost — including a name that
         // currently resolves to an already-added channel (a duplicate ghost
         // recovers under its own backend once that hardware appears, since
@@ -3658,12 +4022,14 @@ async function applyProject(project: Project) {
     for (const raw of project.simulate_raw_frames ?? []) {
         const key = `raw::${++rawEntryCounter}`;
         const rawHandle = idToHandle(raw.channel);
+        const format = raw.format ?? "classical";
+        const capacity = format === "fd" ? 64 : Math.min(64, Math.max(8, raw.data.length));
         const entry: SimRawEntry = {
             kind: "raw", channel: rawHandle ?? 0,
             pendingChannelId: rawHandle === undefined ? raw.channel : undefined,
-            canId: raw.can_id, isExtended: raw.is_extended,
-            // Keep every editable byte slot even when the saved payload is short.
-            dlc: raw.dlc, data: Array.from({ length: 8 }, (_, i) => raw.data[i] ?? 0),
+            canId: raw.can_id, isExtended: raw.is_extended, format, brs: raw.brs ?? false,
+            // Keep editable slots and any FD bytes staged before switching to Classical CAN.
+            dlc: raw.dlc, data: Array.from({ length: capacity }, (_, i) => raw.data[i] ?? 0),
             periodMs: raw.period_ms, running: raw.running ?? false, periodicHandle: null,
         };
         simEntries.set(key, entry);
@@ -3782,11 +4148,11 @@ async function restoreProjectEntries() {
                 if (!pending.includes(entry)) continue;
                 const handle = idToHandle(entry.channel);
                 const dbc = handle === undefined ? null : channels.get(handle)?.dbc;
-                const sig = dbc && Object.values(dbc.messages).flatMap((m: DbcMessage) => m.signals).find(
-                    (s: DbcSignal) => entry.message_id !== undefined
-                        ? s.message_id === (savedDbcMessage(dbc, entry.message_id)?.key ?? entry.message_id) && s.name === entry.signal_name
-                        : s.name === entry.signal_name
-                );
+                const message = entry.message_id === undefined ? undefined
+                    : savedDbcMessage(dbc, entry.message_id, entry.message_is_extended, [entry.signal_name], entry.legacy_dbc_key);
+                const signals = entry.message_id === undefined
+                    ? Object.values(dbc?.messages ?? {}).flatMap(msg => msg.signals) : message?.signals;
+                const sig = signals?.find(signal => signal.name === entry.signal_name);
                 if (sig && handle !== undefined) {
                     pending.splice(pending.indexOf(entry), 1);
                     await addSignalToPane(pane, handle, sig);
@@ -3803,7 +4169,8 @@ async function restoreProjectEntries() {
         const simContainer = document.getElementById("sim-entries")!;
         for (const m of toRestore) {
             const handle = idToHandle(m.channel);
-            const msg = handle === undefined ? null : savedDbcMessage(channels.get(handle)?.dbc, m.message_id);
+            const msg = handle === undefined ? undefined
+                : savedDbcMessage(channels.get(handle)?.dbc, m.message_id, m.message_is_extended, m.signals.map(s => s.name), m.legacy_dbc_key);
             if (!msg || handle === undefined) {
                 pendingSimMessages.push(m);
                 continue;
@@ -3811,12 +4178,18 @@ async function restoreProjectEntries() {
             const valueByName = new Map(m.signals.map(s => [s.name, s.value]));
             const genByName = new Map(m.signals.map(s => [s.name, s.generator ?? null]));
             const key = `msg::${++msgEntryCounter}`;
+            const transmission = restoreSimMessageTransmission(msg, m.format, m.brs, m.running);
+            if (m.running && m.legacy_dbc_key && m.message_is_extended === false && msg.is_extended) {
+                transmission.running = false;
+                transmission.txError = "The saved CAN ID matches an extended DBC message. Review the identifier before starting transmission.";
+            }
             const simEntry: SimMessageEntry = {
                 kind: "message", channel: handle,
-                messageId: msg.key ?? msg.id, messageName: msg.name, dlc: msg.dlc,
+                messageId: msg.key ?? msg.id, messageName: msg.name, dlc: msg.dlc, dbcFormat: msg.frame_format,
+                ...transmission,
                 signals: msg.signals.map(s => ({ def: s, value: valueByName.get(s.name) ?? simDefaultValue(s), gen: genByName.get(s.name) ?? null })),
                 unresolvedSignals: m.signals.filter(s => !msg.signals.some(def => def.name === s.name)),
-                periodMs: m.period_ms, running: m.running ?? false, periodicHandle: null,
+                periodMs: m.period_ms, periodicHandle: null,
             };
             simEntries.set(key, simEntry);
             simContainer.appendChild(createSimEntryEl(key, simEntry));
@@ -3830,9 +4203,16 @@ async function restoreProjectEntries() {
 }
 
 async function refreshHardware(startCapture = false): Promise<boolean> {
-    let remapped: { old_handle: number; new_handle: number; backend: string; available: boolean }[];
+    let remapped: { old_handle: number; new_handle: number; backend: string; available: boolean; capabilities?: ChannelCapabilities | null }[];
     try {
-        remapped = await invoke<{ old_handle: number; new_handle: number; backend: string; available: boolean }[]>("reload_backends", { startCapture });
+        const result = await invoke<{ remapped: typeof remapped; first_frame_sequence: number | null }>("reload_backends", { startCapture });
+        remapped = result.remapped;
+        if (result.first_frame_sequence !== null) {
+            startupFirstFrameSequence = result.first_frame_sequence;
+            startupFrames.length = 0;
+            startupEarlierFrames.clear();
+            startupSignalFrames.clear();
+        }
     } catch (e) {
         log("error", `Backend reload failed: ${e}`);
         return false;
@@ -3847,16 +4227,20 @@ async function refreshHardware(startCapture = false): Promise<boolean> {
     const renamedIds = new Map<string, string>();
     channels.clear();
     for (const [oldHandle, ch] of oldEntries) {
+        const reloaded = { ...ch, open: false,
+            openedInCapture: startCapture ? false : ch.openedInCapture,
+            openAttempt: startCapture ? undefined : ch.openAttempt,
+        };
         const remap = handleMap.get(oldHandle);
         if (remap !== undefined && remap.new_handle === oldHandle) {
             renamedIds.set(`${ch.info.backend}:${ch.info.name}`, `${remap.backend}:${ch.info.name}`);
             ch.config.backend = remap.backend;
-            channels.set(remap.new_handle, { ...ch, info: { ...ch.info, backend: remap.backend }, open: false, socketcandAttempt: undefined, available: remap.available, error: null });
+            channels.set(remap.new_handle, { ...reloaded, info: { ...ch.info, backend: remap.backend, capabilities: remap.capabilities }, available: remap.available, error: null });
         } else {
             // The destination owns the hardware mapping. The original offline
             // registration still exists and can reconnect under its own backend
             // later, so preserve its DBC and every reference to its handle.
-            channels.set(oldHandle, { ...ch, open: false, socketcandAttempt: undefined, available: false, error: remap
+            channels.set(oldHandle, { ...reloaded, available: false, error: remap
                 ? "Resolves to an already-configured channel"
                 : "Not found after backend reload" });
         }
@@ -3926,10 +4310,26 @@ async function startApp(reportMissing = true) {
     if (stoppingCapture) await stoppingCapture;
     if (startingCapture) return startingCapture;
     if (appRunning) return;
+    const previousChannels = new Map(channels);
+    startupPreviousChannels = previousChannels;
     startingCapture = finishStartingCapture(reportMissing);
     try {
         await startingCapture;
     } finally {
+        if (!appRunning) {
+            for (const [handle, previous] of previousChannels) {
+                const channel = channels.get(handle);
+                if (!channel) continue;
+                channel.openedInCapture = previous.openedInCapture;
+                channel.firstOpenAttempt = previous.firstOpenAttempt;
+                channel.openAttempt = previous.openAttempt;
+            }
+        }
+        startupPreviousChannels = null;
+        startupFirstFrameSequence = null;
+        startupFrames.length = 0;
+        startupEarlierFrames.clear();
+        startupSignalFrames.clear();
         startingCapture = null;
     }
 }
@@ -3939,22 +4339,21 @@ function simMessageSettings(entry: SimMessageEntry): SimMessageConfig["signals"]
         ...entry.signals.map(s => ({ name: s.def.name, value: s.value, generator: s.gen ?? null }))];
 }
 
-// Simulation entries cache their DBC definitions. Refresh them using the DBC
-// parsed at open, retaining values and generators until missing signals return.
+// Refresh cached simulation definitions after loading a DBC. Keep the saved
+// values and generators for any missing messages or signals.
 function reconcileSimMessages(handle: number) {
     const dbc = channels.get(handle)?.dbc;
-    if (!dbc) return;
     const simContainer = document.getElementById("sim-entries")!;
     for (const [key, entry] of simEntries) {
         if (entry.kind !== "message" || entry.channel !== handle) continue;
-        const msg = dbc.messages[entry.messageId];
+        const msg = dbc?.messages[entry.messageId];
         const settings = simMessageSettings(entry);
         if (!msg) {
-            // A reconnect can load an edited DBC that temporarily omits this
-            // message. Preserve the user's values, generators and armed state
-            // with the other unresolved project entries instead of losing them.
+            // Keep values, generators and armed state with the unresolved
+            // project entries until the DBC contains this message again.
             pendingSimMessages.push({
                 channel: handleToId(handle), message_id: entry.messageId,
+                message_is_extended: entry.messageId > 0x7FF, format: entry.format, brs: entry.brs,
                 period_ms: entry.periodMs, running: entry.running,
                 signals: settings,
             });
@@ -3969,12 +4368,17 @@ function reconcileSimMessages(handle: number) {
         entry.unresolvedSignals = settings.filter(s => !signalNames.has(s.name));
         entry.messageName = msg.name;
         entry.dlc = msg.dlc;
+        entry.dbcFormat = msg.frame_format;
+        if (msg.frame_format) {
+            Object.assign(entry, restoreSimMessageTransmission(msg, entry.format, entry.brs, entry.running));
+        }
         entry.signals = msg.signals.map(s => ({ def: s, value: prevValues.get(s.name) ?? simDefaultValue(s), gen: prevGens.get(s.name) ?? null }));
         simContainer.querySelector(`[data-sim-key="${key}"]`)?.replaceWith(createSimEntryEl(key, entry));
     }
 }
 
 async function finishStartingCapture(reportMissing: boolean) {
+    const requestedStartMs = Date.now();
     if (!await openConfiguredChannels(reportMissing)) return;
 
     for (const [handle, ch] of channels) {
@@ -3991,10 +4395,34 @@ async function finishStartingCapture(reportMissing: boolean) {
         syncFilteredHeaders();
     }
 
+    // Hardware can receive frames before its first event batch reaches the webview.
+    appStartTime = await invoke<number>("finish_capture_start").catch(error => {
+        log("debug", `Could not finalize capture startup: ${error}`);
+        return requestedStartMs;
+    });
+    firstCaptureFrameSequence = startupFirstFrameSequence ?? firstCaptureFrameSequence;
+    startupFirstFrameSequence = null;
     appRunning = true;
-    appStartTime = Date.now();
+    for (const [handle, ch] of channels) {
+        ch.captureDbcs?.clear();
+        if (!ch.openedInCapture || !ch.dbc) continue;
+        if (ch.dbc.revision !== undefined) ch.captureDbcs?.set(ch.dbc.revision, ch.dbc);
+        rebindChannelPlots(handle, ch.dbc, true);
+    }
+    // Fold the Trace and signal summaries back into the startup stream once.
+    const bufferedFrames = new Set(startupFrames);
+    for (const frame of startupEarlierFrames.values()) bufferedFrames.add(frame);
+    for (const { min, max, latest } of startupSignalFrames.values()) {
+        bufferedFrames.add(min);
+        bufferedFrames.add(max);
+        bufferedFrames.add(latest);
+    }
+    const initialFrames = [...bufferedFrames]
+        .filter(frame => channels.has(frame.channel_handle))
+        .sort((a, b) => a.sequence - b.sequence);
     signalLastValues.clear();
     signalLastRaw.clear();
+    signalLastSequences.clear();
     signalMinValues.clear();
     signalMaxValues.clear();
 
@@ -4009,7 +4437,12 @@ async function finishStartingCapture(reportMissing: boolean) {
     // Clear all plot pane data, reset zoom and X-axis bounds. Cursors are
     // dropped too: their positions belong to the previous capture's timeline.
     for (const pane of plotPanes) {
-        for (const s of pane.series.values()) { s.timestamps.length = 0; s.data.length = 0; s.lastValue = null; s.frozenData = null; }
+        for (const series of pane.series.values()) {
+            series.data.length = 0;
+            series.lastValue = null;
+            series.frozenData = null;
+            delete series.frozenUnit;
+        }
         setPaneCursors(pane, false);
         clearPaneZoom(pane);
         const xScale = (pane.chart.options.scales as any)["x"];
@@ -4018,6 +4451,18 @@ async function finishStartingCapture(reportMissing: boolean) {
         pane.chart.update();
     }
 
+    clearTrace();
+    if (initialFrames.length > 0) onCanFrameBatch(initialFrames);
+    if (startupEarlierFrames.size > 0) {
+        // The Trace row limit can drop startup frames that existing plots still need.
+        const overflowChannels = new Set([...startupEarlierFrames.values()].map(frame => frame.channel_handle));
+        await Promise.all(plotPanes.map(async pane => {
+            const series = [...pane.series.values()].filter(s => overflowChannels.has(s.channel));
+            if (series.length === 0) return;
+            await Promise.all(series.map(loadPlotSeriesHistory));
+            if (plotPanes.includes(pane)) syncDatasets(pane);
+        }));
+    }
     await restoreProjectEntries();
 
     // Register backend periodics for all entries the user has marked as running
@@ -4027,7 +4472,6 @@ async function finishStartingCapture(reportMissing: boolean) {
     }
 
     updateSimTxStatus();
-    clearTrace();
     startScrollLoop();
     startBusStatsPoll();
     for (const [handle, ch] of channels) {
@@ -4060,6 +4504,7 @@ async function finishStoppingCapture() {
         viewPaused = false;
         resumeFromPause();
     }
+    stoppedPlotWindowEnd = plotWindowEnd();
     appRunning = false;
     updateSimTxStatus();
     updatePauseViewBtn();
@@ -4069,12 +4514,17 @@ async function finishStoppingCapture() {
     const cancelledOpens = [];
     for (const [handle, ch] of channels) {
         const opening = ch.opening;
-        delete ch.socketcandAttempt;
-        if (!opening?.socketcandAttempt || opening.failed) continue;
-        delete ch.opening;
+        if (ch.info.backend !== "socketcand" || !opening || opening.failed) continue;
+        opening.stopping = true;
         channelRecoveryTasks.delete(handle);
-        cancelledOpens.push(invoke("close_channel", { channelHandle: handle, socketcandAttempt: opening.socketcandAttempt })
-            .catch(e => log("debug", `Failed to cancel connection for ${ch.info.name}: ${e}`)));
+        cancelledOpens.push(invoke<boolean>("close_channel", { channelHandle: handle, socketcandAttempt: opening.attempt })
+            .then(async started => {
+                // A completed backend open can already have captured frames. Its
+                // response installs their DBC. A pending handshake can exit on its own.
+                if (started) await opening.finished;
+            })
+            .catch(e => log("debug", `Failed to cancel connection for ${ch.info.name}: ${e}`))
+            .finally(() => { if (ch.opening === opening) delete ch.opening; }));
     }
     await Promise.all(cancelledOpens);
     await Promise.allSettled(channelRecoveryTasks.values());
@@ -4090,6 +4540,11 @@ async function finishStoppingCapture() {
         try { await invoke("close_channel", { channelHandle: handle }); }
         catch (e) { log("debug", `Failed to close channel ${ch.info.name}: ${e}`); }
     }
+    stoppedPlotWindowEnd = (Date.now() - appStartTime) / 1000;
+    for (const pane of plotPanes) markPaneDirty(pane);
+    for (const plot of tracePlots.values()) plot.dirty = true;
+    // The last batch can reach the webview after live updates have stopped.
+    if (traceMode === "append") await refreshAppendTrace();
     // Channels are closed so backend periodics are gone; preserve running intent so
     // entries auto-restart on next Start and the UI shows "Armed".
     for (const entry of simEntries.values()) {
@@ -4549,23 +5004,21 @@ function pruneOldData() {
     // Prune even while the view is paused — the frozen display uses its own
     // snapshot, so the live arrays must not grow unbounded during long pauses.
     if (!appRunning || demoMode) return; // leave a stopped or demo chart untouched
-    const cutoff = Date.now() - windowSizeSec * 1000;
+    const cutoffX = (Date.now() - appStartTime) / 1000 - windowSizeSec;
     for (const pane of plotPanes) {
         for (const s of pane.series.values()) {
             let i = 0;
-            while (i < s.timestamps.length && s.timestamps[i] < cutoff) i++;
+            while (i < s.data.length && s.data[i].x < cutoffX) i++;
             // Replace the last out-of-window point with an interpolated anchor at exactly
             // xScale.min so the line extends to the left edge and the Y-axis range includes it.
             if (i >= 1) {
                 const p0 = s.data[i - 1];
                 const p1 = s.data[i];
                 if (p1 !== undefined && p0.x !== p1.x) {
-                    const cutoffX = (cutoff - appStartTime) / 1000;
                     const ratio = (cutoffX - p0.x) / (p1.x - p0.x);
-                    s.data[i - 1] = { x: cutoffX, y: p0.y + ratio * (p1.y - p0.y) };
-                    s.timestamps[i - 1] = cutoff;
+                    s.data[i - 1] = { sequence: p0.sequence, x: cutoffX, y: p0.y + ratio * (p1.y - p0.y) };
                 }
-                if (i > 1) { s.timestamps.splice(0, i - 1); s.data.splice(0, i - 1); }
+                if (i > 1) s.data.splice(0, i - 1);
             }
         }
         markPaneDirty(pane);
@@ -4785,9 +5238,15 @@ function handleMenuAction(action: string) {
 // ── Trace tab ─────────────────────────────────────────────────────────────────
 
 interface TraceEntry {
+    sequence: number;
     channelHandle: number;
     canId: number;
     isExtended: boolean;
+    format: FrameFormat;
+    brs: boolean;
+    esi: boolean;
+    dbcMessage: DbcMessage | null;
+    dbcRevision?: number;
     dlc: number;
     data: number[];
     messageName: string | null;
@@ -4804,10 +5263,8 @@ interface TraceEntry {
     signals: (number | null)[];
 }
 
-// Decoded signal values (interleaved [value, raw] pairs) for each rendered trace
-// row, keyed by the row element so the expansion table can show them without
-// re-decoding in TS. Auto-cleared when a row is evicted (element GC'd).
-const traceRowSignals = new WeakMap<HTMLTableRowElement, (number | null)[]>();
+// Live signal pairs use the order of the DBC definition that decoded the frame.
+const traceRowDecoded = new WeakMap<HTMLTableRowElement, Pick<TraceEntry, "dbcMessage" | "dbcRevision" | "signals">>();
 
 type TraceMode = "overwrite" | "append";
 type TraceDataFormat = "hex" | "dec" | "ascii";
@@ -4828,7 +5285,8 @@ const TRACE_COL_DEFS: TraceColDef[] = [
     { key: "sa", label: "Src", defaultWidth: 52 },
     { key: "da", label: "Dst", defaultWidth: 52 },
     { key: "msg", label: "Message", defaultWidth: 160 },
-    { key: "dlc", label: "DLC", defaultWidth: 56 },
+    { key: "format", label: "Format", defaultWidth: 118 },
+    { key: "dlc", label: "Bytes", defaultWidth: 56 },
     { key: "data", label: "Data", defaultWidth: 220 },
     { key: "cycle", label: "Cycle (ms)", defaultWidth: 90 },
 ];
@@ -4856,7 +5314,6 @@ let colDragGhost: HTMLDivElement | null = null;
 let colDropBefore: string | null | undefined = undefined;
 let colDropIndicator: HTMLDivElement | null = null;
 
-const traceLastTs = new Map<string, number>();
 const traceRowEls = new Map<string, HTMLTableRowElement>();
 const tracePendingOverwrite = new Map<string, TraceEntry>(); // accumulates overwrite updates while viewPaused
 const traceSeenChannels = new Set<number>();
@@ -4888,14 +5345,15 @@ let traceFilterCycleMax: number | null = null;
 let traceFilterDlcMin: number | null = null;
 let traceFilterDlcMax: number | null = null;
 let traceFilterDir: Set<string> | null = null;
-type TraceSortCol = "ts" | "dir" | "channel" | "canId" | "pgn" | "prio" | "sa" | "da" | "msg" | "dlc" | "data" | "cycle" | null;
+type TraceSortCol = "ts" | "dir" | "channel" | "canId" | "pgn" | "prio" | "sa" | "da" | "msg" | "format" | "dlc" | "data" | "cycle" | null;
 let traceSortCol: TraceSortCol = null;
 let traceSortDir: "asc" | "desc" = "asc";
 let traceLocalBuffer: TraceEntry[] = [];
+let tracePendingAppend: TraceEntry[] = [];
 const traceEntryRows = new WeakMap<TraceEntry, HTMLTableRowElement>();
 
-function traceKey(handle: number, canId: number, direction: "rx" | "tx" | "err", isExtended: boolean) {
-    return `${handle}::${canId}::${direction}::${isExtended ? "ext" : "std"}`;
+function traceKey(handle: number, canId: number, direction: "rx" | "tx" | "err", isExtended: boolean, format: FrameFormat = "classical", reassembled = false) {
+    return `${handle}::${canId}::${direction}::${isExtended ? "ext" : "std"}::${reassembled ? "j1939_tp" : format}`;
 }
 
 function fmtId(canId: number, isExtended: boolean): string {
@@ -4924,11 +5382,11 @@ function fmtElapsed(ts: number): string {
 
 function parseByte(s: string): number | null {
     s = s.trim();
-    if (!s) return null;
-    const n = (s.startsWith("0x") || /[a-fA-F]/.test(s))
-        ? parseInt(s.replace(/^0x/i, ""), 16)
-        : parseInt(s, 10);
-    return (isNaN(n) || n < 0 || n > 255) ? null : n;
+    if (/^\d+$/.test(s)) {
+        const n = Number(s);
+        return n <= 255 ? n : null;
+    }
+    return /^(?:0x)?[0-9a-f]{1,2}$/i.test(s) ? parseInt(s, 16) : null;
 }
 
 function traceRowVisible(channelHandle: number, canId: number, bytes: number[], dir: string, cycleMs: number | null, dlc: number, msgName: string | null = null, j1939: J1939Info | null = null): boolean {
@@ -5013,20 +5471,11 @@ function updateTraceEmptyState() {
 function applyTraceFilter() {
     updateClearFiltersBtn();
     scheduleAutoSave("trace filter changed");
-    const tbody = document.getElementById("trace-tbody") as HTMLTableSectionElement;
     if (traceMode === "append") {
-        // Rebuild DOM entirely from the in-memory buffer — never keep invisible rows in the DOM.
-        destroyAllTracePlots();
-        tbody.innerHTML = "";
-        for (const entry of traceLocalBuffer) {
-            if (traceRowVisible(entry.channelHandle, entry.canId, entry.data, entry.direction, entry.cycleTimeMs, entry.dlc, entry.messageName, entry.j1939)) {
-                tbody.appendChild(buildTraceRow(entry));
-            }
-        }
-        applyTraceSort();
-        updateTraceEmptyState();
+        renderAppendTrace();
         return;
     }
+    const tbody = document.getElementById("trace-tbody") as HTMLTableSectionElement;
     // Overwrite mode: toggle visibility on the fixed set of rows.
     for (const tr of Array.from(tbody.rows) as HTMLTableRowElement[]) {
         if ((tr as HTMLTableRowElement).dataset.expand) continue;
@@ -5071,6 +5520,13 @@ function traceRowSortKey(tr: HTMLTableRowElement, col: Exclude<TraceSortCol, nul
         case "sa": return parseInt(tr.dataset.sa ?? "-1");
         case "da": return parseInt(tr.dataset.da ?? "-1");
         case "msg": return tr.dataset.msg ?? "";
+        case "format": return traceFormatLabel({
+            format: tr.dataset.format === "fd" ? "fd" : "classical",
+            brs: tr.dataset.brs === "1",
+            esi: tr.dataset.esi === "1",
+            reassembled: tr.dataset.reassembled === "1",
+            direction: tr.dataset.dir === "err" ? "err" : tr.dataset.dir === "tx" ? "tx" : "rx",
+        })[0];
         case "dlc": return parseInt(tr.dataset.dlc ?? "0");
         case "data": return JSON.parse(tr.dataset.bytes ?? "[]");
         // Missing cycle sorts last ascending (first descending), as before.
@@ -5105,9 +5561,11 @@ function applyTraceSort() {
 
     const rows = Array.from(tbody.rows).filter(r => !(r as HTMLTableRowElement).dataset.expand) as HTMLTableRowElement[];
     const dir = traceSortDir === "asc" ? 1 : -1;
-    const keyed = rows.map(r => ({ r, k: traceRowSortKey(r, col) }));
-    // Array.sort is stable, so ties keep their arrival order and don't jitter.
-    keyed.sort((a, b) => dir * compareSortKeys(a.k, b.k));
+    const newestFirst = traceMode === "append";
+    const keyed = rows.map(r => ({ r, k: traceRowSortKey(r, col), sequence: Number(r.dataset.sequence) }));
+    // Delayed frames can enter between rows from different sort groups.
+    // Keep equal keys in capture order (newest first) in Append mode.
+    keyed.sort((a, b) => dir * compareSortKeys(a.k, b.k) || (newestFirst ? b.sequence - a.sequence : 0));
 
     if (keyed.every((e, i) => e.r === rows[i])) return; // already sorted
 
@@ -5127,7 +5585,26 @@ function applyTraceSort() {
     tbody.appendChild(frag);
 }
 
-function buildTraceCellHtml(key: string, entry: TraceEntry): string {
+function traceFormatLabel(entry: Pick<TraceEntry, "format" | "brs" | "esi" | "reassembled" | "direction">): [string, string] {
+    const label = entry.reassembled ? "J1939 TP" : entry.direction === "err" ? "Error" : entry.format === "fd"
+        ? ["FD", entry.brs ? "BRS" : "", entry.esi ? "ESI" : ""].filter(Boolean).join(" · ") : "Classical CAN";
+    const tip = entry.format === "fd"
+        ? `CAN FD · BRS ${entry.brs ? "on" : "off"}${entry.direction === "rx" ? ` · ESI ${entry.esi ? "set (error passive)" : "clear (error active)"}` : ""}`
+        : label;
+    return [label, tip];
+}
+
+function updateTraceDataCell(cell: HTMLTableCellElement, data: number[]) {
+    const text = fmtData(data);
+    if (cell.textContent === text) return;
+    cell.textContent = text;
+    if (cell.dataset.clipTip !== undefined) {
+        cell.dataset.tip = text;
+        if (tipTarget === cell && tooltipEl) tooltipEl.textContent = text;
+    }
+}
+
+function buildTraceCellHtml(key: string, entry: Omit<TraceEntry, "sequence">): string {
     const dirClass = entry.direction === "tx" ? "dir-tx" : entry.direction === "err" ? "dir-err" : "dir-rx";
     const j = entry.j1939;
     switch (key) {
@@ -5141,20 +5618,30 @@ function buildTraceCellHtml(key: string, entry: TraceEntry): string {
         case "canId": return `<td data-col="canId" class="td-canid">${entry.reassembled ? `<span class="tp-badge" data-tip="Reassembled from J1939 TP.CM/TP.DT — this frame did not appear on the bus in this form">${fmtId(entry.canId, entry.isExtended)}</span>` : fmtId(entry.canId, entry.isExtended)}</td>`;
         case "msg": return entry.error
             ? `<td data-col="msg" class="td-msg-err">${escapeHtml(entry.error)}</td>`
-            : `<td data-col="msg">${entry.messageName ?? "<em style='color:var(--text-muted)'>-</em>"}</td>`;
+            : `<td data-col="msg">${entry.messageName !== null ? escapeHtml(entry.messageName) : "<em style='color:var(--text-muted)'>-</em>"}</td>`;
+        case "format": {
+            const [label, tip] = traceFormatLabel(entry);
+            return `<td data-col="format" data-tip="${tip}">${label}</td>`;
+        }
         case "dlc": return `<td data-col="dlc">${entry.dlc}</td>`;
-        case "data": return `<td data-col="data" class="td-data">${fmtData(entry.data)}</td>`;
+        case "data": return `<td data-col="data" class="td-data">${escapeHtml(fmtData(entry.data))}</td>`;
         case "cycle": return `<td data-col="cycle" class="td-cycle">${entry.cycleTimeMs != null ? entry.cycleTimeMs.toFixed(1) : "—"}</td>`;
         default: return `<td data-col="${key}"></td>`;
     }
 }
 
-function entryFromRow(tr: HTMLTableRowElement): TraceEntry {
+function entryFromRow(tr: HTMLTableRowElement): Omit<TraceEntry, "sequence"> {
+    const decoded = traceRowDecoded.get(tr);
     return {
         data: JSON.parse(tr.dataset.bytes ?? "[]"),
         channelHandle: parseInt(tr.dataset.channelHandle ?? "0"),
         canId: parseInt(tr.dataset.canid ?? "0"),
         isExtended: tr.dataset.ext === "1",
+        format: tr.dataset.format === "fd" ? "fd" : "classical",
+        brs: tr.dataset.brs === "1",
+        esi: tr.dataset.esi === "1",
+        dbcMessage: decoded?.dbcMessage ?? null,
+        dbcRevision: decoded?.dbcRevision,
         timestampMs: parseInt(tr.dataset.ts ?? "0"),
         direction: (tr.dataset.dir as "rx" | "tx" | "err") ?? "rx",
         messageName: tr.dataset.msg || null,
@@ -5170,14 +5657,15 @@ function entryFromRow(tr: HTMLTableRowElement): TraceEntry {
                 da: parseInt(tr.dataset.da ?? "255"),
             }
             : null,
-        signals: traceRowSignals.get(tr) ?? [],
+        signals: decoded?.signals ?? [],
     };
 }
 
 function buildTraceRow(entry: TraceEntry): HTMLTableRowElement {
     const tr = document.createElement("tr");
     traceEntryRows.set(entry, tr);
-    traceRowSignals.set(tr, entry.signals);
+    traceRowDecoded.set(tr, { dbcMessage: entry.dbcMessage, dbcRevision: entry.dbcRevision, signals: entry.signals });
+    tr.dataset.sequence = String(entry.sequence);
     tr.dataset.bytes = JSON.stringify(entry.data);
     tr.dataset.channelHandle = String(entry.channelHandle);
     tr.dataset.canid = String(entry.canId);
@@ -5186,6 +5674,9 @@ function buildTraceRow(entry: TraceEntry): HTMLTableRowElement {
     tr.dataset.dir = entry.direction;
     tr.dataset.msg = entry.messageName ?? "";
     tr.dataset.dlc = String(entry.dlc);
+    tr.dataset.format = entry.format;
+    tr.dataset.brs = entry.brs ? "1" : "0";
+    tr.dataset.esi = entry.esi ? "1" : "0";
     tr.dataset.cycle = entry.cycleTimeMs != null ? String(entry.cycleTimeMs) : "";
     if (entry.reassembled) tr.dataset.reassembled = "1";
     if (entry.error) tr.dataset.err = entry.error;
@@ -5201,32 +5692,68 @@ function buildTraceRow(entry: TraceEntry): HTMLTableRowElement {
     return tr;
 }
 
+function updateTraceSignalCell(cell: HTMLElement | undefined, value: number | undefined, raw: number | undefined) {
+    if (!cell) return;
+    cell.textContent = value === undefined ? "—" : formatSigValue(value, "");
+    if (raw === undefined) {
+        delete cell.dataset.tip;
+        if (tipTarget === cell) hideTooltip();
+    } else {
+        cell.dataset.tip = `Raw: ${raw}`;
+        if (tipTarget === cell && tooltipEl) tooltipEl.textContent = cell.dataset.tip;
+    }
+}
+
 function updateTraceRowEl(tr: HTMLTableRowElement, entry: TraceEntry) {
-    traceRowSignals.set(tr, entry.signals);
+    const previousMessage = traceRowDecoded.get(tr)?.dbcMessage;
+    traceRowDecoded.set(tr, { dbcMessage: entry.dbcMessage, dbcRevision: entry.dbcRevision, signals: entry.signals });
+    tr.dataset.sequence = String(entry.sequence);
     tr.dataset.bytes = JSON.stringify(entry.data);
     tr.dataset.ts = String(entry.timestampMs);
     tr.dataset.dlc = String(entry.dlc);
+    tr.dataset.format = entry.format;
+    tr.dataset.brs = entry.brs ? "1" : "0";
+    tr.dataset.esi = entry.esi ? "1" : "0";
     tr.dataset.cycle = entry.cycleTimeMs != null ? String(entry.cycleTimeMs) : "";
     if (entry.reassembled) tr.dataset.reassembled = "1"; else delete tr.dataset.reassembled;
-    tr.style.display = traceRowVisible(entry.channelHandle, entry.canId, entry.data, entry.direction, entry.cycleTimeMs, entry.dlc, entry.messageName, entry.j1939) ? "" : "none";
+    const messageName = entry.messageName ?? "";
+    const error = entry.error ?? undefined;
+    const messageChanged = tr.dataset.msg !== messageName || tr.dataset.err !== error;
+    if (messageChanged) {
+        tr.dataset.msg = messageName;
+        if (error === undefined) delete tr.dataset.err;
+        else tr.dataset.err = error;
+        tr.classList.toggle("dbc-match", entry.messageName !== null);
+    }
+    const visible = traceRowVisible(entry.channelHandle, entry.canId, entry.data, entry.direction, entry.cycleTimeMs, entry.dlc, entry.messageName, entry.j1939);
+    tr.style.display = visible ? "" : "none";
     const gc = (k: string) => tr.querySelector<HTMLTableCellElement>(`[data-col="${k}"]`);
     const tsCell = gc("ts"); if (tsCell) tsCell.textContent = fmtElapsed(entry.timestampMs);
+    const formatCell = gc("format");
+    if (formatCell) {
+        const [label, tip] = traceFormatLabel(entry);
+        if (formatCell.textContent !== label) formatCell.textContent = label;
+        if (formatCell.dataset.tip !== tip) {
+            formatCell.dataset.tip = tip;
+            if (tipTarget === formatCell && tooltipEl) tooltipEl.textContent = tip;
+        }
+    }
     const dlcCell = gc("dlc"); if (dlcCell) dlcCell.textContent = String(entry.dlc);
-    const dataCell = gc("data"); if (dataCell) dataCell.textContent = fmtData(entry.data);
+    const dataCell = gc("data"); if (dataCell) updateTraceDataCell(dataCell, entry.data);
     const cycleCell = gc("cycle"); if (cycleCell) cycleCell.textContent = entry.cycleTimeMs != null ? entry.cycleTimeMs.toFixed(1) : "—";
-    const canIdCell = gc("canId"); if (canIdCell) canIdCell.outerHTML = buildTraceCellHtml("canId", entry);
-    // Error rows share one overwrite key per channel but the description can
-    // differ from frame to frame — keep the Message cell current.
-    if (entry.error) {
-        tr.dataset.err = entry.error;
-        const msgCell = gc("msg"); if (msgCell) msgCell.textContent = entry.error;
+    // The CAN ID and its transport badge are part of the overwrite key.
+    if (messageChanged) {
+        const msgCell = gc("msg");
+        if (msgCell) msgCell.outerHTML = buildTraceCellHtml("msg", entry);
     }
 
     // Refresh open expansion row with updated signal values + current min/max
     const next = tr.nextElementSibling as HTMLTableRowElement | null;
     if (next?.dataset.expand) {
-        const msg = dbcMessageFor(entry.channelHandle, entry.canId, entry.isExtended);
-        if (msg) {
+        const msg = entry.dbcMessage;
+        if (!visible || !msg || previousMessage !== msg) {
+            collapseTraceRow(tr, next);
+        } else {
             const vals = entry.signals; // interleaved [value, raw], index-aligned with msg.signals
             const valCells = next.querySelectorAll<HTMLElement>(".te-val");
             const minCells = next.querySelectorAll<HTMLElement>(".te-min");
@@ -5235,138 +5762,154 @@ function updateTraceRowEl(tr: HTMLTableRowElement, entry: TraceEntry) {
             msg.signals.forEach((sig: DbcSignal, i: number) => {
                 // Null pairs mark signals of a multiplexer group not active in this frame.
                 const hasVal = 2 * i + 1 < vals.length && vals[2 * i] != null;
-                if (valCells[i]) {
-                    valCells[i].textContent = hasVal ? formatSigValue(vals[2 * i]!, "") : "—";
-                    if (hasVal) valCells[i].dataset.tip = `Raw: ${vals[2 * i + 1]}`;
-                }
+                updateTraceSignalCell(valCells[i], hasVal ? vals[2 * i]! : undefined, hasVal ? vals[2 * i + 1]! : undefined);
                 // Keyed by the DBC message id (not the wire id): J1939 frames from
                 // different senders share the same signal series.
-                const key = plotKey(entry.channelHandle, msg.key ?? msg.id, sig.name);
+                const key = plotKey(entry.channelHandle, msg.key ?? msg.id, sig.name, entry.dbcRevision);
                 const mn = signalMinValues.get(key);
                 const mx = signalMaxValues.get(key);
-                if (minCells[i]) {
-                    minCells[i].textContent = mn !== undefined ? formatSigValue(mn, "") : "—";
-                    if (mn !== undefined) minCells[i].dataset.tip = `Raw: ${physToRaw(sig, mn)}`;
-                }
-                if (maxCells[i]) {
-                    maxCells[i].textContent = mx !== undefined ? formatSigValue(mx, "") : "—";
-                    if (mx !== undefined) maxCells[i].dataset.tip = `Raw: ${physToRaw(sig, mx)}`;
-                }
+                updateTraceSignalCell(minCells[i], mn, mn === undefined ? undefined : physToRaw(sig, mn));
+                updateTraceSignalCell(maxCells[i], mx, mx === undefined ? undefined : physToRaw(sig, mx));
                 if (enumCells[i]) enumCells[i].textContent = hasVal ? (enumLabelForRaw(sig, vals[2 * i + 1]!) || "—") : "—";
             });
         }
     }
 }
 
+function updateSignalRange(key: string, value: number) {
+    const min = signalMinValues.get(key);
+    if (min === undefined || value < min) signalMinValues.set(key, value);
+    const max = signalMaxValues.get(key);
+    if (max === undefined || value > max) signalMaxValues.set(key, value);
+}
+
 function onCanFrameBatch(events: CanFrameEvent[]) {
-    if (!appRunning || events.length === 0) return;
+    if (events.length === 0) return;
+    if (!appRunning && startingCapture && startupFirstFrameSequence !== null) {
+        // Local hardware can produce frames before startup has installed its DBCs.
+        // Frames from the stopped capture still belong to the visible Trace.
+        const previousFrames: CanFrameEvent[] = [];
+        for (const event of events) {
+            if (event.sequence < startupFirstFrameSequence) previousFrames.push(event);
+            else startupFrames.push(event);
+        }
+        const evicted = startupFrames.splice(0, Math.max(0, startupFrames.length - traceMaxRows));
+        // Keep the latest frame per identity so sparse IDs still appear.
+        for (const event of evicted) {
+            const key = traceKey(event.channel_handle, event.can_id, event.direction ?? "rx",
+                event.is_extended, event.format, event.reassembled);
+            startupEarlierFrames.set(key, event);
+
+            // Later frames of a multiplexed message can leave this signal inactive.
+            // Keep its last active value and range even after those rows are evicted.
+            if (event.dbc_message_id == null) continue;
+            for (let i = 0; i < event.signals.length; i += 2) {
+                const value = event.signals[i];
+                if (value == null) continue;
+                const signalKey = `${event.channel_handle}::${event.dbc_revision}::${event.dbc_message_id}::${i}`;
+                const samples = startupSignalFrames.get(signalKey);
+                if (samples) {
+                    if (value < samples.min.signals[i]!) samples.min = event;
+                    if (value > samples.max.signals[i]!) samples.max = event;
+                    samples.latest = event;
+                } else {
+                    startupSignalFrames.set(signalKey, { min: event, max: event, latest: event });
+                }
+            }
+        }
+        events = previousFrames;
+        if (events.length === 0) return;
+    }
 
     // Signals touched in this batch; sidebar DOM is written once per signal per
     // batch (the maps below always hold the latest value) instead of per frame.
     const dirtySignals = new Set<string>();
-    // Overwrite mode: only the newest entry per trace key needs a DOM update.
-    const latestOverwrite = new Map<string, TraceEntry>();
-    const appendEntries: TraceEntry[] = [];
+    const traceEntries: TraceEntry[] = [];
+    const captureChannels = appRunning ? channels : startupPreviousChannels ?? channels;
 
     for (const ev of events) {
-        if (ev.socketcand_attempt !== undefined) {
-            const channel = channels.get(ev.channel_handle);
-            if (channel?.socketcandAttempt !== ev.socketcand_attempt) {
-                if (channel?.opening?.socketcandAttempt === ev.socketcand_attempt) channel.opening.frames.push(ev);
+        // The previous capture's last batch may already be in flight at reset.
+        if (ev.sequence < firstCaptureFrameSequence) continue;
+        const channel = captureChannels.get(ev.channel_handle);
+        // A Socketcand open that finished on the backend just before Stop
+        // can still be waiting for its DBC and capture attempt on the frontend.
+        const opening = channel?.opening;
+        if (!appRunning && !channel?.openedInCapture && !(opening?.stopping && opening.attempt === ev.open_attempt)) continue;
+        // Clear also covers frames already received but waiting for their DBC.
+        lastTraceSequence = Math.max(lastTraceSequence, ev.sequence);
+        if (ev.open_attempt !== undefined) {
+            const activeAttempt = channel?.openAttempt;
+            const firstAttempt = channel?.firstOpenAttempt;
+            // Events from an earlier connection can reach the webview during a
+            // retry. They still belong to this capture and DBC.
+            if (firstAttempt === undefined || activeAttempt === undefined ||
+                ev.open_attempt < firstAttempt || ev.open_attempt > activeAttempt) {
+                if (opening?.attempt === ev.open_attempt) opening.frames.push(ev);
                 continue;
             }
+        } else if (appRunning && opening && !channel?.open) {
+            opening.frames.push(ev);
+            continue;
         }
         const isError = ev.error != null;
-        // Message identity comes from the frontend's copy of the DBC (the event
-        // carries no strings); both sides parsed the same file at open. On J1939
-        // channels the lookup falls back to PGN + source-address matching,
-        // mirroring the backend. Error frames have no identifier to decode.
-        const msg = isError ? null : dbcMessageFor(ev.channel_handle, ev.can_id, ev.is_extended);
+        // Rust supplies the decoded DBC identity. Resolve it against the same
+        // DBC here to get names and units for the interleaved signal values.
+        const msg = isError ? null : dbcMessageFor(ev.channel_handle, ev.can_id, ev.is_extended, ev.dbc_message_id, ev.dbc_revision);
         const messageName = msg?.name ?? null;
-
-        // Update seen sets (for filter autocomplete) and cycle timing. Error
-        // frames only contribute their channel — their id 0 would pollute the
-        // CAN-ID filter menu.
-        traceSeenChannels.add(ev.channel_handle);
-        if (!isError) {
-            traceSeenCanIds.add(ev.can_id);
-            if (messageName) traceSeenMsgNames.add(messageName);
-            else traceSeenNoMsg = true;
-        }
-        if (ev.j1939) {
-            traceSeenPgns.add(ev.j1939.pgn);
-            traceSeenPrios.add(ev.j1939.priority);
-            traceSeenSas.add(ev.j1939.sa);
-            traceSeenDas.add(ev.j1939.da);
-        } else {
-            traceSeenNoJ1939 = true;
-        }
-
-        const direction = ev.direction ?? "rx";
-        const key = traceKey(ev.channel_handle, ev.can_id, direction, ev.is_extended);
-        const prev = traceLastTs.get(key);
-        const cycleTime = prev != null ? ev.timestamp_ms - prev : null;
-        traceLastTs.set(key, ev.timestamp_ms);
 
         // Process decoded signals (interleaved [value, raw] pairs, index-aligned
         // with msg.signals) — update value maps and plot series regardless of
         // pause state (frozen charts display a snapshot, data keeps flowing).
         if (msg && ev.signals.length > 0) {
-            const keys = sigKeysFor(ev.channel_handle, msg);
+            const keys = sigKeysFor(ev.channel_handle, msg, ev.dbc_revision);
             const x = (ev.timestamp_ms - appStartTime) / 1000;
             const n = Math.min(keys.length, ev.signals.length >>> 1);
             for (let i = 0; i < n; i++) {
                 const value = ev.signals[2 * i];
                 if (value == null) continue; // inactive multiplexer group in this frame
                 const raw = ev.signals[2 * i + 1]!;
-                const sigKey = keys[i];
-                signalLastValues.set(sigKey, value);
-                signalLastRaw.set(sigKey, raw);
-                const mn = signalMinValues.get(sigKey);
-                if (mn === undefined || value < mn) signalMinValues.set(sigKey, value);
-                const mx = signalMaxValues.get(sigKey);
-                if (mx === undefined || value > mx) signalMaxValues.set(sigKey, value);
-                dirtySignals.add(sigKey);
+                const { plot: sigKey, trace: traceSigKey } = keys[i];
+                if (ev.sequence > (signalLastSequences.get(traceSigKey) ?? -1)) {
+                    signalLastSequences.set(traceSigKey, ev.sequence);
+                    signalLastValues.set(traceSigKey, value);
+                    signalLastRaw.set(traceSigKey, raw);
+                }
+                updateSignalRange(traceSigKey, value);
+                dirtySignals.add(traceSigKey);
                 for (const pane of plotPanes) {
                     const series = pane.series.get(sigKey);
-                    if (!series) continue;
-                    if (series.timestamps.length > 0 &&
-                        series.timestamps[series.timestamps.length - 1] >= ev.timestamp_ms) continue;
-                    series.timestamps.push(ev.timestamp_ms);
-                    series.data.push({ x, y: value });
-                    series.lastValue = value;
+                    if (!series || series.dbcRevision !== ev.dbc_revision) continue;
+                    if (!appendPlotPoint(series, ev.sequence, x, value)) continue;
+                    series.lastValue = series.data[series.data.length - 1].y;
                     markPaneDirty(pane); // no-op while viewPaused; data accumulates in series
                 }
-                if (tracePlotSigKeys.has(sigKey)) pushTracePlotPoint(sigKey, ev.timestamp_ms, x, value);
+                if (tracePlotSigKeys.has(traceSigKey)) pushTracePlotPoint(traceSigKey, ev.sequence, x, value);
             }
         }
 
-        const entry: TraceEntry = {
+        if (ev.sequence <= clearedTraceSequence) continue;
+
+        traceEntries.push({
+            sequence: ev.sequence,
             channelHandle: ev.channel_handle,
             canId: ev.can_id,
             isExtended: ev.is_extended,
+            format: ev.format ?? "classical",
+            brs: ev.brs ?? false,
+            esi: ev.esi ?? false,
+            dbcMessage: msg,
+            dbcRevision: ev.dbc_revision,
             dlc: ev.dlc,
             data: ev.data,
             messageName,
             timestampMs: ev.timestamp_ms,
-            cycleTimeMs: cycleTime,
-            direction,
+            cycleTimeMs: ev.cycle_time_ms,
+            direction: ev.direction ?? "rx",
             j1939: ev.j1939 ?? null,
             reassembled: ev.reassembled ?? false,
             error: ev.error ?? null,
             signals: ev.signals,
-        };
-
-        if (viewPaused) {
-            // Accumulate latest state per key; DOM stays frozen until resume.
-            if (traceMode === "overwrite") tracePendingOverwrite.set(key, entry);
-            continue;
-        }
-
-        if (traceMode === "overwrite") latestOverwrite.set(key, entry);
-        // Append rows are only built while the trace tab is visible; switching to
-        // the tab reloads the buffer from the backend and rebuilds the table.
-        else if (traceTabActive) appendEntries.push(entry);
+        });
     }
 
     // Sidebar: one DOM write per signal per batch, from the latest values.
@@ -5387,6 +5930,46 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
         }
     }
 
+    if (pendingTraceClear) {
+        for (const entry of traceEntries) pendingTraceClear.push(entry);
+    } else {
+        applyTraceEntries(traceEntries);
+    }
+}
+
+function applyTraceEntries(entries: TraceEntry[]) {
+    const latestOverwrite = new Map<string, TraceEntry>();
+    const appendEntries: TraceEntry[] = [];
+    for (const entry of entries) {
+        if (entry.sequence < firstCaptureFrameSequence || entry.sequence <= clearedTraceSequence) continue;
+        traceSeenChannels.add(entry.channelHandle);
+        // Error frames have no real identifier.
+        if (entry.error === null) {
+            traceSeenCanIds.add(entry.canId);
+            if (entry.messageName) traceSeenMsgNames.add(entry.messageName);
+            else traceSeenNoMsg = true;
+        }
+        const { j1939 } = entry;
+        if (j1939) {
+            traceSeenPgns.add(j1939.pgn);
+            traceSeenPrios.add(j1939.priority);
+            traceSeenSas.add(j1939.sa);
+            traceSeenDas.add(j1939.da);
+        } else {
+            traceSeenNoJ1939 = true;
+        }
+
+        if (traceMode === "overwrite") {
+            const key = traceKey(entry.channelHandle, entry.canId, entry.direction, entry.isExtended, entry.format, entry.reassembled);
+            const updates = viewPaused ? tracePendingOverwrite : latestOverwrite;
+            const displayed = Number(traceRowEls.get(key)?.dataset?.sequence ?? -1);
+            const queued = updates.get(key)?.sequence ?? -1;
+            if (entry.sequence > Math.max(displayed, queued)) updates.set(key, entry);
+        } else {
+            appendEntries.push(entry);
+        }
+    }
+
     if (latestOverwrite.size > 0) {
         const tbody = document.getElementById("trace-tbody") as HTMLTableSectionElement;
         for (const [key, entry] of latestOverwrite) {
@@ -5401,34 +5984,94 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
         }
     }
 
-    if (appendEntries.length > 0) {
-        // Retain filtered-out live frames so clearing filters can restore them.
-        traceLocalBuffer = appendEntries.slice().reverse().concat(traceLocalBuffer);
-        // Evict the same entries from the display, even when newer frames are
-        // filtered out. Entry identity also handles equal timestamps and sorting.
-        for (const entry of traceLocalBuffer.splice(traceMaxRows)) {
-            const row = traceEntryRows.get(entry);
-            if (!row) continue;
-            const next = row.nextElementSibling as HTMLTableRowElement | null;
-            if (next?.dataset.expand) collapseTraceRow(row, next);
-            row.remove();
-        }
-        const tbody = document.getElementById("trace-tbody") as HTMLTableSectionElement;
-        // Events arrive oldest→newest; insert in reverse so the newest ends up on top.
-        const frag = document.createDocumentFragment();
-        for (let i = appendEntries.length - 1; i >= Math.max(0, appendEntries.length - traceMaxRows); i--) {
-            const e = appendEntries[i];
-            if (traceRowVisible(e.channelHandle, e.canId, e.data, e.direction, e.cycleTimeMs, e.dlc, e.messageName, e.j1939)) {
-                frag.appendChild(buildTraceRow(e));
-            }
-        }
-        tbody.insertBefore(frag, tbody.firstChild);
-    }
+    if (appendEntries.length > 0) appendTraceEntries(appendEntries);
 
     // Keep the user's column sort applied as rows arrive and update in place
     // (no-op when no sort is active or the order is already correct).
-    if (latestOverwrite.size > 0 || appendEntries.length > 0) applyTraceSort();
+    if (latestOverwrite.size > 0 || (!viewPaused && traceTabActive && appendEntries.length > 0)) applyTraceSort();
     updateTraceEmptyState();
+}
+
+let traceAppendRenderPending = false;
+
+function renderAppendTrace() {
+    traceAppendRenderPending = false;
+    const tbody = document.getElementById("trace-tbody") as HTMLTableSectionElement;
+    const frag = document.createDocumentFragment();
+    for (const entry of traceLocalBuffer) {
+        if (!traceRowVisible(entry.channelHandle, entry.canId, entry.data, entry.direction, entry.cycleTimeMs, entry.dlc, entry.messageName, entry.j1939)) continue;
+        // Detached rows missed any column or data format changes.
+        const cached = traceEntryRows.get(entry);
+        const row = cached?.parentElement === tbody ? cached : buildTraceRow(entry);
+        const expansion = row.nextElementSibling as HTMLTableRowElement | null;
+        frag.appendChild(row);
+        if (expansion?.dataset.expand) frag.appendChild(expansion);
+    }
+    // Only filtered or evicted rows remain in the table. Release their plots
+    // and tooltips while keeping the details attached to retained rows.
+    for (const row of Array.from(tbody.rows)) {
+        if (row.dataset.expand) continue;
+        const expansion = row.nextElementSibling as HTMLTableRowElement | null;
+        if (expansion?.dataset.expand) collapseTraceRow(row, expansion);
+        if (tipTarget && row.contains(tipTarget)) hideTooltip();
+    }
+    tbody.replaceChildren(frag);
+    applyTraceSort();
+    updateTraceEmptyState();
+}
+
+function appendTraceEntries(entries: TraceEntry[]) {
+    const buffer = viewPaused ? tracePendingAppend : traceLocalBuffer;
+    const delayed = entries.some((entry, i) => entry.sequence <= (i === 0
+        ? buffer[0]?.sequence ?? -1
+        : entries[i - 1].sequence));
+    if (delayed) {
+        // A history snapshot can contain some of the batched frames still in flight.
+        const seen = new Set(buffer.map(entry => entry.sequence));
+        entries = entries.filter(entry => {
+            if (seen.has(entry.sequence)) return false;
+            seen.add(entry.sequence);
+            return true;
+        });
+        if (entries.length === 0) return;
+    }
+    const newestFirst = entries.slice().reverse();
+    const merged = newestFirst.concat(buffer);
+    if (delayed) merged.sort((a, b) => b.sequence - a.sequence);
+    if (viewPaused) {
+        tracePendingAppend = merged.slice(0, traceMaxRows);
+        return;
+    }
+    traceLocalBuffer = merged;
+    trimTraceRows();
+    if (!traceTabActive) {
+        traceAppendRenderPending = true;
+        return;
+    }
+
+    const tbody = document.getElementById("trace-tbody") as HTMLTableSectionElement;
+    const isVisible = (e: TraceEntry) => traceRowVisible(e.channelHandle, e.canId, e.data, e.direction, e.cycleTimeMs, e.dlc, e.messageName, e.j1939);
+    if (delayed) {
+        // A channel can release buffered frames after other channels have
+        // displayed newer traffic. Insert them in place to preserve expansions.
+        const incoming = new Set(entries);
+        let nextRow: HTMLTableRowElement | null = null;
+        for (let i = traceLocalBuffer.length - 1; i >= 0; i--) {
+            const entry = traceLocalBuffer[i];
+            const row = traceEntryRows.get(entry);
+            if (row?.parentElement === tbody) {
+                nextRow = row;
+            } else if (incoming.has(entry) && isVisible(entry)) {
+                nextRow = tbody.insertBefore(buildTraceRow(entry), nextRow);
+            }
+        }
+    } else {
+        const frag = document.createDocumentFragment();
+        for (const entry of newestFirst.slice(0, traceMaxRows)) {
+            if (isVisible(entry)) frag.appendChild(buildTraceRow(entry));
+        }
+        tbody.insertBefore(frag, tbody.firstChild);
+    }
 }
 
 // Rebuild the interleaved [value, raw] layout from get_frames' named signals.
@@ -5436,8 +6079,7 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
 // messages the list can be a subset of the DBC's — align by name against the
 // message's signal order and fill the gaps with null pairs, mirroring the
 // live-event layout.
-function interleaveFrameSignals(f: FrameInfo): (number | null)[] {
-    const msg = dbcMessageFor(f.channel_handle, f.can_id, f.is_extended);
+function interleaveFrameSignals(f: FrameInfo, msg = dbcMessageFor(f.channel_handle, f.can_id, f.is_extended, f.dbc_message_id, f.dbc_revision)): (number | null)[] {
     if (!msg || (msg.signals.length === f.signals.length && msg.signals.every((sig, i) => sig.name === f.signals[i].name))) {
         return f.signals.flatMap(s => [s.value, s.raw]);
     }
@@ -5448,24 +6090,83 @@ function interleaveFrameSignals(f: FrameInfo): (number | null)[] {
     });
 }
 
+function trimTraceRows() {
+    // Evict by entry identity so filters, sorting and equal timestamps do
+    // not affect which visible rows are removed.
+    for (const entry of traceLocalBuffer.splice(traceMaxRows)) {
+        const row = traceEntryRows.get(entry);
+        if (!row) continue;
+        const next = row.nextElementSibling as HTMLTableRowElement | null;
+        if (next?.dataset.expand) collapseTraceRow(row, next);
+        if (tipTarget && row.contains(tipTarget)) hideTooltip();
+        row.remove();
+    }
+}
+
 let traceLoadGeneration = 0;
+let lastTraceSequence = 0;
+let clearedTraceSequence = 0;
+let pendingTraceClear: TraceEntry[] | null = null;
+
+async function clearCapturedTrace() {
+    clearedTraceSequence = Math.max(clearedTraceSequence, lastTraceSequence);
+    clearTrace();
+    const entries: TraceEntry[] = [];
+    pendingTraceClear = entries;
+    try {
+        const lastCapturedSequence = await invoke<number>("get_last_frame_sequence");
+        if (pendingTraceClear !== entries) return;
+        const lastVisibleSequence = startupFirstFrameSequence === null
+            ? lastCapturedSequence : Math.min(lastCapturedSequence, startupFirstFrameSequence - 1);
+        clearedTraceSequence = Math.max(clearedTraceSequence, lastVisibleSequence);
+    } catch (error) {
+        log("debug", `Could not read the Trace clear boundary: ${error}`);
+    } finally {
+        if (pendingTraceClear === entries) {
+            pendingTraceClear = null;
+            entries.sort((a, b) => a.sequence - b.sequence);
+            applyTraceEntries(entries);
+        }
+    }
+}
 
 async function loadTraceFrames() {
+    if (pendingTraceClear) return false;
     const generation = ++traceLoadGeneration;
-    const frames = await invoke<FrameInfo[]>("get_frames", { handle: null, limit: traceMaxRows });
+    const history = await invoke<FrameInfo[]>("get_frames", { handle: null, limit: traceMaxRows });
     // A clear or newer load supersedes this response, including project switches.
-    if (generation !== traceLoadGeneration) return false;
-    const cycleTimes = new Map<string, number>();
-    // Backend returns oldest-first; we want newest-first in traceLocalBuffer.
-    traceLocalBuffer = frames.map(f => {
-        const k = traceKey(f.channel_handle, f.can_id, f.direction, f.is_extended);
-        const prev = cycleTimes.get(k);
-        const cycleTimeMs = prev != null ? f.timestamp_ms - prev : null;
-        cycleTimes.set(k, f.timestamp_ms);
+    if (generation !== traceLoadGeneration || viewPaused) return false;
+    // Keep the stopped capture visible until the pending startup commits.
+    const frames = history.filter(frame => frame.sequence >= firstCaptureFrameSequence
+        && frame.sequence > clearedTraceSequence
+        && (startupFirstFrameSequence === null || frame.sequence < startupFirstFrameSequence));
+    // The backend can capture frames before the channel-open response installs
+    // their DBC. Wait for those opens before creating rows from the snapshot.
+    const pendingDbcs = new Set<Promise<void>>();
+    for (const frame of frames) {
+        lastTraceSequence = Math.max(lastTraceSequence, frame.sequence);
+        if (frame.dbc_revision === undefined) continue;
+        const channel = channels.get(frame.channel_handle);
+        if (channel?.opening && channel.dbc?.revision !== frame.dbc_revision && !channel.captureDbcs?.has(frame.dbc_revision)) {
+            pendingDbcs.add(channel.opening.finished);
+        }
+    }
+    if (pendingDbcs.size > 0) {
+        await Promise.all(pendingDbcs);
+        if (generation !== traceLoadGeneration || viewPaused) return false;
+    }
+    // The backend retains frames by time and the view retains them by row count.
+    // Keep both sources, including events that arrived while the request was pending.
+    const entriesBySequence = new Map(traceLocalBuffer.map(entry => [entry.sequence, entry]));
+    for (const f of frames) {
+        if (entriesBySequence.has(f.sequence)) continue;
         if (f.message_name) traceSeenMsgNames.add(f.message_name);
         traceSeenChannels.add(f.channel_handle);
         // Error rows have no real identifier — keep id 0 out of the filter menu.
-        if (f.error == null) traceSeenCanIds.add(f.can_id);
+        if (f.error == null) {
+            traceSeenCanIds.add(f.can_id);
+            if (!f.message_name) traceSeenNoMsg = true;
+        }
         if (f.j1939) {
             traceSeenPgns.add(f.j1939.pgn);
             traceSeenPrios.add(f.j1939.priority);
@@ -5474,34 +6175,56 @@ async function loadTraceFrames() {
         } else {
             traceSeenNoJ1939 = true;
         }
-        return {
+        const msg = dbcMessageFor(f.channel_handle, f.can_id, f.is_extended, f.dbc_message_id, f.dbc_revision);
+        entriesBySequence.set(f.sequence, {
+            sequence: f.sequence,
             channelHandle: f.channel_handle,
             canId: f.can_id,
             isExtended: f.is_extended,
+            format: f.format ?? "classical",
+            brs: f.brs ?? false,
+            esi: f.esi ?? false,
+            dbcMessage: msg,
+            dbcRevision: f.dbc_revision,
             dlc: f.dlc,
             data: f.data,
             messageName: f.message_name,
             timestampMs: f.timestamp_ms,
-            cycleTimeMs,
+            cycleTimeMs: f.cycle_time_ms,
             direction: f.direction,
             j1939: f.j1939 ?? null,
             reassembled: f.reassembled ?? false,
             error: f.error ?? null,
             // get_frames returns named signals; flatten to the interleaved
             // [value, raw] layout used everywhere else (same DBC order).
-            signals: interleaveFrameSignals(f),
-        };
-    }).reverse();
+            signals: interleaveFrameSignals(f, msg),
+        });
+    }
+    const entries = [...entriesBySequence.values()].sort((a, b) => b.sequence - a.sequence).slice(0, traceMaxRows);
+    if (entries.length === traceLocalBuffer.length && entries.every((entry, index) => entry === traceLocalBuffer[index])) return false;
+    traceLocalBuffer = entries;
     return true;
 }
 
+async function refreshAppendTrace() {
+    // The local buffer also holds the frozen rows while paused.
+    if (traceAppendRenderPending && traceTabActive) renderAppendTrace();
+    if (viewPaused) return;
+    const loaded = await loadTraceFrames().catch(e => {
+        log("debug", `Could not refresh Trace history: ${e}`);
+        return false;
+    });
+    if (loaded || (traceAppendRenderPending && !viewPaused)) renderAppendTrace();
+}
+
 function clearTrace() {
+    pendingTraceClear = null;
     ++traceLoadGeneration;
+    traceAppendRenderPending = false;
     destroyAllTracePlots();
     (document.getElementById("trace-tbody") as HTMLTableSectionElement).innerHTML = "";
     traceRowEls.clear();
     tracePendingOverwrite.clear();
-    traceLastTs.clear();
     traceSeenChannels.clear();
     traceSeenCanIds.clear();
     traceSeenMsgNames.clear();
@@ -5512,6 +6235,7 @@ function clearTrace() {
     traceSeenDas.clear();
     traceSeenNoJ1939 = false;
     traceLocalBuffer = [];
+    tracePendingAppend = [];
     updateTraceEmptyState();
 }
 
@@ -5520,7 +6244,7 @@ function refreshTraceFormat() {
     for (const tr of Array.from(tbody.rows)) {
         const bytes: number[] = JSON.parse((tr as HTMLTableRowElement).dataset.bytes ?? "[]");
         const dc = (tr as HTMLTableRowElement).querySelector<HTMLTableCellElement>('[data-col="data"]');
-        if (dc) dc.textContent = fmtData(bytes);
+        if (dc) updateTraceDataCell(dc, bytes);
     }
 }
 
@@ -5557,15 +6281,15 @@ function traceFilterCriteria(): { key: string; text: string; clear: () => void }
     addSet("da", "Destination", traceFilterDas, j1939(v => v === 255 ? "All (FFh)" : fmtJ1939Addr(v)), () => { traceFilterDas = null; });
     if (traceFilterBroadcast !== null) criteria.push({ key: "broadcast", text: `PGN type: ${traceFilterBroadcast ? "Broadcast" : "Destination-specific"}`, clear: () => { traceFilterBroadcast = null; } });
     for (const [key, label, value, clear] of [
-        ["dlc-min", "DLC ≥", traceFilterDlcMin, () => { traceFilterDlcMin = null; }],
-        ["dlc-max", "DLC ≤", traceFilterDlcMax, () => { traceFilterDlcMax = null; }],
+        ["dlc-min", "Bytes ≥", traceFilterDlcMin, () => { traceFilterDlcMin = null; }],
+        ["dlc-max", "Bytes ≤", traceFilterDlcMax, () => { traceFilterDlcMax = null; }],
         ["cycle-min", "Cycle (ms) ≥", traceFilterCycleMin, () => { traceFilterCycleMin = null; }],
         ["cycle-max", "Cycle (ms) ≤", traceFilterCycleMax, () => { traceFilterCycleMax = null; }],
     ] as const) {
         if (value !== null) criteria.push({ key, text: `${label} ${value}`, clear });
     }
     traceFilterData.forEach((value, i) => {
-        if (value !== null) criteria.push({ key: `data-${i}`, text: `Data byte ${i}: 0x${value.toString(16).toUpperCase().padStart(2, "0")}`, clear: () => { traceFilterData[i] = null; } });
+        if (value !== null) criteria.push({ key: `data-${i}`, text: `Data byte ${i + 1}: 0x${value.toString(16).toUpperCase().padStart(2, "0")}`, clear: () => { traceFilterData[i] = null; } });
     });
     return criteria;
 }
@@ -5991,8 +6715,8 @@ function setupTraceHeaders() {
                 menu.appendChild(fmtRow);
                 const sep = document.createElement("div"); sep.className = "data-filter-sep"; menu.appendChild(sep);
 
-                // How many data byte positions to filter on. Default 8; raise it
-                // to match reassembled J1939 transport messages (dlc > 8).
+                // Start with eight filter positions and allow up to 64 for
+                // CAN FD and long J1939 transport messages.
                 const countRow = document.createElement("div"); countRow.className = "range-filter-row";
                 const countLbl = document.createElement("span"); countLbl.className = "range-filter-lbl"; countLbl.textContent = "Bytes:";
                 const countInp = document.createElement("input");
@@ -6011,12 +6735,12 @@ function setupTraceHeaders() {
                     inputs.length = 0;
                     for (let idx = 0; idx < traceFilterData.length; idx++) {
                         const cell = document.createElement("div"); cell.className = "data-filter-cell";
-                        const lbl = document.createElement("span"); lbl.className = "data-filter-lbl"; lbl.textContent = String(idx);
+                        const lbl = document.createElement("span"); lbl.className = "data-filter-lbl"; lbl.textContent = String(idx + 1);
                         const inp = document.createElement("input");
                         inp.type = "text"; inp.className = "data-filter-inp"; inp.placeholder = "—"; inp.maxLength = 4;
-                        inp.setAttribute("aria-label", `Data byte ${idx}`);
+                        inp.setAttribute("aria-label", `Data byte ${idx + 1}`);
                         const cur = traceFilterData[idx];
-                        if (cur !== null) inp.value = cur.toString(16).toUpperCase().padStart(2, "0");
+                        if (cur !== null) inp.value = `0x${cur.toString(16).toUpperCase().padStart(2, "0")}`;
                         inp.addEventListener("input", () => {
                             const val = parseByte(inp.value);
                             traceFilterData[idx] = val;
@@ -6041,7 +6765,7 @@ function setupTraceHeaders() {
                 });
                 menu.appendChild(grid);
                 const hint = document.createElement("div"); hint.className = "data-filter-hint";
-                hint.textContent = "hex (FF) or decimal (255), empty = any"; menu.appendChild(hint);
+                hint.textContent = "Hex (0x10 or FF), decimal (255), empty = any"; menu.appendChild(hint);
                 const clearBtn = document.createElement("button");
                 clearBtn.textContent = "Clear all"; clearBtn.className = "filter-ctrl-btn";
                 clearBtn.style.marginTop = "6px"; clearBtn.style.width = "100%";
@@ -6067,7 +6791,7 @@ function setupTraceHeaders() {
         } else if (key === "dlc") {
             onFilterOpen((e) => {
                 e.preventDefault();
-                showRangeFilterMenu(e.clientX, e.clientY, "DLC", traceFilterDlcMin, traceFilterDlcMax, (mn, mx) => {
+                showRangeFilterMenu(e.clientX, e.clientY, "Bytes", traceFilterDlcMin, traceFilterDlcMax, (mn, mx) => {
                     traceFilterDlcMin = mn; traceFilterDlcMax = mx; syncFilteredHeaders(); applyTraceFilter();
                 });
             });
@@ -6092,11 +6816,10 @@ function setupTraceHeaders() {
 // again closes it. The charts scroll continuously (requestAnimationFrame),
 // like the panes in the plot tab.
 
-interface TracePlot {
+interface TracePlot extends PlotSamples {
     chart: Chart;
     sigKey: string;
-    data: { x: number; y: number }[];
-    lastTs: number;
+    dirty?: boolean;
     /// Highlighted signal row the plot sits under.
     sigRow: HTMLTableRowElement;
 }
@@ -6111,11 +6834,9 @@ function rebuildTracePlotKeys() {
     tracePlotSigKeys = new Set([...tracePlots.values()].map(tp => tp.sigKey));
 }
 
-function pushTracePlotPoint(sigKey: string, tsMs: number, x: number, value: number) {
+function pushTracePlotPoint(sigKey: string, sequence: number, x: number, value: number) {
     for (const tp of tracePlots.values()) {
-        if (tp.sigKey !== sigKey || tsMs <= tp.lastTs) continue;
-        tp.lastTs = tsMs;
-        tp.data.push({ x, y: value });
+        if (tp.sigKey === sigKey && appendPlotPoint(tp, sequence, x, value)) tp.dirty = true;
     }
 }
 
@@ -6144,7 +6865,7 @@ function tracePlotTick() {
         tracePlotRaf = null;
         return;
     }
-    const now = (Date.now() - appStartTime) / 1000;
+    const now = plotWindowEnd();
     const cutoffX = now - windowSizeSec;
     let removed = false;
     for (const [plotTr, tp] of tracePlots) {
@@ -6154,14 +6875,15 @@ function tracePlotTick() {
             removed = true;
             continue;
         }
-        // Stopped, frozen (pause) or hidden (other tab): no scrolling; data
-        // keeps accumulating and the chart catches up when visible again.
-        if (!appRunning || viewPaused || !traceTabActive) continue;
-        while (tp.data.length > 0 && tp.data[0].x < cutoffX) tp.data.shift();
+        if (viewPaused || !traceTabActive || (!appRunning && !tp.dirty)) continue;
+        if (appRunning) {
+            while (tp.data.length > 0 && tp.data[0].x < cutoffX) tp.data.shift();
+        }
         const xs = (tp.chart.options.scales as any)["x"];
-        xs.min = Math.max(0, now - windowSizeSec);
+        xs.min = Math.max(0, cutoffX);
         xs.max = Math.max(windowSizeSec, now);
         tp.chart.update("none");
+        tp.dirty = false;
     }
     if (removed) rebuildTracePlotKeys();
     tracePlotRaf = requestAnimationFrame(tracePlotTick);
@@ -6171,7 +6893,7 @@ function startTracePlotLoop() {
     if (tracePlotRaf === null) tracePlotRaf = requestAnimationFrame(tracePlotTick);
 }
 
-async function toggleTracePlot(sigRow: HTMLTableRowElement, handle: number, msgId: number, sig: DbcSignal) {
+async function toggleTracePlot(sigRow: HTMLTableRowElement, handle: number, msgId: number, sig: DbcSignal, dbcRevision?: number) {
     // A plot row directly under the signal row means it's open: toggle off.
     const next = sigRow.nextElementSibling as HTMLTableRowElement | null;
     if (next?.dataset.sigplot) {
@@ -6203,9 +6925,9 @@ async function toggleTracePlot(sigRow: HTMLTableRowElement, handle: number, msgI
     plotTr.appendChild(td);
     sigRow.after(plotTr);
 
-    const sigKey = plotKey(handle, msgId, sig.name);
-    const data: { x: number; y: number }[] = [];
-    const now = (Date.now() - appStartTime) / 1000;
+    const sigKey = plotKey(handle, msgId, sig.name, dbcRevision);
+    const data: PlotPoint[] = [];
+    const now = plotWindowEnd();
     const chart = new Chart(canvas, {
         type: "line",
         data: {
@@ -6245,26 +6967,21 @@ async function toggleTracePlot(sigRow: HTMLTableRowElement, handle: number, msgI
     } as any);
 
     sigRow.classList.add("te-plotted");
-    const tp: TracePlot = { chart, sigKey, data, lastTs: 0, sigRow };
+    const tp: TracePlot = { chart, sigKey, data, sigRow };
     tracePlots.set(plotTr, tp);
     rebuildTracePlotKeys();
     startTracePlotLoop();
 
-    // Seed with buffered history. Live points arriving while we await are
-    // appended by onCanFrameBatch and are newer than anything returned here.
+    // Merge buffered history with any live points received during the request.
     try {
-        const history = await invoke<Array<{ timestamp_ms: number; value: number }>>(
-            "get_signal_history", { handle, messageId: msgId, signalName: sig.name, sinceMs: 0 },
+        const captureStart = appStartTime;
+        const firstSequence = firstCaptureFrameSequence;
+        const history = await invoke<SignalSample[]>(
+            "get_signal_history", { handle, messageId: msgId, signalName: sig.name, sinceMs: 0, dbcRevision },
         );
         if (tracePlots.get(plotTr) !== tp) return; // closed while awaiting
-        const liveStart = tp.data[0]?.x ?? Infinity;
-        const older = history
-            .map(s => ({ ts: s.timestamp_ms, x: (s.timestamp_ms - appStartTime) / 1000, y: s.value }))
-            .filter(p => p.x < liveStart);
-        if (older.length > 0) {
-            tp.data.unshift(...older.map(p => ({ x: p.x, y: p.y })));
-            tp.lastTs = Math.max(tp.lastTs, older[older.length - 1].ts);
-        }
+        mergePlotHistory(tp, history, captureStart, firstSequence);
+        tp.chart.data.datasets[0].data = tp.data;
         tp.chart.update("none");
     } catch {
         // History is best-effort; the plot still fills from live frames.
@@ -6276,18 +6993,14 @@ async function toggleTracePlot(sigRow: HTMLTableRowElement, handle: number, msgI
 function expandTraceRow(tr: HTMLTableRowElement) {
     if (!tr.classList.contains("dbc-match") || tr.classList.contains("trace-row-expanded")) return;
 
-    const trHandle = parseInt(tr.dataset.channelHandle ?? "0");
-    const canId = parseInt(tr.dataset.canid ?? "0");
-    const msg = dbcMessageFor(trHandle, canId, tr.dataset.ext === "1");
+    const decoded = traceRowDecoded.get(tr);
+    const msg = decoded?.dbcMessage;
     if (!msg) return;
-    // Interleaved [value, raw] pairs, index-aligned with msg.signals.
-    const vals = traceRowSignals.get(tr) ?? [];
+    const vals = decoded.signals;
+    const trHandle = parseInt(tr.dataset.channelHandle ?? "0");
 
     const expandTr = document.createElement("tr");
     expandTr.dataset.expand = "1";
-    // Identity for the inline signal plots (DBC message id, not the wire id).
-    expandTr.dataset.handle = String(trHandle);
-    expandTr.dataset.msgid = String(msg.key ?? msg.id);
     const td = document.createElement("td");
     td.colSpan = visibleTraceCols().length;
     td.className = "trace-expand-cell";
@@ -6306,18 +7019,19 @@ function expandTraceRow(tr: HTMLTableRowElement) {
         const hasVal = 2 * i + 1 < vals.length && vals[2 * i] != null;
         // DBC message id, not the wire id — matches the keys written by
         // onCanFrameBatch (J1939 wire ids embed the sender's address).
-        const key = plotKey(trHandle, msg.key ?? msg.id, sig.name);
+        const key = plotKey(trHandle, msg.key ?? msg.id, sig.name, decoded.dbcRevision);
         const mn = signalMinValues.get(key);
         const mx = signalMaxValues.get(key);
         const fmt = (v: number | undefined) => v !== undefined ? formatSigValue(v, "") : "—";
         const rawTip = (v: number | undefined) => v !== undefined ? ` data-tip="Raw: ${physToRaw(sig, v)}"` : "";
-        html += `<tr data-sig="${sig.name}">
-        <td class="te-name" title="Click to plot">${sig.name}</td>
+        const name = escapeHtml(sig.name);
+        html += `<tr data-sig="${name}">
+        <td class="te-name" title="Click to plot">${name}</td>
         <td class="te-val"${hasVal ? ` data-tip="Raw: ${vals[2 * i + 1]}"` : ""}>${hasVal ? formatSigValue(vals[2 * i]!, "") : "—"}</td>
         <td class="te-min"${rawTip(mn)}>${fmt(mn)}</td>
         <td class="te-max"${rawTip(mx)}>${fmt(mx)}</td>
-        <td class="te-unit">${sig.unit || "—"}</td>`
-            + (hasEnums ? `<td class="te-enum">${hasVal ? (enumLabelForRaw(sig, vals[2 * i + 1]!) || "—") : "—"}</td>` : "")
+        <td class="te-unit">${escapeHtml(sig.unit || "—")}</td>`
+            + (hasEnums ? `<td class="te-enum">${hasVal ? escapeHtml(enumLabelForRaw(sig, vals[2 * i + 1]!) || "—") : "—"}</td>` : "")
             + '<td class="te-fill"></td>'
             + `</tr>`;
     }
@@ -6333,15 +7047,26 @@ function collapseTraceRow(tr: HTMLTableRowElement, expandTr: HTMLTableRowElement
     for (const plotTr of [...tracePlots.keys()]) {
         if (expandTr.contains(plotTr)) destroyTracePlot(plotTr);
     }
+    if (tipTarget && expandTr.contains(tipTarget)) hideTooltip();
     expandTr.remove();
     tr.classList.remove("trace-row-expanded");
+}
+
+function traceSignalForRow(sigRow: HTMLTableRowElement) {
+    const expandTr = sigRow.closest<HTMLTableRowElement>("tr[data-expand]");
+    const frame = expandTr?.previousElementSibling as HTMLTableRowElement | null | undefined;
+    const decoded = frame ? traceRowDecoded.get(frame) : undefined;
+    const msg = decoded?.dbcMessage;
+    const sig = msg?.signals.find(s => s.name === sigRow.dataset.sig);
+    if (!frame || !decoded || !msg || !sig) return null;
+    return { handle: Number(frame.dataset.channelHandle), messageId: msg.key ?? msg.id, sig, dbcRevision: decoded.dbcRevision };
 }
 
 function setupTrace() {
     rebuildTraceColumns();
     updateTraceEmptyState();
 
-    document.getElementById("btn-clear-trace")!.addEventListener("click", clearTrace);
+    document.getElementById("btn-clear-trace")!.addEventListener("click", () => clearCapturedTrace());
 
     // Expand/collapse every decoded (DBC-matched) row currently in the table.
     document.getElementById("btn-trace-expand-all")!.addEventListener("click", () => {
@@ -6419,14 +7144,8 @@ function setupTrace() {
         // Click on a signal row inside an expansion: toggle its inline plot.
         const sigRow = target.closest<HTMLTableRowElement>(".trace-expand-table tbody tr");
         if (sigRow) {
-            const expandTr = sigRow.closest<HTMLTableCellElement>("td.trace-expand-cell")?.parentElement as HTMLTableRowElement | null;
-            if (expandTr?.dataset.expand && sigRow.dataset.sig) {
-                const handle = parseInt(expandTr.dataset.handle ?? "0");
-                const msgId = parseInt(expandTr.dataset.msgid ?? "0");
-                const sig = channels.get(handle)?.dbc?.messages[msgId]?.signals
-                    .find((s: DbcSignal) => s.name === sigRow.dataset.sig);
-                if (sig) toggleTracePlot(sigRow, handle, msgId, sig);
-            }
+            const signal = traceSignalForRow(sigRow);
+            if (signal) toggleTracePlot(sigRow, signal.handle, signal.messageId, signal.sig, signal.dbcRevision);
             return;
         }
 
@@ -6446,16 +7165,11 @@ function setupTrace() {
         const target = e.target as HTMLElement;
         const sigRow = target.closest<HTMLTableRowElement>(".trace-expand-table tbody tr");
         if (!sigRow) return;
-        const expandTr = sigRow.closest<HTMLTableCellElement>("td.trace-expand-cell")?.parentElement as HTMLTableRowElement | null;
-        if (!expandTr?.dataset.expand || !sigRow.dataset.sig) return;
-        const handle = parseInt(expandTr.dataset.handle ?? "0");
-        const msgId = parseInt(expandTr.dataset.msgid ?? "0");
-        const sig = channels.get(handle)?.dbc?.messages[msgId]?.signals
-            .find((s: DbcSignal) => s.name === sigRow.dataset.sig);
-        if (!sig) return;
+        const signal = traceSignalForRow(sigRow);
+        if (!signal) return;
         e.preventDefault();
         showContextMenu(e.clientX, e.clientY, [
-            { label: "Add to Plot", action: () => addSignalToNewPlotFromTrace(handle, sig) },
+            { label: "Add to Plot", action: () => addSignalToNewPlotFromTrace(signal.handle, signal.sig, signal.dbcRevision) },
         ]);
     });
 
@@ -6464,8 +7178,15 @@ function setupTrace() {
     updateTraceModeControls();
 
     document.getElementById("input-trace-max")!.addEventListener("change", (e) => {
-        traceMaxRows = parseInt((e.target as HTMLInputElement).value) || 100;
-        while (traceLocalBuffer.length > traceMaxRows) traceLocalBuffer.pop();
+        const input = e.target as HTMLInputElement;
+        const min = Number(input.min);
+        const max = Number(input.max);
+        const previousLimit = traceMaxRows;
+        traceMaxRows = Math.max(min, Math.min(max, Math.trunc(input.valueAsNumber) || min));
+        input.value = String(traceMaxRows);
+        trimTraceRows();
+        updateTraceEmptyState();
+        if (traceMaxRows > previousLimit && traceMode === "append") void refreshAppendTrace();
         scheduleAutoSave("trace max rows changed");
     });
 
@@ -6519,7 +7240,11 @@ function setTraceMode(mode: TraceMode) {
     if (traceMode === mode) return;
     traceMode = mode;
     updateTraceModeControls();
+    // Carry an in-flight Clear over to the newly selected Trace mode.
+    const clearing = pendingTraceClear;
     clearTrace();
+    pendingTraceClear = clearing;
+    if (mode === "append") void refreshAppendTrace();
 }
 
 // Rewrite every rendered sidebar row from the latest value maps. Used on resume
@@ -6541,8 +7266,13 @@ function refreshSidebarValues() {
 
 function resumeFromPause() {
     // Sidebar values/min/max were frozen during the pause; snap them to current.
+    const pausedDbcs = sidebarSnapshot?.dbcs;
     sidebarSnapshot = null;
-    refreshSidebarValues();
+    if (pausedDbcs && selectedChannel !== null && pausedDbcs.get(selectedChannel) !== channels.get(selectedChannel)?.dbc) {
+        renderDbcTree((document.getElementById("signal-search") as HTMLInputElement).value);
+    } else {
+        refreshSidebarValues();
+    }
 
     // Flush pending trace updates
     const tbody = document.getElementById("trace-tbody") as HTMLTableSectionElement;
@@ -6561,24 +7291,14 @@ function resumeFromPause() {
         applyTraceSort();
         updateTraceEmptyState();
     } else {
-        // Re-render visible rows from the backend (newest first after refresh).
-        loadTraceFrames().then(loaded => {
-            if (!loaded) return;
-            destroyAllTracePlots();
-            tbody.innerHTML = "";
-            const frag = document.createDocumentFragment();
-            let count = 0;
-            for (const e of traceLocalBuffer) {
-                if (count >= traceMaxRows) break;
-                if (traceRowVisible(e.channelHandle, e.canId, e.data, e.direction, e.cycleTimeMs, e.dlc, e.messageName, e.j1939)) {
-                    frag.appendChild(buildTraceRow(e));
-                    count++;
-                }
-            }
-            tbody.appendChild(frag);
-            applyTraceSort();
+        if (tracePendingAppend.length > 0) {
+            const pending = tracePendingAppend.reverse();
+            tracePendingAppend = [];
+            appendTraceEntries(pending);
+            if (traceTabActive) applyTraceSort();
             updateTraceEmptyState();
-        });
+        }
+        void refreshAppendTrace();
     }
 
     // Bring all plot panes up to date with accumulated data; clear any zoom.
@@ -6587,6 +7307,7 @@ function resumeFromPause() {
         const seriesArray = [...pane.series.values()];
         for (let i = 0; i < seriesArray.length; i++) {
             seriesArray[i].frozenData = null;
+            delete seriesArray[i].frozenUnit;
             const ds = pane.chart.data.datasets[i] as any;
             if (ds) ds.data = seriesArray[i].data;
         }
@@ -6681,10 +7402,7 @@ function startBusStatsPoll() {
 function stopBusStatsPoll() {
     if (busStatsTimer) { clearInterval(busStatsTimer); busStatsTimer = null; }
     // Removing a hovered chip fires no mouseout — hide its tooltip explicitly.
-    if (tipTarget && tipTarget.closest("#bus-stats")) {
-        tipTarget = null;
-        if (tooltipEl) tooltipEl.style.display = "none";
-    }
+    if (tipTarget?.closest("#bus-stats")) hideTooltip();
     document.getElementById("bus-stats")!.innerHTML = "";
 }
 
@@ -6722,7 +7440,7 @@ function renderBusStats(stats: BusStats[]) {
         const load = s.bus_load?.toFixed(1);
         const tipLines = [
             channelName(s.channel_handle),
-            load == null ? "Bus load unavailable (bitrate unknown)" : `Bus load: ${load} % (estimated)`,
+            load == null ? (channels.get(s.channel_handle)?.config.mode === "fd" ? "Bus load estimate unavailable for CAN FD" : "Bus load unavailable (bitrate unknown)") : `Bus load: ${load} % (estimated)`,
             `RX: ${s.rx_fps.toFixed(0)} f/s · TX: ${s.tx_fps.toFixed(0)} f/s`,
             `Error frames: ${s.error_frames}`,
         ];
@@ -6912,9 +7630,12 @@ window.addEventListener("DOMContentLoaded", async () => {
             document.getElementById(`tab-${btn.dataset.tab}`)!.classList.add("active");
             plotTabActive = btn.dataset.tab === "plot";
             traceTabActive = btn.dataset.tab === "trace";
-            if (plotTabActive && appRunning && !viewPaused) startScrollLoop();
-            if (traceTabActive && appRunning) {
-                loadTraceFrames().then(loaded => { if (loaded) applyTraceFilter(); });
+            if (plotTabActive && !viewPaused) {
+                if (appRunning) startScrollLoop();
+                else for (const pane of plotPanes) markPaneDirty(pane);
+            }
+            if (traceTabActive && traceMode === "append") {
+                void refreshAppendTrace();
             }
         });
     });
@@ -6951,13 +7672,11 @@ window.addEventListener("DOMContentLoaded", async () => {
     document.getElementById("btn-channel-cancel")!.addEventListener("click", () => chanDialog.close());
     document.getElementById("form-channel")!.addEventListener("submit", async (e) => { e.preventDefault(); await applyChannelDialog(); });
 
-    // Bitrate custom field toggle
-    document.getElementById("select-bitrate")!.addEventListener("change", (e) => {
-        const v = (e.target as HTMLSelectElement).value;
-        const customInput = document.getElementById("input-bitrate-custom") as HTMLInputElement;
-        customInput.style.display = v === "custom" ? "" : "none";
-        if (v !== "custom") customInput.value = "";
-    });
+    document.getElementById("select-can-mode")!.addEventListener("change", updateChannelTimingInDialog);
+
+    document.getElementById("select-bitrate")!.addEventListener("change", updateChannelTimingInDialog);
+    document.getElementById("input-bitrate-custom")!.addEventListener("input", updateChannelTimingInDialog);
+    document.getElementById("input-data-bitrate")!.addEventListener("input", updateChannelTimingInDialog);
 
     // DBC browse in dialog
     document.getElementById("btn-browse-dbc")!.addEventListener("click", async () => {

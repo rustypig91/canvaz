@@ -8,17 +8,44 @@ import ts from "typescript";
 // Tauri IPC. No CAN driver or physical interface is needed for these scenarios.
 const source = ts.createSourceFile("main.ts", readFileSync(new URL("../src/main.ts", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
 function harness(names, globals) {
-    names = [...new Set([...names, "savedDbcMessage", "dbcMessageId", "simMessageSettings"])];
+    names = [...new Set([...names, "savedDbcMessage", "dbcMessageId", "simMessageSettings", "defaultSimFormat", "restoreSimMessageTransmission"])];
     const functions = source.statements.filter(n => ts.isFunctionDeclaration(n) && names.includes(n.name?.text));
     assert.equal(functions.length, names.length);
-    const code = ts.transpileModule(functions.map(n => n.getText(source)).join("\n"), {
+    const constants = source.statements.filter(n => ts.isVariableStatement(n)
+        && n.declarationList.declarations.some(d => d.name.getText(source) === "FD_LENGTHS"));
+    const code = ts.transpileModule([...constants, ...functions].map(n => n.getText(source)).join("\n"), {
         compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
     }).outputText;
-    const context = vm.createContext({ pendingPaneSignals: [], pendingSimMessages: [], startingCapture: null, stoppingCapture: null, ...globals });
+    const context = vm.createContext({ pendingPaneSignals: [], pendingSimMessages: [], startingCapture: null, startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(), startupFirstFrameSequence: null, startupPreviousChannels: null, firstCaptureFrameSequence: 0, stoppingCapture: null, traceMode: "overwrite", ...globals });
     vm.runInContext(code, context);
     return context;
 }
 const config = () => ({ name: "USB CAN", backend: "kvaser", dbc_path: "vehicle.dbc", bitrate: 500000, protocol: null, listen_only: false });
+
+test("channel list renders DBC filenames and offline errors as text", async () => {
+    const rows = [];
+    const channelConfig = { ...config(), dbc_path: '/dbcs/engine "R&D" <rev>.dbc' };
+    const control = { addEventListener() {} };
+    const ctx = harness(["renderChannelList", "escapeHtml"], {
+        channels: new Map([[7, { config: channelConfig, info: channelConfig, available: true }]]),
+        ghostChannels: [{ config: { ...channelConfig, backend: "CAN <adapter>" }, error: 'Driver "R&D" unavailable' }],
+        selectedChannel: 7, channelName: () => channelConfig.name,
+        updateSimTxStatus() {}, updateTraceEmptyState() {},
+        document: {
+            getElementById: () => ({ appendChild: row => rows.push(row.innerHTML) }),
+            createElement: () => ({ ...control, dataset: {}, querySelector: () => control }),
+        },
+    });
+
+    await ctx.renderChannelList();
+    assert.equal(rows.length, 2);
+    for (const row of rows) {
+        assert.ok(row.includes('title="/dbcs/engine &quot;R&amp;D&quot; &lt;rev&gt;.dbc"'));
+        assert.ok(row.includes('>engine &quot;R&amp;D&quot; &lt;rev&gt;.dbc</span>'));
+    }
+    assert.ok(rows[1].includes('title="Driver &quot;R&amp;D&quot; unavailable"'));
+    assert.ok(rows[1].includes(' CAN &lt;adapter&gt;</span>'));
+});
 
 test("missing hardware still registers a normal channel and loads its DBC", async () => {
     const dbc = { messages: { 123: { id: 123, name: "Engine", signals: [] } } };
@@ -78,7 +105,9 @@ test("hardware refresh preserves offline channel data and reconnects the same ha
     let available = false;
     const ctx = harness(["refreshHardware"], {
         channels: new Map([[7, ch]]), ghostChannels: [], simEntries: new Map(), renderChannelList: () => {},
-        invoke: async () => [{ old_handle: 7, new_handle: 7, backend: "kvaser", available }],
+        invoke: async () => ({
+            remapped: [{ old_handle: 7, new_handle: 7, backend: "kvaser", available }], first_frame_sequence: null,
+        }),
         log: () => assert.fail("Hardware refresh must not report missing interfaces as errors"),
     });
     assert.equal(await ctx.refreshHardware(), true);
@@ -169,7 +198,7 @@ test("saving partially restored panes retains both pending and visible signals a
     const project = ctx.buildProject();
     assert.equal(project.plot_panes.length, 1);
     assert.deepEqual(JSON.parse(JSON.stringify(project.plot_panes[0].signals)), [saved,
-        { signal_name: "Speed", channel: "kvaser:USB CAN", message_id: 456 }]);
+        { signal_name: "Speed", channel: "kvaser:USB CAN", message_id: 456, message_is_extended: false }]);
     assert.equal(project.simulate_raw_frames[0].channel, "pcan:Missing");
 });
 
@@ -185,7 +214,7 @@ test("saving and reopening with a partial DBC retains values and generators for 
     const ctx = harness(["restoreProjectEntries", "buildProject", "reconcileSimMessages"], {
         ...filters, channels: new Map([[7, channel]]), ghostChannels: [], simEntries: new Map(),
         plotPanes: [], msgEntryCounter: 0,
-        pendingSimMessages: [{ channel: "remote", message_id: 123, period_ms: 100, running: true, signals: [
+        pendingSimMessages: [{ channel: "remote", message_id: 123, message_is_extended: false, period_ms: 100, running: true, signals: [
             { name: "Keep", value: 3 }, { name: "Temporary", value: 12, generator },
         ] }],
         idToHandle: () => 7, handleToId: () => "remote",
@@ -200,6 +229,7 @@ test("saving and reopening with a partial DBC retains values and generators for 
     entry.signals[0].value = 7;
     const project = JSON.parse(JSON.stringify(ctx.buildProject()));
     assert.equal(project.simulate_messages[0].signals.length, 2);
+    assert.equal(project.simulate_messages[0].message_is_extended, false);
     ctx.simEntries.clear();
     ctx.pendingSimMessages = project.simulate_messages;
     await ctx.restoreProjectEntries();
@@ -211,6 +241,35 @@ test("saving and reopening with a partial DBC retains values and generators for 
     assert.deepEqual(restored.signals[1].gen, generator);
     assert.equal(restored.running, true);
     assert.equal(restored.unresolvedSignals.length, 0);
+});
+
+test("a DBC frame format change disarms a saved or reconnecting simulation", async () => {
+    const message = { id: 123, name: "Engine", dlc: 8, frame_format: "fd", signals: [] };
+    const channel = { dbc: { messages: { 123: message } } };
+    const ctx = harness(["restoreProjectEntries", "reconcileSimMessages"], {
+        channels: new Map([[7, channel]]), pendingPaneSignals: [], simEntries: new Map(), msgEntryCounter: 0,
+        pendingSimMessages: [
+            { channel: "can", message_id: 123, format: "classical", running: true, period_ms: 100, signals: [] },
+            { channel: "can", message_id: 123, format: "fd", brs: true, running: true, period_ms: 200, signals: [] },
+        ],
+        idToHandle: () => 7,
+        document: { getElementById: () => ({ appendChild() {}, querySelector: () => null }) },
+        createSimEntryEl: () => ({}), renderSimEntries() {}, updateSignalHighlights() {},
+    });
+    await ctx.restoreProjectEntries();
+    const [changed, unchanged] = ctx.simEntries.values();
+    assert.equal(changed.format, "fd");
+    assert.equal(changed.running, false);
+    assert.match(changed.txError, /DBC frame format changed/);
+    assert.equal(unchanged.running, true);
+    assert.equal(unchanged.brs, true);
+
+    message.frame_format = "classical";
+    ctx.reconcileSimMessages(7);
+    assert.equal(unchanged.format, "classical");
+    assert.equal(unchanged.running, false);
+    assert.equal(unchanged.brs, false);
+    assert.match(unchanged.txError, /DBC frame format changed/);
 });
 
 test("plot restoration autosaves retain unresolved entries in this pane and later panes", async () => {
@@ -289,7 +348,7 @@ test("history completion skips closed charts and continues restoring the remaini
     let finishHistory;
     const history = new Promise(resolve => { finishHistory = resolve; });
     const rendered = [];
-    const ctx = harness(["restoreProjectEntries", "addSignalToPane", "closePlotPane"], {
+    const ctx = harness(["restoreProjectEntries", "addSignalToPane", "mergePlotHistory", "loadPlotSeriesHistory", "closePlotPane"], {
         channels: new Map([[7, { dbc: { messages: { 123: { signals: [signal] } } } }]]),
         plotPanes: [first, second], pendingPaneSignals: [[saved], [saved]],
         idToHandle: () => 7, plotKey: () => "rpm", pickPlotColor: () => "red", appStartTime: 0,
@@ -302,7 +361,7 @@ test("history completion skips closed charts and continues restoring the remaini
     });
     const restoring = ctx.restoreProjectEntries();
     ctx.closePlotPane("first");
-    finishHistory([{ timestamp_ms: 1000, value: 900 }]);
+    finishHistory([{ sequence: 1, timestamp_ms: 1000, value: 900 }]);
     await restoring;
     assert.deepEqual(rendered, ["second"]);
     assert.equal(second.series.get("rpm").lastValue, 900);
@@ -317,7 +376,7 @@ test("Start preserves duplicate offline channels, dependent entries and saved ID
         const entries = [[7, original], [8, duplicate]];
         const simulated = { kind: "message", channel: 8, messageId: 123, signals: [], running: false };
         const raw = { kind: "raw", channel: 8, running: false };
-        const plotted = { channel: 8, timestamps: [], data: [] };
+        const plotted = { channel: 8, data: [] };
         const pane = { series: new Map([["rpm", plotted]]), chart: { options: { scales: { x: {} } }, update: () => {} } };
         let reconnected = false;
         const opened = [];
@@ -327,20 +386,25 @@ test("Start preserves duplicate offline channels, dependent entries and saved ID
             simEntries: new Map([["message", simulated], ["raw", raw]]), plotPanes: [pane],
             document: { getElementById: () => element },
             appRunning: false, appStartTime: 0, traceFilterMsgNames: null,
-            signalLastValues: new Map(), signalLastRaw: new Map(), signalMinValues: new Map(), signalMaxValues: new Map(),
+            signalLastValues: new Map(), signalLastRaw: new Map(), signalLastSequences: new Map(), signalMinValues: new Map(), signalMaxValues: new Map(),
             viewPaused: false, sidebarSnapshot: null, windowSizeSec: 10,
             renderDbcTree: () => {}, updatePauseViewBtn: () => {}, setPaneCursors: () => {}, clearPaneZoom: () => {},
             updateSimTxStatus() {}, restoreProjectEntries: async () => {}, clearTrace: () => {}, startScrollLoop: () => {}, startBusStatsPoll: () => {}, log: () => {},
             openChannelByHandle: async handle => { opened.push(handle); return true; },
             invoke: async (command) => {
-                if (command === "reload_backends") return [
-                    { old_handle: 7, new_handle: 7, backend: "kvaser", available: true },
-                    { old_handle: 8, new_handle: reconnected ? 8 : 7, backend: reconnected ? "pcan" : "kvaser", available: true },
-                ];
+                if (command === "finish_capture_start") return Date.now();
+                if (command === "reload_backends") return {
+                    first_frame_sequence: 1,
+                    remapped: [
+                        { old_handle: 7, new_handle: 7, backend: "kvaser", available: true },
+                        { old_handle: 8, new_handle: reconnected ? 8 : 7, backend: reconnected ? "pcan" : "kvaser", available: true },
+                    ],
+                };
                 assert.fail(command);
             },
         });
         await ctx.startApp();
+        assert.equal(ctx.firstCaptureFrameSequence, 1);
         assert.deepEqual(opened, [7]);
         assert.equal(ctx.channels.size, 2);
         assert.equal(ctx.channels.get(7).config, original.config);
@@ -367,11 +431,12 @@ test("Start preserves duplicate offline channels, dependent entries and saved ID
 
 test("one-shot simulation sends only on an open channel and preserves offline settings", async () => {
     for (const kind of ["message", "raw"]) {
-        const entry = { kind, channel: 7, messageId: 123, canId: 123, data: [1, 2, 3], dlc: 2, isExtended: true, running: true, periodicHandle: null };
+        const entry = { kind, channel: 7, messageId: 123, canId: 123, data: [1, 2, 3], dlc: 2, format: "classical", isExtended: true, running: true, periodicHandle: null };
         const before = structuredClone(entry);
         const calls = [], warnings = [];
-        const ctx = harness(["sendSimOnce"], {
-            simEntries: new Map([["entry", entry]]), channels: new Map([[7, { open: false }]]),
+        const ctx = harness(["sendSimOnce", "simFormatError"], {
+            appRunning: true, simEntries: new Map([["entry", entry]]),
+            channels: new Map([[7, { open: false, config: { mode: "classical" } }]]),
             invoke: async (command, args) => calls.push({ command, args }),
             log: (level, message) => warnings.push({ level, message }),
             simSignalValues: () => ({ RPM: 900 }), simGenerators: () => [],
@@ -400,7 +465,9 @@ test("backend migration preserves pending entries until their DBC becomes readab
         ghostChannels: [], pendingPaneSignals: [[savedSignal, unrelated]], pendingSimMessages: [savedMessage],
         plotPanes: [{ id: 1 }], simEntries: new Map(), msgEntryCounter: 0,
         renderChannelList() {}, log: () => assert.fail("Refresh should succeed"),
-        invoke: async () => [{ old_handle: 7, new_handle: 7, backend: "pcan", available: true }],
+        invoke: async () => ({
+            remapped: [{ old_handle: 7, new_handle: 7, backend: "pcan", available: true }], first_frame_sequence: null,
+        }),
         addSignalToPane: async (...args) => added.push(args),
         document: { getElementById: () => ({ appendChild() {} }) },
         createSimEntryEl: () => ({}), renderSimEntries() {}, updateSignalHighlights() {},
@@ -436,7 +503,7 @@ test("raw simulation keeps a ghost channel id and reconnects when hardware appea
         sigKeyCache: new Map(), pgnMapCache: new Map(),
         renderChannelList() {}, renderSimEntries: () => { rendered++; }, log: () => assert.fail("Refresh should succeed"),
         invoke: async command => {
-            if (command === "reload_backends") return [];
+            if (command === "reload_backends") return { remapped: [], first_frame_sequence: null };
             if (command === "create_channel") return { handle: 8, backend: "pcan", available: true };
             assert.fail(command);
         },
