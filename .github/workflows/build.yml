@@ -59,9 +59,9 @@ jobs:
 
       - uses: tauri-apps/tauri-action@v0
         id: tauri
-        # AppImage bundling downloads external tools. Retry once on Linux so a
-        # transient download failure doesn't discard a successful compilation.
-        continue-on-error: ${{ runner.os == 'Linux' }}
+        # AppImage and Windows bundling download external tools. Retry once
+        # when a transient download failure interrupts packaging.
+        continue-on-error: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # On a tag build, pin the in-app version to the tag so it isn't marked
@@ -71,8 +71,8 @@ jobs:
         with:
           args: ${{ matrix.args }}
 
-      - name: Retry Linux build and packaging
-        if: ${{ !cancelled() && runner.os == 'Linux' && steps.tauri.outcome == 'failure' }}
+      - name: Retry build and packaging
+        if: ${{ !cancelled() && steps.tauri.outcome == 'failure' }}
         uses: tauri-apps/tauri-action@v0
         id: tauri-retry
         env:

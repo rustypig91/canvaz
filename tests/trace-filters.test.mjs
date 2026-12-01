@@ -5,7 +5,7 @@ import vm from "node:vm";
 import ts from "typescript";
 
 const source = ts.createSourceFile("main.ts", readFileSync(new URL("../src/main.ts", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
-const names = ["traceFilterCriteria", "anyFilterActive", "clearAllFilters", "setupTraceHeaders"];
+const names = ["traceFilterCriteria", "anyFilterActive", "clearAllFilters", "parseByte", "setupTraceHeaders"];
 const code = ts.transpileModule(source.statements.filter(n => ts.isFunctionDeclaration(n) && names.includes(n.name?.text)).map(n => n.getText(source)).join("\n"), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
 function harness() {
     const context = vm.createContext({
@@ -53,6 +53,16 @@ test("clear all removes every criterion and preserves byte count", () => {
     assert.equal(h.traceFilterCriteria().length, 0);
     assert.equal(h.traceFilterData.length, 64);
     assert.equal(h.anyFilterActive(), false);
+});
+
+test("data byte filters distinguish decimal and hexadecimal and reject partial values", () => {
+    const h = harness();
+    for (const [input, value] of [["10", 10], ["0x10", 16], ["0X09", 9], ["FF", 255], ["255", 255]]) {
+        assert.equal(h.parseByte(input), value, input);
+    }
+    for (const input of ["", "0x", "0xGG", "1.5", "1 2", "12G", "-1", "256"]) {
+        assert.equal(h.parseByte(input), null, input);
+    }
 });
 
 for (const focusedInSummary of [true, false]) {

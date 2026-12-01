@@ -5328,11 +5328,11 @@ function fmtElapsed(ts: number): string {
 
 function parseByte(s: string): number | null {
     s = s.trim();
-    if (!s) return null;
-    const n = (s.startsWith("0x") || /[a-fA-F]/.test(s))
-        ? parseInt(s.replace(/^0x/i, ""), 16)
-        : parseInt(s, 10);
-    return (isNaN(n) || n < 0 || n > 255) ? null : n;
+    if (/^\d+$/.test(s)) {
+        const n = Number(s);
+        return n <= 255 ? n : null;
+    }
+    return /^(?:0x)?[0-9a-f]{1,2}$/i.test(s) ? parseInt(s, 16) : null;
 }
 
 function traceRowVisible(channelHandle: number, canId: number, bytes: number[], dir: string, cycleMs: number | null, dlc: number, msgName: string | null = null, j1939: J1939Info | null = null): boolean {
@@ -6664,7 +6664,7 @@ function setupTraceHeaders() {
                         inp.type = "text"; inp.className = "data-filter-inp"; inp.placeholder = "—"; inp.maxLength = 4;
                         inp.setAttribute("aria-label", `Data byte ${idx + 1}`);
                         const cur = traceFilterData[idx];
-                        if (cur !== null) inp.value = cur.toString(16).toUpperCase().padStart(2, "0");
+                        if (cur !== null) inp.value = `0x${cur.toString(16).toUpperCase().padStart(2, "0")}`;
                         inp.addEventListener("input", () => {
                             const val = parseByte(inp.value);
                             traceFilterData[idx] = val;
@@ -6689,7 +6689,7 @@ function setupTraceHeaders() {
                 });
                 menu.appendChild(grid);
                 const hint = document.createElement("div"); hint.className = "data-filter-hint";
-                hint.textContent = "hex (FF) or decimal (255), empty = any"; menu.appendChild(hint);
+                hint.textContent = "Hex (0x10 or FF), decimal (255), empty = any"; menu.appendChild(hint);
                 const clearBtn = document.createElement("button");
                 clearBtn.textContent = "Clear all"; clearBtn.className = "filter-ctrl-btn";
                 clearBtn.style.marginTop = "6px"; clearBtn.style.width = "100%";
