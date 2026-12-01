@@ -151,7 +151,9 @@ interface CanFrameEvent {
 
 interface J1939Info { pgn: number; priority: number; sa: number; da: number; }
 
-interface PlotSignalEntry { signal_name: string; channel: string; message_id?: number; message_is_extended?: boolean; }
+interface PlotSignalEntry {
+    signal_name: string; channel: string; message_id?: number; message_is_extended?: boolean; legacy_dbc_key?: boolean;
+}
 interface PlotPaneConfig {
     signals: PlotSignalEntry[]; interpolation?: string; show_points?: boolean;
     // Manual Y-axis lock; both set = locked, absent = auto-scale.
@@ -188,6 +190,7 @@ interface SimMessageConfig {
     format?: FrameFormat | null;
     brs?: boolean;
     channel: string; message_id: number; message_is_extended?: boolean; period_ms: number; running?: boolean;
+    legacy_dbc_key?: boolean;
     signals: { name: string; value: number; generator?: SimGen | null }[];
 }
 
@@ -614,10 +617,12 @@ function dbcMessageId(canId: number, isExtended: boolean): number {
 
 function savedDbcMessage(
     dbc: ParsedDbc | null | undefined, id: number, isExtended: boolean | undefined, signalNames: readonly string[],
+    legacyDbcKey = false,
 ): DbcMessage | undefined {
     if (isExtended !== undefined) {
         const match = dbc?.messages[dbcMessageId(id, isExtended)];
-        return match && !!match.is_extended === isExtended ? match : undefined;
+        if (match && !!match.is_extended === isExtended) return match;
+        if (!legacyDbcKey || isExtended) return undefined;
     }
     const exact = dbc?.messages[id];
     if (id > 0x7FF) return exact;
@@ -4144,7 +4149,7 @@ async function restoreProjectEntries() {
                 const handle = idToHandle(entry.channel);
                 const dbc = handle === undefined ? null : channels.get(handle)?.dbc;
                 const message = entry.message_id === undefined ? undefined
-                    : savedDbcMessage(dbc, entry.message_id, entry.message_is_extended, [entry.signal_name]);
+                    : savedDbcMessage(dbc, entry.message_id, entry.message_is_extended, [entry.signal_name], entry.legacy_dbc_key);
                 const signals = entry.message_id === undefined
                     ? Object.values(dbc?.messages ?? {}).flatMap(msg => msg.signals) : message?.signals;
                 const sig = signals?.find(signal => signal.name === entry.signal_name);
@@ -4165,7 +4170,7 @@ async function restoreProjectEntries() {
         for (const m of toRestore) {
             const handle = idToHandle(m.channel);
             const msg = handle === undefined ? undefined
-                : savedDbcMessage(channels.get(handle)?.dbc, m.message_id, m.message_is_extended, m.signals.map(s => s.name));
+                : savedDbcMessage(channels.get(handle)?.dbc, m.message_id, m.message_is_extended, m.signals.map(s => s.name), m.legacy_dbc_key);
             if (!msg || handle === undefined) {
                 pendingSimMessages.push(m);
                 continue;
@@ -4173,10 +4178,15 @@ async function restoreProjectEntries() {
             const valueByName = new Map(m.signals.map(s => [s.name, s.value]));
             const genByName = new Map(m.signals.map(s => [s.name, s.generator ?? null]));
             const key = `msg::${++msgEntryCounter}`;
+            const transmission = restoreSimMessageTransmission(msg, m.format, m.brs, m.running);
+            if (m.running && m.legacy_dbc_key && m.message_is_extended === false && msg.is_extended) {
+                transmission.running = false;
+                transmission.txError = "The saved CAN ID matches an extended DBC message. Review the identifier before starting transmission.";
+            }
             const simEntry: SimMessageEntry = {
                 kind: "message", channel: handle,
                 messageId: msg.key ?? msg.id, messageName: msg.name, dlc: msg.dlc, dbcFormat: msg.frame_format,
-                ...restoreSimMessageTransmission(msg, m.format, m.brs, m.running),
+                ...transmission,
                 signals: msg.signals.map(s => ({ def: s, value: valueByName.get(s.name) ?? simDefaultValue(s), gen: genByName.get(s.name) ?? null })),
                 unresolvedSignals: m.signals.filter(s => !msg.signals.some(def => def.name === s.name)),
                 periodMs: m.period_ms, periodicHandle: null,

@@ -210,6 +210,9 @@ test("restoring an armed DBC simulation preserves the identifier width", async (
     const both = { [std.key]: std, [ext.key]: ext };
     const cases = [
         { messages: { [ext.key]: ext }, savedWidth: false, signalName: "Shared" },
+        { messages: { [ext.key]: ext }, savedWidth: false, legacyDbcKey: true, signalName: "Shared", expected: ext, armed: false },
+        { messages: { [ext.key]: ext }, savedWidth: false, legacyDbcKey: true, signalName: "Standard" },
+        { messages: both, savedWidth: false, legacyDbcKey: true, signalName: "Shared", expected: std },
         { messages: { [ext.key]: ext }, signalName: "Standard" },
         { messages: { [std.key]: std }, signalName: "Extended" },
         { messages: { [ext.key]: ext }, signalName: "Shared", otherSavedSignal: "Standard", plotExpected: ext },
@@ -219,8 +222,8 @@ test("restoring an armed DBC simulation preserves the identifier width", async (
         { messages: both, savedWidth: true, signalName: "Shared", expected: ext },
         { messages: both, savedId: ext.key, savedWidth: true, signalName: "Shared", expected: ext },
     ];
-    for (const { messages, savedId = id, savedWidth, signalName, otherSavedSignal, expected, plotExpected = expected } of cases) {
-        const reference = { channel: "test", message_id: savedId, message_is_extended: savedWidth };
+    for (const { messages, savedId = id, savedWidth, legacyDbcKey, signalName, otherSavedSignal, expected, plotExpected = expected, armed = true } of cases) {
+        const reference = { channel: "test", message_id: savedId, message_is_extended: savedWidth, legacy_dbc_key: legacyDbcKey };
         const plotted = [];
         const signalNames = otherSavedSignal ? [signalName, otherSavedSignal] : [signalName];
         const ctx = harness(["restoreProjectEntries", "savedDbcMessage", "dbcMessageId"], {
@@ -236,7 +239,11 @@ test("restoring an armed DBC simulation preserves the identifier width", async (
         await ctx.restoreProjectEntries();
         const [entry] = ctx.simEntries.values();
         assert.equal(entry?.messageId, expected?.key);
-        assert.equal(entry?.running, expected ? true : undefined);
+        assert.equal(entry?.running, expected ? armed : undefined);
+        if (entry && !armed) {
+            assert.equal(entry.signals[0].value, 5);
+            assert.match(entry.txError, /Review the identifier/);
+        }
         assert.equal(plotted[0], plotExpected?.signals.find(s => s.name === signalName));
         assert.equal(ctx.pendingSimMessages.length, expected ? 0 : 1);
         assert.equal(ctx.pendingPaneSignals.length, plotExpected ? 0 : 1);

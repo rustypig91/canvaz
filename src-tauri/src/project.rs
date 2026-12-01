@@ -88,6 +88,8 @@ pub struct PlotSignalEntry {
     pub message_id: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_is_extended: Option<bool>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub legacy_dbc_key: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,6 +102,8 @@ pub struct SimulateMessage {
     pub message_id: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_is_extended: Option<bool>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub legacy_dbc_key: bool,
     pub period_ms: u64,
     #[serde(default, skip_serializing_if = "is_false")]
     pub running: bool,
@@ -249,14 +253,17 @@ impl Project {
             }
         }
         if self.version == 2 {
-            // v2 saved the DBC key. Extended IDs that fit in 11 bits have bit 31 set.
+            // A bare v2 key usually refers to a standard ID, but v2 could also
+            // resave an unresolved v1 reference to a low extended ID.
             for signal in self.plot_panes.iter_mut().flat_map(|pane| &mut pane.signals) {
                 if signal.message_is_extended.is_none() {
+                    signal.legacy_dbc_key = signal.message_id.is_some_and(|id| id <= 0x7FF);
                     signal.message_is_extended = signal.message_id.map(|id| id > 0x7FF);
                 }
             }
             for message in &mut self.simulate_messages {
                 if message.message_is_extended.is_none() {
+                    message.legacy_dbc_key = message.message_id <= 0x7FF;
                     message.message_is_extended = Some(message.message_id > 0x7FF);
                 }
             }
@@ -324,6 +331,8 @@ mod tests {
             for (index, width) in [standard, extended].into_iter().enumerate() {
                 assert_eq!(reopened.plot_panes[0].signals[index].message_is_extended, width);
                 assert_eq!(reopened.simulate_messages[index].message_is_extended, width);
+                assert_eq!(reopened.plot_panes[0].signals[index].legacy_dbc_key, version == 2 && index == 0);
+                assert_eq!(reopened.simulate_messages[index].legacy_dbc_key, version == 2 && index == 0);
                 assert!(reopened.simulate_messages[index].running);
             }
         }
