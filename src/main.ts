@@ -2842,7 +2842,7 @@ async function renderChannelList() {
         item.innerHTML = `
       <span class="dot${ch.open ? "" : ch.error || (!ch.available && ch.info.backend !== "none") ? " error" : " closed"}"${ch.error ? ` title="${escapeHtml(ch.error)}"` : !ch.available ? ` title="${ch.info.backend === "none" ? "No hardware channel assigned" : "Disconnected"}"` : ""}></span>
       <button type="button" class="ch-name" aria-pressed="${isSelected}" title="${escapeHtml(channelLabel)}" aria-label="${escapeHtml(channelLabel)}">${nameMarkup}</button>
-      <span class="ch-dbc"${dbcPath ? ` title="${dbcPath}"` : ""}>${dbcPath ? dbcPath.replace(/.*[/\\]/, "") : "No DBC"}</span>
+      <span class="ch-dbc"${dbcPath ? ` title="${escapeHtml(dbcPath)}"` : ""}>${dbcPath ? escapeHtml(dbcPath.replace(/.*[/\\]/, "")) : "No DBC"}</span>
       <span class="ch-baud label-muted">${bitrateLabel}${modeLabel}${protoLabel}${listenOnlyLabel}</span>
       <button class="btn-edit-ch btn btn-sm" type="button" aria-label="Configure ${escapeHtml(name)}">Edit</button>
       <button class="btn-close-ch" aria-label="Remove channel" title="Remove channel">×</button>
@@ -2888,9 +2888,9 @@ async function renderChannelList() {
         const item = document.createElement("div");
         item.className = "channel-item";
         item.innerHTML = `
-      <span class="dot error" title="${error}"></span>
-      <span class="ch-name" title="${escapeHtml(ghostName === config.name ? ghostName : `${ghostName} (${config.name})`)}">${escapeHtml(ghostName)}<span class="ch-backend label-muted"> ${config.backend}</span></span>
-      <span class="ch-dbc"${dbcPath ? ` title="${dbcPath}"` : ""}>${dbcPath ? dbcPath.replace(/.*[/\\]/, "") : "No DBC"}</span>
+      <span class="dot error" title="${escapeHtml(error)}"></span>
+      <span class="ch-name" title="${escapeHtml(ghostName === config.name ? ghostName : `${ghostName} (${config.name})`)}">${escapeHtml(ghostName)}<span class="ch-backend label-muted"> ${escapeHtml(config.backend)}</span></span>
+      <span class="ch-dbc"${dbcPath ? ` title="${escapeHtml(dbcPath)}"` : ""}>${dbcPath ? escapeHtml(dbcPath.replace(/.*[/\\]/, "")) : "No DBC"}</span>
       <span class="ch-baud label-muted">${bitrateLabel}${modeLabel}${protoLabel}${listenOnlyLabel}</span>
       <button class="btn-close-ch" title="Remove channel" aria-label="Remove channel">×</button>
     `;
@@ -7165,10 +7165,12 @@ function setupTrace() {
         const input = e.target as HTMLInputElement;
         const min = Number(input.min);
         const max = Number(input.max);
+        const previousLimit = traceMaxRows;
         traceMaxRows = Math.max(min, Math.min(max, Math.trunc(input.valueAsNumber) || min));
         input.value = String(traceMaxRows);
         trimTraceRows();
         updateTraceEmptyState();
+        if (traceMaxRows > previousLimit && traceMode === "append") void refreshAppendTrace();
         scheduleAutoSave("trace max rows changed");
     });
 

@@ -22,6 +22,31 @@ function harness(names, globals) {
 }
 const config = () => ({ name: "USB CAN", backend: "kvaser", dbc_path: "vehicle.dbc", bitrate: 500000, protocol: null, listen_only: false });
 
+test("channel list renders DBC filenames and offline errors as text", async () => {
+    const rows = [];
+    const channelConfig = { ...config(), dbc_path: '/dbcs/engine "R&D" <rev>.dbc' };
+    const control = { addEventListener() {} };
+    const ctx = harness(["renderChannelList", "escapeHtml"], {
+        channels: new Map([[7, { config: channelConfig, info: channelConfig, available: true }]]),
+        ghostChannels: [{ config: { ...channelConfig, backend: "CAN <adapter>" }, error: 'Driver "R&D" unavailable' }],
+        selectedChannel: 7, channelName: () => channelConfig.name,
+        updateSimTxStatus() {}, updateTraceEmptyState() {},
+        document: {
+            getElementById: () => ({ appendChild: row => rows.push(row.innerHTML) }),
+            createElement: () => ({ ...control, dataset: {}, querySelector: () => control }),
+        },
+    });
+
+    await ctx.renderChannelList();
+    assert.equal(rows.length, 2);
+    for (const row of rows) {
+        assert.ok(row.includes('title="/dbcs/engine &quot;R&amp;D&quot; &lt;rev&gt;.dbc"'));
+        assert.ok(row.includes('>engine &quot;R&amp;D&quot; &lt;rev&gt;.dbc</span>'));
+    }
+    assert.ok(rows[1].includes('title="Driver &quot;R&amp;D&quot; unavailable"'));
+    assert.ok(rows[1].includes(' CAN &lt;adapter&gt;</span>'));
+});
+
 test("missing hardware still registers a normal channel and loads its DBC", async () => {
     const dbc = { messages: { 123: { id: 123, name: "Engine", signals: [] } } };
     const calls = [];
