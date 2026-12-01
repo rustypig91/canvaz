@@ -1556,6 +1556,46 @@ test("stopping capture fills in the final frames before freezing Append Trace", 
     assert.deepEqual(Array.from(ctx.traceLocalBuffer, entry => entry.sequence), [2, 1]);
 });
 
+test("Latest Trace and plots retain the final CAN FD batch delivered after Stop", async () => {
+    const channel = { open: true, openedInCapture: true, socketcandAttempt: 4, firstSocketcandAttempt: 3,
+        info: { name: "can0", backend: "socketcand" } };
+    const row = { dataset: { sequence: "10" } };
+    const series = { dbcRevision: 1, data: [] };
+    let inlineUpdates = 0;
+    const inline = { sigKey: "sample", data: [], chart: { update: () => { inlineUpdates++; } } };
+    const ctx = harness(["finishStoppingCapture", "onCanFrameBatch", "traceKey", "pushTracePlotPoint", "tracePlotTick"], {
+        appRunning: true, appStartTime: 100, startingCapture: null, firstCaptureFrameSequence: 10,
+        channels: new Map([[1, channel]]), simEntries: new Map(),
+        channelRecoveryTimers: new Map(), channelRecoveryTasks: new Map(), failedChannelCloses: new Map(),
+        traceMode: "overwrite", traceRowEls: new Map([["1::291::rx::std::fd", row]]),
+        traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(), traceSeenNoJ1939: false,
+        tracePlotSigKeys: new Set(["sample"]), plotPanes: [{ series: new Map([["plot", series]]) }],
+        tracePlots: new Map([[{ isConnected: true }, inline]]), tracePlotRaf: null, traceTabActive: true, windowSizeSec: 60,
+        signalLastValues: new Map(), signalLastRaw: new Map(), signalValueEls: new Map(), signalRangeEls: new Map(),
+        document: { getElementById: () => ({ classList: { remove() {} } }) },
+        dbcMessageFor: () => ({ name: "Status" }), sigKeysFor: () => [{ plot: "plot", trace: "sample" }],
+        appendPlotPoint: (target, sequence, x, y) => target.data.push({ sequence, x, y }),
+        updateTraceRowEl(tr, entry) { tr.dataset.sequence = String(entry.sequence); },
+        updateSimTxStatus() {}, updatePauseViewBtn() {}, stopBusStatsPoll() {}, renderChannelList() {},
+        applyTraceSort() {}, updateTraceEmptyState() {}, updateSignalRange() {}, markPaneDirty() {},
+        invoke: async command => assert.equal(command, "close_channel"), requestAnimationFrame: () => 1,
+    });
+    const frame = (sequence, socketcand_attempt, channel_handle = 1) => ({
+        sequence, socketcand_attempt, channel_handle, can_id: 0x123, format: "fd",
+        timestamp_ms: 100 + sequence, dlc: 1, data: [sequence], dbc_revision: 1, signals: [sequence, sequence],
+    });
+
+    await ctx.finishStoppingCapture();
+    ctx.onCanFrameBatch([frame(9, 3), frame(11, 3), frame(12, 4), frame(13, 5), frame(14, 4, 2)]);
+    assert.equal(row.dataset.sequence, "12");
+    assert.deepEqual(series.data.map(point => point.sequence), [11, 12]);
+    assert.equal(ctx.signalLastValues.get("sample"), 12);
+    assert.deepEqual(inline.data.map(point => point.sequence), [11, 12]);
+    ctx.tracePlotTick();
+    ctx.tracePlotTick();
+    assert.equal(inlineUpdates, 1);
+});
+
 test("the only local channel can disconnect before its open response without aborting capture", async () => {
     const opened = deferred();
     const opening = deferred();

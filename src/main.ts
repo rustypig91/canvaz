@@ -351,7 +351,7 @@ let rafPending = false;
 function markPaneDirty(pane: PlotPane, force = false) {
     if (!force && viewPaused) return; // data ingestion is suppressed while paused; force=true for user-driven changes
     if (!plotTabActive) return; // don't render when plot tab is not visible
-    if (scrollRafId !== null) return; // scroll loop redraws every frame
+    if (appRunning && scrollRafId !== null) return; // scroll loop redraws while capturing
     // Fallback: one-shot update used when the scroll loop is not running
     // (app stopped, or interactive edits while paused).
     dirtyPanes.add(pane);
@@ -2298,7 +2298,7 @@ const CHANNEL_RECOVERY_INTERVAL_MS = 5000;
 
 async function onChannelError(ev: ChannelErrorEvent) {
     const ch = channels.get(ev.channel_handle);
-    if (!ch) return;
+    if (!ch || (!appRunning && !startingCapture)) return;
     if (ev.socketcand_attempt !== undefined &&
         ev.socketcand_attempt !== (ch.opening?.socketcandAttempt ?? ch.socketcandAttempt)) return;
     const name = channelName(ev.channel_handle);
@@ -4491,7 +4491,6 @@ async function finishStoppingCapture() {
     const cancelledOpens = [];
     for (const [handle, ch] of channels) {
         const opening = ch.opening;
-        delete ch.socketcandAttempt;
         if (!opening?.socketcandAttempt || opening.failed) continue;
         delete ch.opening;
         channelRecoveryTasks.delete(handle);
@@ -5785,8 +5784,8 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
                     }
                 }
             }
+            return;
         }
-        return;
     }
 
     // Signals touched in this batch; sidebar DOM is written once per signal per
@@ -5797,9 +5796,11 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
     for (const ev of events) {
         // The previous capture's last batch may already be in flight at reset.
         if (ev.sequence < firstCaptureFrameSequence) continue;
+        const channel = channels.get(ev.channel_handle);
+        // Batches already queued by the backend can arrive after Stop.
+        if (!appRunning && !channel?.openedInCapture) continue;
         // Clear also covers frames already received but waiting for their DBC.
         lastTraceSequence = Math.max(lastTraceSequence, ev.sequence);
-        const channel = channels.get(ev.channel_handle);
         if (ev.socketcand_attempt !== undefined) {
             const activeAttempt = channel?.socketcandAttempt;
             const firstAttempt = channel?.firstSocketcandAttempt;
@@ -6776,6 +6777,7 @@ function setupTraceHeaders() {
 interface TracePlot extends PlotSamples {
     chart: Chart;
     sigKey: string;
+    dirty?: boolean;
     /// Highlighted signal row the plot sits under.
     sigRow: HTMLTableRowElement;
 }
@@ -6792,7 +6794,7 @@ function rebuildTracePlotKeys() {
 
 function pushTracePlotPoint(sigKey: string, sequence: number, x: number, value: number) {
     for (const tp of tracePlots.values()) {
-        if (tp.sigKey === sigKey) appendPlotPoint(tp, sequence, x, value);
+        if (tp.sigKey === sigKey && appendPlotPoint(tp, sequence, x, value)) tp.dirty = true;
     }
 }
 
@@ -6831,14 +6833,15 @@ function tracePlotTick() {
             removed = true;
             continue;
         }
-        // Stopped, frozen (pause) or hidden (other tab): no scrolling; data
-        // keeps accumulating and the chart catches up when visible again.
-        if (!appRunning || viewPaused || !traceTabActive) continue;
-        while (tp.data.length > 0 && tp.data[0].x < cutoffX) tp.data.shift();
-        const xs = (tp.chart.options.scales as any)["x"];
-        xs.min = Math.max(0, now - windowSizeSec);
-        xs.max = Math.max(windowSizeSec, now);
+        if (viewPaused || !traceTabActive || (!appRunning && !tp.dirty)) continue;
+        if (appRunning) {
+            while (tp.data.length > 0 && tp.data[0].x < cutoffX) tp.data.shift();
+            const xs = (tp.chart.options.scales as any)["x"];
+            xs.min = Math.max(0, now - windowSizeSec);
+            xs.max = Math.max(windowSizeSec, now);
+        }
         tp.chart.update("none");
+        tp.dirty = false;
     }
     if (removed) rebuildTracePlotKeys();
     tracePlotRaf = requestAnimationFrame(tracePlotTick);
