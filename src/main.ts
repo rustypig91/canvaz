@@ -167,8 +167,8 @@ interface CreatedChannel { handle: number; backend: string; available: boolean; 
 interface ChannelConfig { name: string; display_name?: string | null; backend: string; dbc_path: string | null; bitrate: number | null; mode?: FrameFormat; data_bitrate?: number | null; protocol: string | null; listen_only: boolean; }
 // Everything the app tracks about one channel, keyed by its u32 handle in `channels`.
 interface Channel {
-    opening?: { failed: boolean; socketcandAttempt?: number; frames: CanFrameEvent[]; finished: Promise<void> };
-    socketcandAttempt?: number;
+    opening?: { failed: boolean; attempt: number; frames: CanFrameEvent[]; finished: Promise<void> };
+    openAttempt?: number;
     firstSocketcandAttempt?: number;
     info: ChannelInfo;       // backend + hardware name (immutable identity)
     config: ChannelConfig;   // user settings: DBC path + bitrate
@@ -182,7 +182,7 @@ interface Channel {
 
 // Backend "channel-error" event: fatal means the RX loop died and the channel
 // no longer receives; non-fatal is a TX send failure on a live channel.
-interface ChannelErrorEvent { channel_handle: number; socketcand_attempt?: number; error: string; fatal: boolean; }
+interface ChannelErrorEvent { channel_handle: number; open_attempt?: number; error: string; fatal: boolean; }
 // One simulated message instance; the same message can appear multiple times.
 interface SimMessageConfig {
     format?: FrameFormat | null;
@@ -383,7 +383,7 @@ let startupFirstFrameSequence: number | null = null;
 let startupPreviousChannels: Map<number, Channel> | null = null;
 let firstCaptureFrameSequence = 0;
 let stoppingCapture: Promise<void> | null = null;
-let nextSocketcandAttempt = 0;
+let nextChannelOpenAttempt = 0;
 let appStartTime = Date.now();
 let demoMode = false;
 let plotTabActive = false; // trace tab is the default active tab (see index.html)
@@ -2217,7 +2217,7 @@ async function openChannelByHandle(handle: number, resumeCapture = false): Promi
     const finished = new Promise<void>(resolve => { completeOpening = resolve; });
     const opening: NonNullable<Channel["opening"]> = {
         failed: false,
-        socketcandAttempt: ch.info.backend === "socketcand" ? ++nextSocketcandAttempt : undefined,
+        attempt: ++nextChannelOpenAttempt,
         frames: [],
         finished,
     };
@@ -2234,7 +2234,7 @@ async function openChannelByHandle(handle: number, resumeCapture = false): Promi
             dbcPath: ch.config.dbc_path ?? null,
             protocol: ch.config.protocol ?? null,
             resumeCapture,
-            socketcandAttempt: opening.socketcandAttempt,
+            openAttempt: opening.attempt,
         });
         if (ch.opening !== opening) return false;
         if (opening.failed) {
@@ -2247,7 +2247,7 @@ async function openChannelByHandle(handle: number, resumeCapture = false): Promi
         const startupPending = startupFirstFrameSequence !== null;
         if (freshCapture) {
             if (!startupPending) ch.captureDbcs?.clear();
-            ch.firstSocketcandAttempt = opening.socketcandAttempt;
+            ch.firstSocketcandAttempt = ch.info.backend === "socketcand" ? opening.attempt : undefined;
         }
         ch.openedInCapture = true;
         if (dbc && dbc.revision !== undefined) {
@@ -2259,7 +2259,7 @@ async function openChannelByHandle(handle: number, resumeCapture = false): Promi
         }
         sigKeyCache.delete(handle); // key tables are derived from the DBC just replaced
         pgnMapCache.delete(handle);
-        ch.socketcandAttempt = opening.socketcandAttempt;
+        ch.openAttempt = opening.attempt;
         if (ch.dbc && !startupPending) rebindChannelPlots(handle, ch.dbc, freshCapture);
         if (!opening.failed) {
             ch.open = true;
@@ -2300,8 +2300,7 @@ const CHANNEL_RECOVERY_INTERVAL_MS = 5000;
 async function onChannelError(ev: ChannelErrorEvent) {
     const ch = channels.get(ev.channel_handle);
     if (!ch || (!appRunning && !startingCapture)) return;
-    if (ev.socketcand_attempt !== undefined &&
-        ev.socketcand_attempt !== (ch.opening?.socketcandAttempt ?? ch.socketcandAttempt)) return;
+    if (ev.open_attempt !== undefined && ev.open_attempt !== (ch.opening?.attempt ?? ch.openAttempt)) return;
     const name = channelName(ev.channel_handle);
     if (!ev.fatal) {
         // Debug only: bus trouble is continuously visible in the footer's
@@ -2318,7 +2317,8 @@ async function onChannelError(ev: ChannelErrorEvent) {
     // closing, so a late IPC response cannot restore a dead periodic handle.
     ch.open = false;
     updateSimTxStatus();
-    const closing = closeFailedChannel(ev.channel_handle, ev.socketcand_attempt);
+    const socketcandAttempt = ch.info.backend === "socketcand" ? ev.open_attempt : undefined;
+    const closing = closeFailedChannel(ev.channel_handle, socketcandAttempt);
     failedChannelCloses.set(ev.channel_handle, closing);
     try {
         await closing;
@@ -4223,7 +4223,7 @@ async function refreshHardware(startCapture = false): Promise<boolean> {
     for (const [oldHandle, ch] of oldEntries) {
         const reloaded = { ...ch, open: false,
             openedInCapture: startCapture ? false : ch.openedInCapture,
-            socketcandAttempt: startCapture ? undefined : ch.socketcandAttempt,
+            openAttempt: startCapture ? undefined : ch.openAttempt,
         };
         const remap = handleMap.get(oldHandle);
         if (remap !== undefined && remap.new_handle === oldHandle) {
@@ -4316,7 +4316,7 @@ async function startApp(reportMissing = true) {
                 if (!channel) continue;
                 channel.openedInCapture = previous.openedInCapture;
                 channel.firstSocketcandAttempt = previous.firstSocketcandAttempt;
-                channel.socketcandAttempt = previous.socketcandAttempt;
+                channel.openAttempt = previous.openAttempt;
             }
         }
         startupPreviousChannels = null;
@@ -4507,10 +4507,10 @@ async function finishStoppingCapture() {
     const cancelledOpens = [];
     for (const [handle, ch] of channels) {
         const opening = ch.opening;
-        if (!opening?.socketcandAttempt || opening.failed) continue;
+        if (ch.info.backend !== "socketcand" || !opening || opening.failed) continue;
         delete ch.opening;
         channelRecoveryTasks.delete(handle);
-        cancelledOpens.push(invoke("close_channel", { channelHandle: handle, socketcandAttempt: opening.socketcandAttempt })
+        cancelledOpens.push(invoke("close_channel", { channelHandle: handle, socketcandAttempt: opening.attempt })
             .catch(e => log("debug", `Failed to cancel connection for ${ch.info.name}: ${e}`)));
     }
     await Promise.all(cancelledOpens);
@@ -5820,13 +5820,13 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
         // Clear also covers frames already received but waiting for their DBC.
         lastTraceSequence = Math.max(lastTraceSequence, ev.sequence);
         if (ev.socketcand_attempt !== undefined) {
-            const activeAttempt = channel?.socketcandAttempt;
+            const activeAttempt = channel?.openAttempt;
             const firstAttempt = channel?.firstSocketcandAttempt;
             // Events from an earlier connection can reach the webview after a
             // retry has completed. They still belong to this capture and DBC.
             if (firstAttempt === undefined || activeAttempt === undefined ||
                 ev.socketcand_attempt < firstAttempt || ev.socketcand_attempt > activeAttempt) {
-                if (channel?.opening?.socketcandAttempt === ev.socketcand_attempt) channel.opening.frames.push(ev);
+                if (channel?.opening?.attempt === ev.socketcand_attempt) channel.opening.frames.push(ev);
                 continue;
             }
         } else if (appRunning && channel?.opening && !channel.open) {

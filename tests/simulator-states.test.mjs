@@ -31,7 +31,7 @@ function harness(kind = "raw", invoke = async () => 42) {
     const ctx = vm.createContext({
         channels: new Map([[1, ch]]), simEntries: new Map([["entry", entry]]), appRunning: true,
         firstCaptureFrameSequence: 0, startupFirstFrameSequence: null, startupPreviousChannels: null,
-        startingCapture: null, startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(), stoppingCapture: null, nextSocketcandAttempt: 0, traceMode: "overwrite",
+        startingCapture: null, startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(), stoppingCapture: null, nextChannelOpenAttempt: 0, traceMode: "overwrite",
         document: { querySelector: () => row, getElementById: id => id === "sim-tx-status" ? footer : count },
         invoke: async (command, args) => command === "finish_capture_start" ? Date.now() : invoke(command, args),
         scheduleAutoSave() {}, log() {}, channelName: () => "CAN 1", simSignalValues: () => ({}), simGenerators: () => [],
@@ -223,7 +223,7 @@ test("Stop cancels a Socketcand reconnect and lets capture restart before its re
         calls.push(command);
         if (command === "open_channel") {
             assert.equal(args.resumeCapture, true);
-            assert.equal(args.socketcandAttempt, 1);
+            assert.equal(args.openAttempt, 1);
             entered.resolve();
             return open.promise;
         }
@@ -411,7 +411,7 @@ test("a Socketcand disconnect before the open response leaves the channel discon
     });
     h.ch.open = false;
     const opening = h.ctx.openChannelByHandle(1);
-    const error = h.ctx.onChannelError({ channel_handle: 1, socketcand_attempt: 1, fatal: true, error: "Socketcand disconnected" });
+    const error = h.ctx.onChannelError({ channel_handle: 1, open_attempt: 1, fatal: true, error: "Socketcand disconnected" });
     await closing.promise;
     open.resolve(null);
     await Promise.resolve();
@@ -461,21 +461,50 @@ test("Socketcand reconnect retains missing signal settings through repeated relo
 test("a stale Socketcand error cannot close a replacement connection", async () => {
     const calls = [];
     const h = harness("raw", async (command, args) => {
-        calls.push([command, args.socketcandAttempt]);
+        calls.push([command, args.openAttempt ?? args.socketcandAttempt]);
         return null;
     });
     h.ch.open = false;
-    h.ctx.nextSocketcandAttempt = 1;
+    h.ctx.nextChannelOpenAttempt = 1;
     const opening = h.ctx.openChannelByHandle(1);
-    const oldError = { channel_handle: 1, socketcand_attempt: 1, fatal: true, error: "Socketcand disconnected" };
+    const oldError = { channel_handle: 1, open_attempt: 1, fatal: true, error: "Socketcand disconnected" };
     await h.ctx.onChannelError(oldError);
     assert.equal(await opening, true);
     await h.ctx.onChannelError(oldError);
     assert.equal(h.ch.open, true);
     assert.deepEqual(calls, [["open_channel", 2]]);
-    await h.ctx.onChannelError({ ...oldError, socketcand_attempt: 2 });
+    await h.ctx.onChannelError({ ...oldError, open_attempt: 2 });
     assert.equal(h.ch.open, false);
     assert.deepEqual(calls, [["open_channel", 2], ["close_channel", 2]]);
+});
+
+test("a delayed local driver error cannot close a channel after capture restarts", async () => {
+    const reopened = deferred();
+    const calls = [];
+    let opens = 0;
+    const h = harness("raw", async (command, args) => {
+        calls.push([command, args.openAttempt]);
+        if (command === "open_channel" && ++opens === 2) return reopened.promise;
+        return null;
+    });
+    h.ch.info = { name: "can0", backend: "socketcan" };
+    h.ch.open = false;
+    assert.equal(await h.ctx.openChannelByHandle(1), true);
+    await h.ctx.stopApp();
+    h.ctx.appRunning = true;
+    const opening = h.ctx.openChannelByHandle(1);
+    const oldError = { channel_handle: 1, open_attempt: 1, fatal: true, error: "device unplugged" };
+
+    await h.ctx.onChannelError(oldError);
+    reopened.resolve(null);
+    assert.equal(await opening, true);
+    await h.ctx.onChannelError(oldError);
+    assert.equal(h.ch.open, true);
+    assert.deepEqual(calls, [["open_channel", 1], ["close_channel", undefined], ["open_channel", 2]]);
+
+    await h.ctx.onChannelError({ ...oldError, open_attempt: 2 });
+    assert.equal(h.ch.open, false);
+    assert.equal(h.timers.size, 1);
 });
 
 test("channel failure replaces a stale removal error with Disconnected", async () => {

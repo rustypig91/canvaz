@@ -15,7 +15,7 @@ function harness(names, globals = {}) {
     const code = ts.transpileModule([...constants, ...functions].map(n => n.getText(source)).join("\n").replaceAll("import.meta.env.DEV", "false"), {
         compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
     }).outputText;
-    const context = vm.createContext({ log() {}, firstCaptureFrameSequence: 0, startupFirstFrameSequence: null, startupPreviousChannels: null, traceAppendRenderPending: false, tracePendingAppend: [], traceSeenNoMsg: false, lastTraceSequence: 0, clearedTraceSequence: 0, pendingTraceClear: null, viewPaused: false, signalLastSequences: new Map(), ...globals });
+    const context = vm.createContext({ log() {}, firstCaptureFrameSequence: 0, startupFirstFrameSequence: null, startupPreviousChannels: null, nextChannelOpenAttempt: 0, traceAppendRenderPending: false, tracePendingAppend: [], traceSeenNoMsg: false, lastTraceSequence: 0, clearedTraceSequence: 0, pendingTraceClear: null, viewPaused: false, signalLastSequences: new Map(), ...globals });
     vm.runInContext(code, context);
     return context;
 }
@@ -1406,7 +1406,7 @@ test("the stopped capture can reload history and receive delayed batches across 
         startingCapture: null, stoppingCapture: null, startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(),
         channels: new Map([[1, { info: { backend: "socketcan", name: "can0" }, config: {}, openedInCapture: true }],
             [2, { info: { backend: "socketcand", name: "can://localhost/vcan0" }, config: {}, openedInCapture: true,
-                socketcandAttempt: 4, firstSocketcandAttempt: 3 }]]),
+                openAttempt: 4, firstSocketcandAttempt: 3 }]]),
         ghostChannels: [], pendingPaneSignals: [], pendingSimMessages: [], simEntries: new Map(),
         traceLocalBuffer: [], traceLoadGeneration: 0, traceMaxRows: 100,
         traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(), traceSeenNoJ1939: false,
@@ -1438,7 +1438,7 @@ test("the stopped capture can reload history and receive delayed batches across 
 
     assert.equal(loaded, true);
     assert.deepEqual(Array.from(ctx.traceLocalBuffer, frame => frame.sequence), [13, 12, 11, 10]);
-    assert.equal(ctx.channels.get(2).socketcandAttempt, 4);
+    assert.equal(ctx.channels.get(2).openAttempt, 4);
     assert.equal(ctx.firstCaptureFrameSequence, 10);
     assert.equal(ctx.startupFirstFrameSequence, null);
     assert.equal(ctx.appStartTime, 100);
@@ -1495,7 +1495,7 @@ test("the first Socketcand connection after a restart rebinds Trace plots even a
     const channel = { info: { backend: "socketcand", name: "can://localhost/vcan0" }, config: {}, open: false, dbc: oldDbc };
     let response = oldDbc;
     const ctx = harness(["refreshHardware", "openChannelByHandle", "rebindChannelPlots", "onCanFrameBatch"], {
-        channels: new Map([[1, channel]]), firstCaptureFrameSequence: 10, nextSocketcandAttempt: 0,
+        channels: new Map([[1, channel]]), firstCaptureFrameSequence: 10,
         appRunning: true, pendingTraceClear: [], dbcMessageFor: () => null,
         sigKeyCache: new Map(), pgnMapCache: new Map(), plotPanes: [{ series: new Map([["Value", series]]) }],
         ghostChannels: [], pendingPaneSignals: [], pendingSimMessages: [], simEntries: new Map(),
@@ -1568,7 +1568,7 @@ test("stopping capture fills in the final frames before freezing Append Trace", 
 });
 
 test("Latest Trace and plots retain the final CAN FD batch delivered after Stop", async () => {
-    const channel = { open: true, openedInCapture: true, socketcandAttempt: 4, firstSocketcandAttempt: 3,
+    const channel = { open: true, openedInCapture: true, openAttempt: 4, firstSocketcandAttempt: 3,
         info: { name: "can0", backend: "socketcand" } };
     const row = { dataset: { sequence: "10" } };
     const series = { dbcRevision: 1, data: [] };
@@ -1730,7 +1730,7 @@ test("the Trace Clear button discards in-flight frames up to the backend boundar
 
     ctx.traceTabActive = false;
     const opening = deferred();
-    const channel = { opening: { socketcandAttempt: 1, frames: [], finished: opening.promise } };
+    const channel = { opening: { attempt: 1, frames: [], finished: opening.promise } };
     ctx.channels.set(1, channel);
     const buffered = { ...frame(7), socketcand_attempt: 1 };
     ctx.onCanFrameBatch([buffered]);
@@ -1745,7 +1745,7 @@ test("the Trace Clear button discards in-flight frames up to the backend boundar
     await new Promise(resolve => setImmediate(resolve));
     await clear();
     assert.equal(ctx.clearedTraceSequence, 8);
-    channel.socketcandAttempt = 1;
+    channel.openAttempt = 1;
     channel.firstSocketcandAttempt = 1;
     delete channel.opening;
     opening.resolve();

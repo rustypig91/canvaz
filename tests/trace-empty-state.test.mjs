@@ -17,7 +17,7 @@ function harness() {
     }
     const context = vm.createContext({ document: { getElementById: id => elements.get(id) },
         channels: new Map(), ghostChannels: [], plotPanes: [], traceLocalBuffer: [], traceMaxRows: 1000, traceAppendRenderPending: false,
-        firstCaptureFrameSequence: 0, startupFirstFrameSequence: null, lastTraceSequence: 0, clearedTraceSequence: 0, pendingTraceClear: null, appRunning: false, viewPaused: false, tipTarget: null,
+        firstCaptureFrameSequence: 0, startupFirstFrameSequence: null, nextChannelOpenAttempt: 0, lastTraceSequence: 0, clearedTraceSequence: 0, pendingTraceClear: null, appRunning: false, viewPaused: false, tipTarget: null,
         anyFilterActive: () => context.filtered, filtered: false });
     vm.runInContext(code, context);
     return { context, elements, clicks, title: () => elements.get("trace-empty-title").textContent,
@@ -101,7 +101,7 @@ test("Socketcand frames wait for their DBC and frames from a cancelled open are 
         traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),
         traceLastFrame: new Map(), traceKey: (_handle, id) => id, traceSeenNoJ1939: false, traceSeenNoMsg: false,
         dbcMessageFor: () => { names.push(remote.dbc.name); return null; },
-        sigKeyCache: new Map(), pgnMapCache: new Map(), nextSocketcandAttempt: 1,
+        sigKeyCache: new Map(), pgnMapCache: new Map(), nextChannelOpenAttempt: 1,
         invoke: () => new Promise(resolve => { openChannel = resolve; }),
         log: (_level, message) => assert.fail(message),
     });
@@ -158,13 +158,13 @@ for (const backend of ["socketcan", "socketcand"]) {
             traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),
             traceSeenNoJ1939: false, traceSeenNoMsg: false,
             dbcMessageFor: (_handle, id) => { decoded.push([ch.dbc.name, id]); return null; },
-            sigKeyCache: new Map(), pgnMapCache: new Map(), nextSocketcandAttempt: 0,
+            sigKeyCache: new Map(), pgnMapCache: new Map(),
             failedChannelCloses: new Map([[1, closing]]),
             invoke: () => new Promise(resolve => { finishOpen = resolve; }),
             log: (_level, message) => assert.fail(message),
         });
         const frame = sequence => ({
-            sequence, channel_handle: 1, socketcand_attempt: ch.opening.socketcandAttempt,
+            sequence, channel_handle: 1, socketcand_attempt: backend === "socketcand" ? ch.opening.attempt : undefined,
             can_id: sequence, timestamp_ms: sequence, format: "fd", data: [], dlc: 0, signals: [],
         });
         const opening = h.context.openChannelByHandle(1, true);

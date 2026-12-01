@@ -117,7 +117,7 @@ async fn open_channel(
     dbc_path: Option<String>,
     protocol: Option<String>,
     resume_capture: Option<bool>,
-    socketcand_attempt: Option<u32>,
+    open_attempt: Option<u32>,
     state: State<'_, TauriState>,
 ) -> Result<Option<ParsedDbc>, String> {
     let can_manager = Arc::clone(&state.can_manager);
@@ -128,7 +128,7 @@ async fn open_channel(
     let result = tauri::async_runtime::spawn_blocking(move || {
         CanManager::open_channel(
             &can_manager, channel_handle, settings, dbc_path.as_deref(), proto,
-            resume_capture.unwrap_or(false), socketcand_attempt,
+            resume_capture.unwrap_or(false), open_attempt,
         )
     })
     .await

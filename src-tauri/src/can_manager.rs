@@ -104,7 +104,7 @@ fn is_false(b: &bool) -> bool {
 struct ChannelErrorEvent {
     channel_handle: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
-    socketcand_attempt: Option<u32>,
+    open_attempt: Option<u32>,
     error: String,
     fatal: bool,
 }
@@ -272,7 +272,7 @@ struct ChannelData {
     /// hardware identity used for lookup.
     display_name: Option<String>,
     protocol: Protocol,
-    socketcand_attempt: Option<u32>,
+    open_attempt: Option<u32>,
     tp: TpReassembler,
     /// Set by the last `open_channel` call. When true, TX entry points refuse
     /// to send so the bus stays undisturbed rather than the frame silently
@@ -318,7 +318,7 @@ impl ChannelData {
             info,
             display_name: None,
             protocol: Protocol::None,
-            socketcand_attempt: None,
+            open_attempt: None,
             tp: TpReassembler::default(),
             listen_only: false,
             bitrate: 0,
@@ -731,7 +731,7 @@ impl CanManager {
             }
             let channel = lock.channels.get_mut(&handle).unwrap();
             channel.info = info;
-            channel.socketcand_attempt = None;
+            channel.open_attempt = None;
         }
         Ok(resolved.iter().map(Option::is_some).collect())
     }
@@ -805,17 +805,17 @@ impl CanManager {
         dbc_path: Option<&str>,
         protocol: Protocol,
         resume_capture: bool,
-        socketcand_attempt: Option<u32>,
+        open_attempt: Option<u32>,
     ) -> Result<Option<ParsedDbc>, String> {
         use crate::can_communication::{SocketcandBackend, SocketcandConnect, SOCKETCAND_OPEN_CANCELLED};
 
         let mut guard = manager.lock().map_err(|e| e.to_string())?;
         let (backend_name, hw_index) = guard.backend_index(handle)?;
         let remote = backend_name == "socketcand";
-        if let Some(attempt) = socketcand_attempt {
-            if !remote || guard.cancelled_socketcand.get(&handle).is_some_and(|&cancelled| attempt <= cancelled) {
-                return Err(SOCKETCAND_OPEN_CANCELLED.into());
-            }
+        if remote && open_attempt.is_some_and(|attempt| {
+            guard.cancelled_socketcand.get(&handle).is_some_and(|&cancelled| attempt <= cancelled)
+        }) {
+            return Err(SOCKETCAND_OPEN_CANCELLED.into());
         }
         let can = guard.cans.get(&backend_name).ok_or("Backend not found")?;
         can.ensure_closed(hw_index).map_err(|e| e.to_string())?;
@@ -838,6 +838,8 @@ impl CanManager {
             ch.dbc = dbc.clone();
             ch.protocol = protocol;
             ch.listen_only = settings.listen_only;
+            // Use this attempt for any errors emitted before open_channel returns.
+            ch.open_attempt = open_attempt;
             // Bus load is available for Classical CAN with a known bit rate.
             ch.bitrate = if capabilities.external_timing || settings.mode == FrameFormat::Fd { 0 } else { settings.bitrate };
             remote.then(|| ch.info.name.clone())
@@ -847,7 +849,7 @@ impl CanManager {
             // Resolve and negotiate without blocking IPC or TX on other channels.
             let opening = Arc::new(SocketcandConnect::default());
             guard.opening_socketcand.insert(handle, OpeningSocketcand {
-                attempt: socketcand_attempt,
+                attempt: open_attempt,
                 connection: Arc::clone(&opening),
             });
             drop(guard);
@@ -858,9 +860,6 @@ impl CanManager {
             }
             guard.opening_socketcand.remove(&handle);
             let (tx, rx) = connection.map_err(|e| e.to_string())?;
-            guard.shared.lock().map_err(|_| "Lock poisoned".to_string())?
-                .channels.get_mut(&handle).ok_or("Channel not found")?
-                .socketcand_attempt = socketcand_attempt;
             let can = guard.cans.get_mut(&backend_name).ok_or("Backend not found")?;
             let started_ms = can.start_channel(hw_index, settings, tx, rx);
             guard.capture_start_ms.get_or_insert(started_ms);
@@ -898,7 +897,7 @@ impl CanManager {
                 return Ok(());
             }
             let shared = self.shared.lock().map_err(|e| e.to_string())?;
-            if shared.channels.get(&handle).and_then(|ch| ch.socketcand_attempt) != Some(attempt) {
+            if shared.channels.get(&handle).and_then(|ch| ch.open_attempt) != Some(attempt) {
                 return Ok(());
             }
         }
@@ -1434,16 +1433,16 @@ fn make_error_callback(backend: String, shared: Arc<Mutex<ManagerShared>>) -> im
             lock.index_to_handle
                 .get(&(backend.clone(), hw_index))
                 .map(|&handle| {
-                    let attempt = lock.channels.get(&handle).and_then(|ch| ch.socketcand_attempt);
+                    let attempt = lock.channels.get(&handle).and_then(|ch| ch.open_attempt);
                     (handle, attempt, lock.app.clone())
                 })
         };
-        let Some((handle, socketcand_attempt, app)) = resolved else { return };
+        let Some((handle, open_attempt, app)) = resolved else { return };
         let _ = app.emit(
             "channel-error",
             &ChannelErrorEvent {
                 channel_handle: handle,
-                socketcand_attempt,
+                open_attempt,
                 error,
                 fatal,
             },
@@ -1558,7 +1557,7 @@ fn ingest_frame(
         dbc_message_id: dbc_msg_id,
         dbc_revision,
         channel_handle: handle,
-        socketcand_attempt: lock.channels.get(&handle).and_then(|ch| ch.socketcand_attempt),
+        socketcand_attempt: lock.channels.get(&handle).filter(|ch| ch.info.backend == "socketcand").and_then(|ch| ch.open_attempt),
         can_id: raw.can_id,
         is_extended: raw.is_extended,
         dlc: raw.data.len() as u16,
