@@ -336,7 +336,9 @@ impl ChannelData {
     // or the webview receives the history and live batches in a different order.
     fn track_cycle_time(&mut self, key: TraceFrameKey, timestamp_ms: u64) -> Option<f64> {
         self.last_frame_timestamps.insert(key, timestamp_ms)
-            .map(|previous| timestamp_ms as f64 - previous as f64)
+            // A reanchored device or adjusted server clock starts a new interval.
+            .and_then(|previous| timestamp_ms.checked_sub(previous))
+            .map(|elapsed| elapsed as f64)
     }
 
     /// Apply the rolling window to startup traffic independently of the visible capture.
@@ -1644,6 +1646,8 @@ mod tests {
         channel.prepare_capture(true);
         assert_eq!(channel.track_cycle_time(fd, 40), Some(14.0));
         assert_eq!(channel.track_cycle_time(fd, 40), Some(0.0));
+        assert_eq!(channel.track_cycle_time(fd, 35), None);
+        assert_eq!(channel.track_cycle_time(fd, 42), Some(7.0));
         channel.prepare_capture(false);
         assert_eq!(channel.track_cycle_time(fd, 55), None);
     }
