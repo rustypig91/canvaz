@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use app_state::AppState;
-use can_communication::{ChannelCapabilities, ChannelSettings, FrameFormat, FrameUpdate, TxFormat};
+use can_communication::{ChannelCapabilities, ChannelSettings, ChannelTiming, FrameFormat, FrameUpdate, TxFormat};
 use can_manager::{CanManager, ChannelInfo, FrameInfo, ManagerState, SignalSample};
 use dbc_parser::ParsedDbc;
 use project::Project;
@@ -113,6 +113,7 @@ async fn open_channel(
     bitrate: u32,
     mode: Option<FrameFormat>,
     data_bitrate: Option<u32>,
+    timing: Option<ChannelTiming>,
     listen_only: Option<bool>,
     dbc_path: Option<String>,
     protocol: Option<String>,
@@ -123,7 +124,7 @@ async fn open_channel(
     let can_manager = Arc::clone(&state.can_manager);
     let proto = can_manager::Protocol::from_config(protocol.as_deref());
     let settings = ChannelSettings {
-        bitrate, mode: mode.unwrap_or_default(), data_bitrate, listen_only: listen_only.unwrap_or(false),
+        bitrate, mode: mode.unwrap_or_default(), data_bitrate, timing: timing.unwrap_or_default(), listen_only: listen_only.unwrap_or(false),
     };
     let result = tauri::async_runtime::spawn_blocking(move || {
         CanManager::open_channel(

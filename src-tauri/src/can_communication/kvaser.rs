@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use libloading::Library;
 
-use super::{solve_fd_timing, BusState, BusStatus, CanBackend, CanFrame, CanOpenError, ChannelCapabilities, ChannelSettings, FrameFormat, FrameMetadata, RxHandle, TxHandle};
+use super::{solve_bit_timing, BusState, BusStatus, CanBackend, CanFrame, CanOpenError, ChannelCapabilities, ChannelSettings, FrameFormat, FrameMetadata, PhaseTiming, RxHandle, TxHandle};
 
 #[cfg(unix)]
 const CANLIB: &str = "libcanlib.so.1";
@@ -15,6 +15,7 @@ const CAN_OPEN_NO_INIT_ACCESS: i32 = 0x0100;
 const CAN_OPEN_FD: i32 = 0x0400;
 const CANLIB_CHANNEL_DATA_CAP: i32 = 1;
 const CANLIB_CHANNEL_DATA_CAP_MASK: i32 = 38;
+const CANLIB_CHANNEL_DATA_CLOCK_INFO: i32 = 46;
 const CAN_CHANNEL_CAP_FD: u32 = 0x0008_0000;
 const CAN_FD_MSG_FDF: u32 = 0x01_0000;
 const CAN_FD_MSG_BRS: u32 = 0x02_0000;
@@ -77,6 +78,16 @@ type FnGetChannelData = unsafe extern "system" fn(i32, i32, *mut u8, usize) -> i
 type FnReadStatus = unsafe extern "system" fn(i32, *mut c_ulong) -> i32;
 type FnReadErrorCounters = unsafe extern "system" fn(i32, *mut u32, *mut u32, *mut u32) -> i32;
 
+#[repr(C)]
+#[derive(Default)]
+struct ClockInfo {
+    version: i32,
+    numerator: i32,
+    denominator: i32,
+    power_of_ten: i32,
+    accuracy_ppm: i32,
+}
+
 struct CanLib {
     _lib: Library,
     init: FnInit,
@@ -102,6 +113,24 @@ unsafe impl Send for CanLib {}
 unsafe impl Sync for CanLib {}
 
 impl CanLib {
+    fn clock_hz(&self, channel: i32) -> Option<u32> {
+        let mut clock = ClockInfo::default();
+        let status = unsafe {
+            (self.get_channel_data)(channel, CANLIB_CHANNEL_DATA_CLOCK_INFO, (&mut clock as *mut ClockInfo).cast(), size_of::<ClockInfo>())
+        };
+        if status != CAN_OK || clock.numerator <= 0 || clock.denominator <= 0 {
+            return None;
+        }
+        let scale = 10u64.checked_pow(clock.power_of_ten.unsigned_abs())?;
+        let (mut numerator, mut denominator) = (clock.numerator as u64, clock.denominator as u64);
+        if clock.power_of_ten >= 0 {
+            numerator = numerator.checked_mul(scale)?;
+        } else {
+            denominator = denominator.checked_mul(scale)?;
+        }
+        (numerator % denominator == 0).then(|| u32::try_from(numerator / denominator).ok()).flatten()
+    }
+
     fn load() -> Result<Arc<Self>, String> {
         // SAFETY: loading named CANlib symbols with their correct C signatures.
         unsafe {
@@ -154,7 +183,7 @@ fn bitrate_params(hz: u32) -> Option<(c_long, u32, u32, u32)> {
     solve_timing(hz)
 }
 
-fn fd_timing(hz: u32, data_phase: bool) -> Result<(c_long, u32, u32, u32), String> {
+fn fd_timing(hz: u32, data_phase: bool, timing: PhaseTiming, clock: Option<u32>) -> Result<(c_long, u32, u32, u32), String> {
     let preset = match hz {
         500_000 => -1000,
         1_000_000 => -1001,
@@ -163,11 +192,13 @@ fn fd_timing(hz: u32, data_phase: bool) -> Result<(c_long, u32, u32, u32), Strin
         8_000_000 => -1005,
         _ => 0,
     };
-    if preset != 0 { return Ok((preset, 0, 0, 0)); }
-    let limits = if data_phase { (32, 16, 16) } else { (256, 128, 128) };
-    solve_fd_timing(80_000_000, hz, limits)
+    if preset != 0 && timing.is_auto() { return Ok((preset, 0, 0, 0)); }
+    let limits = if data_phase { (1024, 32, 16, 16) } else { (1024, 256, 128, 128) };
+    let phase = if data_phase { "data" } else { "nominal" };
+    let clock = clock.filter(|_| !timing.is_auto()).unwrap_or(80_000_000);
+    solve_bit_timing(clock, hz, limits, timing, 800)
         .map(|(_, tseg1, tseg2, sjw)| (hz as c_long, tseg1, tseg2, sjw))
-        .ok_or_else(|| format!("Cannot compute Kvaser CAN FD timing for {hz} bps"))
+        .ok_or_else(|| format!("Cannot compute Kvaser CAN FD {phase} timing for {hz} bps with these settings"))
 }
 
 fn solve_timing(hz: u32) -> Option<(c_long, u32, u32, u32)> {
@@ -439,16 +470,26 @@ impl CanBackend for KvaserBackend {
         let lib = &self.lib;
         let idx = i32::from(index);
         let fd = settings.mode == FrameFormat::Fd;
+        let clock = if settings.timing.is_auto() { None } else { lib.clock_hz(idx) };
         let data_timing = if fd {
             let set_fd = lib.set_bus_fd.ok_or("Installed Kvaser CANlib driver does not expose CAN FD")?;
-            Some((set_fd, fd_timing(settings.data_bitrate()?, true)?))
+            Some((set_fd, fd_timing(settings.data_bitrate()?, true, settings.timing.data, clock)?))
         } else {
             None
         };
         let (freq, tseg1, tseg2, sjw) = if fd {
-            fd_timing(bitrate, false)?
-        } else {
+            fd_timing(bitrate, false, settings.timing.nominal, clock)?
+        } else if settings.timing.nominal.is_auto() {
             bitrate_params(bitrate).ok_or_else(|| format!("Cannot compute CANlib timing for {bitrate} bps"))?
+        } else {
+            let (clock, limits) = match clock {
+                Some(clock) if clock > 16_000_000 => (clock, (1024, 256, 128, 128)),
+                // Legacy SJA1000 timing uses a 16 MHz oscillator divided by two.
+                _ => (8_000_000, (64, 16, 8, 4)),
+            };
+            solve_bit_timing(clock, bitrate, limits, settings.timing.nominal, 700)
+                .map(|(_, tseg1, tseg2, sjw)| (bitrate as c_long, tseg1, tseg2, sjw))
+                .ok_or_else(|| format!("Cannot compute Kvaser nominal timing for {bitrate} bps with these settings"))?
         };
         let open_flags = CAN_OPEN_ACCEPT_VIRTUAL | if fd { CAN_OPEN_FD } else { 0 };
 
@@ -539,5 +580,19 @@ impl CanBackend for KvaserBackend {
             (self.lib.unload)();
             (self.lib.init)();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fd_overrides_apply_to_each_phase_without_replacing_automatic_presets() {
+        let timing = PhaseTiming { sample_point: Some(750), sjw: Some(2) };
+        assert_eq!(fd_timing(500_000, false, PhaseTiming::default(), None).unwrap(), (-1000, 0, 0, 0));
+        assert_eq!(fd_timing(500_000, false, timing, Some(80_000_000)).unwrap(), (500_000, 119, 40, 2));
+        assert_eq!(fd_timing(2_000_000, true, timing, Some(80_000_000)).unwrap(), (2_000_000, 29, 10, 2));
+        assert!(fd_timing(2_000_000, true, PhaseTiming { sjw: Some(17), ..timing }, None).is_err());
     }
 }

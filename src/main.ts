@@ -166,7 +166,9 @@ interface ChannelInfo { backend: string; name: string; capabilities?: ChannelCap
 interface CreatedChannel { handle: number; backend: string; available: boolean; capabilities?: ChannelCapabilities | null; }
 // `display_name` is the user-chosen operating name (shown in the UI, trace and
 // CSV exports); `name` stays the hardware identity used for lookup.
-interface ChannelConfig { name: string; display_name?: string | null; backend: string; dbc_path: string | null; bitrate: number | null; mode?: FrameFormat; data_bitrate?: number | null; protocol: string | null; listen_only: boolean; }
+interface PhaseTiming { sample_point?: number; sjw?: number; }
+interface ChannelTiming { nominal?: PhaseTiming; data?: PhaseTiming; }
+interface ChannelConfig { name: string; display_name?: string | null; backend: string; dbc_path: string | null; bitrate: number | null; mode?: FrameFormat; data_bitrate?: number | null; timing?: ChannelTiming; protocol: string | null; listen_only: boolean; }
 // Everything the app tracks about one channel, keyed by its u32 handle in `channels`.
 interface Channel {
     opening?: { failed: boolean; stopping?: boolean; attempt: number; frames: CanFrameEvent[]; finished: Promise<void> };
@@ -1971,7 +1973,13 @@ let dialogCanMode: FrameFormat = "classical";
 function setChannelTimingInDialog(config?: ChannelConfig) {
     dialogCanMode = config?.mode ?? "classical";
     (document.getElementById("select-can-mode") as HTMLSelectElement).value = dialogCanMode;
-    (document.getElementById("input-data-bitrate") as HTMLInputElement).value = String(config?.data_bitrate ?? 2_000_000);
+    (document.getElementById("input-data-bitrate") as HTMLInputElement).value = config?.data_bitrate?.toString() ?? "";
+    (document.getElementById("advanced-timing") as HTMLDetailsElement).open = Boolean(config?.timing?.nominal || config?.timing?.data);
+    for (const phase of ["nominal", "data"] as const) {
+        const point = config?.timing?.[phase]?.sample_point;
+        (document.getElementById(`input-${phase}-sample-point`) as HTMLInputElement).value = point == null ? "" : String(point / 10);
+        (document.getElementById(`input-${phase}-sjw`) as HTMLInputElement).value = config?.timing?.[phase]?.sjw?.toString() ?? "";
+    }
 }
 
 function updateChannelTimingInDialog() {
@@ -1984,7 +1992,16 @@ function updateChannelTimingInDialog() {
     const mode = document.getElementById("select-can-mode") as HTMLSelectElement;
     const hidden = mode.value !== "fd" || mode.options[1].disabled || dialogExternalTiming;
     document.getElementById("row-data-bitrate")!.hidden = hidden;
-    (document.getElementById("input-data-bitrate") as HTMLInputElement).disabled = hidden;
+    const dataBitrate = document.getElementById("input-data-bitrate") as HTMLInputElement;
+    dataBitrate.disabled = hidden;
+    dataBitrate.placeholder = `${Math.max(2_000_000, getBitrateFromDialog() || 0)} (default)`;
+    const advancedHidden = Boolean(document.getElementById("row-advanced-timing")!.hidden);
+    document.getElementById("row-advanced-data-timing")!.hidden = hidden;
+    for (const phase of ["nominal", "data"] as const) {
+        for (const field of ["sample-point", "sjw"]) {
+            (document.getElementById(`input-${phase}-${field}`) as HTMLInputElement).disabled = advancedHidden || (phase === "data" && hidden);
+        }
+    }
     document.getElementById("error-can-timing")!.textContent = "";
 }
 
@@ -1993,6 +2010,7 @@ function updateChannelInterfaceInDialog(backend: string, name: string, capabilit
     const virtual = backend === "socketcan" && (capabilities?.external_timing ?? name.startsWith("vcan"));
     dialogExternalTiming = remote || virtual;
     document.getElementById("row-bitrate")!.style.display = dialogExternalTiming ? "none" : "";
+    document.getElementById("row-advanced-timing")!.hidden = dialogExternalTiming || !["socketcan", "kvaser", "pcan"].includes(backend);
     const mode = document.getElementById("select-can-mode") as HTMLSelectElement;
     if (!mode.options[1].disabled) dialogCanMode = mode.value === "fd" ? "fd" : "classical";
     mode.options[1].disabled = capabilities?.fd === false && !preserveConfiguredFd;
@@ -2229,6 +2247,7 @@ async function openChannelByHandle(handle: number, resumeCapture = false): Promi
             bitrate: ch.config.bitrate ?? 500000,
             mode: ch.config.mode ?? "classical",
             dataBitrate: ch.config.data_bitrate ?? null,
+            timing: ch.config.timing ?? null,
             listenOnly: ch.config.listen_only ?? false,
             dbcPath: ch.config.dbc_path ?? null,
             protocol: ch.config.protocol ?? null,
@@ -2444,7 +2463,7 @@ async function saveChannelDialog() {
         return;
     }
     const dataInput = document.getElementById("input-data-bitrate") as HTMLInputElement;
-    const dataBitrate = mode === "fd" && !dialogExternalTiming ? dataInput.valueAsNumber : null;
+    const dataBitrate = mode === "fd" && !dialogExternalTiming && dataInput.value !== "" ? dataInput.valueAsNumber : null;
     const timingError = document.getElementById("error-can-timing")!;
     timingError.textContent = "";
     if (!dialogExternalTiming) {
@@ -2459,6 +2478,21 @@ async function saveChannelDialog() {
             return;
         }
     }
+    let timing: ChannelTiming = {};
+    if (!document.getElementById("row-advanced-timing")!.hidden) {
+        for (const phase of ["nominal", "data"] as const) {
+            if (phase === "data" && mode !== "fd") continue;
+            const point = document.getElementById(`input-${phase}-sample-point`) as HTMLInputElement;
+            const width = document.getElementById(`input-${phase}-sjw`) as HTMLInputElement;
+            const samplePoint = point.value === "" ? undefined : Math.round(point.valueAsNumber * 10);
+            const sjw = width.value === "" ? undefined : width.valueAsNumber;
+            if (samplePoint !== undefined || sjw !== undefined) timing[phase] = { sample_point: samplePoint, sjw };
+        }
+    } else if (!dialogExternalTiming && dialogEditTarget !== null) {
+        const previous = channels.get(dialogEditTarget)?.config.timing;
+        timing = { nominal: previous?.nominal, data: mode === "fd" ? previous?.data : undefined };
+    }
+    const timingOverride = timing.nominal || timing.data ? timing : undefined;
     const protocol = getProtocolFromDialog();
     const listenOnly = getListenOnlyFromDialog();
     const customName = (document.getElementById("input-channel-name") as HTMLInputElement).value.trim() || null;
@@ -2482,7 +2516,7 @@ async function saveChannelDialog() {
             else log("error", error);
             return;
         }
-        const config: ChannelConfig = { name, display_name: customName, backend, dbc_path: dialogPendingDbc, bitrate: dialogExternalTiming ? null : bitrate, mode, data_bitrate: dataBitrate, protocol, listen_only: listenOnly };
+        const config: ChannelConfig = { name, display_name: customName, backend, dbc_path: dialogPendingDbc, bitrate: dialogExternalTiming ? null : bitrate, mode, data_bitrate: dataBitrate, timing: timingOverride, protocol, listen_only: listenOnly };
         // Register channel with backend (allocates handle); hardware opens (and
         // the DBC is loaded) on Start. If the name exists in no backend the
         // channel is still added, as a ghost — same as a project channel whose
@@ -2538,6 +2572,7 @@ async function saveChannelDialog() {
             ch.config.bitrate = dialogExternalTiming ? null : bitrate;
             ch.config.mode = mode;
             ch.config.data_bitrate = dataBitrate;
+            ch.config.timing = timingOverride;
             ch.config.protocol = protocol;
             ch.config.listen_only = listenOnly;
             // Sync (or clear) the custom name backend-side so CSV exports match.
@@ -3773,6 +3808,7 @@ function buildProject(): Project {
                 bitrate: ch.config.bitrate,
                 mode: ch.config.mode,
                 data_bitrate: ch.config.data_bitrate,
+                timing: ch.config.timing,
                 protocol: ch.config.protocol,
                 listen_only: ch.config.listen_only,
             })),
@@ -3784,6 +3820,7 @@ function buildProject(): Project {
                 bitrate: g.config.bitrate,
                 mode: g.config.mode,
                 data_bitrate: g.config.data_bitrate,
+                timing: g.config.timing,
                 protocol: g.config.protocol,
                 listen_only: g.config.listen_only,
             })),
@@ -3969,7 +4006,7 @@ async function applyProject(project: Project) {
     for (const ch of project.channels) {
         const backend = ch.backend ?? "socketcan";
         const bitrate = ch.bitrate ?? null;
-        const config: ChannelConfig = { name: ch.name, display_name: ch.display_name ?? null, backend, dbc_path: ch.dbc_path ?? null, bitrate, mode: ch.mode ?? "classical", data_bitrate: ch.data_bitrate ?? null, protocol: ch.protocol ?? null, listen_only: ch.listen_only ?? false };
+        const config: ChannelConfig = { name: ch.name, display_name: ch.display_name ?? null, backend, dbc_path: ch.dbc_path ?? null, bitrate, mode: ch.mode ?? "classical", data_bitrate: ch.data_bitrate ?? null, timing: ch.timing, protocol: ch.protocol ?? null, listen_only: ch.listen_only ?? false };
         // Any failure keeps the saved config as a ghost — including a name that
         // currently resolves to an already-added channel (a duplicate ghost
         // recovers under its own backend once that hardware appears, since
@@ -7677,6 +7714,8 @@ window.addEventListener("DOMContentLoaded", async () => {
     document.getElementById("select-bitrate")!.addEventListener("change", updateChannelTimingInDialog);
     document.getElementById("input-bitrate-custom")!.addEventListener("input", updateChannelTimingInDialog);
     document.getElementById("input-data-bitrate")!.addEventListener("input", updateChannelTimingInDialog);
+    const advancedTiming = document.getElementById("advanced-timing") as HTMLDetailsElement;
+    advancedTiming.addEventListener("invalid", () => { advancedTiming.open = true; }, true);
 
     // DBC browse in dialog
     document.getElementById("btn-browse-dbc")!.addEventListener("click", async () => {

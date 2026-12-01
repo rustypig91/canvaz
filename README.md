@@ -52,18 +52,26 @@ node tests/accessibility.browser.mjs
 Kvaser and PCAN drivers are loaded at runtime. The corresponding backend is
 available when its driver is installed. SocketCAN is included by default on Linux.
 
+**Advanced bit timing** is optional on Kvaser, PCAN, and physical SocketCAN
+channels. Set the nominal sample point (%) or synchronization jump width (SJW,
+in time quanta) when the bus calls for it. ISO CAN FD also supports separate
+data-phase settings. Blank fields use automatic timing. Sample points may round
+to the controller's available time quanta. Timing overrides are saved with the
+project and restored with the session.
+
 ### CAN FD setup
 
 1. Add or edit a channel and set **Bus mode** to **CAN FD (ISO)**. Select the
-   nominal bitrate and enter the data bitrate in bit/s. For example, a
-   500 kbit/s nominal and 2 Mbit/s data bus uses `500000` and `2000000`.
+   nominal bitrate. The data bitrate defaults to 2 Mbit/s or the nominal
+   bitrate when that is higher. Enter a data bitrate in bit/s to override it.
    Use the rates configured on your bus. CAN FD mode receives and can send
    both frame formats, and **Listen-only** disables sending.
 2. On Linux, Canvaz uses `ip link` to configure physical SocketCAN interfaces.
    To configure a physical interface beforehand, use a command such as
    `sudo ip link set can0 up type can bitrate 500000 dbitrate 2000000 fd on`.
-   Canvaz reuses an active interface when its mode and rates match. Virtual
-   SocketCAN interfaces use kernel-managed settings and need an MTU of at
+   Canvaz reuses an active interface when its mode, rates, and any timing
+   overrides match. Virtual SocketCAN interfaces use kernel-managed settings
+   and need an MTU of at
    least 72 for FD. A virtual interface configured for CAN XL also accepts FD.
    For Socketcand, configure ISO CAN FD on the server's interface and use a
    daemon that implements RAW mode `fdframe` and `fdsend`. Select **CAN FD

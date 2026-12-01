@@ -65,6 +65,7 @@ test("adding Socketcand without hardware enables sending and saves an unspecifie
     assert.equal(h.element("input-listen-only").checked, false);
     assert.equal(h.element("select-can-mode").value, "classical");
     assert.equal(h.element("row-data-bitrate").hidden, true);
+    assert.equal(h.element("row-advanced-timing").hidden, true);
     assert.match(h.element("label-listen-only").textContent, /server ACK settings unchanged/);
     h.element("input-socketcand").value = "can://127.0.0.1:29537/vcan0";
     await h.context.saveChannelDialog();
@@ -165,10 +166,13 @@ test("switching between FD, virtual, and Classical-only interfaces keeps the phy
     h.element("select-bitrate").value = "custom";
     h.element("input-bitrate-custom").value = "800000";
     h.element("input-data-bitrate").value = "4000000";
+    h.element("input-nominal-sample-point").value = "87.5";
+    h.element("input-data-sjw").value = "2";
 
     selectInterface("2");
     assert.equal(mode.value, "fd");
     assert.equal(h.element("row-data-bitrate").hidden, true);
+    assert.equal(h.element("row-advanced-timing").hidden, true);
     selectInterface("__socketcand__");
     assert.equal(mode.value, "fd");
     assert.equal(mode.options[1].disabled, false);
@@ -176,6 +180,9 @@ test("switching between FD, virtual, and Classical-only interfaces keeps the phy
     selectInterface("0");
     assert.equal(mode.value, "fd");
     assert.equal(h.element("row-data-bitrate").hidden, false);
+    assert.equal(h.element("row-advanced-timing").hidden, false);
+    assert.equal(h.element("row-advanced-data-timing").hidden, false);
+    assert.equal(h.element("input-data-sjw").value, "2");
     assert.equal(h.context.getBitrateFromDialog(), 800000);
     assert.equal(h.element("input-data-bitrate").value, "4000000");
     selectInterface("1");
@@ -184,6 +191,21 @@ test("switching between FD, virtual, and Classical-only interfaces keeps the phy
     assert.equal(h.saved[0].backend, "kvaser");
     assert.equal(h.saved[0].mode, "classical");
     assert.equal(h.saved[0].data_bitrate, null);
+    assert.equal(h.saved[0].timing.nominal.sample_point, 875);
+    assert.equal(h.saved[0].timing.data, undefined);
+});
+
+test("physical CAN FD channels can use the default data bitrate and automatic bit timing", async () => {
+    const h = harness([{ backend: "pcan", name: "USB", capabilities: { fd: true, external_timing: false } }]);
+    await h.context.openChannelDialog("add");
+    assert.equal(h.element("advanced-timing").open, false);
+    h.element("select-can-mode").value = "fd";
+    h.context.updateChannelTimingInDialog();
+    assert.equal(h.element("input-data-bitrate").value, "");
+    assert.equal(h.element("input-data-bitrate").placeholder, "2000000 (default)");
+    await h.context.saveChannelDialog();
+    assert.equal(h.saved[0].data_bitrate, null);
+    assert.equal(h.saved[0].timing, undefined);
 });
 
 test("Socketcand can save an FD channel with server-configured timing", async () => {
@@ -205,19 +227,25 @@ test("Socketcand can save an FD channel with server-configured timing", async ()
 test("editing a saved FD channel preserves timing if its driver stops reporting FD support", async () => {
     const iface = { backend: "pcan", name: "USB", capabilities: { fd: false, external_timing: false, fd_limitation: "This adapter does not support CAN FD" } };
     const h = harness([iface]);
-    const channel = { info: iface, config: { backend: iface.backend, name: iface.name, mode: "fd", bitrate: 500000, data_bitrate: 4000000 } };
+    const channel = { info: iface, config: { backend: iface.backend, name: iface.name, mode: "fd", bitrate: 500000, data_bitrate: 4000000,
+        timing: { nominal: { sample_point: 875 }, data: { sjw: 2 } } } };
     h.context.channels.set(7, channel);
 
     await h.context.openChannelDialog("edit", 7);
     assert.equal(h.element("select-can-mode").value, "fd");
     assert.equal(h.element("hint-can-mode").textContent, iface.capabilities.fd_limitation);
     assert.equal(h.element("input-data-bitrate").value, "4000000");
+    assert.equal(h.element("advanced-timing").open, true);
+    assert.equal(h.element("input-nominal-sample-point").value, "87.5");
+    assert.equal(h.element("input-data-sjw").value, "2");
     h.element("input-channel-name").value = "Test bench";
     await h.context.saveChannelDialog();
 
     assert.equal(channel.config.display_name, "Test bench");
     assert.equal(channel.config.mode, "fd");
     assert.equal(channel.config.data_bitrate, 4000000);
+    assert.equal(channel.config.timing.nominal.sample_point, 875);
+    assert.equal(channel.config.timing.data.sjw, 2);
 });
 
 test("editing a channel reconciles simulation definitions after loading its DBC", async () => {

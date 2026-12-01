@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use libloading::Library;
 
-use super::{fd_dlc_to_len, fd_len_to_dlc, solve_fd_timing, BusState, BusStatus, CanBackend, CanFrame, CanOpenError, ChannelCapabilities, ChannelSettings, FrameFormat, FrameMetadata, RxHandle, TxHandle};
+use super::{fd_dlc_to_len, fd_len_to_dlc, solve_bit_timing, BusState, BusStatus, CanBackend, CanFrame, CanOpenError, ChannelCapabilities, ChannelSettings, ChannelTiming, FrameFormat, FrameMetadata, PhaseTiming, RxHandle, TxHandle};
 
 #[cfg(unix)]
 const PCAN_LIB: &str = "libpcanbasic.so";
@@ -57,6 +57,8 @@ const PCAN_ATTACHED_CHANNELS_COUNT: u8 = 0x2A;
 const PCAN_ATTACHED_CHANNELS: u8      = 0x2B;
 const PCAN_BUSSPEED_NOMINAL: u8 = 0x1A;
 const PCAN_BUSSPEED_FD: u8 = 0x1B;
+const PCAN_BITRATE_INFO_BTR: u8 = 0x18;
+const PCAN_BITRATE_INFO_FD: u8 = 0x19;
 // CAN_SetValue parameter: listen-only mode (no ACKs, no error frames transmitted).
 const PCAN_LISTEN_ONLY: u8 = 0x08;
 // CAN_SetValue parameter: deliver bus error frames through CAN_Read
@@ -588,15 +590,20 @@ impl CanBackend for PcanBackend {
         let listen_only = settings.listen_only;
         let fd = if settings.mode == FrameFormat::Fd {
             let api = self.lib.fd.ok_or("Installed PCAN-Basic driver does not expose CAN FD")?;
-            Some((api, pcan_fd_bitrate(bitrate, settings.data_bitrate()?)?))
+            Some((api, pcan_fd_bitrate(bitrate, settings.data_bitrate()?, settings.timing)?))
         } else {
             None
         };
-        let baud = if fd.is_none() {
+        let baud = if fd.is_some() {
+            0
+        } else if settings.timing.nominal.is_auto() {
             pcan_baud(bitrate).ok_or_else(|| format!(
                 "Unsupported PCAN baud rate {bitrate} bps (supported: 5k, 10k, 20k, 50k, 100k, 125k, 250k, 500k, 1M)"
             ))?
-        } else { 0 };
+        } else {
+            pcan_classical_timing(bitrate, settings.timing.nominal)
+                .ok_or_else(|| format!("Cannot compute PCAN nominal timing for {bitrate} bps with these settings"))?
+        };
 
         let (pcan_handle, features) = self.find_channel(index).ok_or_else(|| {
             CanOpenError::ChannelIndexOutOfRange(format!("PCAN channel {index} is no longer available"))
@@ -636,6 +643,22 @@ impl CanBackend for PcanBackend {
                     (lib.get_value)(pcan_handle, parameter, (&mut bitrate as *mut u32).cast(), 4)
                 };
                 if status == PCAN_ERROR_OK { Ok(bitrate) } else { Err(status) }
+            }).and_then(|()| {
+                if settings.timing.is_auto() { return Ok(()); }
+                let read = |parameter, buffer: &mut [u8]| unsafe {
+                    (lib.get_value)(pcan_handle, parameter, buffer.as_mut_ptr(), buffer.len() as u32) == PCAN_ERROR_OK
+                };
+                let matches = if let Some((_, requested)) = &fd {
+                    let mut reported = [0; 256];
+                    read(PCAN_BITRATE_INFO_FD, &mut reported)
+                        && std::ffi::CStr::from_bytes_until_nul(&reported).ok().is_some_and(|reported| {
+                            pcan_fd_overrides_match(settings.timing, requested, reported)
+                        })
+                } else {
+                    let mut reported = [0; 2];
+                    read(PCAN_BITRATE_INFO_BTR, &mut reported) && u16::from_ne_bytes(reported) == baud
+                };
+                if matches { Ok(()) } else { Err("PCAN could not verify the requested bit timing".into()) }
             });
             if let Err(reason) = verified {
                 let cleanup = unsafe { (lib.uninitialize)(pcan_handle) };
@@ -666,15 +689,36 @@ impl CanBackend for PcanBackend {
 }
 
 
-fn pcan_fd_bitrate(nominal: u32, data: u32) -> Result<std::ffi::CString, String> {
+fn pcan_classical_timing(bitrate: u32, timing: PhaseTiming) -> Option<TPCANBaudrate> {
+    let default_sample_point = pcan_baud(bitrate).map_or(875, |baud| {
+        let sample = (baud & 0x0F) + 2;
+        let tseg2 = ((baud >> 4) & 0x07) + 1;
+        sample * 1000 / (sample + tseg2)
+    });
+    let timing = PhaseTiming { sjw: timing.sjw.or(Some(1)), ..timing };
+    // The SJA1000 divides its 16 MHz oscillator by two before the prescaler.
+    let (brp, tseg1, tseg2, sjw) = solve_bit_timing(8_000_000, bitrate, (64, 16, 8, 4), timing, default_sample_point)?;
+    let btr0 = ((sjw - 1) << 6) | (brp - 1);
+    let btr1 = ((tseg2 - 1) << 4) | (tseg1 - 1);
+    Some(((btr0 << 8) | btr1) as u16)
+}
+
+fn pcan_fd_bitrate(nominal: u32, data: u32, timing: ChannelTiming) -> Result<std::ffi::CString, String> {
     // Stay within FD timing limits of older PEAK controllers as well as
     // newer hardware. Use a common clock for both phases.
     let (clock, (nom_brp, nom_tseg1, nom_tseg2, nom_sjw), (data_brp, data_tseg1, data_tseg2, data_sjw)) =
-        [80, 60, 40, 30, 24, 20].into_iter().find_map(|clock| {
-            let nom_timing = solve_fd_timing(clock * 1_000_000, nominal, (64, 16, 16))?;
-            let data_timing = solve_fd_timing(clock * 1_000_000, data, (16, 8, 4))?;
-            Some((clock, nom_timing, data_timing))
-        }).ok_or_else(|| format!("Cannot compute PCAN CAN FD timing for {nominal} bps nominal and {data} bps data"))?;
+        [80, 60, 40, 30, 24, 20].into_iter().filter_map(|clock| {
+            let nom_timing = solve_bit_timing(clock * 1_000_000, nominal, (1024, 64, 16, 16), timing.nominal, 800)?;
+            let data_timing = solve_bit_timing(clock * 1_000_000, data, (1024, 16, 8, 4), timing.data, 800)?;
+            let error = |phase: PhaseTiming, (_, tseg1, tseg2, _): (u32, u32, u32, u32)| {
+                phase.sample_point.map_or(0.0, |point| {
+                    (f64::from(1 + tseg1) * 1000.0 / f64::from(1 + tseg1 + tseg2) - f64::from(point)).abs()
+                })
+            };
+            let error = error(timing.nominal, nom_timing) + error(timing.data, data_timing);
+            Some(((clock, nom_timing, data_timing), error))
+        }).min_by(|(_, a), (_, b)| a.total_cmp(b)).map(|(timing, _)| timing)
+        .ok_or_else(|| format!("Cannot compute PCAN CAN FD timing for {nominal} bps nominal and {data} bps data with these settings"))?;
     let timing = format!(
         "f_clock_mhz={clock},nom_brp={nom_brp},nom_tseg1={nom_tseg1},nom_tseg2={nom_tseg2},nom_sjw={nom_sjw},\
         data_brp={data_brp},data_tseg1={data_tseg1},data_tseg2={data_tseg2},data_sjw={data_sjw}"
@@ -682,9 +726,43 @@ fn pcan_fd_bitrate(nominal: u32, data: u32) -> Result<std::ffi::CString, String>
     std::ffi::CString::new(timing).map_err(|e| e.to_string())
 }
 
+fn pcan_fd_overrides_match(timing: ChannelTiming, requested: &std::ffi::CStr, reported: &std::ffi::CStr) -> bool {
+    let read = |value: &std::ffi::CStr, key: &str| {
+        value.to_str().ok()?.split(',').find_map(|field| {
+            let (name, value) = field.split_once('=')?;
+            (name.trim() == key).then(|| value.trim().parse::<u32>().ok()).flatten()
+        })
+    };
+    let matches = |phase: PhaseTiming, tseg1: &str, tseg2: &str, sjw: &str| {
+        let sample_point = |value| {
+            let sample = f64::from(read(value, tseg1)?) + 1.0;
+            Some(sample / (sample + f64::from(read(value, tseg2)?)))
+        };
+        (phase.sample_point.is_none() || sample_point(requested).is_some_and(|point| sample_point(reported) == Some(point)))
+            && (phase.sjw.is_none() || read(reported, sjw) == phase.sjw)
+    };
+    matches(timing.nominal, "nom_tseg1", "nom_tseg2", "nom_sjw")
+        && matches(timing.data, "data_tseg1", "data_tseg2", "data_sjw")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_timing_encodes_classical_registers_and_independent_fd_phases() {
+        let nominal = PhaseTiming { sample_point: Some(750), sjw: Some(2) };
+        assert_eq!(pcan_classical_timing(500_000, nominal), Some(0x403A));
+        assert_eq!(pcan_classical_timing(500_000, PhaseTiming { sjw: Some(5), ..nominal }), None);
+
+        let timing = ChannelTiming { nominal, data: PhaseTiming { sample_point: Some(875), sjw: Some(1) } };
+        let requested = pcan_fd_bitrate(500_000, 2_000_000, timing).unwrap();
+        assert!(pcan_fd_overrides_match(timing, &requested, &requested));
+        let values = requested.to_str().unwrap();
+        assert!(values.ends_with("data_brp=5,data_tseg1=6,data_tseg2=1,data_sjw=1"));
+        let different_sjw = std::ffi::CString::new(values.replace("nom_sjw=2", "nom_sjw=1")).unwrap();
+        assert!(!pcan_fd_overrides_match(timing, &requested, &different_sjw));
+    }
 
     #[test]
     fn pcan_indices_follow_registered_channels_across_discovery_changes() {
@@ -702,7 +780,7 @@ mod tests {
     #[test]
     fn initializing_with_caution_requires_the_requested_pcan_bitrates() {
         let settings = ChannelSettings {
-            mode: FrameFormat::Fd, bitrate: 500_000, data_bitrate: Some(2_000_000), listen_only: true,
+            mode: FrameFormat::Fd, bitrate: 500_000, data_bitrate: Some(2_000_000), timing: Default::default(), listen_only: true,
         };
         let rates = |parameter| match parameter {
             PCAN_BUSSPEED_NOMINAL => Ok(500_000),
@@ -789,10 +867,10 @@ mod tests {
 
     #[test]
     fn default_fd_rates_fit_older_peak_controller_limits() {
-        let timing = pcan_fd_bitrate(500_000, 2_000_000).unwrap();
+        let timing = pcan_fd_bitrate(500_000, 2_000_000, ChannelTiming::default()).unwrap();
         assert_eq!(timing.to_str().unwrap(),
             "f_clock_mhz=80,nom_brp=2,nom_tseg1=63,nom_tseg2=16,nom_sjw=16,data_brp=2,data_tseg1=15,data_tseg2=4,data_sjw=4");
-        assert!(pcan_fd_bitrate(500_000, 8_000_000).is_ok());
-        assert!(pcan_fd_bitrate(0, 2_000_000).is_err());
+        assert!(pcan_fd_bitrate(500_000, 8_000_000, ChannelTiming::default()).is_ok());
+        assert!(pcan_fd_bitrate(0, 2_000_000, ChannelTiming::default()).is_err());
     }
 }

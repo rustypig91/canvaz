@@ -608,7 +608,7 @@ mod tests {
         });
         let mut backend = SocketcandBackend::default();
         backend.register_channel(&format!("can://{address}/vcan0")).unwrap();
-        let (mut tx, mut rx) = backend.open_channel(0, ChannelSettings { mode: FrameFormat::Classical, bitrate: 0, data_bitrate: None, listen_only: true }, None).unwrap();
+        let (mut tx, mut rx) = backend.open_channel(0, ChannelSettings { mode: FrameFormat::Classical, bitrate: 0, data_bitrate: None, timing: Default::default(), listen_only: true }, None).unwrap();
         assert!(tx.send(&mut frame(0x123, false, vec![1])).unwrap_err().contains("receive-only"));
         assert_eq!(rx.receive(100).unwrap().unwrap().data, [0xAA]);
         assert!(rx.receive(100).unwrap().unwrap().is_extended);
@@ -643,7 +643,7 @@ mod tests {
             peer.expect("echo").unwrap();
             // The daemon can disconnect here if the RAW socket could not bind.
         });
-        let settings = ChannelSettings { mode: FrameFormat::Classical, bitrate: 0, data_bitrate: None, listen_only: false };
+        let settings = ChannelSettings { mode: FrameFormat::Classical, bitrate: 0, data_bitrate: None, timing: Default::default(), listen_only: false };
         let result = SocketcandBackend::connect(&format!("can://{address}/vcan0"), settings, &SocketcandConnect::default());
         assert!(result.is_err());
         server.join().unwrap();
@@ -820,7 +820,7 @@ mod tests {
         });
         let mut backend = SocketcandBackend::default();
         backend.register_channel(&format!("can://{address}/vcan0")).unwrap();
-        let (mut tx, mut rx) = backend.open_channel(0, ChannelSettings { mode: FrameFormat::Classical, bitrate: 0, data_bitrate: None, listen_only: false }, None).unwrap();
+        let (mut tx, mut rx) = backend.open_channel(0, ChannelSettings { mode: FrameFormat::Classical, bitrate: 0, data_bitrate: None, timing: Default::default(), listen_only: false }, None).unwrap();
         for mut invalid in [frame(0x800, false, vec![]), frame(0x2000_0000, true, vec![]), frame(1, false, vec![0; 9])] {
             assert!(tx.send(&mut invalid).is_err());
             assert!(invalid.timestamp_ms.is_none());
@@ -857,7 +857,7 @@ mod tests {
             peer.expect("send 123 1 c").unwrap();
         });
 
-        let settings = ChannelSettings { mode: FrameFormat::Fd, bitrate: 0, data_bitrate: None, listen_only: false };
+        let settings = ChannelSettings { mode: FrameFormat::Fd, bitrate: 0, data_bitrate: None, timing: Default::default(), listen_only: false };
         let (mut tx, mut rx) = SocketcandBackend::connect(
             &format!("can://{address}/vcan0"), settings, &SocketcandConnect::default(),
         ).unwrap();
@@ -876,7 +876,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (peer, _) = listener.accept().unwrap();
-        let settings = ChannelSettings { mode: FrameFormat::Fd, bitrate: 0, data_bitrate: None, listen_only: true };
+        let settings = ChannelSettings { mode: FrameFormat::Fd, bitrate: 0, data_bitrate: None, timing: Default::default(), listen_only: true };
         let mut tx = SocketcandTx { writer: Arc::new(Mutex::new(stream)), settings, fd_tx_rejected: Arc::default() };
         let mut f = frame(0x123, false, vec![1]);
         assert!(tx.send(&mut f).unwrap_err().contains("receive-only"));
@@ -929,7 +929,7 @@ mod tests {
         let (failed, errors) = std::sync::mpsc::channel();
         let mut can = Can::new(SocketcandBackend::default(), move |_, f| { received.send(f).unwrap(); }, |_, _| {}, move |_, error, fatal| { failed.send((error, fatal)).unwrap(); }, |_, _| {});
         can.register_channel(&format!("can://{address}/vcan0")).unwrap();
-        can.open(0, ChannelSettings { mode: FrameFormat::Fd, bitrate: 0, data_bitrate: None, listen_only: false }, None).unwrap();
+        can.open(0, ChannelSettings { mode: FrameFormat::Fd, bitrate: 0, data_bitrate: None, timing: Default::default(), listen_only: false }, None).unwrap();
         can.send_once(0, frame(0x123, false, vec![1])).unwrap();
         let mut empty_fd = frame(0x123, false, vec![]);
         empty_fd.metadata = FrameMetadata::fd(false, false);
