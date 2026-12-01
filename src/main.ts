@@ -361,8 +361,8 @@ function markPaneDirty(pane: PlotPane, force = false) {
             rafPending = false;
             for (const p of dirtyPanes) {
                 dirtyPanes.delete(p);
-                if (appRunning && !p.zoomed && !viewPaused) {
-                    const now = (Date.now() - appStartTime) / 1000;
+                if (!p.zoomed && !viewPaused) {
+                    const now = plotWindowEnd();
                     const xScale = (p.chart.options.scales as any)["x"];
                     xScale.min = Math.max(0, now - windowSizeSec);
                     xScale.max = Math.max(windowSizeSec, now);
@@ -385,8 +385,13 @@ let firstCaptureFrameSequence = 0;
 let stoppingCapture: Promise<void> | null = null;
 let nextChannelOpenAttempt = 0;
 let appStartTime = Date.now();
+let stoppedPlotWindowEnd = 0;
 let demoMode = false;
 let plotTabActive = false; // trace tab is the default active tab (see index.html)
+
+function plotWindowEnd(): number {
+    return appRunning ? (Date.now() - appStartTime) / 1000 : stoppedPlotWindowEnd;
+}
 
 // Saved entries restored after project channels and their DBCs are loaded.
 let pendingPaneSignals: PlotSignalEntry[][] = [];
@@ -744,7 +749,7 @@ function clearPaneZoom(pane: PlotPane) {
 // plugin saved its pre-zoom range); mirrored panes must be restored explicitly.
 function resetAllZoom() {
     const restore = preZoomX;
-    const now = (Date.now() - appStartTime) / 1000;
+    const now = plotWindowEnd();
     const min = restore ? restore.min : Math.max(0, now - windowSizeSec);
     const max = restore ? restore.max : Math.max(windowSizeSec, now);
     for (const pane of plotPanes) {
@@ -1004,6 +1009,7 @@ function createPlotPane(): PlotPane {
         }
     });
 
+    const now = plotWindowEnd();
     const chart = new Chart(canvas, {
         type: "line",
         data: { datasets: [] },
@@ -1060,8 +1066,8 @@ function createPlotPane(): PlotPane {
             scales: {
                 x: {
                     type: "linear" as const,
-                    min: 0,
-                    max: windowSizeSec,
+                    min: Math.max(0, now - windowSizeSec),
+                    max: Math.max(windowSizeSec, now),
                     afterBuildTicks: (axis: any) => {
                         const range = axis.max - axis.min;
                         const rawStep = range / 6;
@@ -3855,6 +3861,7 @@ async function newProject() {
         }
         document.getElementById("sim-entries")!.innerHTML = "";
 
+        stoppedPlotWindowEnd = 0;
         clearTrace();
         signalLastValues.clear();
         signalLastRaw.clear();
@@ -3941,6 +3948,7 @@ async function applyProject(project: Project) {
     if (appRunning || startingCapture || stoppingCapture) await stopApp();
     // Remove old hardware registrations before reusing any channel identities.
     await invoke("reset_backend");
+    stoppedPlotWindowEnd = 0;
     clearTrace();
     signalLastValues.clear();
     signalLastRaw.clear();
@@ -4486,6 +4494,7 @@ async function finishStoppingCapture() {
         viewPaused = false;
         resumeFromPause();
     }
+    stoppedPlotWindowEnd = plotWindowEnd();
     appRunning = false;
     updateSimTxStatus();
     updatePauseViewBtn();
@@ -4521,6 +4530,9 @@ async function finishStoppingCapture() {
         try { await invoke("close_channel", { channelHandle: handle }); }
         catch (e) { log("debug", `Failed to close channel ${ch.info.name}: ${e}`); }
     }
+    stoppedPlotWindowEnd = (Date.now() - appStartTime) / 1000;
+    for (const pane of plotPanes) markPaneDirty(pane);
+    for (const plot of tracePlots.values()) plot.dirty = true;
     // The last batch can reach the webview after live updates have stopped.
     if (traceMode === "append") await refreshAppendTrace();
     // Channels are closed so backend periodics are gone; preserve running intent so
@@ -6843,7 +6855,7 @@ function tracePlotTick() {
         tracePlotRaf = null;
         return;
     }
-    const now = (Date.now() - appStartTime) / 1000;
+    const now = plotWindowEnd();
     const cutoffX = now - windowSizeSec;
     let removed = false;
     for (const [plotTr, tp] of tracePlots) {
@@ -6856,10 +6868,10 @@ function tracePlotTick() {
         if (viewPaused || !traceTabActive || (!appRunning && !tp.dirty)) continue;
         if (appRunning) {
             while (tp.data.length > 0 && tp.data[0].x < cutoffX) tp.data.shift();
-            const xs = (tp.chart.options.scales as any)["x"];
-            xs.min = Math.max(0, now - windowSizeSec);
-            xs.max = Math.max(windowSizeSec, now);
         }
+        const xs = (tp.chart.options.scales as any)["x"];
+        xs.min = Math.max(0, cutoffX);
+        xs.max = Math.max(windowSizeSec, now);
         tp.chart.update("none");
         tp.dirty = false;
     }
@@ -6905,7 +6917,7 @@ async function toggleTracePlot(sigRow: HTMLTableRowElement, handle: number, msgI
 
     const sigKey = plotKey(handle, msgId, sig.name, dbcRevision);
     const data: PlotPoint[] = [];
-    const now = (Date.now() - appStartTime) / 1000;
+    const now = plotWindowEnd();
     const chart = new Chart(canvas, {
         type: "line",
         data: {
@@ -7608,7 +7620,10 @@ window.addEventListener("DOMContentLoaded", async () => {
             document.getElementById(`tab-${btn.dataset.tab}`)!.classList.add("active");
             plotTabActive = btn.dataset.tab === "plot";
             traceTabActive = btn.dataset.tab === "trace";
-            if (plotTabActive && appRunning && !viewPaused) startScrollLoop();
+            if (plotTabActive && !viewPaused) {
+                if (appRunning) startScrollLoop();
+                else for (const pane of plotPanes) markPaneDirty(pane);
+            }
             if (traceTabActive && traceMode === "append") {
                 void refreshAppendTrace();
             }

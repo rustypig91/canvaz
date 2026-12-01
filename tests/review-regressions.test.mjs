@@ -8,6 +8,7 @@ const source = ts.createSourceFile("main.ts", readFileSync(new URL("../src/main.
 function harness(names, globals = {}) {
     names = [...new Set([...names, "defaultSimFormat", "restoreSimMessageTransmission", "simFormatControls", "simFormatError", "canRegisterSim"])];
     if (names.includes("onCanFrameBatch")) names.push("applyTraceEntries", "appendTraceEntries");
+    if (names.includes("finishStoppingCapture") && !names.includes("plotWindowEnd")) names.push("plotWindowEnd");
     const constants = source.statements.filter(n => ts.isVariableStatement(n)
         && n.declarationList.declarations.some(d => d.name.getText(source) === "FD_LENGTHS"));
     const functions = source.statements.filter(n => ts.isFunctionDeclaration(n) && names.includes(n.name?.text));
@@ -15,7 +16,12 @@ function harness(names, globals = {}) {
     const code = ts.transpileModule([...constants, ...functions].map(n => n.getText(source)).join("\n").replaceAll("import.meta.env.DEV", "false"), {
         compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
     }).outputText;
-    const context = vm.createContext({ log() {}, firstCaptureFrameSequence: 0, startupFirstFrameSequence: null, startupPreviousChannels: null, nextChannelOpenAttempt: 0, traceAppendRenderPending: false, tracePendingAppend: [], traceSeenNoMsg: false, lastTraceSequence: 0, clearedTraceSequence: 0, pendingTraceClear: null, viewPaused: false, signalLastSequences: new Map(), ...globals });
+    const context = vm.createContext({
+        log() {}, firstCaptureFrameSequence: 0, startupFirstFrameSequence: null, startupPreviousChannels: null,
+        nextChannelOpenAttempt: 0, traceAppendRenderPending: false, tracePendingAppend: [], traceSeenNoMsg: false,
+        lastTraceSequence: 0, clearedTraceSequence: 0, pendingTraceClear: null, viewPaused: false, signalLastSequences: new Map(),
+        appStartTime: 0, stoppedPlotWindowEnd: 0, plotPanes: [], tracePlots: new Map(), ...globals,
+    });
     vm.runInContext(code, context);
     return context;
 }
@@ -1665,9 +1671,12 @@ test("Latest Trace and plots retain the final CAN FD batch delivered after Stop"
     const row = { dataset: { sequence: "10" } };
     const series = { dbcRevision: 1, data: [] };
     let inlineUpdates = 0;
-    const inline = { sigKey: "sample", data: [], chart: { update: () => { inlineUpdates++; } } };
+    const axis = {};
+    const inline = { sigKey: "sample", data: [], chart: { options: { scales: { x: axis } }, update: () => { inlineUpdates++; } } };
+    let now = 120_100;
     const ctx = harness(["finishStoppingCapture", "onCanFrameBatch", "traceKey", "pushTracePlotPoint", "tracePlotTick"], {
         appRunning: true, appStartTime: 100, startingCapture: null, firstCaptureFrameSequence: 10,
+        Date: { now: () => now },
         channels: new Map([[1, channel]]), simEntries: new Map(),
         channelRecoveryTimers: new Map(), channelRecoveryTasks: new Map(), failedChannelCloses: new Map(),
         traceMode: "overwrite", traceRowEls: new Map([["1::291::rx::std::fd", row]]),
@@ -1681,11 +1690,15 @@ test("Latest Trace and plots retain the final CAN FD batch delivered after Stop"
         updateTraceRowEl(tr, entry) { tr.dataset.sequence = String(entry.sequence); },
         updateSimTxStatus() {}, updatePauseViewBtn() {}, stopBusStatsPoll() {}, renderChannelList() {},
         applyTraceSort() {}, updateTraceEmptyState() {}, updateSignalRange() {}, markPaneDirty() {},
-        invoke: async command => assert.equal(command, "close_channel"), requestAnimationFrame: () => 1,
+        invoke: async command => {
+            assert.equal(command, "close_channel");
+            now += 1_000;
+        },
+        requestAnimationFrame: () => 1,
     });
     const frame = (sequence, open_attempt, channel_handle = 1) => ({
         sequence, open_attempt, channel_handle, can_id: 0x123, format: "fd",
-        timestamp_ms: 100 + sequence, dlc: 1, data: [sequence], dbc_revision: 1, signals: [sequence, sequence],
+        timestamp_ms: 120_100 + sequence, dlc: 1, data: [sequence], dbc_revision: 1, signals: [sequence, sequence],
     });
 
     await ctx.finishStoppingCapture();
@@ -1694,9 +1707,29 @@ test("Latest Trace and plots retain the final CAN FD batch delivered after Stop"
     assert.deepEqual(series.data.map(point => point.sequence), [11, 12]);
     assert.equal(ctx.signalLastValues.get("sample"), 12);
     assert.deepEqual(inline.data.map(point => point.sequence), [11, 12]);
+    now += 120_000;
     ctx.tracePlotTick();
     ctx.tracePlotTick();
     assert.equal(inlineUpdates, 1);
+    assert.deepEqual(axis, { min: 61, max: 121 });
+});
+
+test("an inline plot opened after Stop shows samples in the stopped capture's window", async () => {
+    const makeElement = () => ({ dataset: {}, appendChild() {} });
+    const signalRow = { cells: [], classList: { add() {} }, after() {} };
+    let chart;
+    const ctx = harness(["toggleTracePlot", "plotWindowEnd", "mergePlotHistory"], {
+        appRunning: false, appStartTime: 100, stoppedPlotWindowEnd: 120, windowSizeSec: 60,
+        Date: { now: () => 300_100 }, traceMode: "overwrite", PLOT_COLORS: ["red"],
+        document: { createElement: makeElement }, plotKey: () => "sample",
+        Chart: class { constructor(_canvas, config) { Object.assign(this, config); chart = this; } update() {} },
+        invoke: async () => [{ sequence: 10, timestamp_ms: 100_100, value: 42 }],
+        rebuildTracePlotKeys() {}, startTracePlotLoop() {},
+    });
+    await ctx.toggleTracePlot(signalRow, 1, 0x123, { name: "Status" }, 2);
+    const { min, max } = chart.options.scales.x;
+    const [point] = chart.data.datasets[0].data;
+    assert.deepEqual([min, point.x, max], [60, 100, 120]);
 });
 
 test("a failed local reopen keeps delayed frames from the previous connection", async () => {
