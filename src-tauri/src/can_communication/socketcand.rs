@@ -27,6 +27,7 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(3);
 const FD_BRS: u8 = 0x01;
 const FD_ESI: u8 = 0x02;
+const FD_TX_REJECTED: &str = "Socketcand server rejected CAN FD transmission. An FD-capable server and bus are required";
 
 pub(crate) const SOCKETCAND_OPEN_CANCELLED: &str = "Socketcand connection was cancelled";
 
@@ -168,7 +169,11 @@ impl SocketcandBackend {
         // Keep reads independent of writes. Serialize writes so an echo
         // cannot interleave with a send command.
         let writer = Arc::new(Mutex::new(rx.stream.try_clone().map_err(|e| e.to_string())?));
-        let tx = SocketcandTx { writer: Arc::clone(&writer), settings };
+        let tx = SocketcandTx {
+            writer: Arc::clone(&writer),
+            settings,
+            fd_tx_rejected: Arc::clone(&rx.fd_tx_rejected),
+        };
         rx.heartbeat = Some(Heartbeat { writer, due: Instant::now() + HEARTBEAT_INTERVAL, awaiting_echo: false });
         Ok((Box::new(tx), Box::new(rx)))
     }
@@ -219,7 +224,11 @@ fn write_command(writer: &Mutex<TcpStream>, command: &[u8]) -> Result<(), String
     })
 }
 
-struct SocketcandTx { writer: Arc<Mutex<TcpStream>>, settings: ChannelSettings }
+struct SocketcandTx {
+    writer: Arc<Mutex<TcpStream>>,
+    settings: ChannelSettings,
+    fd_tx_rejected: Arc<AtomicBool>,
+}
 impl TxHandle for SocketcandTx {
     fn send(&mut self, frame: &mut CanFrame) -> Result<(), String> {
         if self.settings.listen_only { return Err("Socketcand channel is receive-only".into()); }
@@ -230,6 +239,9 @@ impl TxHandle for SocketcandTx {
         let mut command = match frame.metadata.format {
             FrameFormat::Classical => format!("< send {id} {len}"),
             FrameFormat::Fd if self.settings.mode == FrameFormat::Fd => {
+                if self.fd_tx_rejected.load(Ordering::Relaxed) {
+                    return Err(FD_TX_REJECTED.into());
+                }
                 let flags = if frame.metadata.brs { FD_BRS } else { 0 };
                 format!("< fdsend {id} {flags:02X} {len}")
             }
@@ -257,6 +269,7 @@ struct SocketcandRx {
     early_frames: VecDeque<CanFrame>,
     clock_anchor: Option<(u64, u64)>,
     heartbeat: Option<Heartbeat>,
+    fd_tx_rejected: Arc<AtomicBool>,
 }
 
 struct Heartbeat {
@@ -283,7 +296,15 @@ impl Heartbeat {
 
 impl SocketcandRx {
     fn new(stream: TcpStream) -> Self {
-        Self { stream, mode: FrameFormat::Classical, pending: Vec::new(), early_frames: VecDeque::new(), clock_anchor: None, heartbeat: None }
+        Self {
+            stream,
+            mode: FrameFormat::Classical,
+            pending: Vec::new(),
+            early_frames: VecDeque::new(),
+            clock_anchor: None,
+            heartbeat: None,
+            fd_tx_rejected: Arc::default(),
+        }
     }
     fn local_timestamp(&mut self, server_ms: u64, local_ms: u64) -> u64 {
         // Match the hardware backends: anchor the first sample to this host's
@@ -361,9 +382,6 @@ impl SocketcandRx {
             Some("fdframe") if self.mode == FrameFormat::Classical => return Ok(None),
             _ => {}
         }
-        if self.mode == FrameFormat::Fd && message == "error unknown command" {
-            return Err("Socketcand rejected a command. CAN FD requires an FD-capable Socketcand server and bus".into());
-        }
         let mut frame = parse_frame(message)?;
         frame.timestamp_ms = frame.timestamp_ms.map(|ts| self.local_timestamp(ts, now_ms()));
         Ok(Some(frame))
@@ -384,7 +402,14 @@ impl RxHandle for SocketcandRx {
             if let Some(heartbeat) = self.heartbeat.as_mut().filter(|_| message == "echo") {
                 heartbeat.echoed();
             }
-            if let Some(frame) = self.decode_message(&message)? { return Ok(Some(frame)); }
+            if self.mode == FrameFormat::Fd && message == "error unknown command" {
+                // Legacy RAW servers reject fdsend while continuing to capture.
+                if !self.fd_tx_rejected.swap(true, Ordering::Relaxed) {
+                    log::warn!("{FD_TX_REJECTED}");
+                }
+            } else if let Some(frame) = self.decode_message(&message)? {
+                return Ok(Some(frame));
+            }
             // Ignored messages must not keep the RX worker from stopping.
             if Instant::now() >= deadline { return Ok(None); }
         }
@@ -814,12 +839,45 @@ mod tests {
     }
 
     #[test]
+    fn legacy_server_rejecting_fd_send_keeps_classical_traffic_working() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut peer = SocketcandRx::new(stream);
+            peer.stream.write_all(b"< hi >").unwrap();
+            peer.expect("open vcan0").unwrap();
+            peer.stream.write_all(b"< ok >").unwrap();
+            peer.expect("rawmode").unwrap();
+            peer.stream.write_all(b"< ok >").unwrap();
+            peer.expect("echo").unwrap();
+            peer.stream.write_all(b"< echo >").unwrap();
+            peer.expect("fdsend 123 01 1 a").unwrap();
+            peer.stream.write_all(b"< error unknown command >< frame 124 1.100000 BB >").unwrap();
+            peer.expect("send 123 1 c").unwrap();
+        });
+
+        let settings = ChannelSettings { mode: FrameFormat::Fd, bitrate: 0, data_bitrate: None, listen_only: false };
+        let (mut tx, mut rx) = SocketcandBackend::connect(
+            &format!("can://{address}/vcan0"), settings, &SocketcandConnect::default(),
+        ).unwrap();
+        let mut fd = frame(0x123, false, vec![0x0A]);
+        fd.metadata = FrameMetadata::fd(true, false);
+        tx.send(&mut fd).unwrap();
+
+        assert_eq!(rx.receive(1000).unwrap().unwrap().data, [0xBB]);
+        assert!(tx.send(&mut fd).unwrap_err().contains("rejected CAN FD transmission"));
+        tx.send(&mut frame(0x123, false, vec![0x0C])).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
     fn receive_only_blocks_transmit_and_write_failures_are_reported() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (peer, _) = listener.accept().unwrap();
         let settings = ChannelSettings { mode: FrameFormat::Fd, bitrate: 0, data_bitrate: None, listen_only: true };
-        let mut tx = SocketcandTx { writer: Arc::new(Mutex::new(stream)), settings };
+        let mut tx = SocketcandTx { writer: Arc::new(Mutex::new(stream)), settings, fd_tx_rejected: Arc::default() };
         let mut f = frame(0x123, false, vec![1]);
         assert!(tx.send(&mut f).unwrap_err().contains("receive-only"));
         f.metadata = FrameMetadata::fd(true, false);
