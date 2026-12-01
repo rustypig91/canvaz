@@ -6012,11 +6012,17 @@ function renderAppendTrace() {
 
 function appendTraceEntries(entries: TraceEntry[]) {
     const buffer = viewPaused ? tracePendingAppend : traceLocalBuffer;
-    const delayed = buffer.length > 0 && entries[0].sequence <= buffer[0].sequence;
+    const delayed = entries.some((entry, i) => entry.sequence <= (i === 0
+        ? buffer[0]?.sequence ?? -1
+        : entries[i - 1].sequence));
     if (delayed) {
         // A history snapshot can contain some of the batched frames still in flight.
         const seen = new Set(buffer.map(entry => entry.sequence));
-        entries = entries.filter(entry => !seen.has(entry.sequence));
+        entries = entries.filter(entry => {
+            if (seen.has(entry.sequence)) return false;
+            seen.add(entry.sequence);
+            return true;
+        });
         if (entries.length === 0) return;
     }
     const newestFirst = entries.slice().reverse();

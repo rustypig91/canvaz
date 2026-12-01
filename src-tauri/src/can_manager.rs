@@ -438,6 +438,13 @@ impl ManagerShared {
         self.next_frame_sequence - 1
     }
 
+    pub(crate) fn get_signal_history(&self, handle: u32, message_id: u32, signal_name: &str, since_ms: u64, dbc_revision: Option<u32>) -> Vec<SignalSample> {
+        self.channels
+            .get(&handle)
+            .map(|channel| channel.get_signal_history(message_id, signal_name, since_ms, dbc_revision))
+            .unwrap_or_default()
+    }
+
     pub(crate) fn get_frames(&self, handle: Option<u32>, limit: usize) -> Vec<FrameInfo> {
         if let Some(h) = handle {
             self.channels.get(&h).map(|c| c.get_frames(h, limit)).unwrap_or_default()
@@ -1166,17 +1173,6 @@ impl CanManager {
     /// Trace can read retained frames while a hardware open holds the manager lock.
     pub(crate) fn capture_state(&self) -> Arc<Mutex<ManagerShared>> {
         Arc::clone(&self.shared)
-    }
-
-    pub fn get_signal_history(&self, handle: u32, message_id: u32, signal_name: &str, since_ms: u64, dbc_revision: Option<u32>) -> Vec<SignalSample> {
-        match self.shared.lock() {
-            Ok(lock) => lock
-                .channels
-                .get(&handle)
-                .map(|c| c.get_signal_history(message_id, signal_name, since_ms, dbc_revision))
-                .unwrap_or_default(),
-            Err(_) => Vec::new(),
-        }
     }
 
     /// Per-channel bus statistics for every currently open channel. Rates are

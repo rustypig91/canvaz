@@ -1196,6 +1196,12 @@ test("Append Trace retains expanded rows across delayed frames and refreshes", (
     ctx.renderAppendTrace();
     assert.deepEqual(tbody.rows.map(row => row.sequence), [5, 4, 3]);
     assert.equal(tbody.rows[1].dataFormat, "ascii");
+
+    const retainedRow = tbody.rows[0];
+    append(7, 5, 6, 6);
+    assert.deepEqual(Array.from(ctx.traceLocalBuffer, entry => entry.sequence), [7, 6, 5]);
+    assert.deepEqual(tbody.rows.map(row => row.sequence), [7, 6, 5]);
+    assert.equal(tbody.rows[2], retainedRow);
 });
 
 test("Append Trace sorts equal-format frames newest first after a delayed reconnect batch", () => {
