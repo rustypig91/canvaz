@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use libloading::Library;
 
-use super::{solve_bit_timing, BusState, BusStatus, CanBackend, CanFrame, CanOpenError, ChannelCapabilities, ChannelSettings, FrameFormat, FrameMetadata, PhaseTiming, RxHandle, TxHandle};
+use super::{rank_timing_options, solve_bit_timing, timing_candidates, BitTiming, BusState, BusStatus, CalculatedTiming, CanBackend, CanFrame, CanOpenError, ChannelCapabilities, ChannelSettings, FrameFormat, FrameMetadata, PhaseTiming, RxHandle, TimingLimits, TxHandle};
 
 #[cfg(unix)]
 const CANLIB: &str = "libcanlib.so.1";
@@ -68,6 +68,8 @@ type FnOpen = unsafe extern "system" fn(i32, i32) -> i32;
 type FnClose = unsafe extern "system" fn(i32) -> i32;
 type FnSetBus = unsafe extern "system" fn(i32, c_long, u32, u32, u32, u32, u32) -> i32;
 type FnSetBusFd = unsafe extern "system" fn(i32, c_long, u32, u32, u32) -> i32;
+type FnGetBus = unsafe extern "system" fn(i32, *mut c_long, *mut u32, *mut u32, *mut u32, *mut u32, *mut u32) -> i32;
+type FnGetBusFd = unsafe extern "system" fn(i32, *mut c_long, *mut u32, *mut u32, *mut u32) -> i32;
 type FnBusOn = unsafe extern "system" fn(i32) -> i32;
 type FnBusOff = unsafe extern "system" fn(i32) -> i32;
 type FnIoCtl = unsafe extern "system" fn(i32, u32, *mut std::ffi::c_void, u32) -> i32;
@@ -98,6 +100,8 @@ struct CanLib {
     close: FnClose,
     set_bus: FnSetBus,
     set_bus_fd: Option<FnSetBusFd>,
+    get_bus: Option<FnGetBus>,
+    get_bus_fd: Option<FnGetBusFd>,
     bus_on: FnBusOn,
     bus_off: FnBusOff,
     ioctl: FnIoCtl,
@@ -113,6 +117,19 @@ unsafe impl Send for CanLib {}
 unsafe impl Sync for CanLib {}
 
 impl CanLib {
+    fn timing_matches(&self, handle: i32, expected: BitTiming, data_phase: bool) -> bool {
+        let (mut rate, mut tseg1, mut tseg2, mut sjw) = (0, 0, 0, 0);
+        let status = if data_phase {
+            let Some(get) = self.get_bus_fd else { return false };
+            unsafe { get(handle, &mut rate, &mut tseg1, &mut tseg2, &mut sjw) }
+        } else {
+            let Some(get) = self.get_bus else { return false };
+            let (mut samples, mut syncmode) = (0, 0);
+            unsafe { get(handle, &mut rate, &mut tseg1, &mut tseg2, &mut sjw, &mut samples, &mut syncmode) }
+        };
+        status == CAN_OK && (rate, tseg1, tseg2, sjw) == timing_parameters(expected)
+    }
+
     fn clock_hz(&self, channel: i32) -> Option<u32> {
         let mut clock = ClockInfo::default();
         let status = unsafe {
@@ -152,6 +169,8 @@ impl CanLib {
                 close: sym!(b"canClose\0", FnClose),
                 set_bus: sym!(b"canSetBusParams\0", FnSetBus),
                 set_bus_fd: lib.get::<FnSetBusFd>(b"canSetBusParamsFd\0").ok().map(|symbol| *symbol),
+                get_bus: lib.get::<FnGetBus>(b"canGetBusParams\0").ok().map(|symbol| *symbol),
+                get_bus_fd: lib.get::<FnGetBusFd>(b"canGetBusParamsFd\0").ok().map(|symbol| *symbol),
                 bus_on: sym!(b"canBusOn\0", FnBusOn),
                 bus_off: sym!(b"canBusOff\0", FnBusOff),
                 ioctl: sym!(b"canIoCtl\0", FnIoCtl),
@@ -183,6 +202,14 @@ fn bitrate_params(hz: u32) -> Option<(c_long, u32, u32, u32)> {
     solve_timing(hz)
 }
 
+const NOMINAL_LIMITS: (u32, u32, u32, u32) = (1024, 256, 128, 128);
+const DATA_LIMITS: (u32, u32, u32, u32) = (1024, 32, 16, 16);
+const LEGACY_LIMITS: (u32, u32, u32, u32) = (64, 16, 8, 4);
+
+fn timing_parameters(timing: BitTiming) -> (c_long, u32, u32, u32) {
+    (timing.bitrate as c_long, timing.tseg1, timing.tseg2, timing.sjw)
+}
+
 fn fd_timing(hz: u32, data_phase: bool, timing: PhaseTiming, clock: Option<u32>) -> Result<(c_long, u32, u32, u32), String> {
     let preset = match hz {
         500_000 => -1000,
@@ -193,7 +220,7 @@ fn fd_timing(hz: u32, data_phase: bool, timing: PhaseTiming, clock: Option<u32>)
         _ => 0,
     };
     if preset != 0 && timing.is_auto() { return Ok((preset, 0, 0, 0)); }
-    let limits = if data_phase { (1024, 32, 16, 16) } else { (1024, 256, 128, 128) };
+    let limits = if data_phase { DATA_LIMITS } else { NOMINAL_LIMITS };
     let phase = if data_phase { "data" } else { "nominal" };
     let clock = clock.filter(|_| !timing.is_auto()).unwrap_or(80_000_000);
     solve_bit_timing(clock, hz, limits, timing, 800)
@@ -459,6 +486,30 @@ impl CanBackend for KvaserBackend {
         ChannelCapabilities { fd, external_timing: false, fd_limitation }
     }
 
+    fn timing_options(&self, index: u8, settings: ChannelSettings) -> Result<Vec<CalculatedTiming>, String> {
+        let fd = settings.mode == FrameFormat::Fd;
+        if self.lib.get_bus.is_none() || (fd && self.lib.get_bus_fd.is_none()) {
+            return Err("This CANlib driver cannot verify calculated timing".into());
+        }
+        let controller_clock = self.lib.clock_hz(i32::from(index))
+            .ok_or("CANlib did not report the controller clock for this channel")?;
+        let (clock, limits) = if !fd && controller_clock <= 16_000_000 {
+            (8_000_000, LEGACY_LIMITS)
+        } else {
+            (controller_clock, NOMINAL_LIMITS)
+        };
+        let nominal = timing_candidates(clock, settings.bitrate, TimingLimits::from_max(limits),
+            settings.timing.nominal, if fd { 800 } else { 700 });
+        let data = if fd {
+            Some(timing_candidates(clock, settings.data_bitrate()?, TimingLimits::from_max(DATA_LIMITS),
+                settings.timing.data, 800))
+        } else {
+            None
+        };
+        // CANlib's explicit FD timing requires the same prescaler for both phases.
+        Ok(rank_timing_options(clock, &nominal, data.as_deref(), true))
+    }
+
     fn open_channel(
         &mut self,
         index: u8,
@@ -473,19 +524,26 @@ impl CanBackend for KvaserBackend {
         let clock = if settings.timing.is_auto() { None } else { lib.clock_hz(idx) };
         let data_timing = if fd {
             let set_fd = lib.set_bus_fd.ok_or("Installed Kvaser CANlib driver does not expose CAN FD")?;
-            Some((set_fd, fd_timing(settings.data_bitrate()?, true, settings.timing.data, clock)?))
+            let timing = if let Some(data) = settings.timing.calculated.and_then(|selected| selected.data) {
+                timing_parameters(data)
+            } else {
+                fd_timing(settings.data_bitrate()?, true, settings.timing.data, clock)?
+            };
+            Some((set_fd, timing))
         } else {
             None
         };
-        let (freq, tseg1, tseg2, sjw) = if fd {
+        let (freq, tseg1, tseg2, sjw) = if let Some(selected) = settings.timing.calculated {
+            timing_parameters(selected.nominal)
+        } else if fd {
             fd_timing(bitrate, false, settings.timing.nominal, clock)?
         } else if settings.timing.nominal.is_auto() {
             bitrate_params(bitrate).ok_or_else(|| format!("Cannot compute CANlib timing for {bitrate} bps"))?
         } else {
             let (clock, limits) = match clock {
-                Some(clock) if clock > 16_000_000 => (clock, (1024, 256, 128, 128)),
+                Some(clock) if clock > 16_000_000 => (clock, NOMINAL_LIMITS),
                 // Legacy SJA1000 timing uses a 16 MHz oscillator divided by two.
-                _ => (8_000_000, (64, 16, 8, 4)),
+                _ => (8_000_000, LEGACY_LIMITS),
             };
             solve_bit_timing(clock, bitrate, limits, settings.timing.nominal, 700)
                 .map(|(_, tseg1, tseg2, sjw)| (bitrate as c_long, tseg1, tseg2, sjw))
@@ -534,6 +592,14 @@ impl CanBackend for KvaserBackend {
             if status < CAN_OK {
                 unsafe { (lib.close)(tx_raw) };
                 return Err(format!("Kvaser CAN FD data timing failed: {}", canlib_err(status)).into());
+            }
+        }
+        if let Some(selected) = settings.timing.calculated {
+            if !lib.timing_matches(tx_raw, selected.nominal, false)
+                || selected.data.is_some_and(|data| !lib.timing_matches(tx_raw, data, true))
+            {
+                unsafe { (lib.close)(tx_raw) };
+                return Err("CANlib could not apply the selected timing exactly. Choose another option or use custom timing.".into());
             }
         }
         set_echo_off(tx_raw);

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
 use crate::app_state::AppState;
-use crate::can_communication::{BusStatus, Can, CanFrame, ChannelCapabilities, ChannelSettings, FrameDataSource, FrameFormat, FrameMetadata, FrameUpdate, TxFormat};
+use crate::can_communication::{BusStatus, CalculatedTiming, Can, CanFrame, ChannelCapabilities, ChannelSettings, FrameDataSource, FrameFormat, FrameMetadata, FrameUpdate, TxFormat};
 use crate::dbc_parser::{message_key, ParsedDbc, ParsedMessage};
 use crate::j1939::{self, J1939Info, TpReassembler};
 use crate::sim_generator::{build_frame_source, SignalGen};
@@ -603,6 +603,12 @@ impl CanManager {
     }
 
     // ── Channel lifecycle ─────────────────────────────────────────────────────
+
+    pub fn timing_options(&self, backend: &str, name: &str, settings: ChannelSettings) -> Result<Vec<CalculatedTiming>, String> {
+        let can = self.cans.get(backend).ok_or("CAN backend is unavailable")?;
+        let index = can.channel_index(name).ok_or("CAN interface is no longer available")?;
+        can.timing_options(index, settings)
+    }
 
     /// List hardware channels available on all backends. The returned `ChannelInfo`
     /// items have `handle: 0` — they are not yet registered.

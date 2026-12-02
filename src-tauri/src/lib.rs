@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use app_state::AppState;
-use can_communication::{ChannelCapabilities, ChannelSettings, ChannelTiming, FrameFormat, FrameUpdate, TxFormat};
+use can_communication::{CalculatedTiming, ChannelCapabilities, ChannelSettings, ChannelTiming, FrameFormat, FrameUpdate, TxFormat};
 use can_manager::{CanManager, ChannelInfo, FrameInfo, ManagerState, SignalSample};
 use dbc_parser::ParsedDbc;
 use project::Project;
@@ -105,6 +105,25 @@ fn set_channel_display_name(channel_handle: u32, display_name: Option<String>, s
 #[tauri::command]
 fn created_channels(state: State<'_, TauriState>) -> Result<Vec<ChannelInfo>, String> {
     Ok(state.can_manager.lock().map_err(|e| e.to_string())?.created_channels_info())
+}
+
+#[tauri::command]
+async fn timing_options(
+    backend: String,
+    name: String,
+    bitrate: u32,
+    mode: FrameFormat,
+    data_bitrate: Option<u32>,
+    timing: ChannelTiming,
+    state: State<'_, TauriState>,
+) -> Result<Vec<CalculatedTiming>, String> {
+    let manager = Arc::clone(&state.can_manager);
+    tauri::async_runtime::spawn_blocking(move || {
+        let settings = ChannelSettings { bitrate, mode, data_bitrate, timing, listen_only: false };
+        manager.lock().map_err(|e| e.to_string())?.timing_options(&backend, &name, settings)
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()))
 }
 
 #[tauri::command]
@@ -677,6 +696,7 @@ pub fn run() {
             stop_recording,
             recording_status,
             list_can_interfaces,
+            timing_options,
             create_channel,
             assign_channels,
             remove_channel,

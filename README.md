@@ -59,6 +59,12 @@ data-phase settings. Blank fields use automatic timing. Sample points may round
 to the controller's available time quanta. Timing overrides are saved with the
 project and restored with the session.
 
+Use **Compare timing options** to pick from up to five exact-bitrate configurations
+when the adapter exposes enough timing information. The table shows the actual
+sample point, clock, time quantum, prescaler, segments, and SJW. For CAN FD,
+switch the phase preview to inspect both halves of the same option. Clear the
+selection to return to automatic timing or use your own sample point and SJW.
+
 ### CAN FD setup
 
 1. Add or edit a channel and set **Bus mode** to **CAN FD (ISO)**. Select the

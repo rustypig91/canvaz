@@ -29,11 +29,22 @@ try {
         window.__TAURI_INTERNALS__ = {
             metadata: { currentWindow: { label: "main" } },
             transformCallback: () => 1,
-            invoke: async command => {
+            invoke: async (command, args) => {
                 if (command === "list_can_interfaces") return [
                     { name: "vcan0", backend: "socketcan" },
                     { name: "can0", backend: "socketcan", capabilities: { fd: true, external_timing: false } },
                 ];
+                if (command === "timing_options") {
+                    if (args.name !== "can0" || args.mode !== "fd" || args.bitrate !== 500000 || args.dataBitrate !== 3000000) {
+                        throw new Error("Timing options used the wrong channel or bitrates");
+                    }
+                    return [
+                        { clock_hz: 60000000, nominal: { bitrate: 500000, brp: 2, tseg1: 47, tseg2: 12, sjw: 4 },
+                            data: { bitrate: 3000000, brp: 1, tseg1: 15, tseg2: 4, sjw: 2 } },
+                        { clock_hz: 60000000, nominal: { bitrate: 500000, brp: 4, tseg1: 23, tseg2: 6, sjw: 4 },
+                            data: { bitrate: 3000000, brp: 2, tseg1: 7, tseg2: 2, sjw: 2 } },
+                    ];
+                }
                 if (command === "create_channel") return { handle: 1, backend: "socketcan", available: true };
                 if (command === "plugin:dialog|open") return "keyboard.dbc";
                 if (command === "parse_dbc") return { nodes: ["ECU"], messages: { 123: { id: 123, key: 123, name: "Engine", transmitter: "ECU", length: 8, signals: [signal] } } };
@@ -100,6 +111,31 @@ try {
     assert.ok(actionsBounds.y + actionsBounds.height <= expandedBounds.y + expandedBounds.height);
     assert.equal(await page.locator(".channel-dialog-body").evaluate(body => body.scrollHeight <= body.clientHeight), true,
         "advanced timing and both custom bitrates fit without scrolling");
+    await tabTo("#btn-timing-options");
+    await page.keyboard.press("Enter");
+    await page.waitForSelector("#timing-options-rows tr");
+    const timingRows = page.locator("#timing-options-rows tr");
+    assert.equal(await timingRows.count(), 2);
+    assert.equal(await timingRows.first().locator("td").nth(3).textContent(), "80.00%");
+    await tabTo("#select-timing-options-phase");
+    await page.keyboard.press("End");
+    assert.match(await timingRows.first().locator("td").nth(2).textContent(), /3.000.000/);
+    await tabTo('#timing-options-rows input:checked');
+    await page.keyboard.press("ArrowDown");
+    assert.equal(await timingRows.nth(1).locator("input").isChecked(), true);
+    await tabTo("#btn-use-timing-option");
+    await page.keyboard.press("Enter");
+    await page.waitForSelector("#dialog-timing-options:not([open])", { state: "hidden" });
+    assert.equal(await page.locator("#advanced-timing-status").textContent(), "Calculated option selected");
+    await tabTo("#btn-timing-options");
+    await page.keyboard.press("Enter");
+    await page.waitForSelector("#timing-options-results:not([hidden])");
+    assert.equal(await timingRows.nth(1).locator("input").isChecked(), true);
+    await tabTo("#btn-use-custom-timing");
+    await page.keyboard.press("Enter");
+    await focused("#input-nominal-sample-point");
+    assert.equal(await page.locator("#advanced-timing-status").textContent(), "Automatic");
+    await tabTo("#advanced-timing > summary");
     await page.keyboard.press("Enter");
     await page.waitForSelector("#advanced-timing:not([open])");
     assert.deepEqual(await channelDialog.boundingBox(), collapsedBounds);

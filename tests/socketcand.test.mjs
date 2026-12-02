@@ -11,7 +11,7 @@ const bitrateOptions = Object.fromEntries(["select-bitrate", "select-data-bitrat
     return [id, Array.from(select.matchAll(/<option value="([^"]*)"/g), match => match[1])];
 }));
 const names = ["openChannelDialog", "saveChannelDialog", "updateChannelInterfaceInDialog",
-    "setBitrateInDialog", "getBitrateFromDialog", "setChannelTimingInDialog", "updateChannelTimingInDialog", "setListenOnlyInDialog", "getListenOnlyFromDialog",
+    "setBitrateInDialog", "getBitrateFromDialog", "setChannelTimingInDialog", "readTimingTargetsFromDialog", "updateChannelTimingInDialog", "setListenOnlyInDialog", "getListenOnlyFromDialog",
     "setProtocolInDialog", "getProtocolFromDialog", "setDbcLabel", "setSocketcandAddressError", "removeChannel"];
 const code = ts.transpileModule(source.statements.filter(n => ts.isFunctionDeclaration(n) && names.includes(n.name?.text))
     .map(n => n.getText(source)).join("\n"), {
@@ -44,6 +44,7 @@ function harness(ifaces = []) {
     const context = vm.createContext({
         document: { activeElement: null, getElementById: element },
         dialogExternalTiming: false, dialogCanMode: "classical", dialogMode: "add", dialogEditTarget: null, dialogPendingDbc: null,
+        dialogTimingInterface: null, dialogTimingKey: null, dialogCalculatedTiming: undefined,
         availableIfaces: [], channels: new Map(), ghostChannels: [], selectedChannel: null,
         escapeHtml: text => text, channelName: () => "Remote", selectChannel() {},
         invoke: async command => {
@@ -226,6 +227,24 @@ test("physical CAN FD channels can use the default data bitrate and automatic bi
     await h.context.saveChannelDialog();
     assert.equal(h.saved[0].data_bitrate, null);
     assert.equal(h.saved[0].timing, undefined);
+});
+
+test("saved calculated timing survives reopening and clears when the bitrate changes", async () => {
+    const iface = { backend: "socketcan", name: "can0" };
+    const calculated = { clock_hz: 80000000, nominal: { bitrate: 500000, brp: 2, tseg1: 63, tseg2: 16, sjw: 4 }, data: null };
+    const h = harness([iface]);
+    const channel = { info: iface, config: { ...iface, bitrate: 500000, timing: { calculated } } };
+    h.context.channels.set(7, channel);
+    await h.context.openChannelDialog("edit", 7);
+    assert.equal(h.element("advanced-timing-status").textContent, "Calculated option selected");
+    await h.context.saveChannelDialog();
+    assert.equal(channel.config.timing.calculated, calculated);
+
+    await h.context.openChannelDialog("edit", 7);
+    h.element("select-bitrate").value = "250000";
+    h.context.updateChannelTimingInDialog();
+    await h.context.saveChannelDialog();
+    assert.equal(channel.config.timing, undefined);
 });
 
 test("Socketcand can save an FD channel with server-configured timing", async () => {

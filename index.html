@@ -292,7 +292,13 @@
                 <small id="advanced-timing-status">Automatic</small>
               </summary>
               <div class="channel-timing-content">
-                <p id="hint-advanced-timing">Blank fields use automatic timing. SJW is the synchronization jump width.</p>
+                <div class="channel-timing-tools">
+                  <p id="hint-advanced-timing">Set a custom sample point or SJW, or choose a calculated option.</p>
+                  <div class="form-row-controls">
+                    <button type="button" class="btn btn-sm" id="btn-timing-options">Compare timing options…</button>
+                    <button type="button" class="btn btn-sm" id="btn-clear-timing-option" hidden>Clear selection</button>
+                  </div>
+                </div>
                 <div class="channel-dialog-grid">
                   <fieldset class="form-row channel-timing-phase">
                     <legend>Nominal phase</legend>
@@ -330,6 +336,47 @@
           <button type="button" id="btn-channel-cancel" class="btn">Cancel</button>
           <button type="submit" id="btn-channel-apply" class="btn btn-primary">Add channel</button>
         </footer>
+      </form>
+    </dialog>
+
+    <dialog id="dialog-timing-options" aria-labelledby="timing-options-title">
+      <form method="dialog">
+        <h3 id="timing-options-title">Calculated bit timing</h3>
+        <p>Options match the bitrate exactly and are ranked by how close they get to the target sample point.</p>
+        <p id="timing-options-status" role="status"></p>
+        <div id="timing-options-results" hidden>
+          <div class="form-row" id="row-timing-options-phase" hidden>
+            <label for="select-timing-options-phase">Preview phase</label>
+            <select id="select-timing-options-phase">
+              <option value="nominal">Nominal</option>
+              <option value="data">Data</option>
+            </select>
+            <small>Each option includes both phases.</small>
+          </div>
+          <div class="timing-table-scroll">
+            <table class="timing-options-table" aria-label="Calculated timing options">
+              <thead>
+                <tr>
+                  <th scope="col">Option</th>
+                  <th scope="col">Clock (MHz)</th>
+                  <th scope="col">Bitrate (bit/s)</th>
+                  <th scope="col">Sample point</th>
+                  <th scope="col">TQ (ns)</th>
+                  <th scope="col" title="Bitrate prescaler">BRP</th>
+                  <th scope="col">TSEG1</th>
+                  <th scope="col">TSEG2</th>
+                  <th scope="col">SJW</th>
+                </tr>
+              </thead>
+              <tbody id="timing-options-rows"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="dialog-actions">
+          <button type="button" class="btn" id="btn-use-custom-timing">Use custom timing</button>
+          <button type="submit" class="btn" value="cancel" autofocus>Cancel</button>
+          <button type="button" class="btn btn-primary" id="btn-use-timing-option" disabled>Use timing</button>
+        </div>
       </form>
     </dialog>
 

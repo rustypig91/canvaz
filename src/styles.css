@@ -1571,10 +1571,51 @@ dialog { min-width: 380px; }
   padding: 10px 12px 12px;
   border-top: 1px solid var(--border);
 }
-#hint-advanced-timing {
+#hint-advanced-timing { font-size: 12px; }
+.channel-timing-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
   margin-bottom: 10px;
-  font-size: 12px;
 }
+#dialog-timing-options {
+  width: min(824px, calc(100% - 32px));
+  min-width: 0;
+  max-width: none;
+  max-height: calc(100% - 32px);
+}
+#dialog-timing-options p { margin-bottom: 12px; }
+#timing-options-status:empty { display: none; }
+#row-timing-options-phase {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.timing-table-scroll { overflow-x: auto; }
+.timing-options-table {
+  width: 100%;
+  margin-bottom: 16px;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.timing-options-table th, .timing-options-table td {
+  padding: 8px;
+  border-bottom: 1px solid var(--border);
+  text-align: right;
+}
+.timing-options-table th { background: var(--bg3); }
+.timing-options-table :is(th, td):first-child { text-align: left; }
+.timing-options-table label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+.timing-options-table tr:has(input:checked) { background: var(--bg3); }
 .channel-timing-phase {
   padding: 8px 10px 10px;
   border: 1px solid var(--border);
