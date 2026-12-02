@@ -550,7 +550,9 @@ impl SocketCanPhase {
     }
 
     fn configured(self, details: &str, settings: ChannelSettings, controller: Option<&InterfaceCanParams>) -> bool {
-        self.matches(details, settings, false) || (settings.timing.calculated.is_none()
+        // Reuse the same rounded sample points that verification accepts after
+        // configuration. Otherwise each Start would reconfigure the link.
+        self.matches(details, settings, true) || (settings.timing.calculated.is_none()
             && controller.and_then(|controller| self.solve_sjw(controller, settings))
                 .is_some_and(|(clock, timing)| self.matches_explicit(details, clock, timing)))
     }
@@ -1058,6 +1060,40 @@ mod tests {
             }
             assert_eq!(commands.last().unwrap(), "link set can0 up");
         }
+    }
+
+    #[test]
+    fn rounded_sample_points_are_reused_after_successful_configuration() {
+        let settings = ChannelSettings {
+            mode: FrameFormat::Fd,
+            bitrate: 500_000,
+            data_bitrate: None,
+            timing: super::super::ChannelTiming {
+                nominal: PhaseTiming { sample_point: Some(875), sjw: None },
+                data: PhaseTiming { sample_point: Some(800), sjw: Some(2) },
+                calculated: None,
+            },
+            listen_only: false,
+        };
+        let previous = "2: can0: <NOARP,UP> mtu 72\n\
+            can <FD> state ERROR-ACTIVE\n\
+            bitrate 500000 sample-point 0.750\n\
+            dbitrate 2000000 dsample-point 0.750";
+        let applied = "can <FD> state STOPPED\n\
+            bitrate 500000 sample-point 0.833\n\
+            dbitrate 2000000 dsample-point 0.833\n\
+            dtq 42 dprop-seg 4 dphase-seg1 5 dphase-seg2 2 dsjw 2";
+        // The same readback accepted while opening must also be accepted on
+        // the next Start, without taking the shared interface down again.
+        let mut commands = Vec::new();
+        open_reconfigured_socket("can0", previous, settings, None, |args| {
+            commands.push(args.join(" "));
+            Ok(())
+        }, || Some(applied.into()), || Ok(())).unwrap();
+        assert_eq!(commands.len(), 3);
+        assert!(configured_timing_matches(applied, settings, None));
+        assert!(!configured_timing_matches(&applied.replace("dsjw 2", "dsjw 1"), settings, None));
+        assert!(!configured_timing_matches(&applied.replace("0.833", "0.700"), settings, None));
     }
 
     #[test]
