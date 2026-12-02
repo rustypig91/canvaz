@@ -569,13 +569,10 @@ impl SocketCanPhase {
     }
 
     fn rate_args(self, bitrate: u32, timing: PhaseTiming) -> Vec<String> {
-        let (rate, sample, _, sjw) = self.keys();
+        let (rate, sample, _, _) = self.keys();
         let mut args = vec![rate.to_owned(), bitrate.to_string()];
         if let Some(point) = timing.sample_point {
             args.extend([sample.to_owned(), format!("0.{point:03}")]);
-        }
-        if let Some(width) = timing.sjw {
-            args.extend([sjw.to_owned(), width.to_string()]);
         }
         args
     }
@@ -584,14 +581,24 @@ impl SocketCanPhase {
         let Some(width) = timing.sjw.filter(|_| !self.sjw_matches(details, timing)) else {
             return Ok(Vec::new());
         };
-        // Older kernels ignore SJW alongside a bitrate. Reapply the calculated
-        // segments with the requested SJW while the link is still down.
-        let (_, _, quantum, sjw) = self.keys();
-        let mut fields = timing_fields(details, quantum).filter(|fields| fields.len() >= 10 && fields[8] == sjw)
-            .ok_or_else(|| format!("Cannot read SocketCAN time quanta to apply {sjw}"))?[..9]
-            .iter().map(|field| (*field).to_owned()).collect::<Vec<_>>();
-        fields.push(width.to_string());
-        Ok(fields)
+        // Apply SJW with explicit segments. Older kernels ignore it alongside a
+        // bitrate, and newer kernels can reject it against their initial segment split.
+        let [quantum, prop, phase1, phase2, sjw, _] = self.exact_keys();
+        let read_error = || format!("Cannot read SocketCAN time quanta to apply {sjw}");
+        let fields = timing_fields(details, quantum).ok_or_else(read_error)?;
+        let read = |key| fields.windows(2).find(|pair| pair[0] == key).and_then(|pair| pair[1].parse::<u32>().ok());
+        let propagation = read(prop).ok_or_else(read_error)?;
+        let tseg1 = read(phase1).and_then(|phase1| propagation.checked_add(phase1)).ok_or_else(read_error)?;
+        let tseg2 = read(phase2).ok_or_else(read_error)?;
+        if width > tseg1.min(tseg2) {
+            return Err(format!("SocketCAN {sjw} of {width} exceeds the segments calculated for this bitrate and sample point"));
+        }
+        let propagation = propagation.min(tseg1 - width);
+        Ok(vec![
+            quantum.into(), fields[1].into(), prop.into(), propagation.to_string(),
+            phase1.into(), (tseg1 - propagation).to_string(), phase2.into(), tseg2.to_string(),
+            sjw.into(), width.to_string(),
+        ])
     }
 }
 
@@ -996,7 +1003,7 @@ mod tests {
             );
             assert_eq!(result.is_ok(), accepts_sjw);
             assert_eq!(commands[0], "link set can0 down");
-            assert_eq!(commands[1], "link set can0 type can bitrate 500000 sample-point 0.750 listen-only off dbitrate 2000000 dsample-point 0.750 dsjw 2 fd on");
+            assert_eq!(commands[1], "link set can0 type can bitrate 500000 sample-point 0.750 listen-only off dbitrate 2000000 dsample-point 0.750 fd on");
             assert_eq!(commands[2], "link set can0 type can tq 25 prop-seg 29 phase-seg1 30 phase-seg2 20 sjw 1 dtq 25 dprop-seg 7 dphase-seg1 7 dphase-seg2 5 dsjw 2 fd on tdc-mode auto tdco 12 tdcf 3");
             if accepts_sjw {
                 assert!(configured_timing_matches(&verified, settings));
@@ -1007,6 +1014,16 @@ mod tests {
             }
             assert_eq!(commands.last().unwrap(), "link set can0 up");
         }
+    }
+
+    #[test]
+    fn socketcan_sjw_uses_propagation_quanta_without_moving_the_sample_point() {
+        let details = "tq 125 prop-seg 3 phase-seg1 3 phase-seg2 7 sjw 1";
+        let timing = PhaseTiming { sample_point: None, sjw: Some(5) };
+        let args = SocketCanPhase::Nominal.sjw_fallback(details, timing).unwrap();
+        assert_eq!(args.join(" "), "tq 125 prop-seg 1 phase-seg1 5 phase-seg2 7 sjw 5");
+        let too_wide = PhaseTiming { sjw: Some(7), ..timing };
+        assert!(SocketCanPhase::Nominal.sjw_fallback(details, too_wide).is_err());
     }
 
     #[test]

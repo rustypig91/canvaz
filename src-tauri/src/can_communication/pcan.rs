@@ -650,9 +650,9 @@ impl CanBackend for PcanBackend {
         if s & !(PCAN_ERROR_ANYBUSERR | PCAN_ERROR_CAUTION) != PCAN_ERROR_OK {
             return Err(format!("{api} failed: {}", pcan_err(s)).into());
         }
-        if s & PCAN_ERROR_CAUTION != 0 || settings.timing.calculated.is_some() {
-            // Linux can also return CAUTION when initialization succeeded but
-            // the bus had yet to become active. Read back the applied rates.
+        if s & PCAN_ERROR_CAUTION != 0 || !settings.timing.is_auto() {
+            // Confirm requested overrides even when initialization reports
+            // success. Linux can also report CAUTION before the bus is active.
             let read_number = |parameter| {
                 let mut value = 0u32;
                 let status = unsafe {
