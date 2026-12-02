@@ -496,7 +496,8 @@ body.resizing {
 .ctx-menu-item:hover { background: var(--bg2); }
 .ctx-menu-item.danger { color: var(--danger-text); }
 .ctx-menu-item.danger:hover { background: color-mix(in srgb, var(--danger) 15%, var(--bg2)); }
-.filter-menu { padding: 6px; min-width: 160px; max-height: 320px; overflow-y: auto; }
+.filter-menu, .data-filter-menu, .range-filter-menu { max-height: 100vh; max-width: 100vw; overflow: auto; }
+.filter-menu { padding: 6px; min-width: 160px; max-height: min(320px, 100vh); }
 .filter-controls { display: flex; gap: 4px; margin-bottom: 6px; padding-bottom: 6px; border-bottom: 1px solid var(--border); }
 .filter-ctrl-btn {
   flex: 1; background: var(--bg2); border: 1px solid var(--border); color: var(--text-muted);
@@ -1630,6 +1631,29 @@ dialog { min-width: 380px; }
   padding: 0 4px;
   font-size: 12px;
   font-weight: 600;
+}
+@media (max-width: 1200px) {
+  #sidebar { min-width: 0; max-width: 40vw; }
+  #log-panel { max-width: 100vw; }
+  #log-panel.pinned { max-width: 30vw; }
+  #trace-toolbar { overflow-x: auto; }
+}
+@media (max-width: 800px) {
+  #layout {
+    display: grid;
+    grid-template-columns: auto 4px minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) auto;
+  }
+  #log-panel.pinned {
+    grid-column: 1 / -1;
+    width: auto;
+    min-width: 0;
+    max-width: none;
+    max-height: 32vh;
+    border-left: none;
+    border-top: 1px solid var(--border);
+  }
+  #log-panel.pinned #log-entries { min-height: 0; }
 }
 @media (max-width: 780px) {
   .channel-dialog-body { grid-template-columns: minmax(0, 1fr); }

@@ -167,6 +167,7 @@ test("canceling Open Project preserves unsaved work and project identity", async
 test("New Project keeps session saving and dirty tracking active for subsequent edits", async () => {
     const writes = [], timers = new Map();
     let nextTimer = 0, value = 0;
+    let formats = ["FD · BRS"];
     const ctx = harness(["newProject", "scheduleAutoSave"], {
         startingCapture: null, stoppingCapture: null,
         sessionFilePath: "session.canvaz", projectPath: "old.canvaz", projectDirty: false, projectRevision: 0, restoringProject: false,
@@ -174,13 +175,15 @@ test("New Project keeps session saving and dirty tracking active for subsequent 
         signalLastValues: new Map(), signalLastRaw: new Map(), signalMinValues: new Map(), signalMaxValues: new Map(),
         document: { getElementById: () => ({ innerHTML: "" }) },
         clearTrace() {}, updateWindowTitle() {}, refreshChannelList() {}, rebuildTraceColumns() {}, renderDbcTree() {},
-        persistLastProjectPath: path => assert.equal(path, ""), buildProject: () => ({ value }),
+        restoreTraceFilters: filters => { formats = filters.formats ?? null; },
+        persistLastProjectPath: path => assert.equal(path, ""), buildProject: () => ({ value, trace_filters: { formats } }),
         setTimeout: fn => { timers.set(++nextTimer, fn); return nextTimer; }, clearTimeout: id => timers.delete(id),
         invoke: async (command, args) => { writes.push({ command, ...args }); },
     });
     await ctx.newProject();
     assert.equal(ctx.sessionFilePath, "session.canvaz");
     assert.equal(ctx.projectPath, null);
+    assert.equal(formats, null);
     value = 2;
     ctx.scheduleAutoSave("edit after New");
     assert.equal(ctx.projectDirty, true);

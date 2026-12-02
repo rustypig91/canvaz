@@ -2857,6 +2857,15 @@ function hideTooltip() {
     if (tooltipEl) tooltipEl.style.display = "none";
 }
 
+function positionTraceFilterMenu(menu: HTMLElement, x: number, y: number) {
+    menu.style.left = "0px";
+    const { width, height } = menu.getBoundingClientRect();
+    const maxTop = window.innerHeight - height;
+    const top = y > maxTop && y >= height ? y - height : y;
+    menu.style.left = `${Math.max(0, Math.min(x, window.innerWidth - width))}px`;
+    menu.style.top = `${Math.max(0, Math.min(top, maxTop))}px`;
+}
+
 function showFilterMenu(
     x: number, y: number,
     items: { label: string; key: string }[],
@@ -2906,18 +2915,9 @@ function showFilterMenu(
     allBtn.addEventListener("click", (e) => { e.stopPropagation(); checkboxes.forEach(c => c.el.checked = true); onFilter(null); });
     noneBtn.addEventListener("click", (e) => { e.stopPropagation(); checkboxes.forEach(c => c.el.checked = false); onFilter(new Set()); });
 
-    menu.style.left = `${x}px`;
-    menu.style.top = `${y}px`;
-    menu.style.maxHeight = "min(320px, 100vh)";
     document.body.appendChild(menu);
     ctxMenu = menu;
-
-    const rect = menu.getBoundingClientRect();
-    if (rect.right > window.innerWidth) menu.style.left = `${Math.max(0, window.innerWidth - rect.width)}px`;
-    if (rect.bottom > window.innerHeight) {
-        const above = y - rect.height;
-        menu.style.top = `${above >= 0 ? above : Math.max(0, window.innerHeight - rect.height)}px`;
-    }
+    positionTraceFilterMenu(menu, x, y);
 }
 
 function showRangeFilterMenu(
@@ -2966,13 +2966,9 @@ function showRangeFilterMenu(
     clearBtn.addEventListener("click", () => { onChange(null, null); menu.remove(); ctxMenu = null; });
     menu.appendChild(clearBtn);
 
-    menu.style.left = `${x}px`;
-    menu.style.top = `${y}px`;
     document.body.appendChild(menu);
     ctxMenu = menu;
-    const rect = menu.getBoundingClientRect();
-    if (rect.right > window.innerWidth) menu.style.left = `${x - rect.width}px`;
-    if (rect.bottom > window.innerHeight) menu.style.top = `${y - rect.height}px`;
+    positionTraceFilterMenu(menu, x, y);
 }
 
 // ── Channel management ────────────────────────────────────────────────────────
@@ -4070,6 +4066,7 @@ async function newProject() {
         updateWindowTitle();
         refreshChannelList();
         rebuildTraceColumns();
+        restoreTraceFilters({});
         renderDbcTree();
         log("info", "New project");
     } finally { restoringProject = false; }
@@ -4945,6 +4942,7 @@ let interfaceZoomQueue: Promise<void> = Promise.resolve();
 
 async function setInterfaceZoom(percent: number, persist = false) {
     const next = Number.isFinite(percent) ? Math.max(50, Math.min(200, Math.round(percent / 10) * 10)) : 100;
+    if (persist && next === interfaceZoomPercent) return;
     try {
         await getCurrentWebview().setZoom(next / 100);
     } catch (e) {
@@ -4957,7 +4955,7 @@ async function setInterfaceZoom(percent: number, persist = false) {
     document.querySelector<HTMLButtonElement>('[data-action="zoom-out"]')!.disabled = next <= 50;
     if (persist) {
         preferences.interfaceZoomPercent = next;
-        await savePreferences();
+        void savePreferences();
     }
 }
 
@@ -7016,6 +7014,7 @@ function setupTraceHeaders() {
                     // lose their filter.
                     traceFilterData = Array.from({ length: n }, (_, i) => traceFilterData[i] ?? null);
                     buildGrid();
+                    positionTraceFilterMenu(menu, e.clientX, e.clientY);
                     syncFilteredHeaders();
                     applyTraceFilter();
                     scheduleAutoSave("trace data filter length changed");
@@ -7032,11 +7031,8 @@ function setupTraceHeaders() {
                     syncFilteredHeaders(); applyTraceFilter();
                 });
                 menu.appendChild(clearBtn);
-                menu.style.left = `${e.clientX}px`; menu.style.top = `${e.clientY}px`;
                 document.body.appendChild(menu); ctxMenu = menu;
-                const rect = menu.getBoundingClientRect();
-                if (rect.right > window.innerWidth) menu.style.left = `${e.clientX - rect.width}px`;
-                if (rect.bottom > window.innerHeight) menu.style.top = `${e.clientY - rect.height}px`;
+                positionTraceFilterMenu(menu, e.clientX, e.clientY);
             });
         } else if (key === "dir") {
             onFilterOpen((e) => {

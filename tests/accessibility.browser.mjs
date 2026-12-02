@@ -283,11 +283,34 @@ try {
     assert.equal(await page.locator('th[data-col="format"] .trace-filter-button').getAttribute("aria-label"), "Filter Format: not filtered");
     // At 200% zoom a 900 × 600 window has a 450 × 300 CSS viewport.
     await page.setViewportSize({ width: 450, height: 300 });
+    await page.locator('#btn-show-log').click();
+    await page.locator('#btn-pin-log').click();
+    const narrowLayout = await page.evaluate(() => {
+        const bounds = id => document.getElementById(id).getBoundingClientRect();
+        return { viewRight: bounds('view-simulate').right, contentRight: bounds('content').right,
+            contentBottom: bounds('content').bottom, logTop: bounds('log-panel').top,
+            logRight: bounds('btn-close-log').right };
+    });
+    assert.ok(narrowLayout.viewRight <= narrowLayout.contentRight && narrowLayout.contentRight <= 450,
+        "all view tabs fit when the saved sidebar and pinned log are visible");
+    assert.ok(narrowLayout.logTop >= narrowLayout.contentBottom && narrowLayout.logRight <= 450,
+        "the pinned log docks below the workspace with its controls visible");
+    await page.locator('#btn-close-log').click();
     await page.locator('th[data-col="format"] .trace-filter-button').focus();
     await page.keyboard.press("Enter");
     const formatBounds = await page.locator('.ctx-menu[aria-label="Format filter"]').boundingBox();
     assert.ok(formatBounds.y >= 0 && formatBounds.y + formatBounds.height <= 300,
         "the whole Format filter stays inside the viewport");
+    await page.keyboard.press("Escape");
+    await page.locator('th[data-col="data"] .trace-filter-button').focus();
+    await page.keyboard.press("Enter");
+    const dataFilter = page.locator('.ctx-menu[aria-label="Data filter"]');
+    const byteCount = dataFilter.getByRole("spinbutton", { name: "Bytes to check" });
+    await byteCount.fill("64");
+    await byteCount.press("Tab");
+    const dataFilterBounds = await dataFilter.boundingBox();
+    assert.ok(dataFilterBounds.y >= 0 && dataFilterBounds.y + dataFilterBounds.height <= 300,
+        "the Data filter stays inside the viewport when the byte grid grows");
     await page.keyboard.press("Escape");
     await page.setViewportSize({ width: 900, height: 600 });
     await tabTo("#menu-about .menu-trigger");

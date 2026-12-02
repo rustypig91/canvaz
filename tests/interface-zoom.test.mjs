@@ -82,6 +82,7 @@ test("clamps zoom and keeps reset available at both limits", async () => {
     h.context.changeInterfaceZoom(10);
     await h.context.interfaceZoomQueue;
     assert.equal(h.context.interfaceZoomPercent, 200);
+    assert.deepEqual(h.zooms, [2], "repeat shortcuts at the limit skip redundant native calls");
     await h.context.setInterfaceZoom(-100);
     assert.equal(h.buttons.get("zoom-in").disabled, false);
     assert.equal(h.buttons.get("zoom-out").disabled, true);
@@ -117,7 +118,7 @@ test("Ctrl, Command, shifted plus, equals, and numpad zoom shortcuts prevent nat
     for (const [key, modifiers] of [["+", {}], ["-", {}], ["0", {}], ["o", { ctrlKey: true }], ["+", { ctrlKey: true, altKey: true }]]) {
         assert.equal(h.shortcut(key, modifiers).defaultPrevented, false);
     }
-    assert.equal(h.zooms.length, 9);
+    assert.equal(h.zooms.length, 8);
 });
 
 test("zoom shortcuts remain available with a dialog or text field focused", async () => {
@@ -166,11 +167,17 @@ test("a pending preference write cannot overwrite a newer zoom preference", asyn
     h.context.preferences.sidebarWidth = 340;
     h.context.savePreferences();
     h.context.changeInterfaceZoom(10);
+    h.context.changeInterfaceZoom(10);
     await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(h.zooms, [1.1, 1.2], "a slow preference write cannot block zoom interactions");
     assert.deepEqual(h.writes, [{ sidebarWidth: 340 }]);
     rejectWrite(new Error("Write failed"));
     await h.context.interfaceZoomQueue;
-    assert.deepEqual(h.writes[1], { sidebarWidth: 340, interfaceZoomPercent: 110 });
+    await h.context.preferencesWriteQueue;
+    assert.deepEqual(h.writes.slice(1), [
+        { sidebarWidth: 340, interfaceZoomPercent: 110 },
+        { sidebarWidth: 340, interfaceZoomPercent: 120 },
+    ]);
 });
 
 test("native zoom failure leaves the display and saved preference unchanged and permits retry", async () => {
