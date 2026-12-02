@@ -20,6 +20,12 @@ Store builds use [separate settings and session data](docs/store-data.md).
 
 ## Keyboard controls
 
+Use **View > Zoom In / Zoom Out** or **Ctrl++ / Ctrl+−** to resize the entire
+interface, including text, controls, tables, and plots, from 50% to 200%.
+**Ctrl+=** also zooms in; **Ctrl+0** resets to 100%. On macOS, Command works
+for these shortcuts too. Zoom works in dialogs and is remembered between
+launches as a user preference, independently of the current project.
+
 Use Tab to reach channel selection, Edit, and Add channel buttons. In the DBC
 browser, Up/Down and Home/End navigate visible items; Right expands groups and
 Left collapses them or returns to the parent. Enter or Space toggles a group.
@@ -308,6 +314,10 @@ Release maintainers: configure `APT_PUBLISH_TOKEN` with Actions write access
 only to `rustypig91/rusty-apt`; see its README for signing and Pages setup.
 
 ### Screenshot demo
+
+In VS Code, choose **Terminal > Run Build Task... > tauri:demo** to build and
+launch the hardware-free release demo on Linux, macOS, or Windows without
+creating installers.
 
 Build a hardware-free demo with `npm run tauri -- build --no-bundle --features demo`.
 Run `src-tauri/target/release/canvaz` to open a fixed Powertrain CAN trace with

@@ -1,0 +1,161 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import vm from "node:vm";
+import ts from "typescript";
+
+const source = ts.createSourceFile("main.ts", readFileSync(new URL("../src/main.ts", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
+const names = ["setInterfaceZoom", "changeInterfaceZoom", "setupInterfaceZoomShortcuts", "loadPreferences", "savePreferences", "handleMenuAction"];
+const code = ts.transpileModule(source.statements.filter(n => ts.isFunctionDeclaration(n) && names.includes(n.name?.text)).map(n => n.getText(source)).join("\n"), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+}).outputText;
+
+function harness(saved = {}) {
+    const zooms = [], writes = [], errors = [];
+    const events = new EventTarget();
+    const status = { textContent: "Interface zoom: 100%" };
+    const buttons = new Map(["zoom-in", "zoom-out"].map(action => [action, { disabled: false }]));
+    const context = vm.createContext({
+        interfaceZoomPercent: 100, interfaceZoomQueue: Promise.resolve(),
+        preferences: {}, preferencesPath: null,
+        document: {
+            addEventListener: events.addEventListener.bind(events),
+            getElementById: () => status,
+            querySelector: selector => buttons.get(selector.match(/data-action="([^"]+)"/)[1]),
+        },
+        getCurrentWebview: () => ({ setZoom: async factor => { zooms.push(factor); } }),
+        invoke: async (command, args) => {
+            if (command === "get_app_data_dir") return "/mock";
+            if (command === "read_text_file") return JSON.stringify(saved);
+            if (command === "write_text_file") {
+                assert.equal(args.path, "/mock/preferences.json");
+                writes.push(JSON.parse(args.content));
+                return;
+            }
+            assert.fail(`Unexpected command: ${command}`);
+        },
+        log: (level, message) => errors.push([level, message]),
+    });
+    vm.runInContext(code, context);
+    function shortcut(key, modifiers = { ctrlKey: true }) {
+        const event = new Event("keydown", { cancelable: true });
+        Object.assign(event, { key, ...modifiers });
+        events.dispatchEvent(event);
+        return event;
+    }
+    return { context, status, buttons, zooms, writes, errors, shortcut };
+}
+
+test("restores native zoom and preserves unrelated user preferences when saving", async () => {
+    const h = harness({ interfaceZoomPercent: 150, sidebarWidth: 340, logPinned: true });
+    await h.context.loadPreferences();
+    await h.context.setInterfaceZoom(h.context.preferences.interfaceZoomPercent);
+    assert.deepEqual(h.zooms, [1.5]);
+    assert.equal(h.status.textContent, "Interface zoom: 150%");
+    assert.deepEqual(h.writes, []);
+    h.context.handleMenuAction("zoom-in");
+    await h.context.interfaceZoomQueue;
+    assert.deepEqual(h.writes, [{ interfaceZoomPercent: 160, sidebarWidth: 340, logPinned: true }]);
+    h.context.handleMenuAction("zoom-out");
+    h.context.handleMenuAction("zoom-reset");
+    await h.context.interfaceZoomQueue;
+    assert.deepEqual(h.zooms, [1.5, 1.6, 1.5, 1]);
+});
+
+test("clamps zoom and keeps reset available at both limits", async () => {
+    const h = harness();
+    await h.context.setInterfaceZoom(500);
+    assert.equal(h.buttons.get("zoom-in").disabled, true);
+    assert.equal(h.buttons.get("zoom-out").disabled, false);
+    h.context.changeInterfaceZoom(10);
+    await h.context.interfaceZoomQueue;
+    assert.equal(h.context.interfaceZoomPercent, 200);
+    await h.context.setInterfaceZoom(-100);
+    assert.equal(h.buttons.get("zoom-in").disabled, false);
+    assert.equal(h.buttons.get("zoom-out").disabled, true);
+    h.context.changeInterfaceZoom(null);
+    await h.context.interfaceZoomQueue;
+    assert.equal(h.context.interfaceZoomPercent, 100);
+    assert.equal(h.buttons.get("zoom-in").disabled, false);
+    assert.equal(h.buttons.get("zoom-out").disabled, false);
+    for (const invalid of [NaN, Infinity, "large", null]) {
+        await h.context.setInterfaceZoom(invalid);
+        assert.equal(h.context.interfaceZoomPercent, 100);
+    }
+});
+
+test("Ctrl, Command, shifted plus, equals, and numpad zoom shortcuts prevent native defaults", async () => {
+    const h = harness();
+    h.context.setupInterfaceZoomShortcuts();
+    for (const [key, modifiers, expected] of [
+        ["+", { ctrlKey: true, shiftKey: true }, 110],
+        ["=", { ctrlKey: true }, 120],
+        ["+", { metaKey: true }, 130],
+        ["-", { metaKey: true }, 120],
+        ["-", { ctrlKey: true }, 110],
+        ["0", { ctrlKey: true }, 100],
+        ["Unidentified", { ctrlKey: true, code: "NumpadAdd" }, 110],
+        ["Unidentified", { ctrlKey: true, code: "NumpadSubtract" }, 100],
+        ["Unidentified", { metaKey: true, code: "Numpad0" }, 100],
+    ]) {
+        assert.equal(h.shortcut(key, modifiers).defaultPrevented, true);
+        await h.context.interfaceZoomQueue;
+        assert.equal(h.context.interfaceZoomPercent, expected);
+    }
+    for (const [key, modifiers] of [["+", {}], ["-", {}], ["0", {}], ["o", { ctrlKey: true }], ["+", { ctrlKey: true, altKey: true }]]) {
+        assert.equal(h.shortcut(key, modifiers).defaultPrevented, false);
+    }
+    assert.equal(h.zooms.length, 9);
+});
+
+test("zoom shortcuts remain available with a dialog or text field focused", async () => {
+    const h = harness();
+    h.context.document.activeElement = { tagName: "INPUT" };
+    h.context.document.querySelector = selector => {
+        if (selector === "dialog[open]") return { open: true };
+        return h.buttons.get(selector.match(/data-action="([^"]+)"/)[1]);
+    };
+    h.context.setupInterfaceZoomShortcuts();
+    assert.equal(h.shortcut("+").defaultPrevented, true);
+    await h.context.interfaceZoomQueue;
+    assert.deepEqual(h.zooms, [1.1]);
+});
+
+test("rapid key repeats wait for native zoom and apply every step in order", async () => {
+    const h = harness();
+    let release;
+    const pending = new Promise(resolve => { release = resolve; });
+    h.context.getCurrentWebview = () => ({ setZoom: async factor => {
+        h.zooms.push(factor);
+        if (h.zooms.length === 1) await pending;
+    } });
+    h.context.changeInterfaceZoom(10);
+    h.context.changeInterfaceZoom(10);
+    h.context.changeInterfaceZoom(-10);
+    h.context.changeInterfaceZoom(null);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(h.zooms, [1.1]);
+    release();
+    await h.context.interfaceZoomQueue;
+    assert.deepEqual(h.zooms, [1.1, 1.2, 1.1, 1]);
+    assert.equal(h.context.interfaceZoomPercent, 100);
+});
+
+test("native zoom failure leaves the display and saved preference unchanged and permits retry", async () => {
+    const h = harness({ interfaceZoomPercent: 120 });
+    await h.context.loadPreferences();
+    await h.context.setInterfaceZoom(120);
+    h.context.getCurrentWebview = () => ({ setZoom: async () => { throw new Error("Unavailable"); } });
+    h.context.changeInterfaceZoom(10);
+    await h.context.interfaceZoomQueue;
+    assert.equal(h.context.interfaceZoomPercent, 120);
+    assert.equal(h.context.preferences.interfaceZoomPercent, 120);
+    assert.equal(h.status.textContent, "Interface zoom: 120%");
+    assert.deepEqual(h.writes, []);
+    assert.match(h.errors[0][1], /Could not change interface zoom/);
+    h.context.getCurrentWebview = () => ({ setZoom: async factor => { h.zooms.push(factor); } });
+    h.context.changeInterfaceZoom(10);
+    await h.context.interfaceZoomQueue;
+    assert.equal(h.context.interfaceZoomPercent, 130);
+    assert.deepEqual(h.writes, [{ interfaceZoomPercent: 130 }]);
+});

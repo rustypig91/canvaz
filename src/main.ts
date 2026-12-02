@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { open as dialogOpen, save as dialogSave } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
     Chart,
     LineController,
@@ -4887,6 +4888,7 @@ async function exportTraceCsv() {
 
 interface Preferences {
     sidebarWidth?: number;
+    interfaceZoomPercent?: number;
     // Latest release version the user chose to skip. While this matches the
     // newest release we won't prompt at startup; a newer release clears it.
     skippedVersion?: string;
@@ -4914,6 +4916,50 @@ function savePreferences() {
         path: preferencesPath,
         content: JSON.stringify(preferences, null, 2),
     }).catch(e => log("debug", `Failed to save preferences: ${e}`));
+}
+
+// Native page zoom scales canvas plots and controls along with text, keeping
+// pointer coordinates and the available layout viewport in the same units.
+let interfaceZoomPercent = 100;
+let interfaceZoomQueue: Promise<void> = Promise.resolve();
+
+async function setInterfaceZoom(percent: number, persist = false) {
+    const next = Number.isFinite(percent) ? Math.max(50, Math.min(200, Math.round(percent / 10) * 10)) : 100;
+    try {
+        await getCurrentWebview().setZoom(next / 100);
+    } catch (e) {
+        log("error", `Could not change interface zoom: ${e}`);
+        return;
+    }
+    interfaceZoomPercent = next;
+    document.getElementById("interface-zoom-value")!.textContent = `Interface zoom: ${next}%`;
+    document.querySelector<HTMLButtonElement>('[data-action="zoom-in"]')!.disabled = next >= 200;
+    document.querySelector<HTMLButtonElement>('[data-action="zoom-out"]')!.disabled = next <= 50;
+    if (persist) {
+        preferences.interfaceZoomPercent = next;
+        savePreferences();
+    }
+}
+
+function changeInterfaceZoom(delta: number | null) {
+    // Serialize key repeats so every step uses the last successfully applied
+    // zoom level, and a failed native call does not leave a stale preference.
+    interfaceZoomQueue = interfaceZoomQueue.then(() =>
+        setInterfaceZoom(delta === null ? 100 : interfaceZoomPercent + delta, true));
+}
+
+function setupInterfaceZoomShortcuts() {
+    document.addEventListener("keydown", e => {
+        if (e.defaultPrevented || e.altKey || !(e.ctrlKey || e.metaKey)) return;
+        let delta: number | null;
+        if (e.key === "+" || e.key === "=" || e.code === "NumpadAdd") delta = 10;
+        else if (e.key === "-" || e.code === "NumpadSubtract") delta = -10;
+        else if (e.key === "0" || e.code === "Numpad0") delta = null;
+        else return;
+        // Keep this available inside dialogs and text fields too.
+        e.preventDefault();
+        changeInterfaceZoom(delta);
+    });
 }
 
 // ── Update checker ────────────────────────────────────────────────────────────
@@ -5402,6 +5448,9 @@ function handleMenuAction(action: string) {
         case "export-csv": exportCsv(); break;
         case "export-trace-csv": exportTraceCsv(); break;
         case "log-to-disk": toggleRecording(); break;
+        case "zoom-in": changeInterfaceZoom(10); break;
+        case "zoom-out": changeInterfaceZoom(-10); break;
+        case "zoom-reset": changeInterfaceZoom(null); break;
         case "about":
             invoke<string>("get_version").then(v => { document.getElementById("about-version")!.textContent = v; }).catch(() => { });
             (document.getElementById("dialog-about") as HTMLDialogElement).showModal();
@@ -7958,6 +8007,8 @@ window.addEventListener("DOMContentLoaded", async () => {
 
     // Preferences (per-user, persisted across restarts)
     await loadPreferences();
+    await setInterfaceZoom(preferences.interfaceZoomPercent ?? 100);
+    setupInterfaceZoomShortcuts();
     if (preferences.logPinned) {
         setLogPinned(true);
         logPanel.hidden = false;
