@@ -147,6 +147,8 @@ pub struct TraceFiltersConfig {
     pub msg_names: Option<Vec<String>>,
     #[serde(default)]
     pub dir: Option<Vec<String>>,
+    #[serde(default)]
+    pub formats: Option<Vec<String>>,
     /// J1939 column filters; -1 stands for frames without J1939 info.
     #[serde(default)]
     pub pgns: Option<Vec<i64>>,
@@ -277,6 +279,21 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trace_format_filters_round_trip_and_default_for_older_projects() {
+        let legacy: TraceFiltersConfig = serde_json::from_str("{}").unwrap();
+        assert!(legacy.formats.is_none());
+        for formats in [vec![], vec!["FD · BRS".to_string(), "J1939 TP".to_string()]] {
+            let filters = TraceFiltersConfig {
+                formats: Some(formats.clone()),
+                ..Default::default()
+            };
+            let json = serde_json::to_string(&filters).unwrap();
+            let restored: TraceFiltersConfig = serde_json::from_str(&json).unwrap();
+            assert_eq!(restored.formats, Some(formats));
+        }
+    }
 
     #[test]
     fn legacy_socketcand_channels_stay_receive_only_until_sending_is_enabled() {

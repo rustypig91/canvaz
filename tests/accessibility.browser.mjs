@@ -232,6 +232,23 @@ try {
     await page.waitForSelector('.ctx-menu[role="dialog"]');
     await page.keyboard.press("Escape");
     await focused(".trace-filter-button");
+    await tabTo('th[data-col="format"] .trace-filter-button');
+    await page.keyboard.press("Enter");
+    await page.waitForSelector('.ctx-menu[aria-label="Format filter"]');
+    assert.equal(await page.locator('.ctx-menu input[type="checkbox"]').count(), 7);
+    await page.keyboard.press("Tab"); // None
+    await page.keyboard.press("Enter");
+    assert.equal(await page.locator('[data-criterion="format"]').textContent(), "Format: None (all frames hidden) ×");
+    await page.keyboard.press("Tab"); // Classical CAN
+    await page.keyboard.press("Space");
+    assert.equal(await page.locator('[data-criterion="format"]').textContent(), "Format: Classical CAN ×");
+    await page.keyboard.press("Escape");
+    await focused('th[data-col="format"] .trace-filter-button');
+    assert.equal(await page.locator('th[data-col="format"] .trace-filter-button').getAttribute("aria-label"), "Filter Format: active");
+    await tabTo('[data-criterion="format"]');
+    await page.keyboard.press("Enter");
+    assert.equal(await page.locator("#trace-filter-summary").isVisible(), false);
+    assert.equal(await page.locator('th[data-col="format"] .trace-filter-button').getAttribute("aria-label"), "Filter Format: not filtered");
     await tabTo("#menu-about .menu-trigger");
     await page.keyboard.press("ArrowDown");
     await page.keyboard.press("End");

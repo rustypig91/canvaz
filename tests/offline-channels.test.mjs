@@ -182,7 +182,7 @@ test("saving partially restored panes retains both pending and visible signals a
     const remaining = pane("remaining");
     remaining.series.set("speed", { signalName: "Speed", channel: 7, messageId: 456 });
     const filters = Object.fromEntries([
-        "Channels", "CanIds", "MsgNames", "Dir", "Pgns", "Prios", "Sas", "Das", "Broadcast",
+        "Channels", "CanIds", "MsgNames", "Dir", "Formats", "Pgns", "Prios", "Sas", "Das", "Broadcast",
         "DlcMin", "DlcMax", "CycleMin", "CycleMax", "Data",
     ].map(name => [`traceFilter${name}`, null]));
     const ctx = harness(["buildProject", "closePlotPane"], {
@@ -208,7 +208,7 @@ test("saving and reopening with a partial DBC retains values and generators for 
     const channel = { info: { backend: "socketcand", name: "can://localhost/can0" }, config: config(),
         dbc: { messages: { 123: { id: 123, name: "Engine", dlc: 2, signals: [keep] } } } };
     const filters = Object.fromEntries([
-        "Channels", "CanIds", "MsgNames", "Dir", "Pgns", "Prios", "Sas", "Das", "Broadcast",
+        "Channels", "CanIds", "MsgNames", "Dir", "Formats", "Pgns", "Prios", "Sas", "Das", "Broadcast",
         "DlcMin", "DlcMax", "CycleMin", "CycleMax", "Data",
     ].map(name => [`traceFilter${name}`, null]));
     const ctx = harness(["restoreProjectEntries", "buildProject", "reconcileSimMessages"], {

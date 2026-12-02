@@ -211,6 +211,7 @@ interface TraceFiltersConfig {
     can_ids?: number[] | null;
     msg_names?: string[] | null;
     dir?: string[] | null;
+    formats?: string[] | null;
     // J1939 column filters; -1 stands for frames without J1939 info.
     pgns?: number[] | null;
     prios?: number[] | null;
@@ -3995,6 +3996,7 @@ function buildProject(): Project {
             can_ids: traceFilterCanIds ? [...traceFilterCanIds] : null,
             msg_names: traceFilterMsgNames ? [...traceFilterMsgNames] : null,
             dir: traceFilterDir ? [...traceFilterDir] : null,
+            formats: traceFilterFormats ? [...traceFilterFormats] : null,
             pgns: traceFilterPgns ? [...traceFilterPgns] : null,
             prios: traceFilterPrios ? [...traceFilterPrios] : null,
             sas: traceFilterSas ? [...traceFilterSas] : null,
@@ -4239,6 +4241,7 @@ function syncFilteredHeaders() {
     th("canId")?.classList.toggle("th-filtered", traceFilterCanIds !== null);
     th("msg")?.classList.toggle("th-filtered", traceFilterMsgNames !== null);
     th("dir")?.classList.toggle("th-filtered", traceFilterDir !== null);
+    th("format")?.classList.toggle("th-filtered", traceFilterFormats !== null);
     th("pgn")?.classList.toggle("th-filtered", traceFilterPgns !== null || traceFilterBroadcast !== null);
     th("prio")?.classList.toggle("th-filtered", traceFilterPrios !== null);
     th("sa")?.classList.toggle("th-filtered", traceFilterSas !== null);
@@ -4266,6 +4269,7 @@ function restoreTraceFilters(f: TraceFiltersConfig) {
     traceFilterCanIds = f.can_ids ? new Set(f.can_ids) : null;
     traceFilterMsgNames = f.msg_names ? new Set(f.msg_names) : null;
     traceFilterDir = f.dir ? new Set(f.dir) : null;
+    traceFilterFormats = f.formats ? new Set(f.formats) : null;
     traceFilterPgns = f.pgns ? new Set(f.pgns) : null;
     traceFilterPrios = f.prios ? new Set(f.prios) : null;
     traceFilterSas = f.sas ? new Set(f.sas) : null;
@@ -5571,6 +5575,7 @@ let traceFilterCycleMax: number | null = null;
 let traceFilterDlcMin: number | null = null;
 let traceFilterDlcMax: number | null = null;
 let traceFilterDir: Set<string> | null = null;
+let traceFilterFormats: Set<string> | null = null;
 type TraceSortCol = "ts" | "dir" | "channel" | "canId" | "pgn" | "prio" | "sa" | "da" | "msg" | "format" | "dlc" | "data" | "cycle" | null;
 let traceSortCol: TraceSortCol = null;
 let traceSortDir: "asc" | "desc" = "asc";
@@ -5615,10 +5620,11 @@ function parseByte(s: string): number | null {
     return /^(?:0x)?[0-9a-f]{1,2}$/i.test(s) ? parseInt(s, 16) : null;
 }
 
-function traceRowVisible(channelHandle: number, canId: number, bytes: number[], dir: string, cycleMs: number | null, dlc: number, msgName: string | null = null, j1939: J1939Info | null = null): boolean {
+function traceRowVisible(channelHandle: number, canId: number, bytes: number[], dir: string, cycleMs: number | null, dlc: number, msgName: string | null = null, j1939: J1939Info | null = null, frame?: Pick<TraceEntry, "format" | "brs" | "esi" | "reassembled" | "direction">): boolean {
     if (traceFilterChannels !== null && !traceFilterChannels.has(channelHandle)) return false;
     if (traceFilterCanIds !== null && !traceFilterCanIds.has(canId)) return false;
     if (traceFilterDir !== null && !traceFilterDir.has(dir)) return false;
+    if (traceFilterFormats !== null && (!frame || !traceFilterFormats.has(traceFormatLabel(frame)[0]))) return false;
     if (traceFilterMsgNames !== null && !traceFilterMsgNames.has(msgName ?? "")) return false;
     // J1939 filters: frames without J1939 info match the -1 "(non-J1939)" key.
     if (traceFilterPgns !== null && !traceFilterPgns.has(j1939 ? j1939.pgn : -1)) return false;
@@ -5720,7 +5726,13 @@ function applyTraceFilter() {
                 da: parseInt(tr.dataset.da ?? "255"),
             }
             : null;
-        const visible = traceRowVisible(ch, id, bytes, dir, cycleMs, dlc, msgName, j1939);
+        const visible = traceRowVisible(ch, id, bytes, dir, cycleMs, dlc, msgName, j1939, {
+            format: tr.dataset.format === "fd" ? "fd" : "classical",
+            brs: tr.dataset.brs === "1",
+            esi: tr.dataset.esi === "1",
+            reassembled: tr.dataset.reassembled === "1",
+            direction: dir === "err" ? "err" : dir === "tx" ? "tx" : "rx",
+        });
         tr.style.display = visible ? "" : "none";
         // If hiding a row that has an open expansion, close it
         if (!visible) {
@@ -5913,7 +5925,7 @@ function buildTraceRow(entry: TraceEntry): HTMLTableRowElement {
         tr.dataset.da = String(entry.j1939.da);
     }
     if (entry.messageName) tr.classList.add("dbc-match");
-    if (!traceRowVisible(entry.channelHandle, entry.canId, entry.data, entry.direction, entry.cycleTimeMs, entry.dlc, entry.messageName, entry.j1939)) tr.style.display = "none";
+    if (!traceRowVisible(entry.channelHandle, entry.canId, entry.data, entry.direction, entry.cycleTimeMs, entry.dlc, entry.messageName, entry.j1939, entry)) tr.style.display = "none";
     tr.innerHTML = visibleTraceCols().map(k => buildTraceCellHtml(k, entry)).join("");
     return tr;
 }
@@ -5951,7 +5963,7 @@ function updateTraceRowEl(tr: HTMLTableRowElement, entry: TraceEntry) {
         else tr.dataset.err = error;
         tr.classList.toggle("dbc-match", entry.messageName !== null);
     }
-    const visible = traceRowVisible(entry.channelHandle, entry.canId, entry.data, entry.direction, entry.cycleTimeMs, entry.dlc, entry.messageName, entry.j1939);
+    const visible = traceRowVisible(entry.channelHandle, entry.canId, entry.data, entry.direction, entry.cycleTimeMs, entry.dlc, entry.messageName, entry.j1939, entry);
     tr.style.display = visible ? "" : "none";
     const gc = (k: string) => tr.querySelector<HTMLTableCellElement>(`[data-col="${k}"]`);
     const tsCell = gc("ts"); if (tsCell) tsCell.textContent = fmtElapsed(entry.timestampMs);
@@ -6225,7 +6237,7 @@ function renderAppendTrace() {
     const tbody = document.getElementById("trace-tbody") as HTMLTableSectionElement;
     const frag = document.createDocumentFragment();
     for (const entry of traceLocalBuffer) {
-        if (!traceRowVisible(entry.channelHandle, entry.canId, entry.data, entry.direction, entry.cycleTimeMs, entry.dlc, entry.messageName, entry.j1939)) continue;
+        if (!traceRowVisible(entry.channelHandle, entry.canId, entry.data, entry.direction, entry.cycleTimeMs, entry.dlc, entry.messageName, entry.j1939, entry)) continue;
         // Detached rows missed any column or data format changes.
         const cached = traceEntryRows.get(entry);
         const row = cached?.parentElement === tbody ? cached : buildTraceRow(entry);
@@ -6276,7 +6288,7 @@ function appendTraceEntries(entries: TraceEntry[]) {
     }
 
     const tbody = document.getElementById("trace-tbody") as HTMLTableSectionElement;
-    const isVisible = (e: TraceEntry) => traceRowVisible(e.channelHandle, e.canId, e.data, e.direction, e.cycleTimeMs, e.dlc, e.messageName, e.j1939);
+    const isVisible = (e: TraceEntry) => traceRowVisible(e.channelHandle, e.canId, e.data, e.direction, e.cycleTimeMs, e.dlc, e.messageName, e.j1939, e);
     if (delayed) {
         // A channel can release buffered frames after other channels have
         // displayed newer traffic. Insert them in place to preserve expansions.
@@ -6479,6 +6491,7 @@ function anyFilterActive(): boolean {
         || traceFilterCanIds !== null
         || traceFilterMsgNames !== null
         || traceFilterDir !== null
+        || traceFilterFormats !== null
         || traceFilterPgns !== null
         || traceFilterPrios !== null
         || traceFilterSas !== null
@@ -6500,6 +6513,7 @@ function traceFilterCriteria(): { key: string; text: string; clear: () => void }
     addSet("canId", "CAN ID", traceFilterCanIds, id => fmtId(id, id > 0x7FF), () => { traceFilterCanIds = null; });
     addSet("msg", "Message", traceFilterMsgNames, name => name || "(no message)", () => { traceFilterMsgNames = null; });
     addSet("dir", "Direction", traceFilterDir, dir => dir.toUpperCase(), () => { traceFilterDir = null; });
+    addSet("format", "Format", traceFilterFormats, String, () => { traceFilterFormats = null; });
     const j1939 = (format: (v: number) => string) => (v: number) => v === -1 ? "(non-J1939)" : format(v);
     addSet("pgn", "PGN", traceFilterPgns, j1939(fmtPgn), () => { traceFilterPgns = null; });
     addSet("prio", "Priority", traceFilterPrios, j1939(String), () => { traceFilterPrios = null; });
@@ -6558,6 +6572,7 @@ function clearAllFilters() {
     traceFilterCanIds = null;
     traceFilterMsgNames = null;
     traceFilterDir = null;
+    traceFilterFormats = null;
     traceFilterPgns = null;
     traceFilterPrios = null;
     traceFilterSas = null;
@@ -7013,6 +7028,15 @@ function setupTraceHeaders() {
                 showFilterMenu(e.clientX, e.clientY,
                     [{ label: "RX", key: "rx" }, { label: "TX", key: "tx" }, { label: "ERR", key: "err" }],
                     traceFilterDir, (active) => { traceFilterDir = active; syncFilteredHeaders(); applyTraceFilter(); });
+            });
+        } else if (key === "format") {
+            onFilterOpen((e) => {
+                e.preventDefault();
+                const items = ["Classical CAN", "FD", "FD · BRS", "FD · ESI", "FD · BRS · ESI", "J1939 TP", "Error"]
+                    .map(label => ({ label, key: label }));
+                showFilterMenu(e.clientX, e.clientY, items, traceFilterFormats, (active) => {
+                    traceFilterFormats = active; syncFilteredHeaders(); applyTraceFilter();
+                });
             });
         } else if (key === "dlc") {
             onFilterOpen((e) => {

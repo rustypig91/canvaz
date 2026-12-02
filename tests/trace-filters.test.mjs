@@ -5,11 +5,12 @@ import vm from "node:vm";
 import ts from "typescript";
 
 const source = ts.createSourceFile("main.ts", readFileSync(new URL("../src/main.ts", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
-const names = ["traceFilterCriteria", "anyFilterActive", "clearAllFilters", "parseByte", "setupTraceHeaders"];
+const names = ["traceFilterCriteria", "anyFilterActive", "clearAllFilters", "parseByte", "setupTraceHeaders", "traceRowVisible", "traceFormatLabel", "restoreTraceFilters", "buildProject"];
 const code = ts.transpileModule(source.statements.filter(n => ts.isFunctionDeclaration(n) && names.includes(n.name?.text)).map(n => n.getText(source)).join("\n"), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
 function harness() {
     const context = vm.createContext({
         traceFilterChannels: null, traceFilterCanIds: null, traceFilterMsgNames: null, traceFilterDir: null,
+        traceFilterFormats: null,
         traceFilterPgns: null, traceFilterPrios: null, traceFilterSas: null, traceFilterDas: null,
         traceFilterBroadcast: null, traceFilterDlcMin: null, traceFilterDlcMax: null,
         traceFilterCycleMin: null, traceFilterCycleMax: null, traceFilterData: Array(64).fill(null),
@@ -47,7 +48,7 @@ test("summaries include empty selections, unnamed messages, J1939 and each range
 
 test("clear all removes every criterion and preserves byte count", () => {
     const h = harness();
-    h.traceFilterDir = new Set(); h.traceFilterBroadcast = true;
+    h.traceFilterDir = new Set(); h.traceFilterBroadcast = true; h.traceFilterFormats = new Set(["FD"]);
     h.traceFilterDlcMax = 8; h.traceFilterData[63] = 1;
     h.clearAllFilters();
     assert.equal(h.traceFilterCriteria().length, 0);
@@ -64,6 +65,93 @@ test("data byte filters distinguish decimal and hexadecimal and reject partial v
         assert.equal(h.parseByte(input), null, input);
     }
 });
+
+const formatFrames = [
+    ["Classical CAN", { format: "classical" }],
+    ["FD", { format: "fd" }],
+    ["FD · BRS", { format: "fd", brs: true }],
+    ["FD · ESI", { format: "fd", esi: true }],
+    ["FD · BRS · ESI", { format: "fd", brs: true, esi: true }],
+    ["J1939 TP", { format: "classical", reassembled: true }],
+    ["Error", { format: "classical", direction: "err" }],
+].map(([label, frame], sequence) => [label, {
+    channelHandle: 1, canId: 123, data: [], direction: "rx", cycleTimeMs: null, dlc: 0,
+    messageName: null, j1939: null, brs: false, esi: false, reassembled: false, sequence, ...frame,
+}]);
+
+test("Format selections match the displayed labels, combine with other filters and clear individually", () => {
+    const h = harness();
+    const visible = frame => h.traceRowVisible(frame.channelHandle, frame.canId, frame.data, frame.direction,
+        frame.cycleTimeMs, frame.dlc, frame.messageName, frame.j1939, frame);
+    for (const [label] of formatFrames) {
+        h.traceFilterFormats = new Set([label]);
+        assert.deepEqual(formatFrames.filter(([, frame]) => visible(frame)).map(([name]) => name), [label]);
+        assert.equal(h.anyFilterActive(), true);
+        const criterion = h.traceFilterCriteria().find(c => c.key === "format");
+        assert.equal(criterion.text, `Format: ${label}`);
+        criterion.clear();
+        assert.equal(h.anyFilterActive(), false);
+        assert.ok(formatFrames.every(([, frame]) => visible(frame)));
+    }
+    h.traceFilterFormats = new Set(["Classical CAN", "FD"]);
+    assert.equal(formatFrames.filter(([, frame]) => visible(frame)).length, 2);
+    h.traceFilterDir = new Set(["tx"]);
+    assert.ok(formatFrames.every(([, frame]) => !visible(frame)));
+    h.traceFilterDir = null;
+    h.traceFilterFormats = new Set();
+    assert.ok(formatFrames.every(([, frame]) => !visible(frame)));
+    assert.equal(h.traceFilterCriteria()[0].text, "Format: None (all frames hidden)");
+});
+
+test("Format selections survive project save and restore, including empty selections and older projects", () => {
+    const h = harness();
+    Object.assign(h, {
+        channels: new Map(), ghostChannels: [], plotPanes: [], pendingSimMessages: [], simEntries: new Map(),
+        windowSizeSec: 10, traceColOrder: [], traceColHidden: new Set(), traceDataFormat: "hex", traceMaxRows: 100,
+        MAX_DATA_FILTER_BYTES: 64, traceSeenPgns: new Set(), traceSeenPrios: new Set(),
+        traceSeenSas: new Set(), traceSeenDas: new Set(), updateClearFiltersBtn() {},
+    });
+    h.document.getElementById = () => ({});
+    for (const selection of [null, [], ["FD · BRS", "J1939 TP"]]) {
+        h.traceFilterFormats = selection === null ? null : new Set(selection);
+        const saved = JSON.parse(JSON.stringify(h.buildProject())).trace_filters;
+        assert.deepEqual(saved.formats, selection);
+        h.traceFilterFormats = null;
+        h.restoreTraceFilters(saved);
+        assert.deepEqual(h.traceFilterFormats === null ? null : [...h.traceFilterFormats], selection);
+    }
+    h.restoreTraceFilters({});
+    assert.equal(h.traceFilterFormats, null);
+});
+
+for (const mode of ["append", "overwrite"]) {
+    test(`Format changes refilter existing rows in ${mode} mode while the column is hidden`, () => {
+        const h = harness();
+        const functions = source.statements.filter(n => ts.isFunctionDeclaration(n)
+            && ["applyTraceFilter", "renderAppendTrace"].includes(n.name?.text));
+        vm.runInContext(ts.transpileModule(functions.map(n => n.getText(source)).join("\n"), {
+            compilerOptions: { target: ts.ScriptTarget.ES2022 },
+        }).outputText, h);
+        const entries = formatFrames.map(([, frame]) => frame);
+        const rows = entries.map(frame => ({ style: {}, dataset: {
+            channelHandle: "1", canid: "123", bytes: "[]", dir: frame.direction, dlc: "0",
+            format: frame.format, brs: frame.brs ? "1" : "0", esi: frame.esi ? "1" : "0",
+            reassembled: frame.reassembled ? "1" : "0",
+        } }));
+        const tbody = { rows: mode === "overwrite" ? rows : [], contains: () => false, replaceChildren(fragment) { this.rows = fragment.rows; } };
+        Object.assign(h, {
+            traceMode: mode, traceLocalBuffer: entries, traceEntryRows: new WeakMap(), tipTarget: null, traceAppendRenderPending: false,
+            buildTraceRow: entry => rows[entries.indexOf(entry)],
+            document: { getElementById: () => tbody, createDocumentFragment: () => ({ rows: [], appendChild(row) { this.rows.push(row); } }) },
+            updateClearFiltersBtn() {}, scheduleAutoSave() {}, applyTraceSort() {}, updateTraceEmptyState() {},
+            traceFilterFormats: new Set(["FD · BRS", "J1939 TP"]),
+        });
+        h.applyTraceFilter();
+        assert.deepEqual(tbody.rows.filter(row => row.style.display !== "none"), [rows[2], rows[5]]);
+        h.clearAllFilters();
+        assert.deepEqual(tbody.rows.filter(row => row.style.display !== "none"), rows);
+    });
+}
 
 for (const focusedInSummary of [true, false]) {
     test(`clear all restores header focus only when focus was in the summary (${focusedInSummary})`, () => {
@@ -112,51 +200,58 @@ for (const mode of ["append", "overwrite"]) {
     });
 }
 
-test("visible filter activation and context menu share behavior without sorting or dragging", () => {
-    const h = harness();
-    const element = () => ({ listeners: {}, classList: { add() {} }, dataset: {},
-        addEventListener(name, fn) { this.listeners[name] = fn; },
-        appendChild(child) { this.child = child; }, setAttribute() {},
-        getBoundingClientRect() { return { left: 10, bottom: 30 }; }, focus() { this.focused = true; } });
-    const th = element(); th.dataset.col = "dir";
-    const input = element(); const menu = element();
-    menu.querySelector = () => input; menu.remove = () => { menu.removed = true; };
-    Object.assign(h, { traceHeaderEls: [th], TRACE_COL_DEFS: [{ key: "dir", label: "Dir" }],
-        document: { querySelectorAll: () => [], createElement: element },
-        traceAbsorberCol: () => "dir", visibleTraceCols: () => ["dir"], updateSortIndicators() {},
-        showFilterMenu(x, y) { h.coords = [x, y]; h.ctxMenu = menu; },
+for (const column of ["dir", "format"]) {
+    test(`visible ${column} filter activation and context menu share behavior without sorting or dragging`, () => {
+        const h = harness();
+        const element = () => ({ listeners: {}, classList: { add() {} }, dataset: {},
+            addEventListener(name, fn) { this.listeners[name] = fn; },
+            appendChild(child) { this.child = child; }, setAttribute() {},
+            getBoundingClientRect() { return { left: 10, bottom: 30 }; }, focus() { this.focused = true; } });
+        const th = element(); th.dataset.col = column;
+        const input = element(); const menu = element();
+        menu.querySelector = () => input; menu.remove = () => { menu.removed = true; };
+        Object.assign(h, { traceHeaderEls: [th], TRACE_COL_DEFS: [{ key: column, label: column }],
+            document: { querySelectorAll: () => [], createElement: element },
+            traceAbsorberCol: () => column, visibleTraceCols: () => [column], updateSortIndicators() {},
+            showFilterMenu(x, y, items, active, onChange) { h.coords = [x, y]; h.ctxMenu = menu; h.items = items; h.onChange = onChange; },
+        });
+        h.setupTraceHeaders();
+        let stopped = false;
+        th.child.listeners.click({ stopPropagation() { stopped = true; } });
+        assert.equal(stopped, true);
+        assert.deepEqual(h.coords, [10, 30]);
+        assert.equal(input.focused, true);
+        if (column === "format") {
+            assert.deepEqual(Array.from(h.items, item => item.label), formatFrames.map(([label]) => label));
+            h.onChange(new Set(["FD · BRS"]));
+            assert.deepEqual([...h.traceFilterFormats], ["FD · BRS"]);
+        }
+        th.child.listeners.click({ stopPropagation() {} });
+        assert.equal(h.ctxMenu, null, "second click closes this button's menu");
+        assert.equal(menu.removed, true);
+        th.child.listeners.click({ stopPropagation() {} });
+        assert.equal(h.ctxMenu, menu, "third click reopens the menu");
+        h.ctxMenu = element();
+        th.child.listeners.click({ stopPropagation() {} });
+        assert.equal(h.ctxMenu, menu, "a different open menu does not toggle this button off");
+        menu.listeners.keydown({ key: "Escape", stopPropagation() {} });
+        assert.equal(menu.removed, true);
+        assert.equal(th.child.focused, true);
+        th.listeners.contextmenu({ clientX: 40, clientY: 50, preventDefault() {} });
+        assert.deepEqual(h.coords, [40, 50]);
+        th.child.listeners.click({ stopPropagation() {} });
+        assert.equal(h.ctxMenu, null, "button also closes its menu opened by right-click");
+        stopped = false;
+        th.child.listeners.mousedown({ stopPropagation() { stopped = true; } });
+        assert.equal(stopped, true);
+        th.child.focused = false;
+        h.ctxMenu = menu;
+        menu.isConnected = true;
+        menu.listeners.click();
+        assert.equal(th.child.focused, false, "editing an open dialog retains focus inside it");
+        menu.isConnected = false;
+        h.ctxMenu = null;
+        menu.listeners.click();
+        assert.equal(th.child.focused, true, "a Clear action that removes the dialog restores header focus");
     });
-    h.setupTraceHeaders();
-    let stopped = false;
-    th.child.listeners.click({ stopPropagation() { stopped = true; } });
-    assert.equal(stopped, true);
-    assert.deepEqual(h.coords, [10, 30]);
-    assert.equal(input.focused, true);
-    th.child.listeners.click({ stopPropagation() {} });
-    assert.equal(h.ctxMenu, null, "second click closes this button's menu");
-    assert.equal(menu.removed, true);
-    th.child.listeners.click({ stopPropagation() {} });
-    assert.equal(h.ctxMenu, menu, "third click reopens the menu");
-    h.ctxMenu = element();
-    th.child.listeners.click({ stopPropagation() {} });
-    assert.equal(h.ctxMenu, menu, "a different open menu does not toggle this button off");
-    menu.listeners.keydown({ key: "Escape", stopPropagation() {} });
-    assert.equal(menu.removed, true);
-    assert.equal(th.child.focused, true);
-    th.listeners.contextmenu({ clientX: 40, clientY: 50, preventDefault() {} });
-    assert.deepEqual(h.coords, [40, 50]);
-    th.child.listeners.click({ stopPropagation() {} });
-    assert.equal(h.ctxMenu, null, "button also closes its menu opened by right-click");
-    stopped = false;
-    th.child.listeners.mousedown({ stopPropagation() { stopped = true; } });
-    assert.equal(stopped, true);
-    th.child.focused = false;
-    h.ctxMenu = menu;
-    menu.isConnected = true;
-    menu.listeners.click();
-    assert.equal(th.child.focused, false, "editing an open dialog retains focus inside it");
-    menu.isConnected = false;
-    h.ctxMenu = null;
-    menu.listeners.click();
-    assert.equal(th.child.focused, true, "a Clear action that removes the dialog restores header focus");
-});
+}
