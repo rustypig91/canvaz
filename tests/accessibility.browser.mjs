@@ -65,6 +65,7 @@ try {
                         { clock_hz: 60000000, nominal: { bitrate: 500000, brp: 4, tseg1: 23, tseg2: 6, sjw: 4 },
                             data: { bitrate: 3000000, brp: 2, tseg1: 7, tseg2: 2, sjw: 2 } },
                     ];
+                    if (window.hideSelectedTimingOption) return options.slice(0, 1);
                     // Field order can differ between a saved project and a freshly calculated option.
                     return fdTimingRequests++ === 0 ? options : options.map(({ clock_hz, nominal, data }) => ({ data, nominal, clock_hz }));
                 }
@@ -182,9 +183,20 @@ try {
     await page.keyboard.press("Enter");
     await page.waitForSelector("#timing-options-results:not([hidden])");
     assert.equal(await timingRows.nth(1).locator("input").isChecked(), true);
+    await page.evaluate(() => { window.hideSelectedTimingOption = true; });
+    await page.locator("#advanced-timing > summary").click();
+    await page.waitForSelector("#advanced-timing:not([open])");
+    await page.locator("#advanced-timing > summary").click();
+    await page.waitForSelector("#timing-options-results:not([hidden])");
+    assert.equal(await timingRows.count(), 1);
+    assert.equal(await page.locator("#advanced-timing-status").textContent(), "Selected option unavailable");
+    await page.locator("#btn-channel-apply").click();
+    assert.equal(await channelDialog.isVisible(), true);
+    assert.match(await page.locator("#error-can-timing").textContent(), /choose another option or clear/i);
     await tabTo("#btn-clear-timing-option");
     await page.keyboard.press("Enter");
     assert.equal(await page.locator("#advanced-timing-status").textContent(), "Automatic");
+    await page.evaluate(() => { window.hideSelectedTimingOption = false; });
     await tabTo("#select-timing-options-phase");
     await page.keyboard.press("Home");
     assert.equal(await timingRows.locator("input:checked").count(), 0, "phase changes preserve a cleared selection");
@@ -296,6 +308,18 @@ try {
     assert.ok(narrowLayout.logTop >= narrowLayout.contentBottom && narrowLayout.logRight <= 450,
         "the pinned log docks below the workspace with its controls visible");
     await page.locator('#btn-close-log').click();
+    const sidebar = page.locator('#sidebar');
+    const resizer = await page.locator('#sidebar-resizer').boundingBox();
+    const startX = resizer.x + resizer.width / 2;
+    const resizeY = resizer.y + resizer.height / 2;
+    await page.mouse.click(startX, resizeY);
+    assert.equal(await page.evaluate(() => window.preferenceWrites.at(-1)?.sidebarWidth), 340,
+        "clicking the resizer at high zoom preserves the saved sidebar width");
+    await page.mouse.move(startX, resizeY);
+    await page.mouse.down();
+    await page.mouse.move(startX - 40, resizeY, { steps: 4 });
+    await page.mouse.up();
+    assert.ok((await sidebar.boundingBox()).width <= 150, "the sidebar remains resizable at high zoom");
     await page.locator('th[data-col="format"] .trace-filter-button').focus();
     await page.keyboard.press("Enter");
     const formatBounds = await page.locator('.ctx-menu[aria-label="Format filter"]').boundingBox();
@@ -311,6 +335,15 @@ try {
     const dataFilterBounds = await dataFilter.boundingBox();
     assert.ok(dataFilterBounds.y >= 0 && dataFilterBounds.y + dataFilterBounds.height <= 300,
         "the Data filter stays inside the viewport when the byte grid grows");
+    await page.setViewportSize({ width: 900, height: 600 });
+    await page.keyboard.press("Escape");
+    await page.locator('th[data-col="data"] .trace-filter-button').focus();
+    await page.keyboard.press("Enter");
+    await page.setViewportSize({ width: 450, height: 300 });
+    await page.waitForFunction(() => {
+        const { left, right, top, bottom } = document.querySelector('.ctx-menu[aria-label="Data filter"]').getBoundingClientRect();
+        return left >= 0 && right <= innerWidth && top >= 0 && bottom <= innerHeight;
+    }, null, { timeout: 1500 });
     await page.keyboard.press("Escape");
     await page.setViewportSize({ width: 900, height: 600 });
     await tabTo("#menu-about .menu-trigger");

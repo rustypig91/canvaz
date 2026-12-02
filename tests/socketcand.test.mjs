@@ -45,7 +45,7 @@ function harness(ifaces = []) {
     const context = vm.createContext({
         document: { activeElement: null, getElementById: element },
         dialogExternalTiming: false, dialogCanMode: "classical", dialogMode: "add", dialogEditTarget: null, dialogPendingDbc: null,
-        dialogTimingInterface: null, dialogTimingKey: null, dialogCalculatedTiming: undefined,
+        dialogTimingInterface: null, dialogTimingKey: null, dialogCalculatedTiming: undefined, dialogCalculatedTimingUnavailable: false,
         scheduleTimingOptions() {},
         availableIfaces: [], channels: new Map(), ghostChannels: [], selectedChannel: null,
         escapeHtml: text => text, channelName: () => "Remote", selectChannel() {},

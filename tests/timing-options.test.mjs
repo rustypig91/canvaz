@@ -33,7 +33,8 @@ function harness() {
     const h = vm.createContext({
         document: { getElementById: element, createElement, querySelectorAll: () => [element("target")] },
         dialogTimingInterface: { backend: "kvaser", name: "USB" }, dialogTimingKey: "initial",
-        dialogCalculatedTiming: undefined, timingOptionsRequest: 0, timingOptionsTimer: undefined,
+        dialogCalculatedTiming: undefined, dialogCalculatedTimingUnavailable: false,
+        timingOptionsRequest: 0, timingOptionsTimer: undefined,
         setTimeout(callback) { timers.set(++timerId, callback); return timerId; },
         clearTimeout(id) { timers.delete(id); },
         getBitrateFromDialog: field => field === "data-bitrate" ? 3000000 : 500000,

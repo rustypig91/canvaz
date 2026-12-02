@@ -1977,6 +1977,7 @@ let dialogCanMode: FrameFormat = "classical";
 let dialogTimingInterface: Pick<ChannelInfo, "backend" | "name"> | null = null;
 let dialogTimingKey: string | null = null;
 let dialogCalculatedTiming: CalculatedTiming | undefined;
+let dialogCalculatedTimingUnavailable = false;
 let timingOptionsRequest = 0;
 let timingOptionsTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -2042,11 +2043,12 @@ function updateChannelTimingInDialog() {
     const key = JSON.stringify([dialogTimingInterface, mode.value, nominalRate, hidden ? null : getBitrateFromDialog("data-bitrate"), targets, validTargets]);
     const changed = dialogTimingKey !== key;
     if (dialogTimingKey !== null && changed) dialogCalculatedTiming = undefined;
+    if (changed || !dialogCalculatedTiming) dialogCalculatedTimingUnavailable = false;
     dialogTimingKey = key;
     document.getElementById("btn-clear-timing-option")!.hidden = !dialogCalculatedTiming;
     const status = document.getElementById("advanced-timing-status")!;
-    const timingSummary =
-        dialogCalculatedTiming ? "Calculated option selected" : targets.nominal || targets.data ? "Overrides set" : "Automatic";
+    let timingSummary = targets.nominal || targets.data ? "Overrides set" : "Automatic";
+    if (dialogCalculatedTiming) timingSummary = dialogCalculatedTimingUnavailable ? "Selected option unavailable" : "Calculated option selected";
     if (status.textContent !== timingSummary) status.textContent = timingSummary;
     document.getElementById("error-can-timing")!.textContent = "";
     if (changed) scheduleTimingOptions();
@@ -2119,16 +2121,24 @@ async function refreshTimingOptions(request: number, timingKey: string | null) {
             ...dialogTimingInterface, mode, bitrate, dataBitrate, timing: readTimingTargetsFromDialog(mode),
         });
         if (!current()) return;
+        const samePhase = (a: BitTiming | null, b: BitTiming | null) => a === b || Boolean(a && b
+            && a.bitrate === b.bitrate && a.brp === b.brp && a.tseg1 === b.tseg1 && a.tseg2 === b.tseg2 && a.sjw === b.sjw);
+        const selectedOption = () => {
+            const saved = dialogCalculatedTiming;
+            return saved ? options.findIndex(option => option.clock_hz === saved.clock_hz
+                && samePhase(option.nominal, saved.nominal) && samePhase(option.data, saved.data)) : -1;
+        };
+        const unavailable = dialogCalculatedTiming !== undefined && selectedOption() === -1;
+        if (unavailable !== dialogCalculatedTimingUnavailable) {
+            dialogCalculatedTimingUnavailable = unavailable;
+            updateChannelTimingInDialog();
+        }
         if (!options.length) {
             status.textContent = "No options match these bitrates and targets. You can adjust the targets or leave them blank.";
             return;
         }
-        const samePhase = (a: BitTiming | null, b: BitTiming | null) => a === b || Boolean(a && b
-            && a.bitrate === b.bitrate && a.brp === b.brp && a.tseg1 === b.tseg1 && a.tseg2 === b.tseg2 && a.sjw === b.sjw);
         const render = () => {
-            const saved = dialogCalculatedTiming;
-            const selected = saved ? options.findIndex(option => option.clock_hz === saved.clock_hz
-                && samePhase(option.nominal, saved.nominal) && samePhase(option.data, saved.data)) : -1;
+            const selected = selectedOption();
             rows.replaceChildren();
             options.forEach((option, index) => {
                 const phase = preview.value === "data" ? option.data! : option.nominal;
@@ -2147,6 +2157,7 @@ async function refreshTimingOptions(request: number, timingKey: string | null) {
                 radio.onchange = () => {
                     if (!current()) return;
                     dialogCalculatedTiming = option;
+                    dialogCalculatedTimingUnavailable = false;
                     updateChannelTimingInDialog();
                 };
                 row.addEventListener("click", e => {
@@ -2635,6 +2646,12 @@ async function saveChannelDialog() {
     }
     let timing: ChannelTiming = {};
     if (!document.getElementById("row-advanced-timing")!.hidden) {
+        if (dialogCalculatedTimingUnavailable) {
+            timingError.textContent = "The selected timing is unavailable. Choose another option or clear the selection.";
+            (document.getElementById("advanced-timing") as HTMLDetailsElement).open = true;
+            document.getElementById("btn-clear-timing-option")!.focus();
+            return;
+        }
         timing = { ...readTimingTargetsFromDialog(mode), calculated: dialogCalculatedTiming };
     } else if (!dialogExternalTiming && dialogEditTarget !== null) {
         const previous = channels.get(dialogEditTarget)?.config.timing;
@@ -2857,7 +2874,10 @@ function hideTooltip() {
     if (tooltipEl) tooltipEl.style.display = "none";
 }
 
+const traceFilterMenuAnchors = new WeakMap<HTMLElement, { x: number; y: number }>();
+
 function positionTraceFilterMenu(menu: HTMLElement, x: number, y: number) {
+    traceFilterMenuAnchors.set(menu, { x, y });
     menu.style.left = "0px";
     const { width, height } = menu.getBoundingClientRect();
     const maxTop = window.innerHeight - height;
@@ -2865,6 +2885,12 @@ function positionTraceFilterMenu(menu: HTMLElement, x: number, y: number) {
     menu.style.left = `${Math.max(0, Math.min(x, window.innerWidth - width))}px`;
     menu.style.top = `${Math.max(0, Math.min(top, maxTop))}px`;
 }
+
+window.addEventListener("resize", () => {
+    if (!ctxMenu) return;
+    const anchor = traceFilterMenuAnchors.get(ctxMenu);
+    if (anchor) positionTraceFilterMenu(ctxMenu, anchor.x, anchor.y);
+});
 
 function showFilterMenu(
     x: number, y: number,
@@ -5325,7 +5351,6 @@ function setupWindowSize() {
 
 // ── Sidebar resize ─────────────────────────────────────────────────────────────
 
-const SIDEBAR_MIN_WIDTH = 200;
 const SIDEBAR_MAX_WIDTH = 600;
 
 function applySidebarWidth() {
@@ -5337,28 +5362,34 @@ function applySidebarWidth() {
 function setupSidebarResize() {
     const sidebar = document.getElementById("sidebar")!;
     const resizer = document.getElementById("sidebar-resizer")!;
-    let dragging = false;
+    let dragStart: { x: number; width: number; inlineWidth: string } | null = null;
 
     resizer.addEventListener("mousedown", (e) => {
         e.preventDefault();
-        dragging = true;
+        dragStart = { x: e.clientX, width: sidebar.getBoundingClientRect().width, inlineWidth: sidebar.style.width };
         resizer.classList.add("dragging");
         document.body.classList.add("resizing");
     });
 
     window.addEventListener("mousemove", (e) => {
-        if (!dragging) return;
-        const left = sidebar.getBoundingClientRect().left;
-        const width = Math.max(SIDEBAR_MIN_WIDTH, Math.min(SIDEBAR_MAX_WIDTH, e.clientX - left));
+        if (!dragStart) return;
+        const width = Math.max(0, Math.min(SIDEBAR_MAX_WIDTH, dragStart.width + e.clientX - dragStart.x));
         sidebar.style.width = `${width}px`;
     });
 
     window.addEventListener("mouseup", () => {
-        if (!dragging) return;
-        dragging = false;
+        if (!dragStart) return;
+        const start = dragStart;
+        dragStart = null;
         resizer.classList.remove("dragging");
         document.body.classList.remove("resizing");
-        preferences.sidebarWidth = Math.round(sidebar.getBoundingClientRect().width);
+        const width = Math.round(sidebar.getBoundingClientRect().width);
+        if (width === Math.round(start.width)) {
+            sidebar.style.width = start.inlineWidth;
+            return;
+        }
+        sidebar.style.width = `${width}px`;
+        preferences.sidebarWidth = width;
         savePreferences();
     });
 
