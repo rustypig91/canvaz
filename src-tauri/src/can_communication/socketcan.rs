@@ -4,9 +4,10 @@ use std::time::Duration;
 
 use socketcan::frame::FdFlags;
 use socketcan::embedded_can::{ExtendedId, Id, StandardId};
-use socketcan::{CanAnyFrame, CanDataFrame, CanError, CanFdFrame, CanFdSocket, CanSocket, EmbeddedFrame, Frame, Socket, SocketOptions};
+use socketcan::nl::InterfaceCanParams;
+use socketcan::{CanAnyFrame, CanDataFrame, CanError, CanFdFrame, CanFdSocket, CanInterface, CanSocket, EmbeddedFrame, Frame, Socket, SocketOptions};
 
-use super::{BusState, BusStatus, CanBackend, CanFrame, CanOpenError, ChannelCapabilities, ChannelSettings, FrameFormat, FrameMetadata, RxHandle, TxHandle};
+use super::{rank_timing_options, timing_candidates, BitTiming, BusState, BusStatus, CalculatedTiming, CanBackend, CanFrame, CanOpenError, ChannelCapabilities, ChannelSettings, FrameFormat, FrameMetadata, PhaseTiming, RankedTiming, RxHandle, TimingLimits, TxHandle};
 
 const CAN_FD_MTU: u32 = 72;
 
@@ -227,6 +228,22 @@ impl CanBackend for SocketCanBackend {
         }
     }
 
+    fn timing_options(&self, index: u8, settings: ChannelSettings) -> Result<Vec<CalculatedTiming>, String> {
+        let name = self.channel_name(index).ok_or("Unknown SocketCAN interface")?;
+        let controller = controller_params(&name)?;
+        let clock = controller.clock.filter(|clock| clock.freq > 0)
+            .ok_or("SocketCAN did not report the controller clock")?.freq;
+        let nominal = socketcan_candidates(clock, settings.bitrate, settings.timing.nominal,
+            controller.bit_timing_const.ok_or("SocketCAN did not report nominal timing limits")?);
+        let data = if settings.mode == FrameFormat::Fd {
+            Some(socketcan_candidates(clock, settings.data_bitrate()?, settings.timing.data,
+                controller.data_bit_timing_const.ok_or("SocketCAN did not report data-phase timing limits")?))
+        } else {
+            None
+        };
+        Ok(rank_timing_options(clock, &nominal, data.as_deref(), false))
+    }
+
     fn open_channel(
         &mut self,
         index: u8,
@@ -258,8 +275,15 @@ impl CanBackend for SocketCanBackend {
             }
         };
         let run_ip = |args: &[&str]| run_ip_auto(args, admin_password);
-        let socket = if !virtual_link && !configured_timing_matches(&details, settings) {
-            open_reconfigured_socket(&name, &details, settings, run_ip, || link_details(&name), open_socket)?
+        let controller = if !virtual_link && settings.timing.calculated.is_none()
+            && (settings.timing.nominal.sjw.is_some() || settings.timing.data.sjw.is_some())
+        {
+            controller_params(&name).ok()
+        } else {
+            None
+        };
+        let socket = if !virtual_link && !configured_timing_matches(&details, settings, controller.as_ref()) {
+            open_reconfigured_socket(&name, &details, settings, controller.as_ref(), run_ip, || link_details(&name), open_socket)?
         } else if link_is_up(&details) {
             open_socket()?
         } else {
@@ -417,8 +441,15 @@ fn timing_fields<'a>(details: &'a str, key: &str) -> Option<Vec<&'a str>> {
     })
 }
 
-fn configured_timing_matches(details: &str, settings: ChannelSettings) -> bool {
+fn controller_params(name: &str) -> Result<InterfaceCanParams, String> {
+    let interface = CanInterface::open(name).map_err(|error| format!("Cannot find '{name}': {error}"))?;
+    interface.details().map(|details| details.can).map_err(|error| format!("Cannot read timing limits on '{name}': {error}"))
+}
+
+fn configured_timing_matches(details: &str, settings: ChannelSettings, controller: Option<&InterfaceCanParams>) -> bool {
     configured_mode_matches(details, settings) && bitrates_match(details, settings)
+        && SocketCanPhase::Nominal.configured(details, settings, controller)
+        && SocketCanPhase::Data.configured(details, settings, controller)
 }
 
 fn configured_bitrate(details: &str, key: &str) -> Option<u32> {
@@ -436,7 +467,184 @@ fn configured_mode_matches(details: &str, settings: ChannelSettings) -> bool {
 
 fn bitrates_match(details: &str, settings: ChannelSettings) -> bool {
     configured_bitrate(details, "bitrate") == Some(settings.bitrate)
-        && (settings.mode != FrameFormat::Fd || configured_bitrate(details, "dbitrate") == settings.data_bitrate)
+        && (settings.mode != FrameFormat::Fd || configured_bitrate(details, "dbitrate") == settings.data_bitrate().ok())
+}
+
+#[derive(Clone, Copy)]
+enum SocketCanPhase {
+    Nominal,
+    Data,
+}
+
+fn socketcan_candidates(clock: u32, bitrate: u32, timing: PhaseTiming, limits: socketcan::nl::CanBitTimingConst) -> Vec<RankedTiming> {
+    let default_sample_point = match bitrate {
+        0..=500_000 => 875,
+        500_001..=800_000 => 800,
+        _ => 750,
+    };
+    timing_candidates(clock, bitrate, TimingLimits {
+        brp: (limits.brp_min, limits.brp_max),
+        tseg1: (limits.tseg1_min, limits.tseg1_max),
+        tseg2: (limits.tseg2_min, limits.tseg2_max),
+        brp_inc: limits.brp_inc,
+        max_sjw: limits.sjw_max,
+        min_prop: 0,
+    }, timing, default_sample_point)
+}
+
+impl SocketCanPhase {
+    fn keys(self) -> (&'static str, &'static str, &'static str, &'static str) {
+        match self {
+            Self::Nominal => ("bitrate", "sample-point", "tq", "sjw"),
+            Self::Data => ("dbitrate", "dsample-point", "dtq", "dsjw"),
+        }
+    }
+
+    fn parameter<'a>(details: &'a str, field: &str, key: &str) -> Option<&'a str> {
+        timing_fields(details, field)?.windows(2).find_map(|pair| (pair[0] == key).then_some(pair[1]))
+    }
+
+    fn exact_keys(self) -> [&'static str; 6] {
+        match self {
+            Self::Nominal => ["tq", "prop-seg", "phase-seg1", "phase-seg2", "sjw", "brp"],
+            Self::Data => ["dtq", "dprop-seg", "dphase-seg1", "dphase-seg2", "dsjw", "dbrp"],
+        }
+    }
+
+    fn exact_timing(self, settings: ChannelSettings) -> Option<(u32, BitTiming)> {
+        let selected = settings.timing.calculated?;
+        let timing = match self {
+            Self::Nominal => selected.nominal,
+            Self::Data => selected.data?,
+        };
+        Some((selected.clock_hz, timing))
+    }
+
+    fn matches(self, details: &str, settings: ChannelSettings, allow_rounding: bool) -> bool {
+        if let Some((clock, requested)) = self.exact_timing(settings) {
+            return self.matches_explicit(details, clock, requested);
+        }
+        let timing = match self {
+            Self::Nominal => settings.timing.nominal,
+            Self::Data => settings.timing.data,
+        };
+        self.overrides_match(details, timing, allow_rounding)
+    }
+
+    fn matches_explicit(self, details: &str, clock: u32, requested: BitTiming) -> bool {
+        let [quantum, prop, phase1, phase2, sjw, brp] = self.exact_keys();
+        let read = |key| Self::parameter(details, quantum, key).and_then(|value| value.parse::<u32>().ok());
+        // Older iproute2 versions omit the prescaler from the readback.
+        let prescaler_matches = match Self::parameter(details, quantum, brp) {
+            Some(value) => value.parse::<u32>().ok() == Some(requested.brp),
+            None => timing_fields(details, quantum).and_then(|fields| fields[1].parse::<u64>().ok()).is_some_and(|ns| {
+                let scaled = u64::from(requested.brp) * 1_000_000_000;
+                let clock = u64::from(clock);
+                clock > 0 && (ns == scaled / clock || ns == (scaled + clock / 2) / clock)
+            }),
+        };
+        read(prop).zip(read(phase1)).and_then(|(prop, phase1)| prop.checked_add(phase1)) == Some(requested.tseg1)
+            && read(phase2) == Some(requested.tseg2)
+            && read(sjw) == Some(requested.sjw)
+            && prescaler_matches
+    }
+
+    fn configured(self, details: &str, settings: ChannelSettings, controller: Option<&InterfaceCanParams>) -> bool {
+        // Reuse the same rounded sample points that verification accepts after
+        // configuration. Otherwise each Start would reconfigure the link.
+        self.matches(details, settings, true) || (settings.timing.calculated.is_none()
+            && controller.and_then(|controller| self.solve_sjw(controller, settings))
+                .is_some_and(|(clock, timing)| self.matches_explicit(details, clock, timing)))
+    }
+
+    fn configure_args(self, settings: ChannelSettings, controller: Option<&InterfaceCanParams>) -> Result<Vec<String>, String> {
+        if let Some((clock, timing)) = self.exact_timing(settings)
+            .or_else(|| controller.and_then(|controller| self.solve_sjw(controller, settings)))
+        {
+            return Ok(self.explicit_args(clock, timing));
+        }
+        let (bitrate, timing) = match self {
+            Self::Nominal => (settings.bitrate, settings.timing.nominal),
+            Self::Data => (settings.data_bitrate()?, settings.timing.data),
+        };
+        Ok(self.rate_args(bitrate, timing))
+    }
+
+    fn solve_sjw(self, controller: &InterfaceCanParams, settings: ChannelSettings) -> Option<(u32, BitTiming)> {
+        let (bitrate, timing, limits) = match self {
+            Self::Nominal => (settings.bitrate, settings.timing.nominal, controller.bit_timing_const?),
+            Self::Data => (settings.data_bitrate().ok()?, settings.timing.data, controller.data_bit_timing_const?),
+        };
+        timing.sjw?;
+        let clock = controller.clock.filter(|clock| clock.freq > 0)?.freq;
+        // The kernel chooses the segments without considering the requested SJW.
+        // Solve for both together when the driver reports its timing limits.
+        let (timing, _) = socketcan_candidates(clock, bitrate, timing, limits).into_iter().next()?;
+        Some((clock, timing))
+    }
+
+    fn explicit_args(self, clock: u32, timing: BitTiming) -> Vec<String> {
+        let [quantum, prop, phase1, phase2, sjw, _] = self.exact_keys();
+        let clock = u64::from(clock);
+        let nanoseconds = (u64::from(timing.brp) * 1_000_000_000 + clock / 2) / clock;
+        let propagation = (timing.tseg1 / 2).min(timing.tseg1 - timing.sjw);
+        vec![
+            quantum.into(), nanoseconds.to_string(), prop.into(), propagation.to_string(),
+            phase1.into(), (timing.tseg1 - propagation).to_string(),
+            phase2.into(), timing.tseg2.to_string(), sjw.into(), timing.sjw.to_string(),
+        ]
+    }
+
+    fn sjw_matches(self, details: &str, timing: PhaseTiming) -> bool {
+        let (_, _, quantum, sjw) = self.keys();
+        timing.sjw.is_none_or(|value| {
+            Self::parameter(details, quantum, sjw).and_then(|value| value.parse().ok()) == Some(value)
+        })
+    }
+
+    fn overrides_match(self, details: &str, timing: PhaseTiming, allow_rounding: bool) -> bool {
+        let (rate, sample, _, _) = self.keys();
+        let sample_matches = timing.sample_point.is_none_or(|value| {
+            Self::parameter(details, rate, sample).and_then(|value| value.parse::<f64>().ok()).is_some_and(|actual| {
+                let error = ((actual * 1000.0).round() - f64::from(value)).abs();
+                if allow_rounding { timing.sample_point_matches(error) } else { error == 0.0 }
+            })
+        });
+        sample_matches && self.sjw_matches(details, timing)
+    }
+
+    fn rate_args(self, bitrate: u32, timing: PhaseTiming) -> Vec<String> {
+        let (rate, sample, _, _) = self.keys();
+        let mut args = vec![rate.to_owned(), bitrate.to_string()];
+        if let Some(point) = timing.sample_point {
+            args.extend([sample.to_owned(), format!("0.{point:03}")]);
+        }
+        args
+    }
+
+    fn sjw_fallback(self, details: &str, timing: PhaseTiming) -> Result<Vec<String>, String> {
+        let Some(width) = timing.sjw.filter(|_| !self.sjw_matches(details, timing)) else {
+            return Ok(Vec::new());
+        };
+        // Apply SJW with explicit segments. Older kernels ignore it alongside a
+        // bitrate, and newer kernels can reject it against their initial segment split.
+        let [quantum, prop, phase1, phase2, sjw, _] = self.exact_keys();
+        let read_error = || format!("Cannot read SocketCAN time quanta to apply {sjw}");
+        let fields = timing_fields(details, quantum).ok_or_else(read_error)?;
+        let read = |key| fields.windows(2).find(|pair| pair[0] == key).and_then(|pair| pair[1].parse::<u32>().ok());
+        let propagation = read(prop).ok_or_else(read_error)?;
+        let tseg1 = read(phase1).and_then(|phase1| propagation.checked_add(phase1)).ok_or_else(read_error)?;
+        let tseg2 = read(phase2).ok_or_else(read_error)?;
+        if width > tseg1.min(tseg2) {
+            return Err(format!("SocketCAN {sjw} of {width} exceeds the segments calculated for this bitrate and sample point"));
+        }
+        let propagation = propagation.min(tseg1 - width);
+        Ok(vec![
+            quantum.into(), fields[1].into(), prop.into(), propagation.to_string(),
+            phase1.into(), (tseg1 - propagation).to_string(), phase2.into(), tseg2.to_string(),
+            sjw.into(), width.to_string(),
+        ])
+    }
 }
 
 fn previous_timing<'a>(details: &'a str, rate: &str, quantum: &str) -> Option<Vec<&'a str>> {
@@ -477,8 +685,9 @@ fn open_reconfigured_socket<S>(
     name: &str,
     details: &str,
     settings: ChannelSettings,
+    controller: Option<&InterfaceCanParams>,
     mut run_ip: impl FnMut(&[&str]) -> Result<(), CanOpenError>,
-    inspect_link: impl FnOnce() -> Option<String>,
+    mut inspect_link: impl FnMut() -> Option<String>,
     open_socket: impl FnOnce() -> Result<S, CanOpenError>,
 ) -> Result<S, CanOpenError> {
     let base = ["link", "set", name, "type", "can"];
@@ -488,17 +697,20 @@ fn open_reconfigured_socket<S>(
     let was_fd = controller_flag(details, "FD");
     let was_non_iso = controller_flag(details, "FD-NON-ISO");
     let on_off = |enabled| if enabled { "on" } else { "off" };
-    let nominal_changed = configured_bitrate(details, "bitrate") != Some(settings.bitrate);
-    let data_changed = fd && configured_bitrate(details, "dbitrate") != settings.data_bitrate;
+    let nominal_changed = configured_bitrate(details, "bitrate") != Some(settings.bitrate)
+        || !SocketCanPhase::Nominal.configured(details, settings, controller);
+    let data_changed = fd && (configured_bitrate(details, "dbitrate") != settings.data_bitrate().ok()
+        || !SocketCanPhase::Data.configured(details, settings, controller));
     let timing_changed = !fd_mode_matches(details, settings) || nominal_changed || data_changed;
     let old_nominal = previous_timing(details, "bitrate", "tq");
     let old_data = was_fd.then(|| previous_timing(details, "dbitrate", "dtq")).flatten();
     let timing_error = || CanOpenError::Other(format!("Cannot read the previous CAN timing on '{name}'"));
     let tdc_error = || format!("Cannot read the previous CAN FD transmitter delay compensation on '{name}'");
-    let nominal = settings.bitrate.to_string();
+    let nominal_args;
     let mut args = base.to_vec();
     if nominal_changed {
-        args.extend(["bitrate", &nominal]);
+        nominal_args = SocketCanPhase::Nominal.configure_args(settings, controller)?;
+        args.extend(nominal_args.iter().map(String::as_str));
     } else if fd && timing_changed {
         // Enabling FD requires both phases even when one bitrate is unchanged.
         args.extend(old_nominal.as_deref().ok_or_else(timing_error)?);
@@ -511,8 +723,8 @@ fn open_reconfigured_socket<S>(
                 args.extend(old_data.as_deref().ok_or_else(timing_error)?);
                 args.extend(previous_tdc(details).ok_or_else(tdc_error)?);
             } else {
-                data = settings.data_bitrate()?.to_string();
-                args.extend(["dbitrate", &data]);
+                data = SocketCanPhase::Data.configure_args(settings, controller)?;
+                args.extend(data.iter().map(String::as_str));
             }
             args.extend(["fd", "on"]);
             if was_non_iso {
@@ -569,7 +781,28 @@ fn open_reconfigured_socket<S>(
         )),
         error => error,
     }).and_then(|()| {
-        let applied = inspect_link().ok_or_else(|| format!("Cannot verify the CAN configuration on '{name}'"))?;
+        let verify_error = || format!("Cannot verify the CAN configuration on '{name}'");
+        let mut applied = inspect_link().ok_or_else(verify_error)?;
+        if settings.timing.calculated.is_none() {
+            let nominal_sjw = SocketCanPhase::Nominal.sjw_fallback(&applied, settings.timing.nominal)?;
+            let data_sjw = SocketCanPhase::Data.sjw_fallback(&applied, settings.timing.data)?;
+            if !nominal_sjw.is_empty() || !data_sjw.is_empty() {
+                let mut args = base.to_vec();
+                if nominal_sjw.is_empty() {
+                    args.extend(previous_timing(&applied, "bitrate", "tq").ok_or_else(verify_error)?);
+                } else {
+                    args.extend(nominal_sjw.iter().map(String::as_str));
+                }
+                if !data_sjw.is_empty() {
+                    // A request that includes data timing must enable FD and include both phases.
+                    args.extend(data_sjw.iter().map(String::as_str));
+                    args.extend(["fd", "on"]);
+                    args.extend(previous_tdc(&applied).ok_or_else(tdc_error)?);
+                }
+                run_ip(&args)?;
+                applied = inspect_link().ok_or_else(verify_error)?;
+            }
+        }
         if !configured_mode_matches(&applied, settings) {
             return Err(format!("SocketCAN '{name}' did not apply the requested CAN mode or listen-only setting").into());
         }
@@ -581,6 +814,11 @@ fn open_reconfigured_socket<S>(
                 format!("{} bit/s", rate("bitrate"))
             };
             return Err(format!("SocketCAN '{name}' did not apply the requested CAN timing (reported {reported}). Use bitrates supported by the adapter.").into());
+        }
+        if !SocketCanPhase::Nominal.matches(&applied, settings, true)
+            || !SocketCanPhase::Data.matches(&applied, settings, true)
+        {
+            return Err(format!("SocketCAN '{name}' could not apply the requested sample point or synchronization jump width").into());
         }
         run_ip(&up)?;
         raised = true;
@@ -624,6 +862,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn calculated_timing_uses_explicit_segments_and_checks_the_applied_prescaler() {
+        let settings = ChannelSettings {
+            mode: FrameFormat::Classical,
+            bitrate: 500_000,
+            data_bitrate: None,
+            listen_only: false,
+            timing: super::super::ChannelTiming {
+                calculated: Some(CalculatedTiming {
+                    clock_hz: 80_000_000,
+                    nominal: BitTiming { bitrate: 500_000, brp: 2, tseg1: 63, tseg2: 16, sjw: 4 },
+                    data: None,
+                }),
+                ..Default::default()
+            },
+        };
+        assert_eq!(SocketCanPhase::Nominal.configure_args(settings, None).unwrap().join(" "),
+            "tq 25 prop-seg 31 phase-seg1 32 phase-seg2 16 sjw 4");
+        let details = "can state STOPPED\nbitrate 500000 sample-point 0.800\n\
+            tq 25 prop-seg 31 phase-seg1 32 phase-seg2 16 sjw 4 brp 2";
+        assert!(configured_timing_matches(details, settings, None));
+        assert!(!configured_timing_matches(&details.replace("brp 2", "brp 3"), settings, None));
+        let legacy = details.replace(" brp 2", "");
+        assert!(configured_timing_matches(&legacy, settings, None));
+        assert!(!configured_timing_matches(&legacy.replace("tq 25", "tq 38"), settings, None));
+
+        let mut fd = ChannelSettings { mode: FrameFormat::Fd, ..settings };
+        fd.timing.calculated.as_mut().unwrap().data = Some(BitTiming {
+            bitrate: 2_000_000, brp: 1, tseg1: 31, tseg2: 8, sjw: 2,
+        });
+        let legacy_fd = format!("{}\ndbitrate 2000000 dsample-point 0.800\ndtq 12 dprop-seg 15 dphase-seg1 16 dphase-seg2 8 dsjw 2",
+            legacy.replace("can state", "can <FD> state"));
+        assert!(configured_timing_matches(&legacy_fd, fd, None));
+        assert!(configured_timing_matches(&legacy_fd.replace("dtq 12", "dtq 13"), fd, None));
+        assert!(!configured_timing_matches(&legacy_fd.replace("dtq 12", "dtq 25"), fd, None));
+    }
+
+    #[test]
     fn socketcan_indices_keep_the_same_interface_after_discovery_changes() {
         let backend = SocketCanBackend::default();
         let discover = |names: &[&str]| backend.index_interfaces(names.iter().map(|name| (*name).into()));
@@ -642,7 +917,7 @@ mod tests {
         let name = std::env::var("CANVAZ_TEST_VCAN").expect("set CANVAZ_TEST_VCAN to the virtual interface name");
         let mut backend = SocketCanBackend::default();
         let index = backend.channel_index(&name).expect("virtual interface should be listed");
-        let settings = ChannelSettings { mode: FrameFormat::Fd, bitrate: 0, data_bitrate: None, listen_only: false };
+        let settings = ChannelSettings { mode: FrameFormat::Fd, bitrate: 0, data_bitrate: None, timing: Default::default(), listen_only: false };
         let (mut tx, mut rx) = backend.open_channel(index, settings, None).unwrap();
         let peer = CanFdSocket::open(&name).unwrap();
         let id = ExtendedId::new(0x123).unwrap();
@@ -719,6 +994,7 @@ mod tests {
             mode: FrameFormat::Fd,
             bitrate: 500_000,
             data_bitrate: Some(2_000_000),
+            timing: Default::default(),
             listen_only: true,
         };
         for separator in [",", ", "] {
@@ -727,12 +1003,159 @@ mod tests {
                  bitrate 500000 sample-point 0.875\n\
                  dbitrate 2000000 dsample-point 0.800"
             );
-            assert!(configured_timing_matches(&details, settings));
+            assert!(configured_timing_matches(&details, settings, None));
 
             let non_iso = details.replace("FD>", &format!("FD{separator}FD-NON-ISO>"));
             assert!(controller_flag(&non_iso, "FD-NON-ISO"));
-            assert!(!configured_timing_matches(&non_iso, settings));
+            assert!(!configured_timing_matches(&non_iso, settings, None));
         }
+    }
+
+    #[test]
+    fn fd_timing_overrides_retry_ignored_sjw_and_restore_on_mismatch() {
+        let settings = ChannelSettings {
+            mode: FrameFormat::Fd,
+            bitrate: 500_000,
+            data_bitrate: None,
+            timing: super::super::ChannelTiming {
+                nominal: PhaseTiming { sample_point: Some(750), sjw: None },
+                data: PhaseTiming { sample_point: Some(750), sjw: Some(2) },
+                calculated: None,
+            },
+            listen_only: false,
+        };
+        let previous = "2: can0: <NOARP,UP> mtu 72\n\
+            can <FD> state ERROR-ACTIVE\n\
+            bitrate 500000 sample-point 0.875\n\
+            dbitrate 2000000 dsample-point 0.800";
+        let applied = "can <FD,TDC-AUTO> state STOPPED\n\
+            bitrate 500000 sample-point 0.750\n\
+            tq 25 prop-seg 29 phase-seg1 30 phase-seg2 20 sjw 1 brp 2\n\
+            dbitrate 2000000 dsample-point 0.750\n\
+            dtq 25 dprop-seg 7 dphase-seg1 7 dphase-seg2 5 dsjw 1 dbrp 2\n\
+            tdco 12 tdcf 3";
+        assert!(!configured_timing_matches(previous, settings, None));
+        assert!(!configured_timing_matches(applied, settings, None));
+
+        for accepts_sjw in [true, false] {
+            let verified = applied.replace("dsjw 1", if accepts_sjw { "dsjw 2" } else { "dsjw 1" });
+            let mut inspections = [applied, &verified].into_iter();
+            let mut commands = Vec::new();
+            let result = open_reconfigured_socket(
+                "can0", previous, settings, None,
+                |args| { commands.push(args.join(" ")); Ok(()) },
+                || inspections.next().map(str::to_owned),
+                || { assert!(accepts_sjw); Ok(()) },
+            );
+            assert_eq!(result.is_ok(), accepts_sjw);
+            assert_eq!(commands[0], "link set can0 down");
+            assert_eq!(commands[1], "link set can0 type can bitrate 500000 sample-point 0.750 listen-only off dbitrate 2000000 dsample-point 0.750 fd on");
+            assert_eq!(commands[2], "link set can0 type can tq 25 prop-seg 29 phase-seg1 30 phase-seg2 20 sjw 1 dtq 25 dprop-seg 7 dphase-seg1 7 dphase-seg2 5 dsjw 2 fd on tdc-mode auto tdco 12 tdcf 3");
+            if accepts_sjw {
+                assert!(configured_timing_matches(&verified, settings, None));
+                assert_eq!(commands.len(), 4);
+            } else {
+                assert!(result.unwrap_err().to_string().contains("could not apply the requested sample point or synchronization jump width"));
+                assert_eq!(commands[3], "link set can0 type can bitrate 500000 sample-point 0.875 listen-only off dbitrate 2000000 dsample-point 0.800 fd on");
+            }
+            assert_eq!(commands.last().unwrap(), "link set can0 up");
+        }
+    }
+
+    #[test]
+    fn rounded_sample_points_are_reused_after_successful_configuration() {
+        let settings = ChannelSettings {
+            mode: FrameFormat::Fd,
+            bitrate: 500_000,
+            data_bitrate: None,
+            timing: super::super::ChannelTiming {
+                nominal: PhaseTiming { sample_point: Some(875), sjw: None },
+                data: PhaseTiming { sample_point: Some(800), sjw: Some(2) },
+                calculated: None,
+            },
+            listen_only: false,
+        };
+        let previous = "2: can0: <NOARP,UP> mtu 72\n\
+            can <FD> state ERROR-ACTIVE\n\
+            bitrate 500000 sample-point 0.750\n\
+            dbitrate 2000000 dsample-point 0.750";
+        let applied = "can <FD> state STOPPED\n\
+            bitrate 500000 sample-point 0.833\n\
+            dbitrate 2000000 dsample-point 0.833\n\
+            dtq 42 dprop-seg 4 dphase-seg1 5 dphase-seg2 2 dsjw 2";
+        // The same readback accepted while opening must also be accepted on
+        // the next Start, without taking the shared interface down again.
+        let mut commands = Vec::new();
+        open_reconfigured_socket("can0", previous, settings, None, |args| {
+            commands.push(args.join(" "));
+            Ok(())
+        }, || Some(applied.into()), || Ok(())).unwrap();
+        assert_eq!(commands.len(), 3);
+        assert!(configured_timing_matches(applied, settings, None));
+        assert!(!configured_timing_matches(&applied.replace("dsjw 2", "dsjw 1"), settings, None));
+        assert!(!configured_timing_matches(&applied.replace("0.833", "0.700"), settings, None));
+    }
+
+    #[test]
+    fn socketcan_solves_fd_segments_for_sjw_before_configuring_the_link() {
+        use socketcan::nl::{CanBitTimingConst, CanClock};
+
+        let limits = CanBitTimingConst {
+            brp_min: 1, brp_max: 512, brp_inc: 1,
+            tseg1_min: 1, tseg1_max: 256, tseg2_min: 1, tseg2_max: 128, sjw_max: 128,
+            ..Default::default()
+        };
+        let controller = InterfaceCanParams {
+            clock: Some(CanClock { freq: 80_000_000 }),
+            bit_timing_const: Some(limits),
+            data_bit_timing_const: Some(CanBitTimingConst { tseg1_max: 32, tseg2_max: 16, sjw_max: 16, ..limits }),
+            ..Default::default()
+        };
+        let settings = ChannelSettings {
+            mode: FrameFormat::Fd,
+            bitrate: 500_000,
+            data_bitrate: None,
+            timing: super::super::ChannelTiming {
+                nominal: PhaseTiming { sample_point: Some(875), sjw: Some(22) },
+                data: PhaseTiming { sample_point: Some(875), sjw: Some(7) },
+                calculated: None,
+            },
+            listen_only: false,
+        };
+        let previous = "2: can0: <NOARP,UP> mtu 72\n\
+            can <FD> state ERROR-ACTIVE\n\
+            bitrate 500000 sample-point 0.875\n\
+            tq 13 prop-seg 69 phase-seg1 70 phase-seg2 20 sjw 10 brp 1\n\
+            dbitrate 2000000 dsample-point 0.850\n\
+            dtq 25 dprop-seg 8 dphase-seg1 8 dphase-seg2 3 dsjw 1 dbrp 2";
+        let applied = "can <FD> state STOPPED\n\
+            bitrate 500000 sample-point 0.862\n\
+            tq 13 prop-seg 68 phase-seg1 69 phase-seg2 22 sjw 22 brp 1\n\
+            dbitrate 2000000 dsample-point 0.825\n\
+            dtq 13 dprop-seg 16 dphase-seg1 16 dphase-seg2 7 dsjw 7 dbrp 1";
+        let mut commands = Vec::new();
+        open_reconfigured_socket("can0", previous, settings, Some(&controller), |args| {
+            commands.push(args.join(" "));
+            Ok(())
+        }, || Some(applied.into()), || Ok(())).unwrap();
+        assert_eq!(commands, [
+            "link set can0 down",
+            "link set can0 type can tq 13 prop-seg 68 phase-seg1 69 phase-seg2 22 sjw 22 listen-only off \
+             dtq 13 dprop-seg 16 dphase-seg1 16 dphase-seg2 7 dsjw 7 fd on",
+            "link set can0 up",
+        ]);
+        assert!(configured_timing_matches(applied, settings, Some(&controller)));
+        assert!(!configured_timing_matches(previous, settings, Some(&controller)));
+    }
+
+    #[test]
+    fn socketcan_sjw_uses_propagation_quanta_without_moving_the_sample_point() {
+        let details = "tq 125 prop-seg 3 phase-seg1 3 phase-seg2 7 sjw 1";
+        let timing = PhaseTiming { sample_point: None, sjw: Some(5) };
+        let args = SocketCanPhase::Nominal.sjw_fallback(details, timing).unwrap();
+        assert_eq!(args.join(" "), "tq 125 prop-seg 1 phase-seg1 5 phase-seg2 7 sjw 5");
+        let too_wide = PhaseTiming { sjw: Some(7), ..timing };
+        assert!(SocketCanPhase::Nominal.sjw_fallback(details, too_wide).is_err());
     }
 
     #[test]
@@ -747,11 +1170,12 @@ mod tests {
             mode: FrameFormat::Fd,
             bitrate: 250_000,
             data_bitrate: Some(3_000_000),
+            timing: Default::default(),
             listen_only: false,
         };
         for failing_step in [1, 2, 3] {
             let mut commands = Vec::new();
-            let result = open_reconfigured_socket("can0", details, settings, |args| {
+            let result = open_reconfigured_socket("can0", details, settings, None, |args| {
                 commands.push(args.join(" "));
                 if failing_step != 3 && commands.len() - 1 == failing_step {
                     Err("Invalid timing".into())
@@ -783,6 +1207,7 @@ mod tests {
             mode: FrameFormat::Fd,
             bitrate: 500_000,
             data_bitrate: Some(3_000_000),
+            timing: Default::default(),
             listen_only: false,
         };
         for (mode, values, expected) in [
@@ -799,7 +1224,7 @@ mod tests {
                  tdcv 0..63 tdco 0..127 tdcf 0..127"
             );
             let mut commands = Vec::new();
-            let error = open_reconfigured_socket("can0", &details, settings, |args| {
+            let error = open_reconfigured_socket("can0", &details, settings, None, |args| {
                 commands.push(args.join(" "));
                 if commands.len() == 2 { Err("Invalid timing".to_string().into()) } else { Ok(()) }
             }, || panic!("timing rejected by ip"), || Ok(())).unwrap_err();
@@ -814,7 +1239,7 @@ mod tests {
             dbitrate 4000000 dsample-point 0.800\n\
             tdcv 3\n\
             tdcv 0..63 tdco 0..127";
-        let error = open_reconfigured_socket("can0", incomplete, settings, |_| {
+        let error = open_reconfigured_socket("can0", incomplete, settings, None, |_| {
             panic!("the link must stay up when its active TDC settings cannot be read");
         }, || panic!("configuration must stay intact"), || Ok(())).unwrap_err();
         assert!(error.to_string().contains("transmitter delay compensation"));
@@ -831,10 +1256,11 @@ mod tests {
             mode: FrameFormat::Fd,
             bitrate: 500_000,
             data_bitrate: Some(2_000_000),
+            timing: Default::default(),
             listen_only: true,
         };
         let mut commands = Vec::new();
-        open_reconfigured_socket("can0", details, settings, |args| {
+        open_reconfigured_socket("can0", details, settings, None, |args| {
             commands.push(args.join(" "));
             Ok(())
         }, || Some(details.replace("<FD,", "<LISTEN-ONLY,FD,")), || Ok(())).unwrap();
@@ -862,10 +1288,11 @@ mod tests {
                 mode: FrameFormat::Fd,
                 bitrate: nominal,
                 data_bitrate: Some(data),
+                timing: Default::default(),
                 listen_only: false,
             };
             let mut commands = Vec::new();
-            open_reconfigured_socket("can0", details, settings, |args| {
+            open_reconfigured_socket("can0", details, settings, None, |args| {
                 commands.push(args.join(" "));
                 Ok(())
             }, || Some(format!("can <FD> state STOPPED\nbitrate {nominal}\ndbitrate {data}")), || Ok(())).unwrap();
@@ -879,6 +1306,7 @@ mod tests {
             mode: FrameFormat::Fd,
             bitrate: 500_000,
             data_bitrate: Some(3_000_000),
+            timing: Default::default(),
             listen_only: true,
         };
         for (flags, configure, restore) in [
@@ -887,7 +1315,7 @@ mod tests {
         ] {
             let details = format!("2: can0: <NOARP> mtu 16\ncan{flags} state STOPPED\nbitrate 0 sample-point 0.000");
             let mut commands = Vec::new();
-            let result = open_reconfigured_socket("can0", &details, settings, |args| {
+            let result = open_reconfigured_socket("can0", &details, settings, None, |args| {
                 commands.push(args.join(" "));
                 if commands.len() == 1 { Err("Invalid data timing".into()) } else { Ok(()) }
             }, || panic!("configuration rejected"), || Ok(()));
@@ -909,10 +1337,11 @@ mod tests {
             mode: FrameFormat::Fd,
             bitrate: 500_000,
             data_bitrate: Some(3_000_000),
+            timing: Default::default(),
             listen_only: false,
         };
         let mut commands = 0;
-        let error = open_reconfigured_socket("can0", details, settings, |_| {
+        let error = open_reconfigured_socket("can0", details, settings, None, |_| {
             commands += 1;
             Err(CanOpenError::PasswordRequired)
         }, || panic!("configuration requires privileges"), || Ok(())).unwrap_err();
@@ -930,11 +1359,12 @@ mod tests {
             mode: FrameFormat::Classical,
             bitrate: 500_000,
             data_bitrate: None,
+            timing: Default::default(),
             listen_only: true,
         };
         for controller in ["can <LISTEN-ONLY,FD>", "can"] {
             let mut commands = Vec::new();
-            let error = open_reconfigured_socket("can0", details, settings, |args| {
+            let error = open_reconfigured_socket("can0", details, settings, None, |args| {
                 commands.push(args.join(" "));
                 Ok(())
             }, || Some(details.replace("can <FD>", controller)), || -> Result<(), CanOpenError> {
@@ -960,10 +1390,11 @@ mod tests {
             mode: FrameFormat::Fd,
             bitrate: 500_000,
             data_bitrate: Some(3_000_000),
+            timing: Default::default(),
             listen_only: false,
         };
         let mut commands = Vec::new();
-        let error = open_reconfigured_socket("can0", details, settings, |args| {
+        let error = open_reconfigured_socket("can0", details, settings, None, |args| {
             commands.push(args.join(" "));
             Ok(())
         }, || Some(details.replace("2000000", "2962962")), || -> Result<(), CanOpenError> {
@@ -986,10 +1417,11 @@ mod tests {
             mode: FrameFormat::Classical,
             bitrate: 490_000,
             data_bitrate: None,
+            timing: Default::default(),
             listen_only: false,
         };
         let mut commands = Vec::new();
-        let error = open_reconfigured_socket("can0", details, settings, |args| {
+        let error = open_reconfigured_socket("can0", details, settings, None, |args| {
             commands.push(args.join(" "));
             Ok(())
         }, || Some("can state STOPPED\nbitrate 500000 sample-point 0.875".into()), || -> Result<(), CanOpenError> {

@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use app_state::AppState;
-use can_communication::{ChannelCapabilities, ChannelSettings, FrameFormat, FrameUpdate, TxFormat};
+use can_communication::{CalculatedTiming, ChannelCapabilities, ChannelSettings, ChannelTiming, FrameFormat, FrameUpdate, TxFormat};
 use can_manager::{CanManager, ChannelInfo, FrameInfo, ManagerState, SignalSample};
 use dbc_parser::ParsedDbc;
 use project::Project;
@@ -108,11 +108,31 @@ fn created_channels(state: State<'_, TauriState>) -> Result<Vec<ChannelInfo>, St
 }
 
 #[tauri::command]
+async fn timing_options(
+    backend: String,
+    name: String,
+    bitrate: u32,
+    mode: FrameFormat,
+    data_bitrate: Option<u32>,
+    timing: ChannelTiming,
+    state: State<'_, TauriState>,
+) -> Result<Vec<CalculatedTiming>, String> {
+    let manager = Arc::clone(&state.can_manager);
+    tauri::async_runtime::spawn_blocking(move || {
+        let settings = ChannelSettings { bitrate, mode, data_bitrate, timing, listen_only: false };
+        manager.lock().map_err(|e| e.to_string())?.timing_options(&backend, &name, settings)
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()))
+}
+
+#[tauri::command]
 async fn open_channel(
     channel_handle: u32,
     bitrate: u32,
     mode: Option<FrameFormat>,
     data_bitrate: Option<u32>,
+    timing: Option<ChannelTiming>,
     listen_only: Option<bool>,
     dbc_path: Option<String>,
     protocol: Option<String>,
@@ -123,7 +143,7 @@ async fn open_channel(
     let can_manager = Arc::clone(&state.can_manager);
     let proto = can_manager::Protocol::from_config(protocol.as_deref());
     let settings = ChannelSettings {
-        bitrate, mode: mode.unwrap_or_default(), data_bitrate, listen_only: listen_only.unwrap_or(false),
+        bitrate, mode: mode.unwrap_or_default(), data_bitrate, timing: timing.unwrap_or_default(), listen_only: listen_only.unwrap_or(false),
     };
     let result = tauri::async_runtime::spawn_blocking(move || {
         CanManager::open_channel(
@@ -676,6 +696,7 @@ pub fn run() {
             stop_recording,
             recording_status,
             list_can_interfaces,
+            timing_options,
             create_channel,
             assign_channels,
             remove_channel,

@@ -20,17 +20,43 @@ await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 let browser;
 try {
     browser = await chromium.launch({ headless: true });
-    const page = await browser.newPage();
+    const page = await browser.newPage({ reducedMotion: "reduce" });
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
     await page.addInitScript(() => {
         const signal = { name: "Speed", message_id: 123, message_name: "Engine", start_bit: 0, length: 8,
             little_endian: true, signed: false, factor: 1, offset: 0, min: 0, max: 255, unit: "km/h", enum_values: [] };
+        let fdTimingRequests = 0;
         window.__TAURI_INTERNALS__ = {
             metadata: { currentWindow: { label: "main" } },
             transformCallback: () => 1,
-            invoke: async command => {
-                if (command === "list_can_interfaces") return [{ name: "vcan0", backend: "socketcan" }];
+            invoke: async (command, args) => {
+                if (command === "list_can_interfaces") return [
+                    { name: "vcan0", backend: "socketcan" },
+                    { name: "Kvaser test channel", backend: "kvaser", capabilities: { fd: true, external_timing: false } },
+                ];
+                if (command === "timing_options") {
+                    if (args.name !== "Kvaser test channel" || args.backend !== "kvaser" || args.bitrate !== 500000) {
+                        throw new Error("Timing options used the wrong channel or nominal bitrate");
+                    }
+                    if (args.mode === "classical") {
+                        return [{ clock_hz: 8000000, nominal: { bitrate: 500000, brp: 1, tseg1: 13, tseg2: 2, sjw: 1 }, data: null }];
+                    }
+                    if (args.mode !== "fd" || args.dataBitrate !== 3000000) {
+                        throw new Error("Timing options used the wrong channel or bitrates");
+                    }
+                    if (args.timing.nominal?.sample_point === 875) {
+                        throw "CANlib did not report the controller clock for this channel";
+                    }
+                    const options = [
+                        { clock_hz: 60000000, nominal: { bitrate: 500000, brp: 2, tseg1: 47, tseg2: 12, sjw: 4 },
+                            data: { bitrate: 3000000, brp: 1, tseg1: 15, tseg2: 4, sjw: 2 } },
+                        { clock_hz: 60000000, nominal: { bitrate: 500000, brp: 4, tseg1: 23, tseg2: 6, sjw: 4 },
+                            data: { bitrate: 3000000, brp: 2, tseg1: 7, tseg2: 2, sjw: 2 } },
+                    ];
+                    // Field order can differ between a saved project and a freshly calculated option.
+                    return fdTimingRequests++ === 0 ? options : options.map(({ clock_hz, nominal, data }) => ({ data, nominal, clock_hz }));
+                }
                 if (command === "create_channel") return { handle: 1, backend: "socketcan", available: true };
                 if (command === "plugin:dialog|open") return "keyboard.dbc";
                 if (command === "parse_dbc") return { nodes: ["ECU"], messages: { 123: { id: 123, key: 123, name: "Engine", transmitter: "ECU", length: 8, signals: [signal] } } };
@@ -56,9 +82,106 @@ try {
         try { await page.waitForFunction(s => document.activeElement?.matches(s), selector, { timeout: 3000 }); }
         catch (error) { console.error(await page.evaluate(() => ({ active: document.activeElement?.outerHTML, tree: document.getElementById("dbc-tree")?.innerHTML }))); throw error; }
     }
+    // The minimum supported desktop window should fit the entire FD form.
+    await page.setViewportSize({ width: 900, height: 600 });
     await tabTo("#btn-add-channel");
     await page.keyboard.press("Enter");
     await focused("#select-iface");
+    await page.keyboard.press("ArrowDown");
+    await tabTo("#advanced-timing > summary");
+    await page.keyboard.press("Enter");
+    await tabTo("#btn-timing-options");
+    await page.keyboard.press("Enter");
+    await page.waitForSelector("#timing-options-rows tr");
+    assert.equal(await page.locator("#timing-options-rows td").nth(1).textContent(), "8 (reference)");
+    await page.keyboard.press("Escape");
+    await tabTo("#advanced-timing > summary");
+    await page.keyboard.press("Enter");
+
+    await tabTo("#select-can-mode");
+    await page.keyboard.press("End");
+    await tabTo("#select-data-bitrate");
+    const dataRate = page.locator("#select-data-bitrate");
+    assert.equal(await dataRate.inputValue(), "auto");
+    await page.keyboard.press("End");
+    assert.equal(await dataRate.inputValue(), "custom");
+    await tabTo("#input-data-bitrate-custom");
+    await page.keyboard.type("3000000");
+    await page.keyboard.press("Shift+Tab");
+    await page.keyboard.press("Home");
+    assert.equal(await dataRate.inputValue(), "auto");
+    assert.equal(await page.locator("#input-data-bitrate-custom").isVisible(), false);
+    await page.keyboard.press("Shift+Tab");
+    await focused("#select-bitrate");
+    await page.keyboard.press("End");
+    await tabTo("#input-bitrate-custom");
+    await page.keyboard.type("500000");
+    await tabTo("#select-data-bitrate");
+    await page.keyboard.press("End");
+    assert.equal(await page.locator("#input-data-bitrate-custom").inputValue(), "3000000");
+
+    await tabTo("#advanced-timing > summary");
+    const channelDialog = page.locator("#dialog-channel");
+    const actions = page.locator(".channel-dialog-footer");
+    const collapsedBounds = await channelDialog.boundingBox();
+    await page.keyboard.press("Enter");
+    await page.waitForSelector("#advanced-timing[open] #input-data-sample-point");
+    const expandedBounds = await channelDialog.boundingBox();
+    const actionsBounds = await actions.boundingBox();
+    assert.equal(expandedBounds.width, collapsedBounds.width);
+    assert.ok(expandedBounds.height > collapsedBounds.height);
+    assert.ok(actionsBounds.y + actionsBounds.height <= expandedBounds.y + expandedBounds.height);
+    assert.equal(await page.locator(".channel-dialog-body").evaluate(body => body.scrollHeight <= body.clientHeight), true,
+        "advanced timing and both custom bitrates fit without scrolling");
+    await tabTo("#btn-timing-options");
+    await page.keyboard.press("Enter");
+    await page.waitForSelector("#timing-options-rows tr");
+    const timingRows = page.locator("#timing-options-rows tr");
+    assert.equal(await timingRows.count(), 2);
+    assert.equal(await timingRows.first().locator("td").nth(3).textContent(), "80.00%");
+    await tabTo("#select-timing-options-phase");
+    await page.keyboard.press("End");
+    assert.match(await timingRows.first().locator("td").nth(2).textContent(), /3.000.000/);
+    await tabTo('#timing-options-rows input:checked');
+    await page.keyboard.press("ArrowDown");
+    assert.equal(await timingRows.nth(1).locator("input").isChecked(), true);
+    assert.equal(await page.locator("#btn-use-timing-option").textContent(), "Use selected timing");
+    await tabTo("#btn-use-timing-option");
+    await page.keyboard.press("Enter");
+    await page.waitForSelector("#dialog-timing-options:not([open])", { state: "hidden" });
+    assert.equal(await page.locator("#advanced-timing-status").textContent(), "Timing selected. Select Add channel to save it.");
+    await tabTo("#btn-timing-options");
+    await page.keyboard.press("Enter");
+    await page.waitForSelector("#timing-options-results:not([hidden])");
+    assert.equal(await timingRows.nth(1).locator("input").isChecked(), true);
+    await tabTo("#btn-use-custom-timing");
+    await page.keyboard.press("Enter");
+    await focused("#input-nominal-sample-point");
+    assert.equal(await page.locator("#advanced-timing-status").textContent(), "Automatic");
+    await page.keyboard.type("87.5");
+    await tabTo("#btn-timing-options");
+    await page.keyboard.press("Enter");
+    await page.waitForSelector("#timing-options-status strong");
+    const timingStatus = await page.locator("#timing-options-status").innerText();
+    assert.match(timingStatus, /The timing table can’t be shown for this interface/);
+    assert.match(timingStatus, /CANlib did not report the controller clock/);
+    assert.match(timingStatus, /Use custom timing.*blank for automatic timing/);
+    assert.equal(await page.locator("#timing-options-results").isVisible(), false);
+    assert.equal(await page.locator("#btn-use-timing-option").isVisible(), false);
+    assert.equal(await page.locator("#btn-use-timing-option").isDisabled(), true);
+    await tabTo("#btn-use-custom-timing");
+    await page.keyboard.press("Enter");
+    await focused("#input-nominal-sample-point");
+    await tabTo("#advanced-timing > summary");
+    await page.keyboard.press("Enter");
+    await page.waitForSelector("#advanced-timing:not([open])");
+    assert.deepEqual(await channelDialog.boundingBox(), collapsedBounds);
+    await page.keyboard.press("Escape");
+    await focused("#btn-add-channel");
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.keyboard.press("Enter");
+    await focused("#select-iface");
+
     await tabTo("#input-channel-name");
     await page.keyboard.type("Keyboard CAN");
     await tabTo("#btn-browse-dbc");
@@ -118,7 +241,7 @@ try {
     await focused("#menu-about .menu-trigger");
     assert.equal(await page.locator("#menu-about .menu-trigger").getAttribute("aria-expanded"), "false");
     assert.deepEqual(errors, []);
-    console.log("PASS: keyboard add/edit channel, DBC navigation, plot signal, simulate message, tabs, trace filters, menus and dialog focus restoration");
+    console.log("PASS: keyboard channel editing, expanding advanced timing without scrolling, DBC navigation, plot signal, simulation, tabs, trace filters, menus and focus restoration");
 } finally {
     await browser?.close();
     await new Promise(resolve => server.close(resolve));

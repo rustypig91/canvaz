@@ -75,13 +75,81 @@ pub struct ChannelSettings {
     pub mode: FrameFormat,
     pub bitrate: u32,
     pub data_bitrate: Option<u32>,
+    pub timing: ChannelTiming,
     pub listen_only: bool,
 }
 
 impl ChannelSettings {
     pub fn data_bitrate(self) -> Result<u32, String> {
-        self.data_bitrate.filter(|rate| *rate >= self.bitrate && self.bitrate > 0)
-            .ok_or_else(|| "CAN FD requires positive nominal and data bitrates, with data bitrate at least the nominal bitrate".into())
+        let rate = self.data_bitrate.unwrap_or_else(|| 2_000_000.max(self.bitrate));
+        if self.bitrate == 0 || rate < self.bitrate {
+            return Err("CAN FD requires positive nominal and data bitrates, with data bitrate at least the nominal bitrate".into());
+        }
+        Ok(rate)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ChannelTiming {
+    #[serde(default, skip_serializing_if = "PhaseTiming::is_auto")]
+    pub nominal: PhaseTiming,
+    #[serde(default, skip_serializing_if = "PhaseTiming::is_auto")]
+    pub data: PhaseTiming,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calculated: Option<CalculatedTiming>,
+}
+
+impl ChannelTiming {
+    pub fn is_auto(&self) -> bool {
+        self.nominal.is_auto() && self.data.is_auto() && self.calculated.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub struct BitTiming {
+    pub bitrate: u32,
+    pub brp: u32,
+    pub tseg1: u32,
+    pub tseg2: u32,
+    pub sjw: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub struct CalculatedTiming {
+    pub clock_hz: u32,
+    pub nominal: BitTiming,
+    pub data: Option<BitTiming>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PhaseTiming {
+    /// Sample point in thousandths of a bit (875 means 87.5%).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_point: Option<u16>,
+    /// Synchronization jump width in time quanta.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sjw: Option<u32>,
+}
+
+impl PhaseTiming {
+    pub fn is_auto(&self) -> bool {
+        self.sample_point.is_none() && self.sjw.is_none()
+    }
+
+    #[cfg(any(feature = "kvaser", feature = "pcan", feature = "linux-can", target_os = "linux"))]
+    fn sample_point_matches(self, error: f64) -> bool {
+        // A controller can only sample at whole time quanta.
+        self.sample_point.is_none() || error <= 50.0
+    }
+
+    fn validate(self, phase: &str) -> Result<(), String> {
+        if self.sample_point.is_some_and(|point| !(1..=999).contains(&point)) {
+            return Err(format!("The {phase} sample point must be between 0.1% and 99.9%"));
+        }
+        if self.sjw == Some(0) {
+            return Err(format!("The {phase} synchronization jump width must be at least one time quantum"));
+        }
+        Ok(())
     }
 }
 
@@ -95,46 +163,119 @@ pub struct ChannelCapabilities {
 
 impl ChannelCapabilities {
     pub fn validate(self, settings: ChannelSettings) -> Result<(), String> {
+        if self.external_timing && !settings.timing.is_auto() {
+            return Err("Bit timing is configured outside Canvaz for this channel".into());
+        }
+        settings.timing.nominal.validate("nominal")?;
+        if settings.mode == FrameFormat::Classical && !settings.timing.data.is_auto() {
+            return Err("Data-phase timing requires CAN FD".into());
+        }
         if settings.mode == FrameFormat::Fd {
             if self.fd == Some(false) {
                 return Err(self.fd_limitation.unwrap_or("This channel does not support ISO CAN FD").into());
             }
             if !self.external_timing {
                 settings.data_bitrate()?;
+                settings.timing.data.validate("data")?;
             }
         }
         Ok(())
     }
 }
 
-// The controller-specific sample point/SJW controls in #30 can supply
-// different phase parameters through this shared timing calculation.
-#[cfg(any(feature = "kvaser", feature = "pcan"))]
-fn solve_fd_timing(
+#[cfg(feature = "kvaser")]
+fn solve_bit_timing(
     clock_hz: u32,
     bitrate: u32,
-    (max_tseg1, max_tseg2, max_sjw): (u32, u32, u32),
+    limits: TimingLimits,
+    timing: PhaseTiming,
+    default_sample_point: u16,
 ) -> Option<(u32, u32, u32, u32)> {
-    if bitrate == 0 || clock_hz % bitrate != 0 {
-        return None;
+    let (timing, _) = timing_candidates(clock_hz, bitrate, limits, timing, default_sample_point).into_iter().next()?;
+    Some((timing.brp, timing.tseg1, timing.tseg2, timing.sjw))
+}
+
+#[cfg(any(feature = "kvaser", feature = "pcan", feature = "linux-can", target_os = "linux"))]
+struct TimingLimits {
+    brp: (u32, u32),
+    tseg1: (u32, u32),
+    tseg2: (u32, u32),
+    brp_inc: u32,
+    max_sjw: u32,
+    min_prop: u32,
+}
+
+#[cfg(any(feature = "kvaser", feature = "pcan"))]
+impl TimingLimits {
+    fn from_max((brp, tseg1, tseg2, max_sjw): (u32, u32, u32, u32)) -> Self {
+        Self { brp: (1, brp), tseg1: (1, tseg1), tseg2: (1, tseg2), brp_inc: 1, max_sjw, min_prop: 0 }
+    }
+}
+
+#[cfg(any(feature = "kvaser", feature = "pcan", feature = "linux-can", target_os = "linux"))]
+type RankedTiming = (BitTiming, f64);
+
+#[cfg(any(feature = "kvaser", feature = "pcan", feature = "linux-can", target_os = "linux"))]
+fn timing_candidates(
+    clock_hz: u32,
+    bitrate: u32,
+    limits: TimingLimits,
+    timing: PhaseTiming,
+    default_sample_point: u16,
+) -> Vec<RankedTiming> {
+    let min_segment = timing.sjw.unwrap_or(1);
+    if bitrate == 0 || clock_hz % bitrate != 0 || limits.brp_inc == 0 || !(1..=limits.max_sjw).contains(&min_segment) {
+        return Vec::new();
     }
     let divisor = clock_hz / bitrate;
-    (3..=1 + max_tseg1 + max_tseg2)
+    let point = u32::from(timing.sample_point.unwrap_or(default_sample_point));
+    let mut candidates: Vec<_> = (3..=divisor.min(1 + limits.tseg1.1 + limits.tseg2.1))
         .rev()
         .filter_map(|tq| {
             let brp = divisor / tq;
-            if brp == 0 || brp > 1024 || divisor % tq != 0 {
+            let first = ((min_segment + limits.min_prop).max(limits.tseg1.0) + 1).max(tq.saturating_sub(limits.tseg2.1));
+            let last = tq.saturating_sub(min_segment.max(limits.tseg2.0)).min(limits.tseg1.1 + 1);
+            if !(limits.brp.0..=limits.brp.1).contains(&brp)
+                || brp % limits.brp_inc != 0 || divisor % tq != 0 || first > last
+            {
                 return None;
             }
-            let sample = ((tq * 8 + 5) / 10)
-                .clamp(2.max(tq.saturating_sub(max_tseg2)), (tq - 1).min(max_tseg1 + 1));
+            let sample = ((tq * point + 500) / 1000).clamp(first, last);
             let tseg1 = sample - 1;
             let tseg2 = tq - sample;
-            let error = (f64::from(sample) / f64::from(tq) - 0.8).abs();
-            Some(((brp, tseg1, tseg2, tseg1.min(tseg2).min(max_sjw)), error))
+            let error = f64::from((sample * 1000).abs_diff(tq * point)) / f64::from(tq);
+            let sjw = timing.sjw.unwrap_or_else(|| (tseg1 - limits.min_prop).min(tseg2).min(limits.max_sjw));
+            timing.sample_point_matches(error).then_some((BitTiming { bitrate, brp, tseg1, tseg2, sjw }, error))
         })
-        .min_by(|(_, a), (_, b)| a.total_cmp(b))
-        .map(|(timing, _)| timing)
+        .collect();
+    candidates.sort_by(|(_, a), (_, b)| a.total_cmp(b));
+    candidates
+}
+
+#[cfg(any(feature = "kvaser", feature = "pcan", feature = "linux-can", target_os = "linux"))]
+fn rank_timing_options(
+    clock_hz: u32,
+    nominal: &[RankedTiming],
+    data: Option<&[RankedTiming]>,
+    shared_prescaler: bool,
+) -> Vec<CalculatedTiming> {
+    let mut options = Vec::new();
+    for &(nominal, nominal_error) in nominal {
+        if let Some(data) = data {
+            options.extend(data.iter()
+                .filter(|(data, _)| !shared_prescaler || data.brp == nominal.brp)
+                .take(5)
+                .map(|&(data, data_error)| {
+                    (CalculatedTiming { clock_hz, nominal, data: Some(data) }, nominal_error + data_error)
+                }));
+        } else {
+            options.push((CalculatedTiming { clock_hz, nominal, data: None }, nominal_error));
+        }
+    }
+    // The candidates for each phase are ordered by sample-point error and then
+    // by descending quanta per bit. A stable sort preserves that tie-break.
+    options.sort_by(|(_, a), (_, b)| a.total_cmp(b));
+    options.into_iter().take(5).map(|(timing, _)| timing).collect()
 }
 
 pub const FD_LENGTHS: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64];
@@ -280,6 +421,9 @@ pub trait CanBackend: Send + 'static {
     fn capabilities(&self, _index: u8) -> ChannelCapabilities {
         ChannelCapabilities { fd: None, external_timing: false, fd_limitation: None }
     }
+    fn timing_options(&self, _index: u8, _settings: ChannelSettings) -> Result<Vec<CalculatedTiming>, String> {
+        Err("Calculated timing is unavailable for this interface".into())
+    }
     fn channel_index(&self, name: &str) -> Option<u8> {
         self.list_channels().into_iter().find_map(|(index, channel)| (channel == name).then_some(index))
     }
@@ -419,6 +563,11 @@ impl Can {
         self.backend.capabilities(index)
     }
 
+    pub fn timing_options(&self, index: u8, settings: ChannelSettings) -> Result<Vec<CalculatedTiming>, String> {
+        self.capabilities(index).validate(settings)?;
+        self.backend.timing_options(index, settings)
+    }
+
     pub fn reinitialize(&self) {
         self.backend.reinitialize();
     }
@@ -433,6 +582,11 @@ impl Can {
     pub fn open(&mut self, channel: u8, settings: ChannelSettings, admin_password: Option<&str>) -> Result<u64, CanOpenError> {
         self.ensure_closed(channel)?;
         self.capabilities(channel).validate(settings)?;
+        if let Some(selected) = settings.timing.calculated {
+            if !self.backend.timing_options(channel, settings)?.contains(&selected) {
+                return Err("The calculated timing no longer matches this interface or bitrate. Choose a new option.".into());
+            }
+        }
 
         if self.admin_password.is_none() && admin_password.is_some() {
             self.admin_password = Some(admin_password.unwrap().to_string());
@@ -841,7 +995,7 @@ mod tests {
         let mut can = Can::new(UnusedBackend, |_, _| {}, |_, _| {}, |_, _, _| {}, |_, _| {});
         let queue = Arc::new((Mutex::new(vec![]), Condvar::new()));
         can.channels.insert(0, OpenChannel {
-            settings: ChannelSettings { mode: FrameFormat::Classical, bitrate: 500_000, data_bitrate: None, listen_only: false },
+            settings: ChannelSettings { mode: FrameFormat::Classical, bitrate: 500_000, data_bitrate: None, timing: Default::default(), listen_only: false },
             queue: queue.clone(), stop: Arc::new(AtomicBool::new(false)),
             rx_thread: std::thread::spawn(|| {}), tx_thread: std::thread::spawn(|| {}),
         });

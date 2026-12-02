@@ -1,7 +1,7 @@
 use log::{debug, info};
 use serde::{Deserialize, Serialize};
 
-use crate::can_communication::FrameFormat;
+use crate::can_communication::{ChannelTiming, FrameFormat};
 use crate::sim_generator::SignalGen;
 
 const PROJECT_VERSION: u32 = 3;
@@ -44,6 +44,8 @@ pub struct ChannelConfig {
     pub mode: FrameFormat,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_bitrate: Option<u32>,
+    #[serde(default, skip_serializing_if = "ChannelTiming::is_auto")]
+    pub timing: ChannelTiming,
     /// Protocol interpretation for received frames ("j1939"); None = raw CAN.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<String>,
@@ -346,7 +348,8 @@ mod tests {
         let project: Project = serde_json::from_value(serde_json::json!({
             "version": PROJECT_VERSION,
             "channels": [
-                {"name": "CAN FD", "backend": "pcan", "bitrate": 500000, "data_bitrate": 2000000, "mode": "fd"},
+                {"name": "CAN FD", "backend": "pcan", "bitrate": 500000, "data_bitrate": 2000000, "mode": "fd",
+                    "timing": {"nominal": {"sample_point": 875}, "data": {"sample_point": 750, "sjw": 2}}},
                 {"name": "legacy"}
             ],
             "plot_panes": [{"signals": [{
@@ -367,6 +370,9 @@ mod tests {
         })).unwrap();
         project.save(path.to_str().unwrap()).unwrap();
         let reopened = Project::load(path.to_str().unwrap()).unwrap();
+        assert_eq!(reopened.channels[0].timing.nominal.sample_point, Some(875));
+        assert_eq!(reopened.channels[0].timing.data.sjw, Some(2));
+        assert!(reopened.channels[1].timing.is_auto());
         assert_eq!(reopened.channels[1].mode, FrameFormat::Classical);
         assert_eq!(reopened.simulate_raw_frames[1].format, FrameFormat::Classical);
         assert_eq!(reopened.plot_panes[0].signals[0].message_is_extended, Some(false));
