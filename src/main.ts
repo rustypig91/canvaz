@@ -1095,7 +1095,7 @@ function createPlotPane(): PlotPane {
                         axis.ticks = ticks;
                     },
                     ticks: {
-                        color: "#71717a",
+                        color: "#a1a1aa",
                         maxTicksLimit: 8,
                         maxRotation: 0,
                         callback: function (v, index, ticks) {
@@ -1118,7 +1118,7 @@ function createPlotPane(): PlotPane {
                     },
                     grid: { color: "#2a2b30" },
                 },
-                y: { border: { display: true, color: "#2a2b30" }, ticks: { color: "#71717a" }, grid: { color: "#2a2b30" } },
+                y: { border: { display: true, color: "#2a2b30" }, ticks: { color: "#a1a1aa" }, grid: { color: "#2a2b30" } },
             },
         },
     });
@@ -7180,10 +7180,10 @@ async function toggleTracePlot(sigRow: HTMLTableRowElement, handle: number, msgI
                     type: "linear",
                     min: Math.max(0, now - windowSizeSec),
                     max: Math.max(windowSizeSec, now),
-                    ticks: { color: "#71717a", maxTicksLimit: 6, callback: (v: any) => `${Math.round(Number(v))}s` },
+                    ticks: { color: "#a1a1aa", maxTicksLimit: 6, callback: (v: any) => `${Math.round(Number(v))}s` },
                     grid: { color: "#2a2b30" },
                 },
-                y: { ticks: { color: "#71717a" }, grid: { color: "#2a2b30" } },
+                y: { ticks: { color: "#a1a1aa" }, grid: { color: "#2a2b30" } },
             },
             plugins: {
                 legend: { display: false },
