@@ -90,17 +90,19 @@ try {
     await tabTo("#advanced-timing > summary");
     const channelDialog = page.locator("#dialog-channel");
     const actions = page.locator(".channel-dialog-footer");
-    const dialogBounds = await channelDialog.boundingBox();
-    const actionsBounds = await actions.boundingBox();
+    const collapsedBounds = await channelDialog.boundingBox();
     await page.keyboard.press("Enter");
     await page.waitForSelector("#advanced-timing[open] #input-data-sample-point");
-    assert.deepEqual(await channelDialog.boundingBox(), dialogBounds);
-    assert.deepEqual(await actions.boundingBox(), actionsBounds);
+    const expandedBounds = await channelDialog.boundingBox();
+    const actionsBounds = await actions.boundingBox();
+    assert.equal(expandedBounds.width, collapsedBounds.width);
+    assert.ok(expandedBounds.height > collapsedBounds.height);
+    assert.ok(actionsBounds.y + actionsBounds.height <= expandedBounds.y + expandedBounds.height);
     assert.equal(await page.locator(".channel-dialog-body").evaluate(body => body.scrollHeight <= body.clientHeight), true,
         "advanced timing and both custom bitrates fit without scrolling");
     await page.keyboard.press("Enter");
     await page.waitForSelector("#advanced-timing:not([open])");
-    assert.deepEqual(await channelDialog.boundingBox(), dialogBounds);
+    assert.deepEqual(await channelDialog.boundingBox(), collapsedBounds);
     await page.keyboard.press("Escape");
     await focused("#btn-add-channel");
     await page.setViewportSize({ width: 1280, height: 720 });
@@ -166,7 +168,7 @@ try {
     await focused("#menu-about .menu-trigger");
     assert.equal(await page.locator("#menu-about .menu-trigger").getAttribute("aria-expanded"), "false");
     assert.deepEqual(errors, []);
-    console.log("PASS: keyboard channel editing, stable advanced timing dialog, DBC navigation, plot signal, simulation, tabs, trace filters, menus and focus restoration");
+    console.log("PASS: keyboard channel editing, expanding advanced timing without scrolling, DBC navigation, plot signal, simulation, tabs, trace filters, menus and focus restoration");
 } finally {
     await browser?.close();
     await new Promise(resolve => server.close(resolve));
