@@ -1943,7 +1943,6 @@ function setDbcLabel(path: string | null) {
 function getBitrateFromDialog(field: "bitrate" | "data-bitrate" = "bitrate"): number | null {
     if (dialogExternalTiming) return null;
     const selection = (document.getElementById(`select-${field}`) as HTMLSelectElement).value;
-    if (selection === "auto") return null;
     if (selection === "custom") return (document.getElementById(`input-${field}-custom`) as HTMLInputElement).valueAsNumber;
     return Number(selection);
 }
@@ -1987,12 +1986,6 @@ function setChannelTimingInDialog(config?: ChannelConfig) {
     dialogCanMode = config?.mode ?? "classical";
     (document.getElementById("select-can-mode") as HTMLSelectElement).value = dialogCanMode;
     setBitrateInDialog(config?.data_bitrate ?? null, "data-bitrate");
-    // Keep the rate negotiated by older projects while making new channels explicit.
-    const dataBitrate = document.getElementById("select-data-bitrate") as HTMLSelectElement;
-    const automatic = Array.from(dataBitrate.options).find(option => option.value === "auto")!;
-    const legacyAutomatic = config?.mode === "fd" && config.data_bitrate == null;
-    automatic.hidden = automatic.disabled = !legacyAutomatic;
-    if (legacyAutomatic) dataBitrate.value = automatic.value;
     (document.getElementById("advanced-timing") as HTMLDetailsElement).open = false;
     for (const phase of ["nominal", "data"] as const) {
         const point = config?.timing?.[phase]?.sample_point;
@@ -2031,9 +2024,7 @@ function updateChannelTimingInDialog() {
     customData.disabled = customData.hidden;
     const nominalRate = getBitrateFromDialog() || 0;
     for (const option of Array.from(dataBitrate.options)) {
-        if (option.value === "auto") {
-            option.textContent = `Automatic (${Math.max(2_000_000, nominalRate) / 1_000_000} Mbps)`;
-        } else if (option.value !== "custom") {
+        if (option.value !== "custom") {
             option.disabled = Number(option.value) < nominalRate;
         }
     }

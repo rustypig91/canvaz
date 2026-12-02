@@ -101,7 +101,7 @@ try {
     await tabTo("#select-data-bitrate");
     const dataRate = page.locator("#select-data-bitrate");
     assert.equal(await dataRate.inputValue(), "2000000");
-    assert.equal(await dataRate.locator('option[value="auto"][hidden]:disabled').count(), 1);
+    assert.equal(await dataRate.locator('option[value="auto"]').count(), 0);
     await page.keyboard.press("End");
     assert.equal(await dataRate.inputValue(), "custom");
     await tabTo("#input-data-bitrate-custom");
