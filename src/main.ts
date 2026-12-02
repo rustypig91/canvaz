@@ -1943,6 +1943,7 @@ function setDbcLabel(path: string | null) {
 function getBitrateFromDialog(field: "bitrate" | "data-bitrate" = "bitrate"): number | null {
     if (dialogExternalTiming) return null;
     const selection = (document.getElementById(`select-${field}`) as HTMLSelectElement).value;
+    if (selection === "auto") return null;
     if (selection === "custom") return (document.getElementById(`input-${field}-custom`) as HTMLInputElement).valueAsNumber;
     return Number(selection);
 }
@@ -1986,6 +1987,12 @@ function setChannelTimingInDialog(config?: ChannelConfig) {
     dialogCanMode = config?.mode ?? "classical";
     (document.getElementById("select-can-mode") as HTMLSelectElement).value = dialogCanMode;
     setBitrateInDialog(config?.data_bitrate ?? null, "data-bitrate");
+    // Keep the rate negotiated by older projects while making new channels explicit.
+    const dataBitrate = document.getElementById("select-data-bitrate") as HTMLSelectElement;
+    const automatic = Array.from(dataBitrate.options).find(option => option.value === "auto")!;
+    const legacyAutomatic = config?.mode === "fd" && config.data_bitrate == null;
+    automatic.hidden = automatic.disabled = !legacyAutomatic;
+    if (legacyAutomatic) dataBitrate.value = automatic.value;
     (document.getElementById("advanced-timing") as HTMLDetailsElement).open = false;
     for (const phase of ["nominal", "data"] as const) {
         const point = config?.timing?.[phase]?.sample_point;
@@ -2024,20 +2031,24 @@ function updateChannelTimingInDialog() {
     customData.disabled = customData.hidden;
     const nominalRate = getBitrateFromDialog() || 0;
     for (const option of Array.from(dataBitrate.options)) {
-        if (option.value !== "custom") {
+        if (option.value === "auto") {
+            option.textContent = `Automatic (${Math.max(2_000_000, nominalRate) / 1_000_000} Mbps)`;
+        } else if (option.value !== "custom") {
             option.disabled = Number(option.value) < nominalRate;
         }
     }
     const advancedHidden = Boolean(document.getElementById("row-advanced-timing")!.hidden);
     document.getElementById("row-advanced-data-timing")!.hidden = hidden;
+    let validTargets = true;
     for (const phase of ["nominal", "data"] as const) {
         for (const field of ["sample-point", "sjw"]) {
             const input = document.getElementById(`input-${phase}-${field}`) as HTMLInputElement;
             input.disabled = advancedHidden || (phase === "data" && hidden);
+            if (!input.disabled && !input.validity.valid) validTargets = false;
         }
     }
     const targets = readTimingTargetsFromDialog(hidden ? "classical" : "fd");
-    const key = JSON.stringify([dialogTimingInterface, mode.value, nominalRate, hidden ? null : getBitrateFromDialog("data-bitrate"), targets]);
+    const key = JSON.stringify([dialogTimingInterface, mode.value, nominalRate, hidden ? null : getBitrateFromDialog("data-bitrate"), targets, validTargets]);
     const changed = dialogTimingKey !== key;
     if (dialogTimingKey !== null && changed) dialogCalculatedTiming = undefined;
     dialogTimingKey = key;
@@ -4233,7 +4244,7 @@ async function applyProject(project: Project) {
     }
 
     // Restore trace filter settings
-    if (project.trace_filters) restoreTraceFilters(project.trace_filters);
+    restoreTraceFilters(project.trace_filters ?? {});
 }
 
 function syncFilteredHeaders() {
@@ -4903,6 +4914,7 @@ interface Preferences {
 
 let preferencesPath: string | null = null;
 let preferences: Preferences = {};
+let preferencesWriteQueue: Promise<void> = Promise.resolve();
 
 async function loadPreferences() {
     try {
@@ -4917,10 +4929,14 @@ async function loadPreferences() {
 
 function savePreferences() {
     if (!preferencesPath) return;
-    invoke("write_text_file", {
+    const args = {
         path: preferencesPath,
         content: JSON.stringify(preferences, null, 2),
-    }).catch(e => log("debug", `Failed to save preferences: ${e}`));
+    };
+    preferencesWriteQueue = preferencesWriteQueue
+        .then(() => invoke<void>("write_text_file", args))
+        .catch(e => log("debug", `Failed to save preferences: ${e}`));
+    return preferencesWriteQueue;
 }
 
 // Native page zoom scales canvas plots and controls along with text, keeping
@@ -4942,7 +4958,7 @@ async function setInterfaceZoom(percent: number, persist = false) {
     document.querySelector<HTMLButtonElement>('[data-action="zoom-out"]')!.disabled = next <= 50;
     if (persist) {
         preferences.interfaceZoomPercent = next;
-        savePreferences();
+        await savePreferences();
     }
 }
 

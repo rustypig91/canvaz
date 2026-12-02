@@ -337,7 +337,7 @@ test("raw frame edits and DBC period edits schedule persistence while stopped", 
     assert.equal(message.periodMs, 500);
 });
 
-test("opening another project resets backend registrations and cached traffic before registering channels", async () => {
+test("opening an older project resets backend registrations, cached traffic, and trace filters", async () => {
     const calls = [];
     const oldChannels = new Map([[7, { info: { name: "old" } }]]);
     const caches = Object.fromEntries(["signalLastValues", "signalLastRaw", "signalMinValues", "signalMaxValues", "sigKeyCache", "pgnMapCache"].map(k => [k, new Map([["old", 1]])]));
@@ -360,9 +360,13 @@ test("opening another project resets backend registrations and cached traffic be
         document: { getElementById: () => ({ innerHTML: "" }) },
         refreshChannelList() {}, renderDbcTree() {}, rebuildTraceColumns() {}, setWindowSize() {},
         restoreProjectEntries: async () => {},
+        restoreTraceFilters: filters => {
+            assert.deepEqual(Object.keys(filters), []);
+            calls.push("restore default filters");
+        },
     });
     await ctx.applyProject({ channels: [{ name: "new" }], plot_panes: [] });
-    assert.deepEqual(calls, ["stop", "reset", "clear trace", "register new"]);
+    assert.deepEqual(calls, ["stop", "reset", "clear trace", "register new", "restore default filters"]);
 });
 
 test("restored raw payloads transmit the chosen length and retain bytes beyond it", async () => {
@@ -381,7 +385,7 @@ test("restored raw payloads transmit the chosen length and retain bytes beyond i
             clearTrace() {}, idToHandle: () => 1,
             document: { getElementById: () => ({ innerHTML: "", appendChild() {} }) }, createSimEntryEl() {},
             refreshChannelList() {}, renderDbcTree() {}, rebuildTraceColumns() {}, setWindowSize() {},
-            restoreProjectEntries: async () => {}, updateSimTxStatus() {}, scheduleAutoSave() {},
+            restoreProjectEntries: async () => {}, restoreTraceFilters() {}, updateSimTxStatus() {}, scheduleAutoSave() {},
         });
         await ctx.applyProject({ channels: [], plot_panes: [], simulate_raw_frames: [{
             channel: "socketcan:vcan0", can_id: 0x123, is_extended: false,

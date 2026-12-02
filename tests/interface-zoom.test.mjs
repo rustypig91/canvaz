@@ -17,7 +17,7 @@ function harness(saved = {}) {
     const buttons = new Map(["zoom-in", "zoom-out"].map(action => [action, { disabled: false }]));
     const context = vm.createContext({
         interfaceZoomPercent: 100, interfaceZoomQueue: Promise.resolve(),
-        preferences: {}, preferencesPath: null,
+        preferences: {}, preferencesPath: null, preferencesWriteQueue: Promise.resolve(),
         document: {
             addEventListener: events.addEventListener.bind(events),
             getElementById: () => status,
@@ -139,6 +139,26 @@ test("rapid key repeats wait for native zoom and apply every step in order", asy
     await h.context.interfaceZoomQueue;
     assert.deepEqual(h.zooms, [1.1, 1.2, 1.1, 1]);
     assert.equal(h.context.interfaceZoomPercent, 100);
+});
+
+test("a pending preference write cannot overwrite a newer zoom preference", async () => {
+    const h = harness();
+    await h.context.loadPreferences();
+    let rejectWrite;
+    const pending = new Promise((_, reject) => { rejectWrite = reject; });
+    const write = h.context.invoke;
+    h.context.invoke = async (command, args) => {
+        await write(command, args);
+        if (h.writes.length === 1) await pending;
+    };
+    h.context.preferences.sidebarWidth = 340;
+    h.context.savePreferences();
+    h.context.changeInterfaceZoom(10);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(h.writes, [{ sidebarWidth: 340 }]);
+    rejectWrite(new Error("Write failed"));
+    await h.context.interfaceZoomQueue;
+    assert.deepEqual(h.writes[1], { sidebarWidth: 340, interfaceZoomPercent: 110 });
 });
 
 test("native zoom failure leaves the display and saved preference unchanged and permits retry", async () => {

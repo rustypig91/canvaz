@@ -24,6 +24,7 @@ function harness(ifaces = []) {
         if (!elements.has(id)) elements.set(id, {
             value: "", options: bitrateOptions[id]?.map(value => ({ value })) ?? [{}, {}],
             get valueAsNumber() { return this.value === "" ? NaN : Number(this.value); },
+            validity: { valid: true },
             checked: false, style: {}, textContent: "", open: false,
             set innerHTML(html) {
                 this.html = html;
@@ -217,10 +218,46 @@ test("physical CAN FD channels start at an explicit 2 Mbps and keep automatic bi
     const customData = h.element("input-data-bitrate-custom");
     assert.equal(select.value, "2000000");
     assert.equal(customData.hidden, true);
-    assert.equal(select.options.some(option => option.value === "auto"), false);
+    const automatic = select.options.find(option => option.value === "auto");
+    assert.equal(automatic.hidden, true);
+    assert.equal(automatic.disabled, true);
     await h.context.saveChannelDialog();
     assert.equal(h.saved[0].data_bitrate, 2000000);
     assert.equal(h.saved[0].timing, undefined);
+});
+
+test("editing a legacy FD channel preserves its automatic data bitrate above 2 Mbps", async () => {
+    const iface = { backend: "socketcan", name: "can0" };
+    const h = harness([iface]);
+    const channel = { info: iface, config: { ...iface, bitrate: 2500000, mode: "fd", data_bitrate: null } };
+    h.context.channels.set(7, channel);
+    await h.context.openChannelDialog("edit", 7);
+    const select = h.element("select-data-bitrate");
+    const automatic = select.options.find(option => option.value === "auto");
+    assert.equal(select.value, "auto");
+    assert.equal(automatic.hidden, false);
+    assert.equal(automatic.disabled, false);
+    assert.equal(automatic.textContent, "Automatic (2.5 Mbps)");
+    await h.context.saveChannelDialog();
+    assert.equal(channel.config.data_bitrate, null);
+    assert.equal(h.element("dialog-channel").open, false);
+});
+
+test("timing options refresh when a sample point becomes invalid at the same rounded value", async () => {
+    const h = harness([{ backend: "socketcan", name: "can0" }]);
+    await h.context.openChannelDialog("add");
+    let refreshes = 0;
+    h.context.scheduleTimingOptions = () => { refreshes++; };
+    const point = h.element("input-nominal-sample-point");
+    point.value = "80";
+    h.context.updateChannelTimingInDialog();
+    point.value = "80.04";
+    point.validity.valid = false;
+    h.context.updateChannelTimingInDialog();
+    point.value = "80";
+    point.validity.valid = true;
+    h.context.updateChannelTimingInDialog();
+    assert.equal(refreshes, 3);
 });
 
 test("data bitrate presets below the nominal rate are disabled", async () => {
