@@ -7,7 +7,7 @@ import { chromium } from "playwright";
 // npm install --no-save --package-lock=false playwright
 // npx playwright install chromium
 // node tests/accessibility.browser.mjs
-// Tauri IPC is mocked; every UI action below uses the keyboard.
+// Tauri IPC is mocked.
 const server = createServer(async (req, res) => {
     try {
         const path = req.url === "/" ? "index.html" : req.url.slice(1);
@@ -27,10 +27,20 @@ try {
         const signal = { name: "Speed", message_id: 123, message_name: "Engine", start_bit: 0, length: 8,
             little_endian: true, signed: false, factor: 1, offset: 0, min: 0, max: 255, unit: "km/h", enum_values: [] };
         let fdTimingRequests = 0;
+        window.zoomFactors = [];
+        window.preferenceWrites = [];
         window.__TAURI_INTERNALS__ = {
-            metadata: { currentWindow: { label: "main" } },
+            metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
             transformCallback: () => 1,
             invoke: async (command, args) => {
+                if (command === "plugin:webview|set_webview_zoom") {
+                    window.zoomFactors.push(args.value);
+                    return null;
+                }
+                if (command === "write_text_file" && args.path.endsWith("/preferences.json")) {
+                    window.preferenceWrites.push(JSON.parse(args.content));
+                    return null;
+                }
                 if (command === "list_can_interfaces") return [
                     { name: "vcan0", backend: "socketcan" },
                     { name: "Kvaser test channel", backend: "kvaser", capabilities: { fd: true, external_timing: false } },
@@ -65,12 +75,26 @@ try {
                 if (command === "get_version") return "dev";
                 if (command === "update_channel") return "github";
                 if (command === "get_app_data_dir") return "/mock";
+                if (command === "read_text_file" && args.path.endsWith("/preferences.json")) {
+                    return new Promise(resolve => {
+                        window.finishPreferenceLoad = () => resolve('{"interfaceZoomPercent":150,"sidebarWidth":340}');
+                    });
+                }
                 if (command === "read_text_file" || command === "load_project") throw new Error("No saved data");
                 return null;
             },
         };
     });
     await page.goto(`http://127.0.0.1:${server.address().port}`);
+    await page.waitForFunction(() => window.finishPreferenceLoad);
+    await page.locator("#menu-view .menu-trigger").click();
+    await page.locator('[data-action="zoom-in"]').click();
+    await page.keyboard.press("ControlOrMeta+=");
+    await page.evaluate(() => window.finishPreferenceLoad());
+    await page.waitForFunction(() => window.preferenceWrites.at(-1)?.interfaceZoomPercent === 170);
+    assert.deepEqual(await page.evaluate(() => window.zoomFactors), [1.5, 1.6, 1.7]);
+    assert.deepEqual(await page.evaluate(() => window.preferenceWrites.at(-1)), { interfaceZoomPercent: 170, sidebarWidth: 340 });
+    await page.keyboard.press("ControlOrMeta+0");
     await page.waitForSelector(".plot-pane", { state: "attached" });
     async function tabTo(selector) {
         for (let n = 0; n < 150; n++) {
@@ -144,6 +168,11 @@ try {
     assert.equal(await timingRows.locator("input:checked").count(), 0, "viewing options keeps automatic timing");
     await tabTo('#timing-options-rows input');
     await page.keyboard.press("Space");
+    await timingRows.nth(1).locator("td").nth(2).click();
+    await focused("#timing-options-rows tr:nth-child(2) input");
+    assert.equal(await timingRows.nth(1).locator("input").isChecked(), true);
+    await page.keyboard.press("ArrowUp");
+    assert.equal(await timingRows.first().locator("input").isChecked(), true);
     await page.keyboard.press("ArrowDown");
     assert.equal(await timingRows.nth(1).locator("input").isChecked(), true);
     assert.equal(await page.locator("#advanced-timing-status").textContent(), "Calculated option selected");
@@ -252,6 +281,15 @@ try {
     await page.keyboard.press("Enter");
     assert.equal(await page.locator("#trace-filter-summary").isVisible(), false);
     assert.equal(await page.locator('th[data-col="format"] .trace-filter-button').getAttribute("aria-label"), "Filter Format: not filtered");
+    // At 200% zoom a 900 × 600 window has a 450 × 300 CSS viewport.
+    await page.setViewportSize({ width: 450, height: 300 });
+    await page.locator('th[data-col="format"] .trace-filter-button').focus();
+    await page.keyboard.press("Enter");
+    const formatBounds = await page.locator('.ctx-menu[aria-label="Format filter"]').boundingBox();
+    assert.ok(formatBounds.y >= 0 && formatBounds.y + formatBounds.height <= 300,
+        "the whole Format filter stays inside the viewport");
+    await page.keyboard.press("Escape");
+    await page.setViewportSize({ width: 900, height: 600 });
     await tabTo("#menu-about .menu-trigger");
     await page.keyboard.press("ArrowDown");
     await page.keyboard.press("End");
@@ -261,7 +299,7 @@ try {
     await focused("#menu-about .menu-trigger");
     assert.equal(await page.locator("#menu-about .menu-trigger").getAttribute("aria-expanded"), "false");
     assert.deepEqual(errors, []);
-    console.log("PASS: keyboard channel editing, live inline timing options, DBC navigation, plot signal, simulation, tabs, trace filters, menus and focus restoration");
+    console.log("PASS: startup zoom, keyboard channel editing, live timing selection, DBC navigation, plot signal, simulation, tabs, trace filters, menus and focus restoration");
 } finally {
     await browser?.close();
     await new Promise(resolve => server.close(resolve));

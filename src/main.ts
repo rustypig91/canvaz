@@ -2150,7 +2150,10 @@ async function refreshTimingOptions(request: number, timingKey: string | null) {
                     updateChannelTimingInDialog();
                 };
                 row.addEventListener("click", e => {
-                    if (!(e.target as HTMLElement).closest("label")) radio.click();
+                    if (!(e.target as HTMLElement).closest("label")) {
+                        radio.focus({ preventScroll: true });
+                        radio.click();
+                    }
                 });
                 label.append(String(index + 1));
                 for (const value of [
@@ -2905,12 +2908,16 @@ function showFilterMenu(
 
     menu.style.left = `${x}px`;
     menu.style.top = `${y}px`;
+    menu.style.maxHeight = "min(320px, 100vh)";
     document.body.appendChild(menu);
     ctxMenu = menu;
 
     const rect = menu.getBoundingClientRect();
-    if (rect.right > window.innerWidth) menu.style.left = `${x - rect.width}px`;
-    if (rect.bottom > window.innerHeight) menu.style.top = `${y - rect.height}px`;
+    if (rect.right > window.innerWidth) menu.style.left = `${Math.max(0, window.innerWidth - rect.width)}px`;
+    if (rect.bottom > window.innerHeight) {
+        const above = y - rect.height;
+        menu.style.top = `${above >= 0 ? above : Math.max(0, window.innerHeight - rect.height)}px`;
+    }
 }
 
 function showRangeFilterMenu(
@@ -4912,7 +4919,8 @@ async function loadPreferences() {
         const dir = await invoke<string>("get_app_data_dir");
         preferencesPath = `${dir}/preferences.json`;
         const raw = await invoke<string>("read_text_file", { path: preferencesPath });
-        preferences = JSON.parse(raw);
+        const saved = JSON.parse(raw);
+        if (saved && typeof saved === "object" && !Array.isArray(saved)) preferences = saved;
     } catch {
         // No saved preferences yet — keep defaults.
     }
@@ -7989,6 +7997,13 @@ window.addEventListener("DOMContentLoaded", async () => {
         else resumeFromPause();
     });
 
+    // Queue menu actions and shortcuts behind the initial preference restore.
+    const zoomRestored = loadPreferences().then(() => setInterfaceZoom(preferences.interfaceZoomPercent ?? 100));
+    interfaceZoomQueue = zoomRestored;
+    setupMenuBar();
+    setupInterfaceZoomShortcuts();
+    await zoomRestored;
+
     // Log panel
     const logPanel = document.getElementById("log-panel")!;
     const pinLogBtn = document.getElementById("btn-pin-log")!;
@@ -8005,6 +8020,10 @@ window.addEventListener("DOMContentLoaded", async () => {
         pinLogBtn.setAttribute("aria-label", pinLogBtn.title);
         pinLogBtn.setAttribute("aria-pressed", String(pinned));
     };
+    if (preferences.logPinned) {
+        setLogPinned(true);
+        logPanel.hidden = false;
+    }
     pinLogBtn.addEventListener("click", () => {
         setLogPinned(!logPinned);
         preferences.logPinned = logPinned;
@@ -8035,21 +8054,9 @@ window.addEventListener("DOMContentLoaded", async () => {
         if (e.key === "Escape" && !logPinned) logPanel.hidden = true;
     });
 
-    // Menu bar
-    setupMenuBar();
-
     const demo = await invoke<{ dbc: ParsedDbc; start_ms: number; duration_ms: number } | null>("demo_scene").catch(() => null);
     demoMode = demo !== null;
     await initializeUpdates();
-
-    // Preferences (per-user, persisted across restarts)
-    await loadPreferences();
-    await setInterfaceZoom(preferences.interfaceZoomPercent ?? 100);
-    setupInterfaceZoomShortcuts();
-    if (preferences.logPinned) {
-        setLogPinned(true);
-        logPanel.hidden = false;
-    }
 
     // Check for a newer release. Only nag on real release builds; dev builds can
     // still check manually via About → Check for Updates. Fire-and-forget so a

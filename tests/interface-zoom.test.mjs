@@ -62,6 +62,18 @@ test("restores native zoom and preserves unrelated user preferences when saving"
     assert.deepEqual(h.zooms, [1.5, 1.6, 1.5, 1]);
 });
 
+test("non-object preference files recover to defaults and can be saved again", async () => {
+    for (const saved of [null, [], 42]) {
+        const h = harness(saved);
+        await h.context.loadPreferences();
+        await h.context.setInterfaceZoom(h.context.preferences.interfaceZoomPercent ?? 100);
+        h.context.changeInterfaceZoom(10);
+        await h.context.interfaceZoomQueue;
+        assert.deepEqual(h.zooms, [1, 1.1]);
+        assert.deepEqual(h.writes, [{ interfaceZoomPercent: 110 }]);
+    }
+});
+
 test("clamps zoom and keeps reset available at both limits", async () => {
     const h = harness();
     await h.context.setInterfaceZoom(500);
