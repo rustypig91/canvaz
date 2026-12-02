@@ -206,7 +206,7 @@ test("switching between FD, virtual, and Classical-only interfaces keeps the phy
     assert.equal(h.saved[0].timing.data, undefined);
 });
 
-test("physical CAN FD channels can use the default data bitrate and automatic bit timing", async () => {
+test("physical CAN FD channels start at an explicit 2 Mbps and keep automatic bit timing", async () => {
     const h = harness([{ backend: "pcan", name: "USB", capabilities: { fd: true, external_timing: false } }]);
     await h.context.openChannelDialog("add");
     assert.equal(h.element("advanced-timing").open, false);
@@ -215,19 +215,24 @@ test("physical CAN FD channels can use the default data bitrate and automatic bi
     h.context.updateChannelTimingInDialog();
     const select = h.element("select-data-bitrate");
     const customData = h.element("input-data-bitrate-custom");
-    assert.equal(select.value, "auto");
+    assert.equal(select.value, "2000000");
     assert.equal(customData.hidden, true);
-    assert.equal(select.options[0].textContent, "Default (2 Mbps)");
+    assert.equal(select.options.some(option => option.value === "auto"), false);
+    await h.context.saveChannelDialog();
+    assert.equal(h.saved[0].data_bitrate, 2000000);
+    assert.equal(h.saved[0].timing, undefined);
+});
 
+test("data bitrate presets below the nominal rate are disabled", async () => {
+    const h = harness([{ backend: "pcan", name: "USB", capabilities: { fd: true, external_timing: false } }]);
+    await h.context.openChannelDialog("add");
+    h.element("select-can-mode").value = "fd";
     h.element("select-bitrate").value = "custom";
     h.element("input-bitrate-custom").value = "2500000";
     h.context.updateChannelTimingInDialog();
-    assert.equal(select.options[0].textContent, "Default (2.5 Mbps)");
+    const select = h.element("select-data-bitrate");
     assert.equal(select.options.find(option => option.value === "2000000").disabled, true);
     assert.equal(select.options.find(option => option.value === "4000000").disabled, false);
-    await h.context.saveChannelDialog();
-    assert.equal(h.saved[0].data_bitrate, null);
-    assert.equal(h.saved[0].timing, undefined);
 });
 
 test("saved calculated timing survives reopening and clears when the bitrate changes", async () => {
