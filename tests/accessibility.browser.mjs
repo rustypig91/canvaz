@@ -59,6 +59,8 @@ try {
         try { await page.waitForFunction(s => document.activeElement?.matches(s), selector, { timeout: 3000 }); }
         catch (error) { console.error(await page.evaluate(() => ({ active: document.activeElement?.outerHTML, tree: document.getElementById("dbc-tree")?.innerHTML }))); throw error; }
     }
+    // The minimum supported desktop window should fit the entire FD form.
+    await page.setViewportSize({ width: 900, height: 600 });
     await tabTo("#btn-add-channel");
     await page.keyboard.press("Enter");
     await focused("#select-iface");
@@ -76,6 +78,14 @@ try {
     await page.keyboard.press("Home");
     assert.equal(await dataRate.inputValue(), "auto");
     assert.equal(await page.locator("#input-data-bitrate-custom").isVisible(), false);
+    await page.keyboard.press("Shift+Tab");
+    await focused("#select-bitrate");
+    await page.keyboard.press("End");
+    await tabTo("#input-bitrate-custom");
+    await page.keyboard.type("500000");
+    await tabTo("#select-data-bitrate");
+    await page.keyboard.press("End");
+    assert.equal(await page.locator("#input-data-bitrate-custom").inputValue(), "3000000");
 
     await tabTo("#advanced-timing > summary");
     const channelDialog = page.locator("#dialog-channel");
@@ -86,11 +96,14 @@ try {
     await page.waitForSelector("#advanced-timing[open] #input-data-sample-point");
     assert.deepEqual(await channelDialog.boundingBox(), dialogBounds);
     assert.deepEqual(await actions.boundingBox(), actionsBounds);
+    assert.equal(await page.locator(".channel-dialog-body").evaluate(body => body.scrollHeight <= body.clientHeight), true,
+        "advanced timing and both custom bitrates fit without scrolling");
     await page.keyboard.press("Enter");
     await page.waitForSelector("#advanced-timing:not([open])");
     assert.deepEqual(await channelDialog.boundingBox(), dialogBounds);
     await page.keyboard.press("Escape");
     await focused("#btn-add-channel");
+    await page.setViewportSize({ width: 1280, height: 720 });
     await page.keyboard.press("Enter");
     await focused("#select-iface");
 

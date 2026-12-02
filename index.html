@@ -258,7 +258,7 @@
             <div class="channel-dialog-grid">
               <div class="form-row">
                 <label for="input-channel-name">Display name</label>
-                <input id="input-channel-name" type="text" maxlength="64" placeholder="Uses interface name if blank" />
+                <input id="input-channel-name" type="text" maxlength="64" placeholder="Uses interface name" />
               </div>
               <div class="form-row">
                 <label for="select-protocol">Protocol</label>
@@ -296,17 +296,29 @@
                 <div class="channel-dialog-grid">
                   <fieldset class="form-row channel-timing-phase">
                     <legend>Nominal phase</legend>
-                    <label for="input-nominal-sample-point">Sample point (%)</label>
-                    <input id="input-nominal-sample-point" type="number" min="0.1" max="99.9" step="0.1" placeholder="Auto" aria-describedby="hint-advanced-timing" />
-                    <label for="input-nominal-sjw">SJW (time quanta)</label>
-                    <input id="input-nominal-sjw" type="number" min="1" max="4294967295" step="1" placeholder="Auto" aria-describedby="hint-advanced-timing" />
+                    <div class="channel-dialog-grid">
+                      <div class="form-row">
+                        <label for="input-nominal-sample-point">Sample point (%)</label>
+                        <input id="input-nominal-sample-point" type="number" min="0.1" max="99.9" step="0.1" placeholder="Auto" aria-describedby="hint-advanced-timing" />
+                      </div>
+                      <div class="form-row">
+                        <label for="input-nominal-sjw">SJW (time quanta)</label>
+                        <input id="input-nominal-sjw" type="number" min="1" max="4294967295" step="1" placeholder="Auto" aria-describedby="hint-advanced-timing" />
+                      </div>
+                    </div>
                   </fieldset>
                   <fieldset class="form-row channel-timing-phase" id="row-advanced-data-timing" hidden>
                     <legend>Data phase</legend>
-                    <label for="input-data-sample-point">Sample point (%)</label>
-                    <input id="input-data-sample-point" type="number" min="0.1" max="99.9" step="0.1" placeholder="Auto" aria-describedby="hint-advanced-timing" />
-                    <label for="input-data-sjw">SJW (time quanta)</label>
-                    <input id="input-data-sjw" type="number" min="1" max="4294967295" step="1" placeholder="Auto" aria-describedby="hint-advanced-timing" />
+                    <div class="channel-dialog-grid">
+                      <div class="form-row">
+                        <label for="input-data-sample-point">Sample point (%)</label>
+                        <input id="input-data-sample-point" type="number" min="0.1" max="99.9" step="0.1" placeholder="Auto" aria-describedby="hint-advanced-timing" />
+                      </div>
+                      <div class="form-row">
+                        <label for="input-data-sjw">SJW (time quanta)</label>
+                        <input id="input-data-sjw" type="number" min="1" max="4294967295" step="1" placeholder="Auto" aria-describedby="hint-advanced-timing" />
+                      </div>
+                    </div>
                   </fieldset>
                 </div>
               </div>

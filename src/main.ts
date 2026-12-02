@@ -2079,7 +2079,7 @@ async function openChannelDialog(mode: DialogMode, handle?: number) {
         setProtocolInDialog(null);
         setListenOnlyInDialog(false);
         nameInput.value = "";
-        nameInput.placeholder = "Uses interface name if blank";
+        nameInput.placeholder = "Uses interface name";
         const ifaces = await invoke<ChannelInfo[]>("list_can_interfaces").catch(() => [] as ChannelInfo[]);
         availableIfaces = ifaces;
 

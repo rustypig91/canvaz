@@ -1441,8 +1441,8 @@ dialog h3 { margin-bottom: 16px; font-size: 15px; }
 .dbc-path-label { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: monospace; font-size: 11px; }
 dialog { min-width: 380px; }
 #dialog-channel {
-  width: min(560px, calc(100% - 32px));
-  height: min(576px, calc(100% - 32px));
+  width: min(864px, calc(100% - 32px));
+  height: min(600px, calc(100% - 32px));
   min-width: 0;
   max-width: none;
   max-height: none;
@@ -1467,6 +1467,7 @@ dialog { min-width: 380px; }
 }
 .channel-dialog-body {
   display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   align-content: start;
   gap: 12px;
   padding: 14px 18px;
@@ -1530,6 +1531,7 @@ dialog { min-width: 380px; }
   border-radius: 4px;
   background: var(--bg);
 }
+#row-advanced-timing { grid-column: 1 / -1; }
 #advanced-timing {
   border: 1px solid var(--border);
   border-radius: 6px;
@@ -1580,7 +1582,10 @@ dialog { min-width: 380px; }
   font-size: 12px;
   font-weight: 600;
 }
-@media (max-width: 460px) {
+@media (max-width: 780px) {
+  .channel-dialog-body { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 480px) {
   .channel-dialog-grid { grid-template-columns: minmax(0, 1fr); }
 }
 #dialog-confirm { min-width: 320px; max-width: 420px; }
