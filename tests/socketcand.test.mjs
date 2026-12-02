@@ -45,6 +45,7 @@ function harness(ifaces = []) {
         document: { activeElement: null, getElementById: element },
         dialogExternalTiming: false, dialogCanMode: "classical", dialogMode: "add", dialogEditTarget: null, dialogPendingDbc: null,
         dialogTimingInterface: null, dialogTimingKey: null, dialogCalculatedTiming: undefined,
+        scheduleTimingOptions() {},
         availableIfaces: [], channels: new Map(), ghostChannels: [], selectedChannel: null,
         escapeHtml: text => text, channelName: () => "Remote", selectChannel() {},
         invoke: async command => {

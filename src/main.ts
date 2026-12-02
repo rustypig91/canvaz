@@ -1979,6 +1979,7 @@ let dialogTimingInterface: Pick<ChannelInfo, "backend" | "name"> | null = null;
 let dialogTimingKey: string | null = null;
 let dialogCalculatedTiming: CalculatedTiming | undefined;
 let timingOptionsRequest = 0;
+let timingOptionsTimer: ReturnType<typeof setTimeout> | undefined;
 
 function setChannelTimingInDialog(config?: ChannelConfig) {
     dialogTimingKey = null;
@@ -2040,7 +2041,8 @@ function updateChannelTimingInDialog() {
     }
     const targets = readTimingTargetsFromDialog(hidden ? "classical" : "fd");
     const key = JSON.stringify([dialogTimingInterface, mode.value, nominalRate, hidden ? null : getBitrateFromDialog("data-bitrate"), targets]);
-    if (dialogTimingKey !== null && dialogTimingKey !== key) dialogCalculatedTiming = undefined;
+    const changed = dialogTimingKey !== key;
+    if (dialogTimingKey !== null && changed) dialogCalculatedTiming = undefined;
     dialogTimingKey = key;
     document.getElementById("btn-clear-timing-option")!.hidden = !dialogCalculatedTiming;
     const status = document.getElementById("advanced-timing-status")!;
@@ -2048,6 +2050,7 @@ function updateChannelTimingInDialog() {
         dialogCalculatedTiming ? "Calculated option selected" : targets.nominal || targets.data ? "Overrides set" : "Automatic";
     if (status.textContent !== timingSummary) status.textContent = timingSummary;
     document.getElementById("error-can-timing")!.textContent = "";
+    if (changed) scheduleTimingOptions();
 }
 
 function updateChannelInterfaceInDialog(backend: string, name: string, capabilities?: ChannelCapabilities | null, preserveConfiguredFd = false) {
@@ -2071,43 +2074,47 @@ function updateChannelInterfaceInDialog(backend: string, name: string, capabilit
     updateChannelTimingInDialog();
 }
 
-async function openCalculatedTimingDialog() {
-    if (!dialogTimingInterface) return;
+function scheduleTimingOptions() {
+    clearTimeout(timingOptionsTimer);
+    const request = ++timingOptionsRequest;
+    const timingKey = dialogTimingKey;
+    document.getElementById("timing-options-results")!.hidden = true;
+    document.getElementById("timing-options-rows")!.replaceChildren();
+    const status = document.getElementById("timing-options-status")!;
+    if (!dialogTimingInterface || !(document.getElementById("dialog-channel") as HTMLDialogElement).open
+        || !(document.getElementById("advanced-timing") as HTMLDetailsElement).open) {
+        status.textContent = "";
+        return;
+    }
+    status.textContent = "Updating timing options…";
+    // Let a burst of keystrokes settle before querying the adapter again.
+    timingOptionsTimer = setTimeout(() => { void refreshTimingOptions(request, timingKey); }, 150);
+}
+
+async function refreshTimingOptions(request: number, timingKey: string | null) {
+    const current = () => request === timingOptionsRequest && timingKey === dialogTimingKey
+        && (document.getElementById("dialog-channel") as HTMLDialogElement).open
+        && (document.getElementById("advanced-timing") as HTMLDetailsElement).open;
+    if (!current() || !dialogTimingInterface) return;
+    const status = document.getElementById("timing-options-status")!;
+    const results = document.getElementById("timing-options-results")!;
+    const preview = document.getElementById("select-timing-options-phase") as HTMLSelectElement;
+    const rows = document.getElementById("timing-options-rows")!;
     const mode: FrameFormat = (document.getElementById("select-can-mode") as HTMLSelectElement).value === "fd" ? "fd" : "classical";
     const bitrate = getBitrateFromDialog();
     const dataBitrate = mode === "fd" ? getBitrateFromDialog("data-bitrate") : null;
     if (bitrate === null || !Number.isInteger(bitrate) || bitrate < 1 || bitrate > 0xFFFFFFFF
         || (dataBitrate !== null && (!Number.isInteger(dataBitrate) || dataBitrate < bitrate || dataBitrate > 0xFFFFFFFF))) {
-        const error = document.getElementById("error-can-timing")!;
-        error.textContent = "Enter valid bitrates before comparing timing options.";
-        error.scrollIntoView({ block: "nearest" });
+        status.textContent = "Enter valid bitrates to see available timing options.";
         return;
     }
-    for (const input of document.querySelectorAll<HTMLInputElement>("#advanced-timing input:not(:disabled)")) {
-        if (!input.reportValidity()) return;
+    for (const input of document.querySelectorAll<HTMLInputElement>('#advanced-timing input[type="number"]:not(:disabled)')) {
+        if (!input.validity.valid) {
+            status.textContent = "Enter a valid sample point and SJW, or leave them blank for automatic timing.";
+            return;
+        }
     }
-    const chooser = document.getElementById("dialog-timing-options") as HTMLDialogElement;
-    if (chooser.open) return;
-    const request = ++timingOptionsRequest;
-    const timingKey = dialogTimingKey;
-    const status = document.getElementById("timing-options-status")!;
-    const results = document.getElementById("timing-options-results")!;
-    const preview = document.getElementById("select-timing-options-phase") as HTMLSelectElement;
-    const rows = document.getElementById("timing-options-rows")!;
-    const apply = document.getElementById("btn-use-timing-option") as HTMLButtonElement;
-    const current = () => chooser.open && request === timingOptionsRequest && timingKey === dialogTimingKey;
-    (document.getElementById("btn-use-custom-timing") as HTMLButtonElement).onclick = () => {
-        if (!current()) return;
-        dialogCalculatedTiming = undefined;
-        updateChannelTimingInDialog();
-        chooser.close();
-        document.getElementById("input-nominal-sample-point")!.focus();
-    };
-    apply.hidden = true;
-    apply.disabled = true;
-    results.hidden = true;
     status.textContent = "Calculating timing options…";
-    chooser.showModal();
     try {
         const options = await invoke<CalculatedTiming[]>("timing_options", {
             ...dialogTimingInterface, mode, bitrate, dataBitrate, timing: readTimingTargetsFromDialog(mode),
@@ -2119,10 +2126,10 @@ async function openCalculatedTimingDialog() {
         }
         const samePhase = (a: BitTiming | null, b: BitTiming | null) => a === b || Boolean(a && b
             && a.bitrate === b.bitrate && a.brp === b.brp && a.tseg1 === b.tseg1 && a.tseg2 === b.tseg2 && a.sjw === b.sjw);
-        const saved = dialogCalculatedTiming;
-        let selected = saved ? Math.max(0, options.findIndex(option => option.clock_hz === saved.clock_hz
-            && samePhase(option.nominal, saved.nominal) && samePhase(option.data, saved.data))) : 0;
         const render = () => {
+            const saved = dialogCalculatedTiming;
+            const selected = saved ? options.findIndex(option => option.clock_hz === saved.clock_hz
+                && samePhase(option.nominal, saved.nominal) && samePhase(option.data, saved.data)) : -1;
             rows.replaceChildren();
             options.forEach((option, index) => {
                 const phase = preview.value === "data" ? option.data! : option.nominal;
@@ -2138,7 +2145,14 @@ async function openCalculatedTimingDialog() {
                 radio.name = "calculated-timing";
                 radio.checked = index === selected;
                 radio.setAttribute("aria-label", `Option ${index + 1}`);
-                radio.onchange = () => { selected = index; };
+                radio.onchange = () => {
+                    if (!current()) return;
+                    dialogCalculatedTiming = option;
+                    updateChannelTimingInDialog();
+                };
+                row.addEventListener("click", e => {
+                    if (!(e.target as HTMLElement).closest("label")) radio.click();
+                });
                 label.append(String(index + 1));
                 for (const value of [
                     referenceClock ? `${clockMhz} (reference)` : clockMhz, phase.bitrate.toLocaleString(), `${samplePoint.toFixed(2)}%`,
@@ -2146,22 +2160,12 @@ async function openCalculatedTimingDialog() {
                 ]) row.insertCell().textContent = String(value);
             });
         };
-        preview.value = "nominal";
+        if (mode !== "fd") preview.value = "nominal";
         document.getElementById("row-timing-options-phase")!.hidden = mode !== "fd";
         preview.onchange = render;
         render();
         status.textContent = "";
         results.hidden = false;
-        apply.onclick = () => {
-            if (!current()) return;
-            dialogCalculatedTiming = options[selected];
-            updateChannelTimingInDialog();
-            chooser.close();
-            const saveLabel = document.getElementById("btn-channel-apply")!.textContent;
-            document.getElementById("advanced-timing-status")!.textContent = `Timing selected. Select ${saveLabel} to save it.`;
-        };
-        apply.disabled = false;
-        apply.hidden = false;
     } catch (error) {
         if (!current()) return;
         const heading = document.createElement("strong");
@@ -2169,7 +2173,7 @@ async function openCalculatedTimingDialog() {
         const reason = error instanceof Error ? error.message : String(error);
         status.replaceChildren(
             heading, document.createElement("br"), reason, document.createElement("br"),
-            "Select Use custom timing to enter a sample point or SJW, or leave those fields blank for automatic timing.",
+            "You can still enter a sample point or SJW above, or leave those fields blank for automatic timing.",
         );
     }
 }
@@ -7911,6 +7915,7 @@ window.addEventListener("DOMContentLoaded", async () => {
 
     // Channel dialog
     const chanDialog = document.getElementById("dialog-channel") as HTMLDialogElement;
+    chanDialog.addEventListener("close", scheduleTimingOptions);
     document.getElementById("btn-add-channel")!.addEventListener("click", async () => {
         if (!await confirmAndStop("Stop live capture to add a channel?", "Stop & add channel")) return;
         openChannelDialog("add");
@@ -7928,13 +7933,17 @@ window.addEventListener("DOMContentLoaded", async () => {
     document.getElementById("input-bitrate-custom")!.addEventListener("input", updateChannelTimingInDialog);
     document.getElementById("select-data-bitrate")!.addEventListener("change", updateChannelTimingInDialog);
     document.getElementById("input-data-bitrate-custom")!.addEventListener("input", updateChannelTimingInDialog);
-    document.getElementById("btn-timing-options")!.addEventListener("click", openCalculatedTimingDialog);
     document.getElementById("btn-clear-timing-option")!.addEventListener("click", () => {
         dialogCalculatedTiming = undefined;
+        document.querySelectorAll<HTMLInputElement>('#timing-options-rows input').forEach(input => { input.checked = false; });
         updateChannelTimingInDialog();
+        document.getElementById("input-nominal-sample-point")!.focus();
     });
     const advancedTiming = document.getElementById("advanced-timing") as HTMLDetailsElement;
-    advancedTiming.addEventListener("input", updateChannelTimingInDialog);
+    advancedTiming.addEventListener("toggle", scheduleTimingOptions);
+    advancedTiming.addEventListener("input", e => {
+        if ((e.target as HTMLElement).matches('input[type="number"]')) updateChannelTimingInDialog();
+    });
     advancedTiming.addEventListener("invalid", () => { advancedTiming.open = true; }, true);
     advancedTiming.querySelector("summary")!.addEventListener("click", () => {
         requestAnimationFrame(() => {
