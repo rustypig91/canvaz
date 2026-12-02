@@ -2149,7 +2149,14 @@ async function openCalculatedTimingDialog() {
             chooser.close();
         };
     } catch (error) {
-        if (current()) status.textContent = String(error);
+        if (!current()) return;
+        const heading = document.createElement("strong");
+        heading.textContent = "The timing table can’t be shown for this interface.";
+        const reason = error instanceof Error ? error.message : String(error);
+        status.replaceChildren(
+            heading, document.createElement("br"), reason, document.createElement("br"),
+            "Select Use custom timing to enter a sample point or SJW, or leave those fields blank for automatic timing.",
+        );
     }
 }
 

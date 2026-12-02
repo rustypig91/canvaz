@@ -32,11 +32,15 @@ try {
             invoke: async (command, args) => {
                 if (command === "list_can_interfaces") return [
                     { name: "vcan0", backend: "socketcan" },
-                    { name: "can0", backend: "socketcan", capabilities: { fd: true, external_timing: false } },
+                    { name: "Kvaser test channel", backend: "kvaser", capabilities: { fd: true, external_timing: false } },
                 ];
                 if (command === "timing_options") {
-                    if (args.name !== "can0" || args.mode !== "fd" || args.bitrate !== 500000 || args.dataBitrate !== 3000000) {
+                    if (args.name !== "Kvaser test channel" || args.backend !== "kvaser"
+                        || args.mode !== "fd" || args.bitrate !== 500000 || args.dataBitrate !== 3000000) {
                         throw new Error("Timing options used the wrong channel or bitrates");
+                    }
+                    if (args.timing.nominal?.sample_point === 875) {
+                        throw "CANlib did not report the controller clock for this channel";
                     }
                     return [
                         { clock_hz: 60000000, nominal: { bitrate: 500000, brp: 2, tseg1: 47, tseg2: 12, sjw: 4 },
@@ -135,6 +139,19 @@ try {
     await page.keyboard.press("Enter");
     await focused("#input-nominal-sample-point");
     assert.equal(await page.locator("#advanced-timing-status").textContent(), "Automatic");
+    await page.keyboard.type("87.5");
+    await tabTo("#btn-timing-options");
+    await page.keyboard.press("Enter");
+    await page.waitForSelector("#timing-options-status strong");
+    const timingStatus = await page.locator("#timing-options-status").innerText();
+    assert.match(timingStatus, /The timing table can’t be shown for this interface/);
+    assert.match(timingStatus, /CANlib did not report the controller clock/);
+    assert.match(timingStatus, /Use custom timing.*blank for automatic timing/);
+    assert.equal(await page.locator("#timing-options-results").isVisible(), false);
+    assert.equal(await page.locator("#btn-use-timing-option").isDisabled(), true);
+    await tabTo("#btn-use-custom-timing");
+    await page.keyboard.press("Enter");
+    await focused("#input-nominal-sample-point");
     await tabTo("#advanced-timing > summary");
     await page.keyboard.press("Enter");
     await page.waitForSelector("#advanced-timing:not([open])");
