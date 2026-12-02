@@ -508,13 +508,22 @@ impl SocketCanPhase {
     }
 
     fn matches(self, details: &str, settings: ChannelSettings, allow_rounding: bool) -> bool {
-        if let Some((_, requested)) = self.exact_timing(settings) {
+        if let Some((clock, requested)) = self.exact_timing(settings) {
             let [quantum, prop, phase1, phase2, sjw, brp] = self.exact_keys();
             let read = |key| Self::parameter(details, quantum, key).and_then(|value| value.parse::<u32>().ok());
+            // Older iproute2 versions omit the prescaler from the readback.
+            let prescaler_matches = match Self::parameter(details, quantum, brp) {
+                Some(value) => value.parse::<u32>().ok() == Some(requested.brp),
+                None => timing_fields(details, quantum).and_then(|fields| fields[1].parse::<u64>().ok()).is_some_and(|ns| {
+                    let scaled = u64::from(requested.brp) * 1_000_000_000;
+                    let clock = u64::from(clock);
+                    clock > 0 && (ns == scaled / clock || ns == (scaled + clock / 2) / clock)
+                }),
+            };
             return read(prop).zip(read(phase1)).and_then(|(prop, phase1)| prop.checked_add(phase1)) == Some(requested.tseg1)
                 && read(phase2) == Some(requested.tseg2)
                 && read(sjw) == Some(requested.sjw)
-                && read(brp) == Some(requested.brp);
+                && prescaler_matches;
         }
         let timing = match self {
             Self::Nominal => settings.timing.nominal,
@@ -722,11 +731,21 @@ fn open_reconfigured_socket<S>(
         let verify_error = || format!("Cannot verify the CAN configuration on '{name}'");
         let mut applied = inspect_link().ok_or_else(verify_error)?;
         if settings.timing.calculated.is_none() {
-            let mut sjw_args = SocketCanPhase::Nominal.sjw_fallback(&applied, settings.timing.nominal)?;
-            sjw_args.extend(SocketCanPhase::Data.sjw_fallback(&applied, settings.timing.data)?);
-            if !sjw_args.is_empty() {
+            let nominal_sjw = SocketCanPhase::Nominal.sjw_fallback(&applied, settings.timing.nominal)?;
+            let data_sjw = SocketCanPhase::Data.sjw_fallback(&applied, settings.timing.data)?;
+            if !nominal_sjw.is_empty() || !data_sjw.is_empty() {
                 let mut args = base.to_vec();
-                args.extend(sjw_args.iter().map(String::as_str));
+                if nominal_sjw.is_empty() {
+                    args.extend(previous_timing(&applied, "bitrate", "tq").ok_or_else(verify_error)?);
+                } else {
+                    args.extend(nominal_sjw.iter().map(String::as_str));
+                }
+                if !data_sjw.is_empty() {
+                    // A request that includes data timing must enable FD and include both phases.
+                    args.extend(data_sjw.iter().map(String::as_str));
+                    args.extend(["fd", "on"]);
+                    args.extend(previous_tdc(&applied).ok_or_else(tdc_error)?);
+                }
                 run_ip(&args)?;
                 applied = inspect_link().ok_or_else(verify_error)?;
             }
@@ -811,6 +830,19 @@ mod tests {
             tq 25 prop-seg 31 phase-seg1 32 phase-seg2 16 sjw 4 brp 2";
         assert!(configured_timing_matches(details, settings));
         assert!(!configured_timing_matches(&details.replace("brp 2", "brp 3"), settings));
+        let legacy = details.replace(" brp 2", "");
+        assert!(configured_timing_matches(&legacy, settings));
+        assert!(!configured_timing_matches(&legacy.replace("tq 25", "tq 38"), settings));
+
+        let mut fd = ChannelSettings { mode: FrameFormat::Fd, ..settings };
+        fd.timing.calculated.as_mut().unwrap().data = Some(BitTiming {
+            bitrate: 2_000_000, brp: 1, tseg1: 31, tseg2: 8, sjw: 2,
+        });
+        let legacy_fd = format!("{}\ndbitrate 2000000 dsample-point 0.800\ndtq 12 dprop-seg 15 dphase-seg1 16 dphase-seg2 8 dsjw 2",
+            legacy.replace("can state", "can <FD> state"));
+        assert!(configured_timing_matches(&legacy_fd, fd));
+        assert!(configured_timing_matches(&legacy_fd.replace("dtq 12", "dtq 13"), fd));
+        assert!(!configured_timing_matches(&legacy_fd.replace("dtq 12", "dtq 25"), fd));
     }
 
     #[test]
@@ -943,10 +975,12 @@ mod tests {
             can <FD> state ERROR-ACTIVE\n\
             bitrate 500000 sample-point 0.875\n\
             dbitrate 2000000 dsample-point 0.800";
-        let applied = "can <FD> state STOPPED\n\
+        let applied = "can <FD,TDC-AUTO> state STOPPED\n\
             bitrate 500000 sample-point 0.750\n\
+            tq 25 prop-seg 29 phase-seg1 30 phase-seg2 20 sjw 1 brp 2\n\
             dbitrate 2000000 dsample-point 0.750\n\
-            dtq 25 dprop-seg 7 dphase-seg1 7 dphase-seg2 5 dsjw 1 dbrp 2";
+            dtq 25 dprop-seg 7 dphase-seg1 7 dphase-seg2 5 dsjw 1 dbrp 2\n\
+            tdco 12 tdcf 3";
         assert!(!configured_timing_matches(previous, settings));
         assert!(!configured_timing_matches(applied, settings));
 
@@ -963,7 +997,7 @@ mod tests {
             assert_eq!(result.is_ok(), accepts_sjw);
             assert_eq!(commands[0], "link set can0 down");
             assert_eq!(commands[1], "link set can0 type can bitrate 500000 sample-point 0.750 listen-only off dbitrate 2000000 dsample-point 0.750 dsjw 2 fd on");
-            assert_eq!(commands[2], "link set can0 type can dtq 25 dprop-seg 7 dphase-seg1 7 dphase-seg2 5 dsjw 2");
+            assert_eq!(commands[2], "link set can0 type can tq 25 prop-seg 29 phase-seg1 30 phase-seg2 20 sjw 1 dtq 25 dprop-seg 7 dphase-seg1 7 dphase-seg2 5 dsjw 2 fd on tdc-mode auto tdco 12 tdcf 3");
             if accepts_sjw {
                 assert!(configured_timing_matches(&verified, settings));
                 assert_eq!(commands.len(), 4);

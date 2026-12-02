@@ -117,17 +117,17 @@ unsafe impl Send for CanLib {}
 unsafe impl Sync for CanLib {}
 
 impl CanLib {
-    fn timing_matches(&self, handle: i32, expected: BitTiming, data_phase: bool) -> bool {
+    fn read_timing(&self, handle: i32, data_phase: bool) -> Option<(c_long, u32, u32, u32)> {
         let (mut rate, mut tseg1, mut tseg2, mut sjw) = (0, 0, 0, 0);
         let status = if data_phase {
-            let Some(get) = self.get_bus_fd else { return false };
+            let get = self.get_bus_fd?;
             unsafe { get(handle, &mut rate, &mut tseg1, &mut tseg2, &mut sjw) }
         } else {
-            let Some(get) = self.get_bus else { return false };
+            let get = self.get_bus?;
             let (mut samples, mut syncmode) = (0, 0);
             unsafe { get(handle, &mut rate, &mut tseg1, &mut tseg2, &mut sjw, &mut samples, &mut syncmode) }
         };
-        status == CAN_OK && (rate, tseg1, tseg2, sjw) == timing_parameters(expected)
+        (status == CAN_OK).then_some((rate, tseg1, tseg2, sjw))
     }
 
     fn clock_hz(&self, channel: i32) -> Option<u32> {
@@ -208,6 +208,15 @@ const LEGACY_LIMITS: (u32, u32, u32, u32) = (64, 16, 8, 4);
 
 fn timing_parameters(timing: BitTiming) -> (c_long, u32, u32, u32) {
     (timing.bitrate as c_long, timing.tseg1, timing.tseg2, timing.sjw)
+}
+
+fn custom_timing_matches(bitrate: u32, timing: PhaseTiming, (rate, tseg1, tseg2, sjw): (c_long, u32, u32, u32)) -> bool {
+    u32::try_from(rate).ok() == Some(bitrate)
+        && timing.sjw.is_none_or(|value| sjw == value)
+        && timing.sample_point.is_none_or(|point| {
+            let sample = 1.0 + f64::from(tseg1);
+            timing.sample_point_matches((sample * 1000.0 / (sample + f64::from(tseg2)) - f64::from(point)).abs())
+        })
 }
 
 fn fd_timing(hz: u32, data_phase: bool, timing: PhaseTiming, clock: Option<u32>) -> Result<(c_long, u32, u32, u32), String> {
@@ -522,12 +531,13 @@ impl CanBackend for KvaserBackend {
         let idx = i32::from(index);
         let fd = settings.mode == FrameFormat::Fd;
         let clock = if settings.timing.is_auto() { None } else { lib.clock_hz(idx) };
-        let data_timing = if fd {
+        let data_bitrate = fd.then(|| settings.data_bitrate()).transpose()?;
+        let data_timing = if let Some(data_bitrate) = data_bitrate {
             let set_fd = lib.set_bus_fd.ok_or("Installed Kvaser CANlib driver does not expose CAN FD")?;
             let timing = if let Some(data) = settings.timing.calculated.and_then(|selected| selected.data) {
                 timing_parameters(data)
             } else {
-                fd_timing(settings.data_bitrate()?, true, settings.timing.data, clock)?
+                fd_timing(data_bitrate, true, settings.timing.data, clock)?
             };
             Some((set_fd, timing))
         } else {
@@ -595,11 +605,20 @@ impl CanBackend for KvaserBackend {
             }
         }
         if let Some(selected) = settings.timing.calculated {
-            if !lib.timing_matches(tx_raw, selected.nominal, false)
-                || selected.data.is_some_and(|data| !lib.timing_matches(tx_raw, data, true))
+            if lib.read_timing(tx_raw, false) != Some(timing_parameters(selected.nominal))
+                || selected.data.is_some_and(|data| lib.read_timing(tx_raw, true) != Some(timing_parameters(data)))
             {
                 unsafe { (lib.close)(tx_raw) };
                 return Err("CANlib could not apply the selected timing exactly. Choose another option or use custom timing.".into());
+            }
+        } else {
+            let verify = |rate, timing: PhaseTiming, data_phase| timing.is_auto()
+                || lib.read_timing(tx_raw, data_phase).is_some_and(|reported| custom_timing_matches(rate, timing, reported));
+            if !verify(bitrate, settings.timing.nominal, false)
+                || data_bitrate.is_some_and(|rate| !verify(rate, settings.timing.data, true))
+            {
+                unsafe { (lib.close)(tx_raw) };
+                return Err("CANlib could not verify the requested bitrate, sample point, or synchronization jump width.".into());
             }
         }
         set_echo_off(tx_raw);
@@ -660,5 +679,14 @@ mod tests {
         assert_eq!(fd_timing(500_000, false, timing, Some(80_000_000)).unwrap(), (500_000, 119, 40, 2));
         assert_eq!(fd_timing(2_000_000, true, timing, Some(80_000_000)).unwrap(), (2_000_000, 29, 10, 2));
         assert!(fd_timing(2_000_000, true, PhaseTiming { sjw: Some(17), ..timing }, None).is_err());
+    }
+
+    #[test]
+    fn custom_timing_readback_checks_the_requested_fields() {
+        let timing = PhaseTiming { sample_point: Some(750), sjw: Some(2) };
+        assert!(custom_timing_matches(500_000, timing, (500_000, 11, 4, 2)));
+        assert!(!custom_timing_matches(500_000, timing, (500_000, 11, 4, 1)));
+        assert!(!custom_timing_matches(500_000, timing, (500_000, 13, 2, 2)));
+        assert!(!custom_timing_matches(500_000, timing, (250_000, 11, 4, 2)));
     }
 }

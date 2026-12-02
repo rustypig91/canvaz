@@ -653,13 +653,14 @@ impl CanBackend for PcanBackend {
         if s & PCAN_ERROR_CAUTION != 0 || settings.timing.calculated.is_some() {
             // Linux can also return CAUTION when initialization succeeded but
             // the bus had yet to become active. Read back the applied rates.
-            let verified = verify_pcan_bitrates(settings, |parameter| {
-                let mut bitrate = 0u32;
+            let read_number = |parameter| {
+                let mut value = 0u32;
                 let status = unsafe {
-                    (lib.get_value)(pcan_handle, parameter, (&mut bitrate as *mut u32).cast(), 4)
+                    (lib.get_value)(pcan_handle, parameter, (&mut value as *mut u32).cast(), size_of::<u32>() as u32)
                 };
-                if status == PCAN_ERROR_OK { Ok(bitrate) } else { Err(status) }
-            }).and_then(|()| {
+                if status == PCAN_ERROR_OK { Ok(value) } else { Err(status) }
+            };
+            let verified = verify_pcan_bitrates(settings, read_number).and_then(|()| {
                 if settings.timing.is_auto() { return Ok(()); }
                 let read = |parameter, buffer: &mut [u8]| unsafe {
                     (lib.get_value)(pcan_handle, parameter, buffer.as_mut_ptr(), buffer.len() as u32) == PCAN_ERROR_OK
@@ -674,8 +675,7 @@ impl CanBackend for PcanBackend {
                             )
                         })
                 } else {
-                    let mut reported = [0; 2];
-                    read(PCAN_BITRATE_INFO_BTR, &mut reported) && u16::from_ne_bytes(reported) == baud
+                    read_number(PCAN_BITRATE_INFO_BTR) == Ok(u32::from(baud))
                 };
                 if matches { Ok(()) } else { Err("PCAN could not verify the requested bit timing".into()) }
             });
