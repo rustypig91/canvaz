@@ -1931,15 +1931,17 @@ let dialogPendingDbc: string | null = null;
 
 function setDbcLabel(path: string | null) {
     const lbl = document.getElementById("lbl-dbc-path")!;
-    lbl.textContent = path ? path.split("/").pop()! : "None";
+    lbl.textContent = path ? path.split(/[/\\]/).pop()! : "No DBC selected";
     lbl.title = path ?? "";
+    (document.getElementById("btn-clear-dbc") as HTMLButtonElement).disabled = !path;
 }
 
-function getBitrateFromDialog(): number | null {
-    const sel = (document.getElementById("select-bitrate") as HTMLSelectElement).value;
+function getBitrateFromDialog(field: "bitrate" | "data-bitrate" = "bitrate"): number | null {
     if (dialogExternalTiming) return null;
-    if (sel === "custom") return (document.getElementById("input-bitrate-custom") as HTMLInputElement).valueAsNumber || null;
-    return parseInt(sel);
+    const selection = (document.getElementById(`select-${field}`) as HTMLSelectElement).value;
+    if (selection === "auto") return null;
+    if (selection === "custom") return (document.getElementById(`input-${field}-custom`) as HTMLInputElement).valueAsNumber;
+    return Number(selection);
 }
 
 function getProtocolFromDialog(): string | null {
@@ -1958,12 +1960,12 @@ function setListenOnlyInDialog(listenOnly: boolean) {
     (document.getElementById("input-listen-only") as HTMLInputElement).checked = listenOnly;
 }
 
-function setBitrateInDialog(bitrate: number | null) {
-    const sel = document.getElementById("select-bitrate") as HTMLSelectElement;
-    const custom = document.getElementById("input-bitrate-custom") as HTMLInputElement;
-    const rate = String(bitrate ?? 500_000);
-    const preset = ["125000", "250000", "500000", "1000000"].includes(rate);
-    sel.value = preset ? rate : "custom";
+function setBitrateInDialog(bitrate: number | null, field: "bitrate" | "data-bitrate" = "bitrate") {
+    const select = document.getElementById(`select-${field}`) as HTMLSelectElement;
+    const custom = document.getElementById(`input-${field}-custom`) as HTMLInputElement;
+    const rate = String(bitrate ?? (field === "bitrate" ? 500_000 : "auto"));
+    const preset = Array.from(select.options).some(option => option.value === rate);
+    select.value = preset ? rate : "custom";
     custom.value = preset ? "" : rate;
 }
 
@@ -1973,8 +1975,8 @@ let dialogCanMode: FrameFormat = "classical";
 function setChannelTimingInDialog(config?: ChannelConfig) {
     dialogCanMode = config?.mode ?? "classical";
     (document.getElementById("select-can-mode") as HTMLSelectElement).value = dialogCanMode;
-    (document.getElementById("input-data-bitrate") as HTMLInputElement).value = config?.data_bitrate?.toString() ?? "";
-    (document.getElementById("advanced-timing") as HTMLDetailsElement).open = Boolean(config?.timing?.nominal || config?.timing?.data);
+    setBitrateInDialog(config?.data_bitrate ?? null, "data-bitrate");
+    (document.getElementById("advanced-timing") as HTMLDetailsElement).open = false;
     for (const phase of ["nominal", "data"] as const) {
         const point = config?.timing?.[phase]?.sample_point;
         (document.getElementById(`input-${phase}-sample-point`) as HTMLInputElement).value = point == null ? "" : String(point / 10);
@@ -1988,20 +1990,34 @@ function updateChannelTimingInDialog() {
     const showCustom = !dialogExternalTiming && nominal.value === "custom";
     nominal.disabled = dialogExternalTiming;
     custom.disabled = !showCustom;
-    custom.style.display = showCustom ? "" : "none";
+    custom.hidden = !showCustom;
     const mode = document.getElementById("select-can-mode") as HTMLSelectElement;
     const hidden = mode.value !== "fd" || mode.options[1].disabled || dialogExternalTiming;
     document.getElementById("row-data-bitrate")!.hidden = hidden;
-    const dataBitrate = document.getElementById("input-data-bitrate") as HTMLInputElement;
+    const dataBitrate = document.getElementById("select-data-bitrate") as HTMLSelectElement;
     dataBitrate.disabled = hidden;
-    dataBitrate.placeholder = `${Math.max(2_000_000, getBitrateFromDialog() || 0)} (default)`;
-    const advancedHidden = Boolean(document.getElementById("row-advanced-timing")!.hidden);
-    document.getElementById("row-advanced-data-timing")!.hidden = hidden;
-    for (const phase of ["nominal", "data"] as const) {
-        for (const field of ["sample-point", "sjw"]) {
-            (document.getElementById(`input-${phase}-${field}`) as HTMLInputElement).disabled = advancedHidden || (phase === "data" && hidden);
+    const customData = document.getElementById("input-data-bitrate-custom") as HTMLInputElement;
+    customData.hidden = hidden || dataBitrate.value !== "custom";
+    customData.disabled = customData.hidden;
+    const nominalRate = getBitrateFromDialog() || 0;
+    for (const option of Array.from(dataBitrate.options)) {
+        if (option.value === "auto") {
+            option.textContent = `Default (${Math.max(2_000_000, nominalRate) / 1_000_000} Mbps)`;
+        } else if (option.value !== "custom") {
+            option.disabled = Number(option.value) < nominalRate;
         }
     }
+    const advancedHidden = Boolean(document.getElementById("row-advanced-timing")!.hidden);
+    document.getElementById("row-advanced-data-timing")!.hidden = hidden;
+    let hasOverrides = false;
+    for (const phase of ["nominal", "data"] as const) {
+        for (const field of ["sample-point", "sjw"]) {
+            const input = document.getElementById(`input-${phase}-${field}`) as HTMLInputElement;
+            input.disabled = advancedHidden || (phase === "data" && hidden);
+            hasOverrides ||= !input.disabled && input.value !== "";
+        }
+    }
+    document.getElementById("advanced-timing-status")!.textContent = hasOverrides ? "Overrides set" : "Automatic";
     document.getElementById("error-can-timing")!.textContent = "";
 }
 
@@ -2051,8 +2067,8 @@ async function openChannelDialog(mode: DialogMode, handle?: number) {
     document.getElementById("row-socketcand")!.style.display = "none";
     setSocketcandAddressError("");
     if (mode === "add") {
-        title.textContent = "Add CAN Channel";
-        applyBtn.textContent = "Add";
+        title.textContent = "Add CAN channel";
+        applyBtn.textContent = "Add channel";
         ifaceRow.style.display = "";
         sel.innerHTML = "";
         sel.onchange = null;
@@ -2063,7 +2079,7 @@ async function openChannelDialog(mode: DialogMode, handle?: number) {
         setProtocolInDialog(null);
         setListenOnlyInDialog(false);
         nameInput.value = "";
-        nameInput.placeholder = "Optional — defaults to interface name";
+        nameInput.placeholder = "Uses interface name if blank";
         const ifaces = await invoke<ChannelInfo[]>("list_can_interfaces").catch(() => [] as ChannelInfo[]);
         availableIfaces = ifaces;
 
@@ -2095,7 +2111,7 @@ async function openChannelDialog(mode: DialogMode, handle?: number) {
         const ch = channels.get(handle!);
         const hwName = ch?.info.backend === "none" ? "Unassigned" : ch?.info.name ?? String(handle!);
         title.textContent = `Channel: ${channelName(handle!)}`;
-        applyBtn.textContent = "Apply";
+        applyBtn.textContent = "Save changes";
         ifaceRow.style.display = "";
         availableIfaces = await invoke<ChannelInfo[]>("list_can_interfaces").catch(() => []);
         if (ch && ch.info.backend !== "none" && !availableIfaces.some(i => i.backend === ch.info.backend && i.name === ch.info.name)) availableIfaces.push(ch.info);
@@ -2462,8 +2478,7 @@ async function saveChannelDialog() {
         modeSelect.focus();
         return;
     }
-    const dataInput = document.getElementById("input-data-bitrate") as HTMLInputElement;
-    const dataBitrate = mode === "fd" && !dialogExternalTiming && dataInput.value !== "" ? dataInput.valueAsNumber : null;
+    const dataBitrate = mode === "fd" ? getBitrateFromDialog("data-bitrate") : null;
     const timingError = document.getElementById("error-can-timing")!;
     timingError.textContent = "";
     if (!dialogExternalTiming) {
@@ -2474,7 +2489,8 @@ async function saveChannelDialog() {
         }
         if (dataBitrate !== null && (!Number.isInteger(dataBitrate) || dataBitrate < bitrate || dataBitrate > 0xFFFFFFFF)) {
             timingError.textContent = "Enter a whole-number data bitrate up to 4,294,967,295, at least as high as the nominal bitrate.";
-            dataInput.focus();
+            const dataSelect = document.getElementById("select-data-bitrate") as HTMLSelectElement;
+            (dataSelect.value === "custom" ? document.getElementById("input-data-bitrate-custom")! : dataSelect).focus();
             return;
         }
     }
@@ -7713,9 +7729,16 @@ window.addEventListener("DOMContentLoaded", async () => {
 
     document.getElementById("select-bitrate")!.addEventListener("change", updateChannelTimingInDialog);
     document.getElementById("input-bitrate-custom")!.addEventListener("input", updateChannelTimingInDialog);
-    document.getElementById("input-data-bitrate")!.addEventListener("input", updateChannelTimingInDialog);
+    document.getElementById("select-data-bitrate")!.addEventListener("change", updateChannelTimingInDialog);
+    document.getElementById("input-data-bitrate-custom")!.addEventListener("input", updateChannelTimingInDialog);
     const advancedTiming = document.getElementById("advanced-timing") as HTMLDetailsElement;
+    advancedTiming.addEventListener("input", updateChannelTimingInDialog);
     advancedTiming.addEventListener("invalid", () => { advancedTiming.open = true; }, true);
+    advancedTiming.querySelector("summary")!.addEventListener("click", () => {
+        requestAnimationFrame(() => {
+            if (advancedTiming.open) advancedTiming.scrollIntoView({ block: "nearest" });
+        });
+    });
 
     // DBC browse in dialog
     document.getElementById("btn-browse-dbc")!.addEventListener("click", async () => {

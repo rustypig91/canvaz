@@ -62,10 +62,10 @@ project and restored with the session.
 ### CAN FD setup
 
 1. Add or edit a channel and set **Bus mode** to **CAN FD (ISO)**. Select the
-   nominal bitrate. The data bitrate defaults to 2 Mbit/s or the nominal
-   bitrate when that is higher. Enter a data bitrate in bit/s to override it.
-   Use the rates configured on your bus. CAN FD mode receives and can send
-   both frame formats, and **Listen-only** disables sending.
+   nominal and data bitrates to match the bus. The data bitrate defaults to
+   2 Mbit/s or the nominal bitrate when that is higher. Choose a preset or
+   select **Custom…** and enter a rate in bit/s. CAN FD mode receives and can
+   send both frame formats, and **Listen-only** disables sending.
 2. On Linux, Canvaz uses `ip link` to configure physical SocketCAN interfaces.
    To configure a physical interface beforehand, use a command such as
    `sudo ip link set can0 up type can bitrate 500000 dbitrate 2000000 fd on`.

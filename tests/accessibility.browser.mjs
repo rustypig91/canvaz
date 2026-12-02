@@ -20,7 +20,7 @@ await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 let browser;
 try {
     browser = await chromium.launch({ headless: true });
-    const page = await browser.newPage();
+    const page = await browser.newPage({ reducedMotion: "reduce" });
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
     await page.addInitScript(() => {
@@ -30,7 +30,10 @@ try {
             metadata: { currentWindow: { label: "main" } },
             transformCallback: () => 1,
             invoke: async command => {
-                if (command === "list_can_interfaces") return [{ name: "vcan0", backend: "socketcan" }];
+                if (command === "list_can_interfaces") return [
+                    { name: "vcan0", backend: "socketcan" },
+                    { name: "can0", backend: "socketcan", capabilities: { fd: true, external_timing: false } },
+                ];
                 if (command === "create_channel") return { handle: 1, backend: "socketcan", available: true };
                 if (command === "plugin:dialog|open") return "keyboard.dbc";
                 if (command === "parse_dbc") return { nodes: ["ECU"], messages: { 123: { id: 123, key: 123, name: "Engine", transmitter: "ECU", length: 8, signals: [signal] } } };
@@ -59,6 +62,38 @@ try {
     await tabTo("#btn-add-channel");
     await page.keyboard.press("Enter");
     await focused("#select-iface");
+    await page.keyboard.press("ArrowDown");
+    await tabTo("#select-can-mode");
+    await page.keyboard.press("End");
+    await tabTo("#select-data-bitrate");
+    const dataRate = page.locator("#select-data-bitrate");
+    assert.equal(await dataRate.inputValue(), "auto");
+    await page.keyboard.press("End");
+    assert.equal(await dataRate.inputValue(), "custom");
+    await tabTo("#input-data-bitrate-custom");
+    await page.keyboard.type("3000000");
+    await page.keyboard.press("Shift+Tab");
+    await page.keyboard.press("Home");
+    assert.equal(await dataRate.inputValue(), "auto");
+    assert.equal(await page.locator("#input-data-bitrate-custom").isVisible(), false);
+
+    await tabTo("#advanced-timing > summary");
+    const channelDialog = page.locator("#dialog-channel");
+    const actions = page.locator(".channel-dialog-footer");
+    const dialogBounds = await channelDialog.boundingBox();
+    const actionsBounds = await actions.boundingBox();
+    await page.keyboard.press("Enter");
+    await page.waitForSelector("#advanced-timing[open] #input-data-sample-point");
+    assert.deepEqual(await channelDialog.boundingBox(), dialogBounds);
+    assert.deepEqual(await actions.boundingBox(), actionsBounds);
+    await page.keyboard.press("Enter");
+    await page.waitForSelector("#advanced-timing:not([open])");
+    assert.deepEqual(await channelDialog.boundingBox(), dialogBounds);
+    await page.keyboard.press("Escape");
+    await focused("#btn-add-channel");
+    await page.keyboard.press("Enter");
+    await focused("#select-iface");
+
     await tabTo("#input-channel-name");
     await page.keyboard.type("Keyboard CAN");
     await tabTo("#btn-browse-dbc");
@@ -118,7 +153,7 @@ try {
     await focused("#menu-about .menu-trigger");
     assert.equal(await page.locator("#menu-about .menu-trigger").getAttribute("aria-expanded"), "false");
     assert.deepEqual(errors, []);
-    console.log("PASS: keyboard add/edit channel, DBC navigation, plot signal, simulate message, tabs, trace filters, menus and dialog focus restoration");
+    console.log("PASS: keyboard channel editing, stable advanced timing dialog, DBC navigation, plot signal, simulation, tabs, trace filters, menus and focus restoration");
 } finally {
     await browser?.close();
     await new Promise(resolve => server.close(resolve));
