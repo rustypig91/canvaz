@@ -488,6 +488,7 @@ fn socketcan_candidates(clock: u32, bitrate: u32, timing: PhaseTiming, limits: s
         tseg2: (limits.tseg2_min, limits.tseg2_max),
         brp_inc: limits.brp_inc,
         max_sjw: limits.sjw_max,
+        min_prop: 0,
     }, timing, default_sample_point)
 }
 

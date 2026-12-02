@@ -2115,7 +2115,11 @@ async function openCalculatedTimingDialog() {
             status.textContent = "No options match these bitrates and targets. You can adjust the targets or leave them blank.";
             return;
         }
-        let selected = Math.max(0, options.findIndex(option => JSON.stringify(option) === JSON.stringify(dialogCalculatedTiming)));
+        const samePhase = (a: BitTiming | null, b: BitTiming | null) => a === b || Boolean(a && b
+            && a.bitrate === b.bitrate && a.brp === b.brp && a.tseg1 === b.tseg1 && a.tseg2 === b.tseg2 && a.sjw === b.sjw);
+        const saved = dialogCalculatedTiming;
+        let selected = saved ? Math.max(0, options.findIndex(option => option.clock_hz === saved.clock_hz
+            && samePhase(option.nominal, saved.nominal) && samePhase(option.data, saved.data))) : 0;
         const render = () => {
             rows.replaceChildren();
             options.forEach((option, index) => {

@@ -15,6 +15,7 @@ const CAN_OPEN_NO_INIT_ACCESS: i32 = 0x0100;
 const CAN_OPEN_FD: i32 = 0x0400;
 const CANLIB_CHANNEL_DATA_CAP: i32 = 1;
 const CANLIB_CHANNEL_DATA_CAP_MASK: i32 = 38;
+const CANLIB_CHANNEL_DATA_BUS_PARAM_LIMITS: i32 = 45;
 const CANLIB_CHANNEL_DATA_CLOCK_INFO: i32 = 46;
 const CAN_CHANNEL_CAP_FD: u32 = 0x0008_0000;
 const CAN_FD_MSG_FDF: u32 = 0x01_0000;
@@ -98,8 +99,7 @@ struct BusParamsTq {
 }
 
 impl BusParamsTq {
-    fn from_timing(timing: BitTiming, data_phase: bool) -> Self {
-        let prop = if data_phase { 0 } else { (timing.tseg1 / 2).min(timing.tseg1 - timing.sjw) };
+    fn from_timing(timing: BitTiming, prop: u32) -> Self {
         Self {
             tq: (1 + timing.tseg1 + timing.tseg2) as i32,
             phase1: (timing.tseg1 - prop) as i32,
@@ -116,6 +116,54 @@ impl BusParamsTq {
             && self.phase2 == timing.tseg2 as i32
             && self.sjw == timing.sjw as i32
             && self.prescaler == timing.brp as i32
+    }
+}
+
+// CANlib's kvBusParamLimits.
+#[repr(C)]
+#[derive(Default)]
+struct BusParamLimits {
+    version: i32,
+    nominal_min: BusParamsTq,
+    nominal_max: BusParamsTq,
+    data_min: BusParamsTq,
+    data_max: BusParamsTq,
+}
+
+#[derive(Clone, Copy)]
+struct TqLimits {
+    min: BusParamsTq,
+    max: BusParamsTq,
+}
+
+impl TqLimits {
+    fn timing_limits(self, data: bool) -> TimingLimits {
+        let min_prop = if data { 0 } else { self.min.prop as u32 };
+        let max_prop = if data { 0 } else { self.max.prop as u32 };
+        TimingLimits {
+            brp: (self.min.prescaler as u32, self.max.prescaler as u32),
+            tseg1: (self.min.phase1 as u32 + min_prop, self.max.phase1 as u32 + max_prop),
+            tseg2: (self.min.phase2 as u32, self.max.phase2 as u32),
+            brp_inc: 1,
+            max_sjw: self.max.sjw.min(self.max.phase1) as u32,
+            min_prop,
+        }
+    }
+
+    fn nominal_propagation(self, timing: BitTiming) -> Option<u32> {
+        let min = (self.min.prop as u32).max(timing.tseg1.saturating_sub(self.max.phase1 as u32));
+        let max = (self.max.prop as u32).min(timing.tseg1.checked_sub(timing.sjw.max(self.min.phase1 as u32))?);
+        (min <= max).then(|| (timing.tseg1 / 2).clamp(min, max))
+    }
+}
+
+impl BusParamLimits {
+    fn phase(&self, data: bool) -> Option<TqLimits> {
+        let (min, max) = if data { (self.data_min, self.data_max) } else { (self.nominal_min, self.nominal_max) };
+        (min.prescaler >= 1 && min.phase1 >= 1 && min.phase2 >= 1 && min.sjw == 1 && min.prop >= 0
+            && max.prescaler >= min.prescaler && max.phase1 >= min.phase1 && max.phase2 >= min.phase2
+            && max.sjw >= min.sjw && max.prop >= min.prop && (!data || min.prop == 0))
+            .then_some(TqLimits { min, max })
     }
 }
 
@@ -178,7 +226,7 @@ unsafe impl Send for CanLib {}
 unsafe impl Sync for CanLib {}
 
 impl CanLib {
-    fn apply_calculated_timing(&self, handle: i32, selected: CalculatedTiming) -> Result<(), String> {
+    fn apply_calculated_timing(&self, handle: i32, selected: CalculatedTiming, limits: Option<&BusParamLimits>) -> Result<(), String> {
         let unavailable = "This CANlib driver cannot apply and verify calculated timing";
         let mismatch = "CANlib could not apply the selected timing exactly. Choose another option or use custom timing.";
         let check_status = |api, status| {
@@ -196,12 +244,18 @@ impl CanLib {
             return (self.read_timing(handle, false) == Some(timing_parameters(selected.nominal)))
                 .then_some(()).ok_or_else(|| mismatch.into());
         }
-        let nominal = BusParamsTq::from_timing(selected.nominal, false);
+        let timing = selected.nominal;
+        let prop = if let Some(limits) = limits.and_then(|limits| limits.phase(false)) {
+            limits.nominal_propagation(timing).ok_or(mismatch)?
+        } else {
+            (timing.tseg1 / 2).min(timing.tseg1 - timing.sjw)
+        };
+        let nominal = BusParamsTq::from_timing(timing, prop);
         let mut applied_nominal = BusParamsTq::default();
         if let Some(data) = selected.data {
             let (set, get) = self.set_bus_fd_tq.zip(self.get_bus_fd_tq).ok_or(unavailable)?;
             let mut applied_data = BusParamsTq::default();
-            check_status("canSetBusParamsFdTq", unsafe { set(handle, nominal, BusParamsTq::from_timing(data, true)) })?;
+            check_status("canSetBusParamsFdTq", unsafe { set(handle, nominal, BusParamsTq::from_timing(data, 0)) })?;
             check_status("canGetBusParamsFdTq", unsafe { get(handle, &mut applied_nominal, &mut applied_data) })?;
             if !applied_data.matches(data) { return Err(mismatch.into()); }
         } else {
@@ -234,6 +288,15 @@ impl CanLib {
             return Err(canlib_err(status));
         }
         clock.frequency_hz().ok_or_else(|| "invalid clock information".into())
+    }
+
+    fn bus_param_limits(&self, channel: i32) -> Option<BusParamLimits> {
+        let mut limits = BusParamLimits::default();
+        let status = unsafe {
+            (self.get_channel_data)(channel, CANLIB_CHANNEL_DATA_BUS_PARAM_LIMITS,
+                (&mut limits as *mut BusParamLimits).cast(), size_of::<BusParamLimits>())
+        };
+        (status == CAN_OK).then_some(limits)
     }
 
     fn clock_hz(&self, channel: i32, fd: bool) -> Result<u32, String> {
@@ -325,7 +388,7 @@ fn classical_timing_basis(controller_clock: Option<u32>) -> (u32, (u32, u32, u32
     }
 }
 
-fn calculated_options(settings: ChannelSettings, controller_clock: Result<u32, String>) -> Result<Vec<CalculatedTiming>, String> {
+fn calculated_options(settings: ChannelSettings, controller_clock: Result<u32, String>, controller_limits: Option<&BusParamLimits>) -> Result<Vec<CalculatedTiming>, String> {
     let fd = settings.mode == FrameFormat::Fd;
     let (clock, limits) = if fd {
         let clock = controller_clock.map_err(|error| format!("CANlib did not report the controller clock for this channel. {error}"))?;
@@ -333,10 +396,14 @@ fn calculated_options(settings: ChannelSettings, controller_clock: Result<u32, S
     } else {
         classical_timing_basis(controller_clock.ok())
     };
-    let nominal = timing_candidates(clock, settings.bitrate, TimingLimits::from_max(limits),
+    let nominal_limits = controller_limits.filter(|_| fd || clock != CLASSICAL_REFERENCE_CLOCK_HZ)
+        .and_then(|limits| limits.phase(false)).map_or_else(|| TimingLimits::from_max(limits), |limits| limits.timing_limits(false));
+    let nominal = timing_candidates(clock, settings.bitrate, nominal_limits,
         settings.timing.nominal, if fd { 800 } else { 700 });
     let data = if fd {
-        Some(timing_candidates(clock, settings.data_bitrate()?, TimingLimits::from_max(DATA_LIMITS),
+        let data_limits = controller_limits.and_then(|limits| limits.phase(true))
+            .map_or_else(|| TimingLimits::from_max(DATA_LIMITS), |limits| limits.timing_limits(true));
+        Some(timing_candidates(clock, settings.data_bitrate()?, data_limits,
             settings.timing.data, 800))
     } else {
         None
@@ -364,7 +431,7 @@ fn custom_timing_matches(bitrate: u32, timing: PhaseTiming, (rate, tseg1, tseg2,
         })
 }
 
-fn fd_timing(hz: u32, data_phase: bool, timing: PhaseTiming, clock: Option<u32>) -> Result<(c_long, u32, u32, u32), String> {
+fn fd_timing(hz: u32, data_phase: bool, timing: PhaseTiming, clock: Option<u32>, limits: Option<TqLimits>) -> Result<(c_long, u32, u32, u32), String> {
     let preset = match hz {
         500_000 => -1000,
         1_000_000 => -1001,
@@ -374,7 +441,9 @@ fn fd_timing(hz: u32, data_phase: bool, timing: PhaseTiming, clock: Option<u32>)
         _ => 0,
     };
     if preset != 0 && timing.is_auto() { return Ok((preset, 0, 0, 0)); }
-    let limits = if data_phase { DATA_LIMITS } else { NOMINAL_LIMITS };
+    let limits = limits.filter(|_| clock.is_some() && !timing.is_auto())
+        .map_or_else(|| TimingLimits::from_max(if data_phase { DATA_LIMITS } else { NOMINAL_LIMITS }),
+            |limits| limits.timing_limits(data_phase));
     let phase = if data_phase { "data" } else { "nominal" };
     let clock = clock.filter(|_| !timing.is_auto()).unwrap_or(80_000_000);
     solve_bit_timing(clock, hz, limits, timing, 800)
@@ -652,7 +721,7 @@ impl CanBackend for KvaserBackend {
             if self.lib.get_bus.is_none() {
                 return Err("This CANlib driver cannot verify calculated timing".into());
             }
-            return calculated_options(settings, Ok(CLASSICAL_REFERENCE_CLOCK_HZ));
+            return calculated_options(settings, Ok(CLASSICAL_REFERENCE_CLOCK_HZ), None);
         }
         let clock = self.lib.clock_hz(i32::from(index), fd);
         if !fd && self.lib.get_bus.is_none()
@@ -660,7 +729,7 @@ impl CanBackend for KvaserBackend {
         {
             return Err("This CANlib driver cannot verify calculated timing".into());
         }
-        calculated_options(settings, clock)
+        calculated_options(settings, clock, self.lib.bus_param_limits(i32::from(index)).as_ref())
     }
 
     fn open_channel(
@@ -679,21 +748,26 @@ impl CanBackend for KvaserBackend {
         } else {
             lib.clock_hz(idx, fd).ok()
         };
+        let limits = (!settings.timing.is_auto()).then(|| lib.bus_param_limits(idx)).flatten();
+        let nominal_limits = limits.as_ref().and_then(|limits| limits.phase(false));
         let data_bitrate = fd.then(|| settings.data_bitrate()).transpose()?;
         let configure = |handle| -> Result<(), String> {
             if let Some(selected) = settings.timing.calculated {
-                return lib.apply_calculated_timing(handle, selected);
+                return lib.apply_calculated_timing(handle, selected, limits.as_ref());
             }
             let data_timing = data_bitrate.map(|rate| {
                 let set_fd = lib.set_bus_fd.ok_or("Installed Kvaser CANlib driver does not expose CAN FD")?;
-                fd_timing(rate, true, settings.timing.data, clock).map(|timing| (set_fd, timing))
+                fd_timing(rate, true, settings.timing.data, clock, limits.as_ref().and_then(|limits| limits.phase(true)))
+                    .map(|timing| (set_fd, timing))
             }).transpose()?;
             let (freq, tseg1, tseg2, sjw) = if fd {
-                fd_timing(bitrate, false, settings.timing.nominal, clock)?
+                fd_timing(bitrate, false, settings.timing.nominal, clock, nominal_limits)?
             } else if settings.timing.nominal.is_auto() {
                 bitrate_params(bitrate).ok_or_else(|| format!("Cannot compute CANlib timing for {bitrate} bps"))?
             } else {
                 let (clock, limits) = classical_timing_basis(clock);
+                let limits = nominal_limits.filter(|_| clock != CLASSICAL_REFERENCE_CLOCK_HZ)
+                    .map_or_else(|| TimingLimits::from_max(limits), |limits| limits.timing_limits(false));
                 solve_bit_timing(clock, bitrate, limits, settings.timing.nominal, 700)
                     .map(|(_, tseg1, tseg2, sjw)| (bitrate as c_long, tseg1, tseg2, sjw))
                     .ok_or_else(|| format!("Cannot compute Kvaser nominal timing for {bitrate} bps with these settings"))?
@@ -822,17 +896,17 @@ mod tests {
             listen_only: false,
         };
         let clock = CanLib::read_clock(unsupported_clock, 0);
-        let options = calculated_options(settings, clock.clone()).unwrap();
+        let options = calculated_options(settings, clock.clone(), None).unwrap();
         let selected = options[0];
         assert_eq!(selected.clock_hz, 8_000_000);
         assert_eq!(timing_parameters(selected.nominal), (500_000, 13, 2, 1));
         assert_eq!(c200_registers(selected.nominal), (0x00, 0x1C));
 
-        let reported_clock = calculated_options(settings, Ok(80_000_000)).unwrap();
+        let reported_clock = calculated_options(settings, Ok(80_000_000), None).unwrap();
         assert_eq!(reported_clock[0].clock_hz, 80_000_000);
 
         let fd = ChannelSettings { mode: FrameFormat::Fd, ..settings };
-        let error = calculated_options(fd, clock).unwrap_err();
+        let error = calculated_options(fd, clock, None).unwrap_err();
         assert!(error.contains("CANlib did not report the controller clock"));
         assert!(error.contains("CANlib error -32"));
     }
@@ -840,18 +914,55 @@ mod tests {
     #[test]
     fn fd_overrides_apply_to_each_phase_without_replacing_automatic_presets() {
         let timing = PhaseTiming { sample_point: Some(750), sjw: Some(2) };
-        assert_eq!(fd_timing(500_000, false, PhaseTiming::default(), None).unwrap(), (-1000, 0, 0, 0));
-        assert_eq!(fd_timing(500_000, false, timing, Some(80_000_000)).unwrap(), (500_000, 119, 40, 2));
-        assert_eq!(fd_timing(2_000_000, true, timing, Some(80_000_000)).unwrap(), (2_000_000, 29, 10, 2));
-        assert!(fd_timing(2_000_000, true, PhaseTiming { sjw: Some(17), ..timing }, None).is_err());
+        assert_eq!(fd_timing(500_000, false, PhaseTiming::default(), None, None).unwrap(), (-1000, 0, 0, 0));
+        assert_eq!(fd_timing(500_000, false, timing, Some(80_000_000), None).unwrap(), (500_000, 119, 40, 2));
+        assert_eq!(fd_timing(2_000_000, true, timing, Some(80_000_000), None).unwrap(), (2_000_000, 29, 10, 2));
+        assert!(fd_timing(2_000_000, true, PhaseTiming { sjw: Some(17), ..timing }, None, None).is_err());
+    }
+
+    #[test]
+    fn fd_timing_respects_the_adapters_reported_segments_and_sjw() {
+        let limits = BusParamLimits {
+            version: 2,
+            nominal_min: BusParamsTq { phase1: 1, phase2: 2, sjw: 1, prop: 1, prescaler: 1, tq: 0 },
+            nominal_max: BusParamsTq { phase1: 32, phase2: 32, sjw: 32, prop: 64, prescaler: 1024, tq: 0 },
+            data_min: BusParamsTq { phase1: 1, phase2: 2, sjw: 1, prop: 0, prescaler: 1, tq: 0 },
+            data_max: BusParamsTq { phase1: 8, phase2: 8, sjw: 8, prop: 31, prescaler: 1024, tq: 0 },
+        };
+        let settings = ChannelSettings {
+            mode: FrameFormat::Fd,
+            bitrate: 500_000,
+            data_bitrate: Some(2_000_000),
+            timing: Default::default(),
+            listen_only: false,
+        };
+        let nominal_limits = limits.phase(false).unwrap();
+        let options = calculated_options(settings, Ok(80_000_000), Some(&limits)).unwrap();
+        assert!(!options.is_empty());
+        for option in options {
+            let prop = nominal_limits.nominal_propagation(option.nominal).unwrap();
+            let nominal = BusParamsTq::from_timing(option.nominal, prop);
+            let data = BusParamsTq::from_timing(option.data.unwrap(), 0);
+            assert!((1..=64).contains(&nominal.prop));
+            assert!((nominal.sjw..=32).contains(&nominal.phase1));
+            assert!((2..=32).contains(&nominal.phase2));
+            assert!((data.sjw..=8).contains(&data.phase1));
+            assert!((2..=8).contains(&data.phase2));
+            assert_eq!(nominal.prescaler, data.prescaler);
+        }
+
+        let target = PhaseTiming { sample_point: Some(800), sjw: Some(2) };
+        assert_eq!(fd_timing(2_000_000, true, target, Some(80_000_000), limits.phase(true)).unwrap(), (2_000_000, 7, 2, 2));
+        let too_wide = PhaseTiming { sjw: Some(9), ..target };
+        assert!(fd_timing(2_000_000, true, too_wide, Some(80_000_000), limits.phase(true)).is_err());
     }
 
     #[test]
     fn calculated_canlib_timing_encodes_and_checks_the_prescaler() {
         let nominal = BitTiming { bitrate: 500_000, brp: 2, tseg1: 63, tseg2: 16, sjw: 16 };
         let data = BitTiming { bitrate: 2_000_000, brp: 2, tseg1: 15, tseg2: 4, sjw: 4 };
-        let encoded_nominal = BusParamsTq::from_timing(nominal, false);
-        let encoded_data = BusParamsTq::from_timing(data, true);
+        let encoded_nominal = BusParamsTq::from_timing(nominal, 31);
+        let encoded_data = BusParamsTq::from_timing(data, 0);
 
         assert!(encoded_nominal.phase1 >= encoded_nominal.sjw);
         assert_eq!(encoded_data.prop, 0);

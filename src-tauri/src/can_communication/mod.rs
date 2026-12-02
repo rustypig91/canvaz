@@ -187,12 +187,11 @@ impl ChannelCapabilities {
 fn solve_bit_timing(
     clock_hz: u32,
     bitrate: u32,
-    (max_brp, max_tseg1, max_tseg2, max_sjw): (u32, u32, u32, u32),
+    limits: TimingLimits,
     timing: PhaseTiming,
     default_sample_point: u16,
 ) -> Option<(u32, u32, u32, u32)> {
-    let (timing, _) = timing_candidates(clock_hz, bitrate, TimingLimits::from_max((max_brp, max_tseg1, max_tseg2, max_sjw)),
-        timing, default_sample_point).into_iter().next()?;
+    let (timing, _) = timing_candidates(clock_hz, bitrate, limits, timing, default_sample_point).into_iter().next()?;
     Some((timing.brp, timing.tseg1, timing.tseg2, timing.sjw))
 }
 
@@ -203,12 +202,13 @@ struct TimingLimits {
     tseg2: (u32, u32),
     brp_inc: u32,
     max_sjw: u32,
+    min_prop: u32,
 }
 
 #[cfg(any(feature = "kvaser", feature = "pcan"))]
 impl TimingLimits {
     fn from_max((brp, tseg1, tseg2, max_sjw): (u32, u32, u32, u32)) -> Self {
-        Self { brp: (1, brp), tseg1: (1, tseg1), tseg2: (1, tseg2), brp_inc: 1, max_sjw }
+        Self { brp: (1, brp), tseg1: (1, tseg1), tseg2: (1, tseg2), brp_inc: 1, max_sjw, min_prop: 0 }
     }
 }
 
@@ -233,7 +233,7 @@ fn timing_candidates(
         .rev()
         .filter_map(|tq| {
             let brp = divisor / tq;
-            let first = (min_segment.max(limits.tseg1.0) + 1).max(tq.saturating_sub(limits.tseg2.1));
+            let first = ((min_segment + limits.min_prop).max(limits.tseg1.0) + 1).max(tq.saturating_sub(limits.tseg2.1));
             let last = tq.saturating_sub(min_segment.max(limits.tseg2.0)).min(limits.tseg1.1 + 1);
             if !(limits.brp.0..=limits.brp.1).contains(&brp)
                 || brp % limits.brp_inc != 0 || divisor % tq != 0 || first > last
@@ -244,7 +244,7 @@ fn timing_candidates(
             let tseg1 = sample - 1;
             let tseg2 = tq - sample;
             let error = f64::from((sample * 1000).abs_diff(tq * point)) / f64::from(tq);
-            let sjw = timing.sjw.unwrap_or_else(|| tseg1.min(tseg2).min(limits.max_sjw));
+            let sjw = timing.sjw.unwrap_or_else(|| (tseg1 - limits.min_prop).min(tseg2).min(limits.max_sjw));
             timing.sample_point_matches(error).then_some((BitTiming { bitrate, brp, tseg1, tseg2, sjw }, error))
         })
         .collect();

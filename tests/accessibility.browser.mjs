@@ -26,6 +26,7 @@ try {
     await page.addInitScript(() => {
         const signal = { name: "Speed", message_id: 123, message_name: "Engine", start_bit: 0, length: 8,
             little_endian: true, signed: false, factor: 1, offset: 0, min: 0, max: 255, unit: "km/h", enum_values: [] };
+        let fdTimingRequests = 0;
         window.__TAURI_INTERNALS__ = {
             metadata: { currentWindow: { label: "main" } },
             transformCallback: () => 1,
@@ -47,12 +48,14 @@ try {
                     if (args.timing.nominal?.sample_point === 875) {
                         throw "CANlib did not report the controller clock for this channel";
                     }
-                    return [
+                    const options = [
                         { clock_hz: 60000000, nominal: { bitrate: 500000, brp: 2, tseg1: 47, tseg2: 12, sjw: 4 },
                             data: { bitrate: 3000000, brp: 1, tseg1: 15, tseg2: 4, sjw: 2 } },
                         { clock_hz: 60000000, nominal: { bitrate: 500000, brp: 4, tseg1: 23, tseg2: 6, sjw: 4 },
                             data: { bitrate: 3000000, brp: 2, tseg1: 7, tseg2: 2, sjw: 2 } },
                     ];
+                    // Field order can differ between a saved project and a freshly calculated option.
+                    return fdTimingRequests++ === 0 ? options : options.map(({ clock_hz, nominal, data }) => ({ data, nominal, clock_hz }));
                 }
                 if (command === "create_channel") return { handle: 1, backend: "socketcan", available: true };
                 if (command === "plugin:dialog|open") return "keyboard.dbc";
