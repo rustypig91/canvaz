@@ -67,6 +67,7 @@ type FnGetCount = unsafe extern "system" fn(*mut i32) -> i32;
 type FnOpen = unsafe extern "system" fn(i32, i32) -> i32;
 type FnClose = unsafe extern "system" fn(i32) -> i32;
 type FnSetBus = unsafe extern "system" fn(i32, c_long, u32, u32, u32, u32, u32) -> i32;
+type FnSetBusC200 = unsafe extern "system" fn(i32, u8, u8) -> i32;
 type FnSetBusFd = unsafe extern "system" fn(i32, c_long, u32, u32, u32) -> i32;
 type FnGetBus = unsafe extern "system" fn(i32, *mut c_long, *mut u32, *mut u32, *mut u32, *mut u32, *mut u32) -> i32;
 type FnGetBusFd = unsafe extern "system" fn(i32, *mut c_long, *mut u32, *mut u32, *mut u32) -> i32;
@@ -90,15 +91,33 @@ struct ClockInfo {
     accuracy_ppm: i32,
 }
 
+impl ClockInfo {
+    fn frequency_hz(&self) -> Option<u32> {
+        if self.numerator <= 0 || self.denominator <= 0 {
+            return None;
+        }
+        let scale = 10u64.checked_pow(self.power_of_ten.unsigned_abs())?;
+        let (mut numerator, mut denominator) = (self.numerator as u64, self.denominator as u64);
+        if self.power_of_ten >= 0 {
+            numerator = numerator.checked_mul(scale)?;
+        } else {
+            denominator = denominator.checked_mul(scale)?;
+        }
+        (numerator % denominator == 0).then(|| u32::try_from(numerator / denominator).ok()).flatten()
+    }
+}
+
 struct CanLib {
     _lib: Library,
     init: FnInit,
     unload: FnUnload,
     get_count: FnGetCount,
     get_channel_data: FnGetChannelData,
+    get_handle_data: Option<FnGetChannelData>,
     open: FnOpen,
     close: FnClose,
     set_bus: FnSetBus,
+    set_bus_c200: Option<FnSetBusC200>,
     set_bus_fd: Option<FnSetBusFd>,
     get_bus: Option<FnGetBus>,
     get_bus_fd: Option<FnGetBusFd>,
@@ -130,22 +149,31 @@ impl CanLib {
         (status == CAN_OK).then_some((rate, tseg1, tseg2, sjw))
     }
 
-    fn clock_hz(&self, channel: i32) -> Option<u32> {
+    fn read_clock(query: FnGetChannelData, identifier: i32) -> Result<u32, String> {
         let mut clock = ClockInfo::default();
         let status = unsafe {
-            (self.get_channel_data)(channel, CANLIB_CHANNEL_DATA_CLOCK_INFO, (&mut clock as *mut ClockInfo).cast(), size_of::<ClockInfo>())
+            query(identifier, CANLIB_CHANNEL_DATA_CLOCK_INFO, (&mut clock as *mut ClockInfo).cast(), size_of::<ClockInfo>())
         };
-        if status != CAN_OK || clock.numerator <= 0 || clock.denominator <= 0 {
-            return None;
+        if status != CAN_OK {
+            return Err(canlib_err(status));
         }
-        let scale = 10u64.checked_pow(clock.power_of_ten.unsigned_abs())?;
-        let (mut numerator, mut denominator) = (clock.numerator as u64, clock.denominator as u64);
-        if clock.power_of_ten >= 0 {
-            numerator = numerator.checked_mul(scale)?;
-        } else {
-            denominator = denominator.checked_mul(scale)?;
-        }
-        (numerator % denominator == 0).then(|| u32::try_from(numerator / denominator).ok()).flatten()
+        clock.frequency_hz().ok_or_else(|| "invalid clock information".into())
+    }
+
+    fn clock_hz(&self, channel: i32, fd: bool) -> Result<u32, String> {
+        Self::read_clock(self.get_channel_data, channel).or_else(|channel_error| {
+            let Some(get) = self.get_handle_data else { return Err(channel_error) };
+            // Use the handle-based query illustrated in the CANlib guide. The
+            // probe has no init access and is never brought on-bus.
+            let flags = CAN_OPEN_ACCEPT_VIRTUAL | CAN_OPEN_NO_INIT_ACCESS | if fd { CAN_OPEN_FD } else { 0 };
+            let handle = unsafe { (self.open)(channel, flags) };
+            if handle < 0 {
+                return Err(format!("canGetChannelData: {channel_error}. canOpenChannel: {}", canlib_err(handle)));
+            }
+            let result = Self::read_clock(get, handle);
+            unsafe { (self.close)(handle) };
+            result.map_err(|handle_error| format!("canGetChannelData: {channel_error}. canGetHandleData: {handle_error}"))
+        })
     }
 
     fn load() -> Result<Arc<Self>, String> {
@@ -165,9 +193,11 @@ impl CanLib {
                 unload,
                 get_count: sym!(b"canGetNumberOfChannels\0", FnGetCount),
                 get_channel_data: sym!(b"canGetChannelData\0", FnGetChannelData),
+                get_handle_data: lib.get::<FnGetChannelData>(b"canGetHandleData\0").ok().map(|symbol| *symbol),
                 open: sym!(b"canOpenChannel\0", FnOpen),
                 close: sym!(b"canClose\0", FnClose),
                 set_bus: sym!(b"canSetBusParams\0", FnSetBus),
+                set_bus_c200: lib.get::<FnSetBusC200>(b"canSetBusParamsC200\0").ok().map(|symbol| *symbol),
                 set_bus_fd: lib.get::<FnSetBusFd>(b"canSetBusParamsFd\0").ok().map(|symbol| *symbol),
                 get_bus: lib.get::<FnGetBus>(b"canGetBusParams\0").ok().map(|symbol| *symbol),
                 get_bus_fd: lib.get::<FnGetBusFd>(b"canGetBusParamsFd\0").ok().map(|symbol| *symbol),
@@ -205,6 +235,41 @@ fn bitrate_params(hz: u32) -> Option<(c_long, u32, u32, u32)> {
 const NOMINAL_LIMITS: (u32, u32, u32, u32) = (1024, 256, 128, 128);
 const DATA_LIMITS: (u32, u32, u32, u32) = (1024, 32, 16, 16);
 const LEGACY_LIMITS: (u32, u32, u32, u32) = (64, 16, 8, 4);
+// CANlib's 82C200 timing uses a 16 MHz reference oscillator divided by two.
+const CLASSICAL_REFERENCE_CLOCK_HZ: u32 = 8_000_000;
+
+fn classical_timing_basis(controller_clock: Option<u32>) -> (u32, (u32, u32, u32, u32)) {
+    match controller_clock {
+        Some(clock) if clock > 16_000_000 => (clock, NOMINAL_LIMITS),
+        _ => (CLASSICAL_REFERENCE_CLOCK_HZ, LEGACY_LIMITS),
+    }
+}
+
+fn calculated_options(settings: ChannelSettings, controller_clock: Result<u32, String>) -> Result<Vec<CalculatedTiming>, String> {
+    let fd = settings.mode == FrameFormat::Fd;
+    let (clock, limits) = if fd {
+        let clock = controller_clock.map_err(|error| format!("CANlib did not report the controller clock for this channel. {error}"))?;
+        (clock, NOMINAL_LIMITS)
+    } else {
+        classical_timing_basis(controller_clock.ok())
+    };
+    let nominal = timing_candidates(clock, settings.bitrate, TimingLimits::from_max(limits),
+        settings.timing.nominal, if fd { 800 } else { 700 });
+    let data = if fd {
+        Some(timing_candidates(clock, settings.data_bitrate()?, TimingLimits::from_max(DATA_LIMITS),
+            settings.timing.data, 800))
+    } else {
+        None
+    };
+    // CANlib's explicit FD timing requires the same prescaler for both phases.
+    Ok(rank_timing_options(clock, &nominal, data.as_deref(), true))
+}
+
+fn c200_registers(timing: BitTiming) -> (u8, u8) {
+    let btr0 = ((timing.sjw - 1) << 6) | (timing.brp - 1);
+    let btr1 = ((timing.tseg2 - 1) << 4) | (timing.tseg1 - 1);
+    (btr0 as u8, btr1 as u8)
+}
 
 fn timing_parameters(timing: BitTiming) -> (c_long, u32, u32, u32) {
     (timing.bitrate as c_long, timing.tseg1, timing.tseg2, timing.sjw)
@@ -285,6 +350,8 @@ fn canlib_err(status: i32) -> String {
         -8 => "not properly initialized",
         -9 => "out of handles",
         -10 => "invalid handle",
+        -19 => "operation not supported by hardware or firmware",
+        -32 => "operation not implemented",
         _ => "unknown error",
     };
     format!("CANlib error {status} ({desc})")
@@ -500,23 +567,7 @@ impl CanBackend for KvaserBackend {
         if self.lib.get_bus.is_none() || (fd && self.lib.get_bus_fd.is_none()) {
             return Err("This CANlib driver cannot verify calculated timing".into());
         }
-        let controller_clock = self.lib.clock_hz(i32::from(index))
-            .ok_or("CANlib did not report the controller clock for this channel")?;
-        let (clock, limits) = if !fd && controller_clock <= 16_000_000 {
-            (8_000_000, LEGACY_LIMITS)
-        } else {
-            (controller_clock, NOMINAL_LIMITS)
-        };
-        let nominal = timing_candidates(clock, settings.bitrate, TimingLimits::from_max(limits),
-            settings.timing.nominal, if fd { 800 } else { 700 });
-        let data = if fd {
-            Some(timing_candidates(clock, settings.data_bitrate()?, TimingLimits::from_max(DATA_LIMITS),
-                settings.timing.data, 800))
-        } else {
-            None
-        };
-        // CANlib's explicit FD timing requires the same prescaler for both phases.
-        Ok(rank_timing_options(clock, &nominal, data.as_deref(), true))
+        calculated_options(settings, self.lib.clock_hz(i32::from(index), fd))
     }
 
     fn open_channel(
@@ -530,7 +581,11 @@ impl CanBackend for KvaserBackend {
         let lib = &self.lib;
         let idx = i32::from(index);
         let fd = settings.mode == FrameFormat::Fd;
-        let clock = if settings.timing.is_auto() { None } else { lib.clock_hz(idx) };
+        let clock = if settings.timing.is_auto() || settings.timing.calculated.is_some() {
+            None
+        } else {
+            lib.clock_hz(idx, fd).ok()
+        };
         let data_bitrate = fd.then(|| settings.data_bitrate()).transpose()?;
         let data_timing = if let Some(data_bitrate) = data_bitrate {
             let set_fd = lib.set_bus_fd.ok_or("Installed Kvaser CANlib driver does not expose CAN FD")?;
@@ -550,11 +605,7 @@ impl CanBackend for KvaserBackend {
         } else if settings.timing.nominal.is_auto() {
             bitrate_params(bitrate).ok_or_else(|| format!("Cannot compute CANlib timing for {bitrate} bps"))?
         } else {
-            let (clock, limits) = match clock {
-                Some(clock) if clock > 16_000_000 => (clock, NOMINAL_LIMITS),
-                // Legacy SJA1000 timing uses a 16 MHz oscillator divided by two.
-                _ => (8_000_000, LEGACY_LIMITS),
-            };
+            let (clock, limits) = classical_timing_basis(clock);
             solve_bit_timing(clock, bitrate, limits, settings.timing.nominal, 700)
                 .map(|(_, tseg1, tseg2, sjw)| (bitrate as c_long, tseg1, tseg2, sjw))
                 .ok_or_else(|| format!("Cannot compute Kvaser nominal timing for {bitrate} bps with these settings"))?
@@ -592,10 +643,16 @@ impl CanBackend for KvaserBackend {
         if tx_raw < 0 {
             return Err(format!("Failed to open Kvaser channel {idx} (TX, {:?}): {}", settings.mode, canlib_err(tx_raw)).into());
         }
-        let s = unsafe { (lib.set_bus)(tx_raw, freq, tseg1, tseg2, sjw, 1, 0) };
+        let reference_timing = settings.timing.calculated.filter(|selected| !fd && selected.clock_hz == CLASSICAL_REFERENCE_CLOCK_HZ);
+        let (s, api) = if let Some((selected, set_c200)) = reference_timing.zip(lib.set_bus_c200) {
+            let (btr0, btr1) = c200_registers(selected.nominal);
+            (unsafe { set_c200(tx_raw, btr0, btr1) }, "canSetBusParamsC200")
+        } else {
+            (unsafe { (lib.set_bus)(tx_raw, freq, tseg1, tseg2, sjw, 1, 0) }, "canSetBusParams")
+        };
         if s < CAN_OK {
             unsafe { (lib.close)(tx_raw) };
-            return Err(format!("canSetBusParams failed: {}", canlib_err(s)).into());
+            return Err(format!("{api} failed: {}", canlib_err(s)).into());
         }
         if let Some((set_fd, (freq, tseg1, tseg2, sjw))) = data_timing {
             let status = unsafe { set_fd(tx_raw, freq, tseg1, tseg2, sjw) };
@@ -671,6 +728,38 @@ impl CanBackend for KvaserBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_controller_clock_uses_c200_reference_for_classical_can() {
+        unsafe extern "system" fn unsupported_clock(_: i32, _: i32, _: *mut u8, _: usize) -> i32 {
+            -32 // canERR_NOT_IMPLEMENTED
+        }
+
+        let settings = ChannelSettings {
+            mode: FrameFormat::Classical,
+            bitrate: 500_000,
+            data_bitrate: None,
+            timing: super::super::ChannelTiming {
+                nominal: PhaseTiming { sample_point: Some(875), sjw: Some(1) },
+                ..Default::default()
+            },
+            listen_only: false,
+        };
+        let clock = CanLib::read_clock(unsupported_clock, 0);
+        let options = calculated_options(settings, clock.clone()).unwrap();
+        let selected = options[0];
+        assert_eq!(selected.clock_hz, 8_000_000);
+        assert_eq!(timing_parameters(selected.nominal), (500_000, 13, 2, 1));
+        assert_eq!(c200_registers(selected.nominal), (0x00, 0x1C));
+
+        let reported_clock = calculated_options(settings, Ok(80_000_000)).unwrap();
+        assert_eq!(reported_clock[0].clock_hz, 80_000_000);
+
+        let fd = ChannelSettings { mode: FrameFormat::Fd, ..settings };
+        let error = calculated_options(fd, clock).unwrap_err();
+        assert!(error.contains("CANlib did not report the controller clock"));
+        assert!(error.contains("CANlib error -32"));
+    }
 
     #[test]
     fn fd_overrides_apply_to_each_phase_without_replacing_automatic_presets() {

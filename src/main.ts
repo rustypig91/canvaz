@@ -2122,6 +2122,8 @@ async function openCalculatedTimingDialog() {
                 const phase = preview.value === "data" ? option.data! : option.nominal;
                 const samplePoint = 100 * (1 + phase.tseg1) / (1 + phase.tseg1 + phase.tseg2);
                 const tqNs = 1_000_000_000 * phase.brp / option.clock_hz;
+                const clockMhz = option.clock_hz / 1_000_000;
+                const referenceClock = dialogTimingInterface?.backend === "kvaser" && mode === "classical" && clockMhz === 8;
                 const row = rows.appendChild(document.createElement("tr"));
                 const first = row.insertCell();
                 const label = first.appendChild(document.createElement("label"));
@@ -2133,7 +2135,7 @@ async function openCalculatedTimingDialog() {
                 radio.onchange = () => { selected = index; };
                 label.append(String(index + 1));
                 for (const value of [
-                    option.clock_hz / 1_000_000, phase.bitrate.toLocaleString(), `${samplePoint.toFixed(2)}%`,
+                    referenceClock ? `${clockMhz} (reference)` : clockMhz, phase.bitrate.toLocaleString(), `${samplePoint.toFixed(2)}%`,
                     Number(tqNs.toFixed(3)), phase.brp, phase.tseg1, phase.tseg2, phase.sjw,
                 ]) row.insertCell().textContent = String(value);
             });

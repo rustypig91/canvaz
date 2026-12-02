@@ -35,8 +35,13 @@ try {
                     { name: "Kvaser test channel", backend: "kvaser", capabilities: { fd: true, external_timing: false } },
                 ];
                 if (command === "timing_options") {
-                    if (args.name !== "Kvaser test channel" || args.backend !== "kvaser"
-                        || args.mode !== "fd" || args.bitrate !== 500000 || args.dataBitrate !== 3000000) {
+                    if (args.name !== "Kvaser test channel" || args.backend !== "kvaser" || args.bitrate !== 500000) {
+                        throw new Error("Timing options used the wrong channel or nominal bitrate");
+                    }
+                    if (args.mode === "classical") {
+                        return [{ clock_hz: 8000000, nominal: { bitrate: 500000, brp: 1, tseg1: 13, tseg2: 2, sjw: 1 }, data: null }];
+                    }
+                    if (args.mode !== "fd" || args.dataBitrate !== 3000000) {
                         throw new Error("Timing options used the wrong channel or bitrates");
                     }
                     if (args.timing.nominal?.sample_point === 875) {
@@ -80,6 +85,16 @@ try {
     await page.keyboard.press("Enter");
     await focused("#select-iface");
     await page.keyboard.press("ArrowDown");
+    await tabTo("#advanced-timing > summary");
+    await page.keyboard.press("Enter");
+    await tabTo("#btn-timing-options");
+    await page.keyboard.press("Enter");
+    await page.waitForSelector("#timing-options-rows tr");
+    assert.equal(await page.locator("#timing-options-rows td").nth(1).textContent(), "8 (reference)");
+    await page.keyboard.press("Escape");
+    await tabTo("#advanced-timing > summary");
+    await page.keyboard.press("Enter");
+
     await tabTo("#select-can-mode");
     await page.keyboard.press("End");
     await tabTo("#select-data-bitrate");
