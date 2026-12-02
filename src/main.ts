@@ -2041,8 +2041,10 @@ function updateChannelTimingInDialog() {
     if (dialogTimingKey !== null && dialogTimingKey !== key) dialogCalculatedTiming = undefined;
     dialogTimingKey = key;
     document.getElementById("btn-clear-timing-option")!.hidden = !dialogCalculatedTiming;
-    document.getElementById("advanced-timing-status")!.textContent =
+    const status = document.getElementById("advanced-timing-status")!;
+    const timingSummary =
         dialogCalculatedTiming ? "Calculated option selected" : targets.nominal || targets.data ? "Overrides set" : "Automatic";
+    if (status.textContent !== timingSummary) status.textContent = timingSummary;
     document.getElementById("error-can-timing")!.textContent = "";
 }
 
@@ -2099,6 +2101,7 @@ async function openCalculatedTimingDialog() {
         chooser.close();
         document.getElementById("input-nominal-sample-point")!.focus();
     };
+    apply.hidden = true;
     apply.disabled = true;
     results.hidden = true;
     status.textContent = "Calculating timing options…";
@@ -2141,13 +2144,16 @@ async function openCalculatedTimingDialog() {
         render();
         status.textContent = "";
         results.hidden = false;
-        apply.disabled = false;
         apply.onclick = () => {
             if (!current()) return;
             dialogCalculatedTiming = options[selected];
             updateChannelTimingInDialog();
             chooser.close();
+            const saveLabel = document.getElementById("btn-channel-apply")!.textContent;
+            document.getElementById("advanced-timing-status")!.textContent = `Timing selected. Select ${saveLabel} to save it.`;
         };
+        apply.disabled = false;
+        apply.hidden = false;
     } catch (error) {
         if (!current()) return;
         const heading = document.createElement("strong");

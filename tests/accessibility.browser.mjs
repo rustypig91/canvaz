@@ -127,10 +127,11 @@ try {
     await tabTo('#timing-options-rows input:checked');
     await page.keyboard.press("ArrowDown");
     assert.equal(await timingRows.nth(1).locator("input").isChecked(), true);
+    assert.equal(await page.locator("#btn-use-timing-option").textContent(), "Use selected timing");
     await tabTo("#btn-use-timing-option");
     await page.keyboard.press("Enter");
     await page.waitForSelector("#dialog-timing-options:not([open])", { state: "hidden" });
-    assert.equal(await page.locator("#advanced-timing-status").textContent(), "Calculated option selected");
+    assert.equal(await page.locator("#advanced-timing-status").textContent(), "Timing selected. Select Add channel to save it.");
     await tabTo("#btn-timing-options");
     await page.keyboard.press("Enter");
     await page.waitForSelector("#timing-options-results:not([hidden])");
@@ -148,6 +149,7 @@ try {
     assert.match(timingStatus, /CANlib did not report the controller clock/);
     assert.match(timingStatus, /Use custom timing.*blank for automatic timing/);
     assert.equal(await page.locator("#timing-options-results").isVisible(), false);
+    assert.equal(await page.locator("#btn-use-timing-option").isVisible(), false);
     assert.equal(await page.locator("#btn-use-timing-option").isDisabled(), true);
     await tabTo("#btn-use-custom-timing");
     await page.keyboard.press("Enter");
