@@ -21,7 +21,7 @@ function harness(names, globals = {}) {
         channelDialogGeneration: 0,
         nextChannelOpenAttempt: 0, traceAppendRenderPending: false, tracePendingAppend: [], traceSeenNoMsg: false,
         lastTraceSequence: 0, clearedTraceSequence: 0, pendingTraceClear: null, viewPaused: false, signalLastSequences: new Map(),
-        appStartTime: 0, stoppedPlotWindowEnd: 0, plotPanes: [], tracePlots: new Map(), ...globals,
+        appStartTime: 0, stoppedPlotWindowEnd: 0, plotPanes: [], tracePlots: new Map(), tracePlotPause: null, ...globals,
     });
     vm.runInContext(code, context);
     return context;
@@ -931,8 +931,9 @@ test("the paused DBC sidebar keeps its signal definitions and values across reco
         set innerHTML(html) { this.html = html; this.children = []; }, get innerHTML() { return this.html; },
     });
     const tree = makeElement();
-    const ctx = harness(["snapshotPlotPanes", "renderDbcTree", "resumeFromPause", "plotKey"], {
+    const ctx = harness(["snapshotPlotPanes", "renderDbcTree", "resumeFromPause", "plotKey", "plotWindowEnd"], {
         channels: new Map([[1, channel]]), selectedChannel: 1, sidebarSnapshot: null, viewPaused: true, appStartTime: 0,
+        appRunning: true,
         document: { createElement: makeElement, getElementById: id => id === "dbc-tree" ? tree : { value: "Status" } },
         signalLastValues: new Map([["dbc:1::1::291::Voltage", 12]]), signalLastRaw: new Map(),
         signalMinValues: new Map(), signalMaxValues: new Map(), signalValueEls: new Map(), signalRangeEls: new Map(),
@@ -1751,6 +1752,38 @@ test("an inline plot opened after Stop shows samples in the stopped capture's wi
     // Scalar colors keep Chart.js point options shareable on each live update.
     assert.equal(borderColor, "red");
     assert.equal(pointBackgroundColor, "red");
+});
+
+test("an inline plot opened during a pause uses the frozen window and sample boundary", async () => {
+    let now = 120_100;
+    const makeElement = () => ({ dataset: {}, appendChild() {} });
+    const signalRow = { cells: [], classList: { add() {} }, after() {} };
+    const ctx = harness(["snapshotPlotPanes", "toggleTracePlot", "plotWindowEnd", "mergePlotHistory", "plotScaleStyle", "plotDatasetColors"], {
+        appRunning: true, appStartTime: 100, windowSizeSec: 60, viewPaused: true, lastTraceSequence: 10,
+        Date: { now: () => now }, traceMode: "overwrite", sidebarSnapshot: null,
+        channels: new Map(), signalLastValues: new Map(), signalLastRaw: new Map(),
+        signalMinValues: new Map(), signalMaxValues: new Map(),
+        plotColors: { series: ["red"], border: "gray", grid: "gray", ticks: "black" },
+        document: { createElement: makeElement }, plotKey: () => "sample",
+        Chart: class { constructor(_canvas, config) { Object.assign(this, config); } update() {} },
+        invoke: async () => [
+            { sequence: 10, timestamp_ms: 100_100, value: 42 },
+            // A later frame may have an earlier timestamp than the pause.
+            { sequence: 11, timestamp_ms: 110_100, value: 72 },
+        ],
+        rebuildTracePlotKeys() {}, startTracePlotLoop() {},
+    });
+    ctx.snapshotPlotPanes();
+    now = 180_100;
+    ctx.lastTraceSequence = 11;
+
+    await ctx.toggleTracePlot(signalRow, 1, 0x123, { name: "Status" }, 2);
+
+    const [plot] = ctx.tracePlots.values();
+    const { min, max } = plot.chart.options.scales.x;
+    assert.deepEqual([min, max], [60, 120]);
+    assert.deepEqual(Array.from(plot.chart.data.datasets[0].data, point => point.sequence), [10]);
+    assert.deepEqual(Array.from(plot.data, point => point.sequence), [10, 11]);
 });
 
 test("a failed local reopen keeps delayed frames from the previous connection", async () => {

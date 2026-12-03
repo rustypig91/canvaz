@@ -813,6 +813,7 @@ function resetAllZoom() {
 }
 
 function snapshotPlotPanes() {
+    tracePlotPause = { windowEnd: plotWindowEnd(), lastSequence: lastTraceSequence };
     for (const pane of plotPanes) {
         const seriesArray = [...pane.series.values()];
         for (let i = 0; i < seriesArray.length; i++) {
@@ -7282,6 +7283,7 @@ interface TracePlot extends PlotSamples {
 
 // Keyed by the plot's own <tr> inside the expansion's signal table.
 const tracePlots = new Map<HTMLTableRowElement, TracePlot>();
+let tracePlotPause: { windowEnd: number; lastSequence: number } | null = null;
 // Membership test used in the hot per-frame decode loop.
 let tracePlotSigKeys = new Set<string>();
 let tracePlotRaf: number | null = null;
@@ -7383,15 +7385,15 @@ async function toggleTracePlot(sigRow: HTMLTableRowElement, handle: number, msgI
 
     const sigKey = plotKey(handle, msgId, sig.name, dbcRevision);
     const data: PlotPoint[] = [];
-    const initialPausedData: PlotPoint[] | undefined = viewPaused ? [] : undefined;
-    const now = plotWindowEnd();
+    const openingPause = viewPaused ? tracePlotPause : null;
+    const now = openingPause?.windowEnd ?? plotWindowEnd();
     const xStyle = plotScaleStyle();
     const chart = new Chart(canvas, {
         type: "line",
         data: {
             datasets: [{
                 label: sig.name,
-                data: initialPausedData ?? data,
+                data: openingPause ? [] : data,
                 ...plotDatasetColors(0),
                 backgroundColor: "transparent",
                 borderWidth: 1.5,
@@ -7439,10 +7441,13 @@ async function toggleTracePlot(sigRow: HTMLTableRowElement, handle: number, msgI
         if (tracePlots.get(plotTr) !== tp) return; // closed while awaiting
         mergePlotHistory(tp, history, captureStart, firstSequence);
         const dataset = tp.chart.data.datasets[0];
-        // A plot opened during a pause can show its initial history. If the
-        // view froze while the request was pending, keep the existing snapshot.
-        if (viewPaused && dataset.data !== initialPausedData) return;
-        dataset.data = viewPaused ? tp.data.slice() : tp.data;
+        if (viewPaused) {
+            // A newer pause already froze the chart while history was loading.
+            if (!openingPause || openingPause !== tracePlotPause) return;
+            dataset.data = tp.data.filter(point => point.sequence <= openingPause.lastSequence);
+        } else {
+            dataset.data = tp.data;
+        }
         tp.chart.update("none");
     } catch {
         // History is best-effort; the plot still fills from live frames.
@@ -7725,6 +7730,7 @@ function refreshSidebarValues() {
 }
 
 function resumeFromPause() {
+    tracePlotPause = null;
     // Sidebar values/min/max were frozen during the pause; snap them to current.
     const pausedDbcs = sidebarSnapshot?.dbcs;
     sidebarSnapshot = null;
