@@ -7,7 +7,7 @@ import { chromium } from "playwright";
 // npm install --no-save --package-lock=false playwright
 // npx playwright install chromium
 // node tests/accessibility.browser.mjs
-// Tauri IPC is mocked; every UI action below uses the keyboard.
+// Tauri IPC is mocked.
 const server = createServer(async (req, res) => {
     try {
         const path = req.url === "/" ? "index.html" : req.url.slice(1);
@@ -26,11 +26,39 @@ try {
     await page.addInitScript(() => {
         const signal = { name: "Speed", message_id: 123, message_name: "Engine", start_bit: 0, length: 8,
             little_endian: true, signed: false, factor: 1, offset: 0, min: 0, max: 255, unit: "km/h", enum_values: [] };
+        const callbacks = new Map();
         let fdTimingRequests = 0;
+        window.zoomFactors = [];
+        window.preferenceWrites = [];
+        window.projectPickerCalls = 0;
         window.__TAURI_INTERNALS__ = {
-            metadata: { currentWindow: { label: "main" } },
-            transformCallback: () => 1,
+            metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
+            transformCallback: handler => {
+                const id = callbacks.size + 1;
+                callbacks.set(id, handler);
+                return id;
+            },
             invoke: async (command, args) => {
+                if (command === "plugin:event|listen" && args.event === "tauri://close-requested") {
+                    window.requestNativeClose = () => callbacks.get(args.handler)({ id: 1, event: args.event });
+                    return 1;
+                }
+                if (command === "plugin:window|destroy") {
+                    window.destroyedWith = window.preferenceWrites.at(-1);
+                    return null;
+                }
+                if (command === "plugin:webview|set_webview_zoom") {
+                    window.zoomFactors.push(args.value);
+                    return null;
+                }
+                if (command === "write_text_file" && args.path.endsWith("/preferences.json")) {
+                    const prefs = JSON.parse(args.content);
+                    if (window.holdZoomWrite && prefs.interfaceZoomPercent === 110) {
+                        await new Promise(resolve => { window.finishZoomWrite = resolve; });
+                    }
+                    window.preferenceWrites.push(prefs);
+                    return null;
+                }
                 if (command === "list_can_interfaces") return [
                     { name: "vcan0", backend: "socketcan" },
                     { name: "Kvaser test channel", backend: "kvaser", capabilities: { fd: true, external_timing: false } },
@@ -48,29 +76,78 @@ try {
                     if (args.timing.nominal?.sample_point === 875) {
                         throw "CANlib did not report the controller clock for this channel";
                     }
+                    if (args.timing.nominal?.sjw === 99) return [];
                     const options = [
                         { clock_hz: 60000000, nominal: { bitrate: 500000, brp: 2, tseg1: 47, tseg2: 12, sjw: 4 },
                             data: { bitrate: 3000000, brp: 1, tseg1: 15, tseg2: 4, sjw: 2 } },
                         { clock_hz: 60000000, nominal: { bitrate: 500000, brp: 4, tseg1: 23, tseg2: 6, sjw: 4 },
                             data: { bitrate: 3000000, brp: 2, tseg1: 7, tseg2: 2, sjw: 2 } },
                     ];
+                    if (window.holdTimingOptions) {
+                        window.holdTimingOptions = false;
+                        return new Promise(resolve => { window.finishTimingOptions = () => resolve(options); });
+                    }
+                    if (window.hideSelectedTimingOption) return options.slice(0, 1);
                     // Field order can differ between a saved project and a freshly calculated option.
                     return fdTimingRequests++ === 0 ? options : options.map(({ clock_hz, nominal, data }) => ({ data, nominal, clock_hz }));
                 }
-                if (command === "create_channel") return { handle: 1, backend: "socketcan", available: true };
-                if (command === "plugin:dialog|open") return "keyboard.dbc";
+                if (command === "create_channel") {
+                    if (window.holdChannelRegistration) {
+                        await new Promise(resolve => { window.finishChannelRegistration = resolve; });
+                    }
+                    return { handle: 1, backend: "socketcan", available: true };
+                }
+                if (command === "plugin:dialog|open") {
+                    if (args.options.filters[0].extensions.includes("canvaz")) {
+                        window.projectPickerCalls++;
+                        return null;
+                    }
+                    return "keyboard.dbc";
+                }
                 if (command === "parse_dbc") return { nodes: ["ECU"], messages: { 123: { id: 123, key: 123, name: "Engine", transmitter: "ECU", length: 8, signals: [signal] } } };
                 if (["get_logs", "get_signal_history", "get_frames", "get_bus_stats"].includes(command)) return [];
                 if (command === "get_version") return "dev";
                 if (command === "update_channel") return "github";
                 if (command === "get_app_data_dir") return "/mock";
-                if (command === "read_text_file" || command === "load_project") throw new Error("No saved data");
+                if (command === "read_text_file" && args.path.endsWith("/preferences.json")) {
+                    return new Promise(resolve => {
+                        window.finishPreferenceLoad = () => resolve('{"interfaceZoomPercent":150,"sidebarWidth":340}');
+                    });
+                }
+                if (command === "load_project") {
+                    return new Promise((_, reject) => {
+                        window.finishSessionLoad = () => reject(new Error("No saved session"));
+                    });
+                }
+                if (command === "read_text_file") throw new Error("No saved data");
                 return null;
             },
         };
     });
     await page.goto(`http://127.0.0.1:${server.address().port}`);
+    await page.waitForFunction(() => window.finishPreferenceLoad);
+    const openProjectAction = page.locator('[data-action="open-project"]');
+    assert.equal(await openProjectAction.isDisabled(), true, "projects cannot be opened before startup restores the session");
+    for (const id of ["btn-add-channel", "btn-reload-backends", "btn-app-run"]) {
+        assert.equal(await page.locator(`#${id}`).isDisabled(), true, `${id} waits for session restore`);
+    }
+    await page.keyboard.press("Control+o");
+    assert.equal(await page.evaluate(() => window.projectPickerCalls), 0);
+    await page.locator("#menu-view .menu-trigger").click();
+    await page.locator('[data-action="zoom-in"]').click();
+    await page.keyboard.press("ControlOrMeta+=");
+    await page.evaluate(() => window.finishPreferenceLoad());
+    await page.waitForFunction(() => window.preferenceWrites.at(-1)?.interfaceZoomPercent === 170);
+    assert.deepEqual(await page.evaluate(() => window.zoomFactors), [1.5, 1.6, 1.7]);
+    assert.deepEqual(await page.evaluate(() => window.preferenceWrites.at(-1)), { interfaceZoomPercent: 170, sidebarWidth: 340 });
+    await page.keyboard.press("ControlOrMeta+0");
+    await page.waitForFunction(() => window.finishSessionLoad);
+    const addChannel = page.locator("#btn-add-channel");
+    assert.equal(await addChannel.isDisabled(), true, "loading preferences does not enable channel actions early");
+    await page.evaluate(() => window.finishSessionLoad());
     await page.waitForSelector(".plot-pane", { state: "attached" });
+    assert.equal(await openProjectAction.isEnabled(), true);
+    assert.equal(await addChannel.isEnabled(), true);
     async function tabTo(selector) {
         for (let n = 0; n < 150; n++) {
             if (await page.evaluate(s => document.activeElement?.matches(s), selector)) return;
@@ -82,7 +159,7 @@ try {
         try { await page.waitForFunction(s => document.activeElement?.matches(s), selector, { timeout: 3000 }); }
         catch (error) { console.error(await page.evaluate(() => ({ active: document.activeElement?.outerHTML, tree: document.getElementById("dbc-tree")?.innerHTML }))); throw error; }
     }
-    // The minimum supported desktop window should fit the entire FD form.
+    // At the minimum supported size, the form body scrolls and its actions stay visible.
     await page.setViewportSize({ width: 900, height: 600 });
     await tabTo("#btn-add-channel");
     await page.keyboard.press("Enter");
@@ -90,11 +167,8 @@ try {
     await page.keyboard.press("ArrowDown");
     await tabTo("#advanced-timing > summary");
     await page.keyboard.press("Enter");
-    await tabTo("#btn-timing-options");
-    await page.keyboard.press("Enter");
     await page.waitForSelector("#timing-options-rows tr");
     assert.equal(await page.locator("#timing-options-rows td").nth(1).textContent(), "8 (reference)");
-    await page.keyboard.press("Escape");
     await tabTo("#advanced-timing > summary");
     await page.keyboard.press("Enter");
 
@@ -102,14 +176,17 @@ try {
     await page.keyboard.press("End");
     await tabTo("#select-data-bitrate");
     const dataRate = page.locator("#select-data-bitrate");
-    assert.equal(await dataRate.inputValue(), "auto");
+    assert.equal(await dataRate.inputValue(), "2000000");
+    assert.equal(await dataRate.locator('option[value="auto"]').count(), 0);
     await page.keyboard.press("End");
     assert.equal(await dataRate.inputValue(), "custom");
     await tabTo("#input-data-bitrate-custom");
     await page.keyboard.type("3000000");
     await page.keyboard.press("Shift+Tab");
     await page.keyboard.press("Home");
-    assert.equal(await dataRate.inputValue(), "auto");
+    await page.keyboard.press("ArrowDown");
+    await page.keyboard.press("ArrowDown");
+    assert.equal(await dataRate.inputValue(), "2000000");
     assert.equal(await page.locator("#input-data-bitrate-custom").isVisible(), false);
     await page.keyboard.press("Shift+Tab");
     await focused("#select-bitrate");
@@ -126,51 +203,80 @@ try {
     const collapsedBounds = await channelDialog.boundingBox();
     await page.keyboard.press("Enter");
     await page.waitForSelector("#advanced-timing[open] #input-data-sample-point");
+    await page.waitForSelector("#timing-options-rows tr");
     const expandedBounds = await channelDialog.boundingBox();
     const actionsBounds = await actions.boundingBox();
     assert.equal(expandedBounds.width, collapsedBounds.width);
     assert.ok(expandedBounds.height > collapsedBounds.height);
     assert.ok(actionsBounds.y + actionsBounds.height <= expandedBounds.y + expandedBounds.height);
-    assert.equal(await page.locator(".channel-dialog-body").evaluate(body => body.scrollHeight <= body.clientHeight), true,
-        "advanced timing and both custom bitrates fit without scrolling");
-    await tabTo("#btn-timing-options");
-    await page.keyboard.press("Enter");
-    await page.waitForSelector("#timing-options-rows tr");
+    assert.equal(await page.locator(".channel-dialog-body").evaluate(body => body.scrollWidth <= body.clientWidth), true,
+        "the table stays inside the scrollable body without overflowing the dialog");
     const timingRows = page.locator("#timing-options-rows tr");
     assert.equal(await timingRows.count(), 2);
+    await page.setViewportSize({ width: 450, height: 300 });
+    const timingScroll = page.locator(".timing-table-scroll");
+    assert.ok(await timingScroll.evaluate(el => el.scrollWidth > el.clientWidth));
+    await tabTo(".timing-table-scroll");
+    await page.keyboard.press("ArrowRight");
+    await page.waitForFunction(() => document.querySelector(".timing-table-scroll").scrollLeft > 0);
+    await page.setViewportSize({ width: 900, height: 600 });
     assert.equal(await timingRows.first().locator("td").nth(3).textContent(), "80.00%");
     await tabTo("#select-timing-options-phase");
     await page.keyboard.press("End");
     assert.match(await timingRows.first().locator("td").nth(2).textContent(), /3.000.000/);
-    await tabTo('#timing-options-rows input:checked');
+    assert.equal(await timingRows.locator("input:checked").count(), 0, "viewing options keeps automatic timing");
+    await tabTo('#timing-options-rows input');
+    await page.keyboard.press("Space");
+    await timingRows.nth(1).locator("td").nth(2).click();
+    await focused("#timing-options-rows tr:nth-child(2) input");
+    assert.equal(await timingRows.nth(1).locator("input").isChecked(), true);
+    await page.keyboard.press("ArrowUp");
+    assert.equal(await timingRows.first().locator("input").isChecked(), true);
     await page.keyboard.press("ArrowDown");
     assert.equal(await timingRows.nth(1).locator("input").isChecked(), true);
-    assert.equal(await page.locator("#btn-use-timing-option").textContent(), "Use selected timing");
-    await tabTo("#btn-use-timing-option");
+    assert.equal(await page.locator("#advanced-timing-status").textContent(), "Calculated option selected");
+    await tabTo("#advanced-timing > summary");
     await page.keyboard.press("Enter");
-    await page.waitForSelector("#dialog-timing-options:not([open])", { state: "hidden" });
-    assert.equal(await page.locator("#advanced-timing-status").textContent(), "Timing selected. Select Add channel to save it.");
-    await tabTo("#btn-timing-options");
+    await page.waitForSelector("#advanced-timing:not([open])");
     await page.keyboard.press("Enter");
     await page.waitForSelector("#timing-options-results:not([hidden])");
     assert.equal(await timingRows.nth(1).locator("input").isChecked(), true);
-    await tabTo("#btn-use-custom-timing");
+    await page.evaluate(() => { window.holdTimingOptions = true; });
+    await page.locator("#advanced-timing > summary").click();
+    await page.waitForSelector("#advanced-timing:not([open])");
+    await page.locator("#advanced-timing > summary").click();
+    await page.waitForFunction(() => window.finishTimingOptions);
+    await page.evaluate(() => { window.hideSelectedTimingOption = true; });
+    await page.locator("#btn-channel-apply").click();
+    await page.waitForFunction(() => document.getElementById("advanced-timing-status").textContent === "Selected option unavailable", null, { timeout: 1500 });
+    assert.equal(await channelDialog.isVisible(), true);
+    assert.match(await page.locator("#error-can-timing").textContent(), /choose another option or clear/i);
+    await page.evaluate(() => window.finishTimingOptions());
+    await page.waitForSelector("#timing-options-results:not([hidden])");
+    assert.equal(await page.locator("#advanced-timing-status").textContent(), "Selected option unavailable");
+    assert.equal(await timingRows.count(), 1);
+    await tabTo("#btn-clear-timing-option");
     await page.keyboard.press("Enter");
-    await focused("#input-nominal-sample-point");
     assert.equal(await page.locator("#advanced-timing-status").textContent(), "Automatic");
+    await page.evaluate(() => { window.hideSelectedTimingOption = false; });
+    await tabTo("#select-timing-options-phase");
+    await page.keyboard.press("Home");
+    assert.equal(await timingRows.locator("input:checked").count(), 0, "phase changes preserve a cleared selection");
+    await tabTo("#input-nominal-sjw");
+    await page.keyboard.type("99");
+    await page.waitForFunction(() => document.getElementById("timing-options-status").textContent.includes("No options match"));
+    assert.equal(await page.locator("#timing-options-results").isVisible(), false);
+    await page.keyboard.press("ControlOrMeta+A");
+    await page.keyboard.press("Backspace");
+    await page.waitForSelector("#timing-options-rows tr");
+    await tabTo("#input-nominal-sample-point");
     await page.keyboard.type("87.5");
-    await tabTo("#btn-timing-options");
-    await page.keyboard.press("Enter");
     await page.waitForSelector("#timing-options-status strong");
     const timingStatus = await page.locator("#timing-options-status").innerText();
     assert.match(timingStatus, /The timing table can’t be shown for this interface/);
     assert.match(timingStatus, /CANlib did not report the controller clock/);
-    assert.match(timingStatus, /Use custom timing.*blank for automatic timing/);
+    assert.match(timingStatus, /enter a sample point or SJW above.*blank for automatic timing/);
     assert.equal(await page.locator("#timing-options-results").isVisible(), false);
-    assert.equal(await page.locator("#btn-use-timing-option").isVisible(), false);
-    assert.equal(await page.locator("#btn-use-timing-option").isDisabled(), true);
-    await tabTo("#btn-use-custom-timing");
-    await page.keyboard.press("Enter");
     await focused("#input-nominal-sample-point");
     await tabTo("#advanced-timing > summary");
     await page.keyboard.press("Enter");
@@ -187,7 +293,15 @@ try {
     await tabTo("#btn-browse-dbc");
     await page.keyboard.press("Enter");
     await tabTo("#btn-channel-apply");
+    await page.evaluate(() => { window.holdChannelRegistration = true; });
     await page.keyboard.press("Enter");
+    await page.waitForFunction(() => window.finishChannelRegistration);
+    await page.keyboard.press("Escape");
+    assert.equal(await channelDialog.isVisible(), true, "an in-flight channel save keeps the project behind the dialog");
+    assert.equal(await page.locator("#btn-channel-cancel").isDisabled(), true);
+    await page.keyboard.press("Control+o");
+    assert.equal(await page.evaluate(() => window.projectPickerCalls), 0);
+    await page.evaluate(() => { window.holdChannelRegistration = false; window.finishChannelRegistration(); });
     await focused("#btn-add-channel");
     await page.waitForSelector(".msg-group");
     assert.match(await page.locator(".ch-name").textContent(), /Keyboard CAN/);
@@ -232,6 +346,134 @@ try {
     await page.waitForSelector('.ctx-menu[role="dialog"]');
     await page.keyboard.press("Escape");
     await focused(".trace-filter-button");
+    await tabTo('th[data-col="format"] .trace-filter-button');
+    await page.keyboard.press("Enter");
+    await page.waitForSelector('.ctx-menu[aria-label="Format filter"]');
+    assert.equal(await page.locator('.ctx-menu input[type="checkbox"]').count(), 7);
+    await page.keyboard.press("Tab"); // None
+    await page.keyboard.press("Enter");
+    assert.equal(await page.locator('[data-criterion="format"]').textContent(), "Format: None (all frames hidden) ×");
+    await page.keyboard.press("Tab"); // Classical CAN
+    await page.keyboard.press("Space");
+    assert.equal(await page.locator('[data-criterion="format"]').textContent(), "Format: Classical CAN ×");
+    await page.keyboard.press("Escape");
+    await focused('th[data-col="format"] .trace-filter-button');
+    assert.equal(await page.locator('th[data-col="format"] .trace-filter-button').getAttribute("aria-label"), "Filter Format: active");
+    await tabTo('[data-criterion="format"]');
+    await page.keyboard.press("Enter");
+    assert.equal(await page.locator("#trace-filter-summary").isVisible(), false);
+    assert.equal(await page.locator('th[data-col="format"] .trace-filter-button').getAttribute("aria-label"), "Filter Format: not filtered");
+    await page.locator(".btn-edit-ch").click();
+    await page.locator("#select-can-mode").selectOption("fd");
+    await page.locator("#select-protocol").selectOption("j1939");
+    await page.locator("#input-listen-only").check();
+    await page.locator("#btn-channel-apply").click();
+    await page.waitForSelector("#dialog-channel:not([open])", { state: "attached" });
+    // At 100%, 150% and 200% zoom a 900 × 600 window has these CSS viewport sizes.
+    for (const [width, height] of [[900, 600], [600, 400], [450, 300]]) {
+        await page.setViewportSize({ width, height });
+        const channelActionsFit = await page.locator(".channel-item").evaluate(row => {
+            const rowRight = row.getBoundingClientRect().right;
+            return [".ch-name", ".btn-edit-ch", ".btn-close-ch"].every(selector => {
+                const { width, right } = row.querySelector(selector).getBoundingClientRect();
+                return width > 0 && right <= rowRight;
+            });
+        });
+        assert.ok(channelActionsFit, `FD, J1939 and receive-only labels leave room for channel actions at ${width}px`);
+    }
+    const footer = await page.evaluate(() => {
+        const stats = document.getElementById("bus-stats");
+        for (let i = 0; i < 4; i++) {
+            const chip = document.createElement("span");
+            chip.className = "bus-chip";
+            chip.textContent = `Channel ${i + 1} 12.5% 1234/s`;
+            stats.append(chip);
+        }
+        const tx = document.getElementById("sim-tx-status");
+        tx.style.display = "inline-flex";
+        document.getElementById("sim-tx-text").textContent = "3 periodic TX";
+        stats.scrollLeft = stats.scrollWidth;
+        const result = {
+            scrolled: stats.scrollLeft > 0,
+            lastChipRight: stats.lastElementChild.getBoundingClientRect().right,
+            statsRight: stats.getBoundingClientRect().right,
+            txRight: tx.getBoundingClientRect().right,
+        };
+        stats.replaceChildren();
+        tx.style.display = "none";
+        return result;
+    });
+    assert.ok(footer.scrolled && footer.lastChipRight <= footer.statsRight && footer.txRight <= 450,
+        "every bus chip is reachable and the simulator status stays visible at high zoom");
+    await page.locator("#select-window").selectOption("custom");
+    await page.evaluate(() => {
+        const recording = document.getElementById("recording-status");
+        recording.hidden = false;
+        recording.textContent = "● Recording · 123,456 frames · 345.00 MB · Stop";
+    });
+    for (const id of ["input-window-custom", "recording-status", "btn-show-log"]) {
+        const bounds = await page.locator(`#${id}`).boundingBox();
+        assert.ok(bounds.width > 0 && bounds.x + bounds.width <= 450, `${id} fits at high zoom`);
+    }
+    await page.evaluate(() => { document.getElementById("recording-status").hidden = true; });
+    await page.locator('#btn-show-log').click();
+    await page.locator('#btn-pin-log').click();
+    const narrowLayout = await page.evaluate(() => {
+        const bounds = id => document.getElementById(id).getBoundingClientRect();
+        return { viewRight: bounds('view-simulate').right, contentRight: bounds('content').right,
+            contentBottom: bounds('content').bottom, logTop: bounds('log-panel').top,
+            logRight: bounds('btn-close-log').right };
+    });
+    assert.ok(narrowLayout.viewRight <= narrowLayout.contentRight && narrowLayout.contentRight <= 450,
+        "all view tabs fit when the saved sidebar and pinned log are visible");
+    assert.ok(narrowLayout.logTop >= narrowLayout.contentBottom && narrowLayout.logRight <= 450,
+        "the pinned log docks below the workspace with its controls visible");
+    await page.locator('#btn-close-log').click();
+    const sidebar = page.locator('#sidebar');
+    const resizer = await page.locator('#sidebar-resizer').boundingBox();
+    const startX = resizer.x + resizer.width / 2;
+    const resizeY = resizer.y + resizer.height / 2;
+    await page.mouse.click(startX, resizeY);
+    assert.equal(await page.evaluate(() => window.preferenceWrites.at(-1)?.sidebarWidth), 340,
+        "clicking the resizer at high zoom preserves the saved sidebar width");
+    await page.mouse.move(startX, resizeY);
+    await page.mouse.down();
+    await page.mouse.move(startX - 40, resizeY, { steps: 4 });
+    await page.mouse.up();
+    assert.ok((await sidebar.boundingBox()).width <= 150, "the sidebar remains resizable at high zoom");
+    await page.locator('#btn-trace-cols').click();
+    const columns = page.locator('.ctx-menu').filter({ hasText: 'Reset columns' });
+    const columnsBounds = await columns.boundingBox();
+    assert.ok(columnsBounds.x >= 0 && columnsBounds.x + columnsBounds.width <= 450
+        && columnsBounds.y >= 0 && columnsBounds.y + columnsBounds.height <= 300,
+    "the Columns menu and its reset action fit at high zoom");
+    await columns.getByRole('button', { name: 'Reset columns' }).click();
+    await page.locator('th[data-col="format"] .trace-filter-button').focus();
+    await page.keyboard.press("Enter");
+    const formatBounds = await page.locator('.ctx-menu[aria-label="Format filter"]').boundingBox();
+    assert.ok(formatBounds.y >= 0 && formatBounds.y + formatBounds.height <= 300,
+        "the whole Format filter stays inside the viewport");
+    await page.keyboard.press("Escape");
+    await page.locator('th[data-col="data"] .trace-filter-button').focus();
+    await page.keyboard.press("Enter");
+    const dataFilter = page.locator('.ctx-menu[aria-label="Data filter"]');
+    const byteCount = dataFilter.getByRole("spinbutton", { name: "Bytes to check" });
+    await byteCount.fill("64");
+    await byteCount.press("Tab");
+    const dataFilterBounds = await dataFilter.boundingBox();
+    assert.ok(dataFilterBounds.y >= 0 && dataFilterBounds.y + dataFilterBounds.height <= 300,
+        "the Data filter stays inside the viewport when the byte grid grows");
+    await page.setViewportSize({ width: 900, height: 600 });
+    await page.keyboard.press("Escape");
+    await page.locator('th[data-col="data"] .trace-filter-button').focus();
+    await page.keyboard.press("Enter");
+    await page.setViewportSize({ width: 450, height: 300 });
+    await page.waitForFunction(() => {
+        const { left, right, top, bottom } = document.querySelector('.ctx-menu[aria-label="Data filter"]').getBoundingClientRect();
+        return left >= 0 && right <= innerWidth && top >= 0 && bottom <= innerHeight;
+    }, null, { timeout: 1500 });
+    await page.keyboard.press("Escape");
+    await page.setViewportSize({ width: 900, height: 600 });
     await tabTo("#menu-about .menu-trigger");
     await page.keyboard.press("ArrowDown");
     await page.keyboard.press("End");
@@ -240,8 +482,17 @@ try {
     await page.keyboard.press("Escape");
     await focused("#menu-about .menu-trigger");
     assert.equal(await page.locator("#menu-about .menu-trigger").getAttribute("aria-expanded"), "false");
+
+    await page.evaluate(() => { window.holdZoomWrite = true; });
+    await page.keyboard.press("ControlOrMeta+=");
+    await page.waitForFunction(() => window.finishZoomWrite);
+    await page.evaluate(() => { window.pendingClose = window.requestNativeClose(); });
+    await page.evaluate(() => window.requestNativeClose());
+    assert.equal(await page.evaluate(() => window.destroyedWith), undefined);
+    await page.evaluate(async () => { window.finishZoomWrite(); await window.pendingClose; });
+    assert.equal(await page.evaluate(() => window.destroyedWith.interfaceZoomPercent), 110);
     assert.deepEqual(errors, []);
-    console.log("PASS: keyboard channel editing, expanding advanced timing without scrolling, DBC navigation, plot signal, simulation, tabs, trace filters, menus and focus restoration");
+    console.log("PASS: startup and close zoom preferences, keyboard channel editing, live timing selection, DBC navigation, plot signal, simulation, tabs, trace filters, menus and focus restoration");
 } finally {
     await browser?.close();
     await new Promise(resolve => server.close(resolve));

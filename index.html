@@ -15,15 +15,15 @@
         <div class="menu-item" id="menu-project">
           <button class="menu-trigger">Project</button>
           <div class="menu-dropdown">
-            <button class="menu-action" data-action="new-project">New Project</button>
+            <button class="menu-action" data-action="new-project" disabled>New Project</button>
             <div class="menu-separator"></div>
-            <button class="menu-action" data-action="open-project">
+            <button class="menu-action" data-action="open-project" disabled>
               Open Project… <kbd>Ctrl+O</kbd>
             </button>
-            <button class="menu-action" data-action="save-project">
+            <button class="menu-action" data-action="save-project" disabled>
               Save Project <kbd>Ctrl+S</kbd>
             </button>
-            <button class="menu-action" data-action="save-as-project">
+            <button class="menu-action" data-action="save-as-project" disabled>
               Save Project As… <kbd>Ctrl+Shift+S</kbd>
             </button>
             <div class="menu-separator"></div>
@@ -41,6 +41,16 @@
           </div>
         </div>
 
+        <div class="menu-item" id="menu-view">
+          <button class="menu-trigger">View</button>
+          <div class="menu-dropdown">
+            <div class="menu-zoom-level" id="interface-zoom-value" role="status">Interface zoom: 100%</div>
+            <button class="menu-action" data-action="zoom-in">Zoom In <kbd>Ctrl++</kbd></button>
+            <button class="menu-action" data-action="zoom-out">Zoom Out <kbd>Ctrl+−</kbd></button>
+            <button class="menu-action" data-action="zoom-reset">Reset Zoom <kbd>Ctrl+0</kbd></button>
+          </div>
+        </div>
+
         <div class="menu-item" id="menu-about">
           <button class="menu-trigger">About</button>
           <div class="menu-dropdown">
@@ -53,7 +63,7 @@
         </div>
 
       </nav>
-      <button id="btn-app-run" title="Start live capture">▶ Start</button>
+      <button id="btn-app-run" title="Start live capture" disabled>▶ Start</button>
       <button id="btn-pause-view" class="btn btn-sm" title="Freeze the view. Capture and configured transmissions continue." disabled>Pause view</button>
       <div id="window-size-ctrl" title="Discard signal data older than this">
         <label for="select-window">Window</label>
@@ -80,8 +90,8 @@
         <section class="sidebar-section">
           <div class="section-header">
             <span>CAN Channels</span>
-            <button id="btn-reload-backends" class="btn-icon" title="Reload CAN backends (re-detect hardware)" aria-label="Reload CAN backends (re-detect hardware)">&#8635;</button>
-            <button id="btn-add-channel" class="btn-icon" title="Add CAN channel" aria-label="Add CAN channel">+</button>
+            <button id="btn-reload-backends" class="btn-icon" title="Reload CAN backends (re-detect hardware)" aria-label="Reload CAN backends (re-detect hardware)" disabled>&#8635;</button>
+            <button id="btn-add-channel" class="btn-icon" title="Add CAN channel" aria-label="Add CAN channel" disabled>+</button>
           </div>
           <div id="channel-list"></div>
         </section>
@@ -236,10 +246,9 @@
               <div class="form-row" id="row-data-bitrate" hidden>
                 <label for="select-data-bitrate">Data bitrate</label>
                 <select id="select-data-bitrate" aria-describedby="error-can-timing">
-                  <option value="auto" selected>Default (2 Mbps)</option>
                   <option value="500000">500 kbps</option>
                   <option value="1000000">1 Mbps</option>
-                  <option value="2000000">2 Mbps</option>
+                  <option value="2000000" selected>2 Mbps</option>
                   <option value="4000000">4 Mbps</option>
                   <option value="5000000">5 Mbps</option>
                   <option value="8000000">8 Mbps</option>
@@ -293,11 +302,7 @@
               </summary>
               <div class="channel-timing-content">
                 <div class="channel-timing-tools">
-                  <p id="hint-advanced-timing">Set a custom sample point or SJW, or choose a calculated option.</p>
-                  <div class="form-row-controls">
-                    <button type="button" class="btn btn-sm" id="btn-timing-options">Compare timing options…</button>
-                    <button type="button" class="btn btn-sm" id="btn-clear-timing-option" hidden>Clear selection</button>
-                  </div>
+                  <p id="hint-advanced-timing">Set a sample point or SJW, or leave them blank for automatic timing.</p>
                 </div>
                 <div class="channel-dialog-grid">
                   <fieldset class="form-row channel-timing-phase">
@@ -327,6 +332,42 @@
                     </div>
                   </fieldset>
                 </div>
+                <section class="timing-options" aria-labelledby="timing-options-title">
+                  <div class="channel-timing-tools">
+                    <h4 id="timing-options-title">Available timing options</h4>
+                    <button type="button" class="btn btn-sm" id="btn-clear-timing-option" hidden>Clear selection</button>
+                  </div>
+                  <p>Options update as you edit. Select a row to use its exact timing, or leave the selection clear to use the targets above.</p>
+                  <p id="timing-options-status" role="status"></p>
+                  <div id="timing-options-results" hidden>
+                    <div class="form-row" id="row-timing-options-phase" hidden>
+                      <label for="select-timing-options-phase">Preview phase</label>
+                      <select id="select-timing-options-phase">
+                        <option value="nominal">Nominal</option>
+                        <option value="data">Data</option>
+                      </select>
+                      <small>Each option includes both phases.</small>
+                    </div>
+                    <div class="timing-table-scroll" tabindex="0" role="region" aria-labelledby="timing-options-title">
+                      <table class="timing-options-table" aria-label="Calculated timing options">
+                        <thead>
+                          <tr>
+                            <th scope="col">Option</th>
+                            <th scope="col">Clock (MHz)</th>
+                            <th scope="col">Bitrate (bit/s)</th>
+                            <th scope="col">Sample point</th>
+                            <th scope="col">TQ (ns)</th>
+                            <th scope="col" title="Bitrate prescaler">BRP</th>
+                            <th scope="col">TSEG1</th>
+                            <th scope="col">TSEG2</th>
+                            <th scope="col">SJW</th>
+                          </tr>
+                        </thead>
+                        <tbody id="timing-options-rows"></tbody>
+                      </table>
+                    </div>
+                  </div>
+                </section>
               </div>
             </details>
           </div>
@@ -336,47 +377,6 @@
           <button type="button" id="btn-channel-cancel" class="btn">Cancel</button>
           <button type="submit" id="btn-channel-apply" class="btn btn-primary">Add channel</button>
         </footer>
-      </form>
-    </dialog>
-
-    <dialog id="dialog-timing-options" aria-labelledby="timing-options-title">
-      <form method="dialog">
-        <h3 id="timing-options-title">Calculated bit timing</h3>
-        <p id="timing-options-status" role="status"></p>
-        <div id="timing-options-results" hidden>
-          <p>Options match the bitrate exactly and are ranked by how close they get to the target sample point.</p>
-          <div class="form-row" id="row-timing-options-phase" hidden>
-            <label for="select-timing-options-phase">Preview phase</label>
-            <select id="select-timing-options-phase">
-              <option value="nominal">Nominal</option>
-              <option value="data">Data</option>
-            </select>
-            <small>Each option includes both phases.</small>
-          </div>
-          <div class="timing-table-scroll">
-            <table class="timing-options-table" aria-label="Calculated timing options">
-              <thead>
-                <tr>
-                  <th scope="col">Option</th>
-                  <th scope="col">Clock (MHz)</th>
-                  <th scope="col">Bitrate (bit/s)</th>
-                  <th scope="col">Sample point</th>
-                  <th scope="col">TQ (ns)</th>
-                  <th scope="col" title="Bitrate prescaler">BRP</th>
-                  <th scope="col">TSEG1</th>
-                  <th scope="col">TSEG2</th>
-                  <th scope="col">SJW</th>
-                </tr>
-              </thead>
-              <tbody id="timing-options-rows"></tbody>
-            </table>
-          </div>
-        </div>
-        <div class="dialog-actions">
-          <button type="button" class="btn" id="btn-use-custom-timing">Use custom timing</button>
-          <button type="submit" class="btn" value="cancel" autofocus>Cancel</button>
-          <button type="button" class="btn btn-primary" id="btn-use-timing-option" hidden disabled>Use selected timing</button>
-        </div>
       </form>
     </dialog>
 

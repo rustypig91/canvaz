@@ -131,6 +131,18 @@ test("direct downloads retain startup checks, skipped notices, and manual instal
     assert.equal(h.element("dialog-update").open, true);
     assert.equal(h.element("btn-update-download").style.display, "");
     assert.equal(h.element("btn-update-manual").textContent, "Downloads page");
-    await h.element("btn-update-download").onclick();
-    assert.deepEqual(h.calls.slice(-3).map(([command]) => command), ["download_update", "save_project", "install_update"]);
+    let finishPreferences;
+    let startedFlushing;
+    const flushing = new Promise(resolve => { startedFlushing = resolve; });
+    h.context.flushPreferences = () => new Promise(resolve => {
+        h.calls.push(["flushPreferences"]);
+        finishPreferences = resolve;
+        startedFlushing();
+    });
+    const updating = h.element("btn-update-download").onclick();
+    await Promise.race([flushing, updating]);
+    assert.deepEqual(h.calls.slice(-3).map(([command]) => command), ["download_update", "save_project", "flushPreferences"]);
+    finishPreferences();
+    await updating;
+    assert.equal(h.calls.at(-1)[0], "install_update");
 });

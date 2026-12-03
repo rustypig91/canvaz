@@ -81,7 +81,7 @@ pub struct ChannelSettings {
 
 impl ChannelSettings {
     pub fn data_bitrate(self) -> Result<u32, String> {
-        let rate = self.data_bitrate.unwrap_or_else(|| 2_000_000.max(self.bitrate));
+        let rate = self.data_bitrate.unwrap_or(2_000_000);
         if self.bitrate == 0 || rate < self.bitrate {
             return Err("CAN FD requires positive nominal and data bitrates, with data bitrate at least the nominal bitrate".into());
         }
@@ -916,6 +916,22 @@ fn tx_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fd_data_bitrate_defaults_to_two_megabits_without_following_nominal() {
+        let mut settings = ChannelSettings {
+            mode: FrameFormat::Fd,
+            bitrate: 500_000,
+            data_bitrate: None,
+            timing: ChannelTiming::default(),
+            listen_only: false,
+        };
+        assert_eq!(settings.data_bitrate().unwrap(), 2_000_000);
+        settings.bitrate = 2_500_000;
+        assert!(settings.data_bitrate().is_err());
+        settings.data_bitrate = Some(3_000_000);
+        assert_eq!(settings.data_bitrate().unwrap(), 3_000_000);
+    }
 
     fn frame(id: u32, extended: bool, size: usize) -> CanFrame {
         CanFrame { metadata: Default::default(), can_id: id, is_extended: extended, data: vec![0; size], timestamp_ms: None, error: None }

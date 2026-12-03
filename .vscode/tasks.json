@@ -52,6 +52,33 @@
       }
     },
     {
+      "label": "tauri:demo",
+      "detail": "Build and run the hardware-free release demo without creating installers, using host GNOME settings on Linux.",
+      "type": "process",
+      "command": "/bin/bash",
+      "args": [
+        "-c",
+        "npm run tauri -- build --no-bundle --features demo && exec env -u GSETTINGS_SCHEMA_DIR XDG_DATA_DIRS=\"${XDG_DATA_DIRS_VSCODE_SNAP_ORIG:-/usr/local/share:/usr/share}\" ./src-tauri/target/release/canvaz"
+      ],
+      "windows": {
+        "command": "cmd.exe",
+        "args": [
+          "/d",
+          "/c",
+          "npm run tauri -- build --no-bundle --features demo && .\\src-tauri\\target\\release\\canvaz.exe"
+        ]
+      },
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "group": "build",
+      "problemMatcher": [],
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated"
+      }
+    },
+    {
       "label": "ui:dev",
       "type": "shell",
       // `dev` keeps running in the background

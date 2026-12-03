@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { open as dialogOpen, save as dialogSave } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
     Chart,
     LineController,
@@ -210,6 +211,7 @@ interface TraceFiltersConfig {
     can_ids?: number[] | null;
     msg_names?: string[] | null;
     dir?: string[] | null;
+    formats?: string[] | null;
     // J1939 column filters; -1 stands for frames without J1939 info.
     pgns?: number[] | null;
     prios?: number[] | null;
@@ -1094,7 +1096,7 @@ function createPlotPane(): PlotPane {
                         axis.ticks = ticks;
                     },
                     ticks: {
-                        color: "#71717a",
+                        color: "#a1a1aa",
                         maxTicksLimit: 8,
                         maxRotation: 0,
                         callback: function (v, index, ticks) {
@@ -1117,7 +1119,7 @@ function createPlotPane(): PlotPane {
                     },
                     grid: { color: "#2a2b30" },
                 },
-                y: { border: { display: true, color: "#2a2b30" }, ticks: { color: "#71717a" }, grid: { color: "#2a2b30" } },
+                y: { border: { display: true, color: "#2a2b30" }, ticks: { color: "#a1a1aa" }, grid: { color: "#2a2b30" } },
             },
         },
     });
@@ -1877,7 +1879,7 @@ let sessionFilePath: string | null = null;
 let autoSaveTimer: ReturnType<typeof setTimeout> | null = null;
 
 let projectDirty = false;
-let restoringProject = false;
+let restoringProject = true;
 let projectRevision = 0;
 function scheduleAutoSave(reason: string) {
     if (import.meta.env.DEV) {
@@ -1930,6 +1932,7 @@ type DialogMode = "add" | "edit";
 let dialogMode: DialogMode = "add";
 let dialogEditTarget: number | null = null;
 let dialogPendingDbc: string | null = null;
+let channelDialogGeneration = 0;
 
 function setDbcLabel(path: string | null) {
     const lbl = document.getElementById("lbl-dbc-path")!;
@@ -1941,7 +1944,6 @@ function setDbcLabel(path: string | null) {
 function getBitrateFromDialog(field: "bitrate" | "data-bitrate" = "bitrate"): number | null {
     if (dialogExternalTiming) return null;
     const selection = (document.getElementById(`select-${field}`) as HTMLSelectElement).value;
-    if (selection === "auto") return null;
     if (selection === "custom") return (document.getElementById(`input-${field}-custom`) as HTMLInputElement).valueAsNumber;
     return Number(selection);
 }
@@ -1965,7 +1967,7 @@ function setListenOnlyInDialog(listenOnly: boolean) {
 function setBitrateInDialog(bitrate: number | null, field: "bitrate" | "data-bitrate" = "bitrate") {
     const select = document.getElementById(`select-${field}`) as HTMLSelectElement;
     const custom = document.getElementById(`input-${field}-custom`) as HTMLInputElement;
-    const rate = String(bitrate ?? (field === "bitrate" ? 500_000 : "auto"));
+    const rate = String(bitrate ?? (field === "bitrate" ? 500_000 : 2_000_000));
     const preset = Array.from(select.options).some(option => option.value === rate);
     select.value = preset ? rate : "custom";
     custom.value = preset ? "" : rate;
@@ -1976,7 +1978,9 @@ let dialogCanMode: FrameFormat = "classical";
 let dialogTimingInterface: Pick<ChannelInfo, "backend" | "name"> | null = null;
 let dialogTimingKey: string | null = null;
 let dialogCalculatedTiming: CalculatedTiming | undefined;
+let dialogCalculatedTimingUnavailable = false;
 let timingOptionsRequest = 0;
+let timingOptionsTimer: ReturnType<typeof setTimeout> | undefined;
 
 function setChannelTimingInDialog(config?: ChannelConfig) {
     dialogTimingKey = null;
@@ -2022,30 +2026,33 @@ function updateChannelTimingInDialog() {
     customData.disabled = customData.hidden;
     const nominalRate = getBitrateFromDialog() || 0;
     for (const option of Array.from(dataBitrate.options)) {
-        if (option.value === "auto") {
-            option.textContent = `Default (${Math.max(2_000_000, nominalRate) / 1_000_000} Mbps)`;
-        } else if (option.value !== "custom") {
+        if (option.value !== "custom") {
             option.disabled = Number(option.value) < nominalRate;
         }
     }
     const advancedHidden = Boolean(document.getElementById("row-advanced-timing")!.hidden);
     document.getElementById("row-advanced-data-timing")!.hidden = hidden;
+    let validTargets = true;
     for (const phase of ["nominal", "data"] as const) {
         for (const field of ["sample-point", "sjw"]) {
             const input = document.getElementById(`input-${phase}-${field}`) as HTMLInputElement;
             input.disabled = advancedHidden || (phase === "data" && hidden);
+            if (!input.disabled && !input.validity.valid) validTargets = false;
         }
     }
     const targets = readTimingTargetsFromDialog(hidden ? "classical" : "fd");
-    const key = JSON.stringify([dialogTimingInterface, mode.value, nominalRate, hidden ? null : getBitrateFromDialog("data-bitrate"), targets]);
-    if (dialogTimingKey !== null && dialogTimingKey !== key) dialogCalculatedTiming = undefined;
+    const key = JSON.stringify([dialogTimingInterface, mode.value, nominalRate, hidden ? null : getBitrateFromDialog("data-bitrate"), targets, validTargets]);
+    const changed = dialogTimingKey !== key;
+    if (dialogTimingKey !== null && changed) dialogCalculatedTiming = undefined;
+    if (changed || !dialogCalculatedTiming) dialogCalculatedTimingUnavailable = false;
     dialogTimingKey = key;
     document.getElementById("btn-clear-timing-option")!.hidden = !dialogCalculatedTiming;
     const status = document.getElementById("advanced-timing-status")!;
-    const timingSummary =
-        dialogCalculatedTiming ? "Calculated option selected" : targets.nominal || targets.data ? "Overrides set" : "Automatic";
+    let timingSummary = targets.nominal || targets.data ? "Overrides set" : "Automatic";
+    if (dialogCalculatedTiming) timingSummary = dialogCalculatedTimingUnavailable ? "Selected option unavailable" : "Calculated option selected";
     if (status.textContent !== timingSummary) status.textContent = timingSummary;
     document.getElementById("error-can-timing")!.textContent = "";
+    if (changed) scheduleTimingOptions();
 }
 
 function updateChannelInterfaceInDialog(backend: string, name: string, capabilities?: ChannelCapabilities | null, preserveConfiguredFd = false) {
@@ -2069,58 +2076,73 @@ function updateChannelInterfaceInDialog(backend: string, name: string, capabilit
     updateChannelTimingInDialog();
 }
 
-async function openCalculatedTimingDialog() {
-    if (!dialogTimingInterface) return;
+function scheduleTimingOptions() {
+    clearTimeout(timingOptionsTimer);
+    const request = ++timingOptionsRequest;
+    const timingKey = dialogTimingKey;
+    document.getElementById("timing-options-results")!.hidden = true;
+    document.getElementById("timing-options-rows")!.replaceChildren();
+    const status = document.getElementById("timing-options-status")!;
+    if (!dialogTimingInterface || !(document.getElementById("dialog-channel") as HTMLDialogElement).open
+        || !(document.getElementById("advanced-timing") as HTMLDetailsElement).open) {
+        status.textContent = "";
+        return;
+    }
+    status.textContent = "Updating timing options…";
+    // Let a burst of keystrokes settle before querying the adapter again.
+    timingOptionsTimer = setTimeout(() => { void refreshTimingOptions(request, timingKey); }, 150);
+}
+
+function timingOptionMatches(option: CalculatedTiming, saved: CalculatedTiming): boolean {
+    const samePhase = (a: BitTiming | null, b: BitTiming | null) => a === b || Boolean(a && b
+        && a.bitrate === b.bitrate && a.brp === b.brp && a.tseg1 === b.tseg1 && a.tseg2 === b.tseg2 && a.sjw === b.sjw);
+    return option.clock_hz === saved.clock_hz && samePhase(option.nominal, saved.nominal) && samePhase(option.data, saved.data);
+}
+
+async function refreshTimingOptions(request: number, timingKey: string | null) {
+    const current = () => request === timingOptionsRequest && timingKey === dialogTimingKey
+        && (document.getElementById("dialog-channel") as HTMLDialogElement).open
+        && (document.getElementById("advanced-timing") as HTMLDetailsElement).open;
+    if (!current() || !dialogTimingInterface) return;
+    const status = document.getElementById("timing-options-status")!;
+    const results = document.getElementById("timing-options-results")!;
+    const preview = document.getElementById("select-timing-options-phase") as HTMLSelectElement;
+    const rows = document.getElementById("timing-options-rows")!;
     const mode: FrameFormat = (document.getElementById("select-can-mode") as HTMLSelectElement).value === "fd" ? "fd" : "classical";
     const bitrate = getBitrateFromDialog();
     const dataBitrate = mode === "fd" ? getBitrateFromDialog("data-bitrate") : null;
     if (bitrate === null || !Number.isInteger(bitrate) || bitrate < 1 || bitrate > 0xFFFFFFFF
         || (dataBitrate !== null && (!Number.isInteger(dataBitrate) || dataBitrate < bitrate || dataBitrate > 0xFFFFFFFF))) {
-        const error = document.getElementById("error-can-timing")!;
-        error.textContent = "Enter valid bitrates before comparing timing options.";
-        error.scrollIntoView({ block: "nearest" });
+        status.textContent = "Enter valid bitrates to see available timing options.";
         return;
     }
-    for (const input of document.querySelectorAll<HTMLInputElement>("#advanced-timing input:not(:disabled)")) {
-        if (!input.reportValidity()) return;
+    for (const input of document.querySelectorAll<HTMLInputElement>('#advanced-timing input[type="number"]:not(:disabled)')) {
+        if (!input.validity.valid) {
+            status.textContent = "Enter a valid sample point and SJW, or leave them blank for automatic timing.";
+            return;
+        }
     }
-    const chooser = document.getElementById("dialog-timing-options") as HTMLDialogElement;
-    if (chooser.open) return;
-    const request = ++timingOptionsRequest;
-    const timingKey = dialogTimingKey;
-    const status = document.getElementById("timing-options-status")!;
-    const results = document.getElementById("timing-options-results")!;
-    const preview = document.getElementById("select-timing-options-phase") as HTMLSelectElement;
-    const rows = document.getElementById("timing-options-rows")!;
-    const apply = document.getElementById("btn-use-timing-option") as HTMLButtonElement;
-    const current = () => chooser.open && request === timingOptionsRequest && timingKey === dialogTimingKey;
-    (document.getElementById("btn-use-custom-timing") as HTMLButtonElement).onclick = () => {
-        if (!current()) return;
-        dialogCalculatedTiming = undefined;
-        updateChannelTimingInDialog();
-        chooser.close();
-        document.getElementById("input-nominal-sample-point")!.focus();
-    };
-    apply.hidden = true;
-    apply.disabled = true;
-    results.hidden = true;
     status.textContent = "Calculating timing options…";
-    chooser.showModal();
     try {
         const options = await invoke<CalculatedTiming[]>("timing_options", {
             ...dialogTimingInterface, mode, bitrate, dataBitrate, timing: readTimingTargetsFromDialog(mode),
         });
         if (!current()) return;
+        const selectedOption = () => {
+            const saved = dialogCalculatedTiming;
+            return saved ? options.findIndex(option => timingOptionMatches(option, saved)) : -1;
+        };
+        const unavailable = dialogCalculatedTiming !== undefined && selectedOption() === -1;
+        if (unavailable !== dialogCalculatedTimingUnavailable) {
+            dialogCalculatedTimingUnavailable = unavailable;
+            updateChannelTimingInDialog();
+        }
         if (!options.length) {
             status.textContent = "No options match these bitrates and targets. You can adjust the targets or leave them blank.";
             return;
         }
-        const samePhase = (a: BitTiming | null, b: BitTiming | null) => a === b || Boolean(a && b
-            && a.bitrate === b.bitrate && a.brp === b.brp && a.tseg1 === b.tseg1 && a.tseg2 === b.tseg2 && a.sjw === b.sjw);
-        const saved = dialogCalculatedTiming;
-        let selected = saved ? Math.max(0, options.findIndex(option => option.clock_hz === saved.clock_hz
-            && samePhase(option.nominal, saved.nominal) && samePhase(option.data, saved.data))) : 0;
         const render = () => {
+            const selected = selectedOption();
             rows.replaceChildren();
             options.forEach((option, index) => {
                 const phase = preview.value === "data" ? option.data! : option.nominal;
@@ -2136,7 +2158,18 @@ async function openCalculatedTimingDialog() {
                 radio.name = "calculated-timing";
                 radio.checked = index === selected;
                 radio.setAttribute("aria-label", `Option ${index + 1}`);
-                radio.onchange = () => { selected = index; };
+                radio.onchange = () => {
+                    if (!current()) return;
+                    dialogCalculatedTiming = option;
+                    dialogCalculatedTimingUnavailable = false;
+                    updateChannelTimingInDialog();
+                };
+                row.addEventListener("click", e => {
+                    if (!(e.target as HTMLElement).closest("label")) {
+                        radio.focus({ preventScroll: true });
+                        radio.click();
+                    }
+                });
                 label.append(String(index + 1));
                 for (const value of [
                     referenceClock ? `${clockMhz} (reference)` : clockMhz, phase.bitrate.toLocaleString(), `${samplePoint.toFixed(2)}%`,
@@ -2144,22 +2177,12 @@ async function openCalculatedTimingDialog() {
                 ]) row.insertCell().textContent = String(value);
             });
         };
-        preview.value = "nominal";
+        if (mode !== "fd") preview.value = "nominal";
         document.getElementById("row-timing-options-phase")!.hidden = mode !== "fd";
         preview.onchange = render;
         render();
         status.textContent = "";
         results.hidden = false;
-        apply.onclick = () => {
-            if (!current()) return;
-            dialogCalculatedTiming = options[selected];
-            updateChannelTimingInDialog();
-            chooser.close();
-            const saveLabel = document.getElementById("btn-channel-apply")!.textContent;
-            document.getElementById("advanced-timing-status")!.textContent = `Timing selected. Select ${saveLabel} to save it.`;
-        };
-        apply.disabled = false;
-        apply.hidden = false;
     } catch (error) {
         if (!current()) return;
         const heading = document.createElement("strong");
@@ -2167,7 +2190,7 @@ async function openCalculatedTimingDialog() {
         const reason = error instanceof Error ? error.message : String(error);
         status.replaceChildren(
             heading, document.createElement("br"), reason, document.createElement("br"),
-            "Select Use custom timing to enter a sample point or SJW, or leave those fields blank for automatic timing.",
+            "You can still enter a sample point or SJW above, or leave those fields blank for automatic timing.",
         );
     }
 }
@@ -2180,7 +2203,14 @@ function setSocketcandAddressError(message: string) {
 }
 
 async function openChannelDialog(mode: DialogMode, handle?: number) {
+    if (restoringProject) return;
     const opener = document.activeElement as HTMLElement | null;
+    const channel = handle === undefined ? undefined : channels.get(handle);
+    const generation = ++channelDialogGeneration;
+    const ifaces = await invoke<ChannelInfo[]>("list_can_interfaces").catch(() => []);
+    if (generation !== channelDialogGeneration || restoringProject || appRunning || startingCapture || stoppingCapture) return;
+    if (mode === "edit" && (!channel || channels.get(handle!) !== channel)) return;
+    availableIfaces = ifaces;
     dialogMode = mode;
     dialogEditTarget = handle ?? null;
 
@@ -2211,9 +2241,6 @@ async function openChannelDialog(mode: DialogMode, handle?: number) {
         setListenOnlyInDialog(false);
         nameInput.value = "";
         nameInput.placeholder = "Uses interface name";
-        const ifaces = await invoke<ChannelInfo[]>("list_can_interfaces").catch(() => [] as ChannelInfo[]);
-        availableIfaces = ifaces;
-
         // Filter out interfaces already configured.
         const configured = new Set([...channels.values()].map(c => `${c.info.backend}:${c.info.name}`));
         // Keep each option tied to its backend, even when interface names coincide.
@@ -2239,12 +2266,11 @@ async function openChannelDialog(mode: DialogMode, handle?: number) {
         sel.onchange = updateSocketcand;
         updateSocketcand();
     } else {
-        const ch = channels.get(handle!);
+        const ch = channel!;
         const hwName = ch?.info.backend === "none" ? "Unassigned" : ch?.info.name ?? String(handle!);
         title.textContent = `Channel: ${channelName(handle!)}`;
         applyBtn.textContent = "Save changes";
         ifaceRow.style.display = "";
-        availableIfaces = await invoke<ChannelInfo[]>("list_can_interfaces").catch(() => []);
         if (ch && ch.info.backend !== "none" && !availableIfaces.some(i => i.backend === ch.info.backend && i.name === ch.info.name)) availableIfaces.push(ch.info);
         sel.innerHTML = '<option value="">No hardware channel</option>' + availableIfaces.map((i, index) =>
             `<option value="${index}">${escapeHtml(i.name)} (${escapeHtml(i.backend)})</option>`).join("");
@@ -2595,13 +2621,27 @@ async function changeChannelAssignment(handle: number, target: ChannelInfo | nul
 let applyingChannelDialog = false;
 async function applyChannelDialog() {
     if (applyingChannelDialog) return;
+    const apply = document.getElementById("btn-channel-apply") as HTMLButtonElement;
+    const cancel = document.getElementById("btn-channel-cancel") as HTMLButtonElement;
+    // Keep project and capture actions behind the modal until the backend update completes.
     applyingChannelDialog = true;
-    try { await saveChannelDialog(); }
-    finally { applyingChannelDialog = false; }
+    apply.disabled = true;
+    cancel.disabled = true;
+    try {
+        await saveChannelDialog();
+    } finally {
+        applyingChannelDialog = false;
+        apply.disabled = false;
+        cancel.disabled = false;
+        const dialog = document.getElementById("dialog-channel") as HTMLDialogElement;
+        if (dialog.open && !dialog.contains(document.activeElement)) apply.focus();
+    }
 }
 
 async function saveChannelDialog() {
     const dialog = document.getElementById("dialog-channel") as HTMLDialogElement;
+    const generation = channelDialogGeneration;
+    const current = () => dialog.open && generation === channelDialogGeneration;
     const bitrate = getBitrateFromDialog();
     const modeSelect = document.getElementById("select-can-mode") as HTMLSelectElement;
     const mode: FrameFormat = modeSelect.value === "fd" ? "fd" : "classical";
@@ -2627,7 +2667,39 @@ async function saveChannelDialog() {
     }
     let timing: ChannelTiming = {};
     if (!document.getElementById("row-advanced-timing")!.hidden) {
-        timing = { ...readTimingTargetsFromDialog(mode), calculated: dialogCalculatedTiming };
+        const targets = readTimingTargetsFromDialog(mode);
+        const selected = dialogCalculatedTiming;
+        if (selected && dialogTimingInterface) {
+            const timingKey = dialogTimingKey;
+            // The live table only refreshes while expanded. Check exact timing
+            // on save even if the table is collapsed or still loading.
+            const options = await invoke<CalculatedTiming[]>("timing_options", {
+                ...dialogTimingInterface, mode, bitrate, dataBitrate, timing: targets,
+            }).catch(() => undefined);
+            if (!current() || timingKey !== dialogTimingKey || selected !== dialogCalculatedTiming) return;
+            if (options) {
+                dialogCalculatedTimingUnavailable = !options.some(option => timingOptionMatches(option, selected));
+            } else {
+                // Allow edits to an offline channel with saved exact timing. A
+                // new selection needs a successful check before it can be saved.
+                const channel = dialogEditTarget === null ? undefined : channels.get(dialogEditTarget);
+                const sameInterface = channel?.info.backend === dialogTimingInterface.backend
+                    && channel.info.name === dialogTimingInterface.name;
+                const saved = sameInterface ? channel?.config.timing?.calculated : undefined;
+                dialogCalculatedTimingUnavailable = !saved || !timingOptionMatches(saved, selected);
+            }
+            updateChannelTimingInDialog();
+        }
+        if (dialogCalculatedTimingUnavailable) {
+            timingError.textContent = "The selected timing is unavailable. Choose another option or clear the selection.";
+            const details = document.getElementById("advanced-timing") as HTMLDetailsElement;
+            details.open = true;
+            // Replace any live request that started before the save-time check.
+            scheduleTimingOptions();
+            document.getElementById("btn-clear-timing-option")!.focus();
+            return;
+        }
+        timing = { ...targets, calculated: selected };
     } else if (!dialogExternalTiming && dialogEditTarget !== null) {
         const previous = channels.get(dialogEditTarget)?.config.timing;
         timing = { nominal: previous?.nominal, data: mode === "fd" ? previous?.data : undefined };
@@ -2636,6 +2708,7 @@ async function saveChannelDialog() {
     const protocol = getProtocolFromDialog();
     const listenOnly = getListenOnlyFromDialog();
     const customName = (document.getElementById("input-channel-name") as HTMLInputElement).value.trim() || null;
+    const dbcPath = dialogPendingDbc;
 
     if (dialogMode === "add") {
         const ifaceSelect = document.getElementById("select-iface") as HTMLSelectElement;
@@ -2656,7 +2729,7 @@ async function saveChannelDialog() {
             else log("error", error);
             return;
         }
-        const config: ChannelConfig = { name, display_name: customName, backend, dbc_path: dialogPendingDbc, bitrate: dialogExternalTiming ? null : bitrate, mode, data_bitrate: dataBitrate, timing: timingOverride, protocol, listen_only: listenOnly };
+        const config: ChannelConfig = { name, display_name: customName, backend, dbc_path: dbcPath, bitrate, mode, data_bitrate: dataBitrate, timing: timingOverride, protocol, listen_only: listenOnly };
         // Register channel with backend (allocates handle); hardware opens (and
         // the DBC is loaded) on Start. If the name exists in no backend the
         // channel is still added, as a ghost — same as a project channel whose
@@ -2667,7 +2740,7 @@ async function saveChannelDialog() {
             if (!res.notFound) {
                 if (!socketcandInput) {
                     log("error", `Failed to add channel: ${res.error}`);
-                } else if (dialog.open && ifaceSelect.value === selected && socketcandInput.value.trim() === name) {
+                } else if (current() && ifaceSelect.value === selected && socketcandInput.value.trim() === name) {
                     setSocketcandAddressError(res.error || "Could not add the Socketcand channel.");
                 }
                 return;
@@ -2677,7 +2750,7 @@ async function saveChannelDialog() {
             rebuildTraceColumns(); // J1939 columns appear/disappear with the protocol
             log("warn", `Added channel: ${customName ?? name} (hardware not available)`);
             scheduleAutoSave("channel added (hardware unavailable)");
-            dialog.close();
+            if (current()) dialog.close();
             return;
         }
 
@@ -2706,10 +2779,13 @@ async function saveChannelDialog() {
                 }
                 target = { backend: "socketcand", name };
             }
-            if (!await changeChannelAssignment(h, target, remote ? setSocketcandAddressError : undefined)) return;
+            if (!await changeChannelAssignment(h, target, remote ? message => {
+                if (current()) setSocketcandAddressError(message);
+                else log("error", `Failed to change hardware channel: ${message}`);
+            } : undefined)) return;
             ch.config.display_name = customName;
-            ch.config.dbc_path = dialogPendingDbc;
-            ch.config.bitrate = dialogExternalTiming ? null : bitrate;
+            ch.config.dbc_path = dbcPath;
+            ch.config.bitrate = bitrate;
             ch.config.mode = mode;
             ch.config.data_bitrate = dataBitrate;
             ch.config.timing = timingOverride;
@@ -2732,7 +2808,7 @@ async function saveChannelDialog() {
         scheduleAutoSave("channel updated");
     }
 
-    dialog.close();
+    if (current()) dialog.close();
 }
 
 // ── Context menu ──────────────────────────────────────────────────────────────
@@ -2849,6 +2925,24 @@ function hideTooltip() {
     if (tooltipEl) tooltipEl.style.display = "none";
 }
 
+const traceMenuAnchors = new WeakMap<HTMLElement, { x: number; y: number }>();
+
+function positionTraceMenu(menu: HTMLElement, x: number, y: number) {
+    traceMenuAnchors.set(menu, { x, y });
+    menu.style.left = "0px";
+    const { width, height } = menu.getBoundingClientRect();
+    const maxTop = window.innerHeight - height;
+    const top = y > maxTop && y >= height ? y - height : y;
+    menu.style.left = `${Math.max(0, Math.min(x, window.innerWidth - width))}px`;
+    menu.style.top = `${Math.max(0, Math.min(top, maxTop))}px`;
+}
+
+window.addEventListener("resize", () => {
+    if (!ctxMenu) return;
+    const anchor = traceMenuAnchors.get(ctxMenu);
+    if (anchor) positionTraceMenu(ctxMenu, anchor.x, anchor.y);
+});
+
 function showFilterMenu(
     x: number, y: number,
     items: { label: string; key: string }[],
@@ -2898,14 +2992,9 @@ function showFilterMenu(
     allBtn.addEventListener("click", (e) => { e.stopPropagation(); checkboxes.forEach(c => c.el.checked = true); onFilter(null); });
     noneBtn.addEventListener("click", (e) => { e.stopPropagation(); checkboxes.forEach(c => c.el.checked = false); onFilter(new Set()); });
 
-    menu.style.left = `${x}px`;
-    menu.style.top = `${y}px`;
     document.body.appendChild(menu);
     ctxMenu = menu;
-
-    const rect = menu.getBoundingClientRect();
-    if (rect.right > window.innerWidth) menu.style.left = `${x - rect.width}px`;
-    if (rect.bottom > window.innerHeight) menu.style.top = `${y - rect.height}px`;
+    positionTraceMenu(menu, x, y);
 }
 
 function showRangeFilterMenu(
@@ -2954,13 +3043,9 @@ function showRangeFilterMenu(
     clearBtn.addEventListener("click", () => { onChange(null, null); menu.remove(); ctxMenu = null; });
     menu.appendChild(clearBtn);
 
-    menu.style.left = `${x}px`;
-    menu.style.top = `${y}px`;
     document.body.appendChild(menu);
     ctxMenu = menu;
-    const rect = menu.getBoundingClientRect();
-    if (rect.right > window.innerWidth) menu.style.left = `${x - rect.width}px`;
-    if (rect.bottom > window.innerHeight) menu.style.top = `${y - rect.height}px`;
+    positionTraceMenu(menu, x, y);
 }
 
 // ── Channel management ────────────────────────────────────────────────────────
@@ -3070,6 +3155,7 @@ async function renderChannelList() {
     `;
         item.querySelector(".btn-close-ch")!.addEventListener("click", (e) => {
             e.stopPropagation();
+            if (restoringProject) return;
             ghostChannels.splice(ghostChannels.indexOf(ghost), 1);
             renderChannelList();
             rebuildTraceColumns();
@@ -3994,6 +4080,7 @@ function buildProject(): Project {
             can_ids: traceFilterCanIds ? [...traceFilterCanIds] : null,
             msg_names: traceFilterMsgNames ? [...traceFilterMsgNames] : null,
             dir: traceFilterDir ? [...traceFilterDir] : null,
+            formats: traceFilterFormats ? [...traceFilterFormats] : null,
             pgns: traceFilterPgns ? [...traceFilterPgns] : null,
             prios: traceFilterPrios ? [...traceFilterPrios] : null,
             sas: traceFilterSas ? [...traceFilterSas] : null,
@@ -4020,6 +4107,7 @@ async function newProject() {
         if (!await showConfirm("Discard unsaved changes and start a new project?", "Discard changes")) return;
     }
     restoringProject = true;
+    ++channelDialogGeneration;
     ++projectRevision;
     if (autoSaveTimer) clearTimeout(autoSaveTimer);
     try {
@@ -4057,6 +4145,7 @@ async function newProject() {
         updateWindowTitle();
         refreshChannelList();
         rebuildTraceColumns();
+        restoreTraceFilters({});
         renderDbcTree();
         log("info", "New project");
     } finally { restoringProject = false; }
@@ -4126,6 +4215,7 @@ async function openProject() {
 }
 
 async function applyProject(project: Project) {
+    ++channelDialogGeneration;
     // Stop any active capture before applying a new project.
     if (appRunning || startingCapture || stoppingCapture) await stopApp();
     // Remove old hardware registrations before reusing any channel identities.
@@ -4229,7 +4319,7 @@ async function applyProject(project: Project) {
     }
 
     // Restore trace filter settings
-    if (project.trace_filters) restoreTraceFilters(project.trace_filters);
+    restoreTraceFilters(project.trace_filters ?? {});
 }
 
 function syncFilteredHeaders() {
@@ -4238,6 +4328,7 @@ function syncFilteredHeaders() {
     th("canId")?.classList.toggle("th-filtered", traceFilterCanIds !== null);
     th("msg")?.classList.toggle("th-filtered", traceFilterMsgNames !== null);
     th("dir")?.classList.toggle("th-filtered", traceFilterDir !== null);
+    th("format")?.classList.toggle("th-filtered", traceFilterFormats !== null);
     th("pgn")?.classList.toggle("th-filtered", traceFilterPgns !== null || traceFilterBroadcast !== null);
     th("prio")?.classList.toggle("th-filtered", traceFilterPrios !== null);
     th("sa")?.classList.toggle("th-filtered", traceFilterSas !== null);
@@ -4257,6 +4348,10 @@ function syncFilteredHeaders() {
 }
 
 function restoreTraceFilters(f: TraceFiltersConfig) {
+    if (ctxMenu && traceMenuAnchors.has(ctxMenu)) {
+        ctxMenu.remove();
+        ctxMenu = null;
+    }
     // Channels are persisted as stable "backend:name" ids; map back to handles
     // (channels are already created by this point in applyProject).
     traceFilterChannels = f.channels
@@ -4265,6 +4360,7 @@ function restoreTraceFilters(f: TraceFiltersConfig) {
     traceFilterCanIds = f.can_ids ? new Set(f.can_ids) : null;
     traceFilterMsgNames = f.msg_names ? new Set(f.msg_names) : null;
     traceFilterDir = f.dir ? new Set(f.dir) : null;
+    traceFilterFormats = f.formats ? new Set(f.formats) : null;
     traceFilterPgns = f.pgns ? new Set(f.pgns) : null;
     traceFilterPrios = f.prios ? new Set(f.prios) : null;
     traceFilterSas = f.sas ? new Set(f.sas) : null;
@@ -4280,13 +4376,9 @@ function restoreTraceFilters(f: TraceFiltersConfig) {
     const dataLen = Math.min(MAX_DATA_FILTER_BYTES, Math.max(1, savedData.length || 8));
     traceFilterData = Array.from({ length: dataLen }, (_, i) => savedData[i] ?? null);
 
-    if (f.data_format === "hex" || f.data_format === "dec" || f.data_format === "ascii")
-        traceDataFormat = f.data_format;
-
-    if (f.max_rows != null) {
-        traceMaxRows = f.max_rows;
-        (document.getElementById("input-trace-max") as HTMLInputElement).value = String(traceMaxRows);
-    }
+    traceDataFormat = f.data_format === "dec" || f.data_format === "ascii" ? f.data_format : "hex";
+    traceMaxRows = f.max_rows ?? DEFAULT_TRACE_MAX_ROWS;
+    (document.getElementById("input-trace-max") as HTMLInputElement).value = String(traceMaxRows);
 
     // Seed "seen" sets from saved filter values so the filter menus open correctly
     traceFilterChannels?.forEach(v => traceSeenChannels.add(v));
@@ -4775,12 +4867,13 @@ function showConfirm(message: string, actionLabel: string): Promise<boolean> {
 
 // Shows a confirm dialog if running, stops capture, then returns true so the caller can proceed.
 async function confirmAndStop(prompt: string, actionLabel: string): Promise<boolean> {
+    if (restoringProject) return false;
     if (startingCapture) await startingCapture;
     if (stoppingCapture) await stoppingCapture;
-    if (!appRunning) return true;
+    if (!appRunning) return !restoringProject;
     if (!await showConfirm(prompt, actionLabel)) return false;
     await stopApp();
-    return true;
+    return !restoringProject;
 }
 
 async function removeChannel(handle: number, name: string) {
@@ -4887,6 +4980,7 @@ async function exportTraceCsv() {
 
 interface Preferences {
     sidebarWidth?: number;
+    interfaceZoomPercent?: number;
     // Latest release version the user chose to skip. While this matches the
     // newest release we won't prompt at startup; a newer release clears it.
     skippedVersion?: string;
@@ -4896,13 +4990,15 @@ interface Preferences {
 
 let preferencesPath: string | null = null;
 let preferences: Preferences = {};
+let preferencesWriteQueue: Promise<boolean> = Promise.resolve(true);
 
 async function loadPreferences() {
     try {
         const dir = await invoke<string>("get_app_data_dir");
         preferencesPath = `${dir}/preferences.json`;
         const raw = await invoke<string>("read_text_file", { path: preferencesPath });
-        preferences = JSON.parse(raw);
+        const saved = JSON.parse(raw);
+        if (saved && typeof saved === "object" && !Array.isArray(saved)) preferences = saved;
     } catch {
         // No saved preferences yet — keep defaults.
     }
@@ -4910,10 +5006,85 @@ async function loadPreferences() {
 
 function savePreferences() {
     if (!preferencesPath) return;
-    invoke("write_text_file", {
+    const args = {
         path: preferencesPath,
         content: JSON.stringify(preferences, null, 2),
-    }).catch(e => log("debug", `Failed to save preferences: ${e}`));
+    };
+    preferencesWriteQueue = preferencesWriteQueue.then(async () => {
+        try {
+            await invoke<void>("write_text_file", args);
+            return true;
+        } catch (e) {
+            log("debug", `Failed to save preferences: ${e}`);
+            return false;
+        }
+    });
+    return preferencesWriteQueue;
+}
+
+// Native page zoom scales canvas plots and controls along with text, keeping
+// pointer coordinates and the available layout viewport in the same units.
+let interfaceZoomPercent = 100;
+let interfaceZoomQueue: Promise<void> = Promise.resolve();
+
+async function setInterfaceZoom(percent: number, persist = false) {
+    const next = Number.isFinite(percent) ? Math.max(50, Math.min(200, Math.round(percent / 10) * 10)) : 100;
+    if (persist && next === interfaceZoomPercent) return;
+    try {
+        await getCurrentWebview().setZoom(next / 100);
+    } catch (e) {
+        log("error", `Could not change interface zoom: ${e}`);
+        return;
+    }
+    interfaceZoomPercent = next;
+    document.getElementById("interface-zoom-value")!.textContent = `Interface zoom: ${next}%`;
+    document.querySelector<HTMLButtonElement>('[data-action="zoom-in"]')!.disabled = next >= 200;
+    document.querySelector<HTMLButtonElement>('[data-action="zoom-out"]')!.disabled = next <= 50;
+    if (persist) {
+        preferences.interfaceZoomPercent = next;
+        void savePreferences();
+    }
+}
+
+function changeInterfaceZoom(delta: number | null) {
+    // Serialize key repeats so every step uses the last successfully applied
+    // zoom level, and a failed native call does not leave a stale preference.
+    interfaceZoomQueue = interfaceZoomQueue.then(() =>
+        setInterfaceZoom(delta === null ? 100 : interfaceZoomPercent + delta, true));
+}
+
+async function flushPreferences() {
+    let retried = false;
+    while (true) {
+        const zoomQueue = interfaceZoomQueue;
+        await zoomQueue;
+        const writeQueue = preferencesWriteQueue;
+        const saved = await writeQueue;
+        if (zoomQueue !== interfaceZoomQueue || writeQueue !== preferencesWriteQueue) continue;
+        if (saved || retried) return;
+        // Give the latest snapshot one more chance before closing or reloading.
+        retried = true;
+        savePreferences();
+    }
+}
+
+async function reloadInterface() {
+    await flushPreferences();
+    location.reload();
+}
+
+function setupInterfaceZoomShortcuts() {
+    document.addEventListener("keydown", e => {
+        if (e.defaultPrevented || e.altKey || !(e.ctrlKey || e.metaKey)) return;
+        let delta: number | null;
+        if (e.key === "+" || e.key === "=" || e.code === "NumpadAdd") delta = 10;
+        else if (e.key === "-" || e.code === "NumpadSubtract") delta = -10;
+        else if (e.key === "0" || e.code === "Numpad0") delta = null;
+        else return;
+        // Keep this available inside dialogs and text fields too.
+        e.preventDefault();
+        changeInterfaceZoom(delta);
+    });
 }
 
 // ── Update checker ────────────────────────────────────────────────────────────
@@ -5057,6 +5228,7 @@ function openUpdateDialog(opts: {
             if (autoSaveTimer) clearTimeout(autoSaveTimer);
             const sessionPath = sessionFilePath ?? `${await invoke<string>("get_app_data_dir")}/last-session.canvaz`;
             await invoke("save_project", { path: sessionPath, project: buildProject() });
+            await flushPreferences();
             await invoke("install_update");
         } catch (e) {
             message.textContent = `Update failed: ${e}. You can retry or download manually.`;
@@ -5261,7 +5433,6 @@ function setupWindowSize() {
 
 // ── Sidebar resize ─────────────────────────────────────────────────────────────
 
-const SIDEBAR_MIN_WIDTH = 200;
 const SIDEBAR_MAX_WIDTH = 600;
 
 function applySidebarWidth() {
@@ -5273,28 +5444,34 @@ function applySidebarWidth() {
 function setupSidebarResize() {
     const sidebar = document.getElementById("sidebar")!;
     const resizer = document.getElementById("sidebar-resizer")!;
-    let dragging = false;
+    let dragStart: { x: number; width: number; inlineWidth: string } | null = null;
 
     resizer.addEventListener("mousedown", (e) => {
         e.preventDefault();
-        dragging = true;
+        dragStart = { x: e.clientX, width: sidebar.getBoundingClientRect().width, inlineWidth: sidebar.style.width };
         resizer.classList.add("dragging");
         document.body.classList.add("resizing");
     });
 
     window.addEventListener("mousemove", (e) => {
-        if (!dragging) return;
-        const left = sidebar.getBoundingClientRect().left;
-        const width = Math.max(SIDEBAR_MIN_WIDTH, Math.min(SIDEBAR_MAX_WIDTH, e.clientX - left));
+        if (!dragStart) return;
+        const width = Math.max(0, Math.min(SIDEBAR_MAX_WIDTH, dragStart.width + e.clientX - dragStart.x));
         sidebar.style.width = `${width}px`;
     });
 
     window.addEventListener("mouseup", () => {
-        if (!dragging) return;
-        dragging = false;
+        if (!dragStart) return;
+        const start = dragStart;
+        dragStart = null;
         resizer.classList.remove("dragging");
         document.body.classList.remove("resizing");
-        preferences.sidebarWidth = Math.round(sidebar.getBoundingClientRect().width);
+        const width = Math.round(sidebar.getBoundingClientRect().width);
+        if (width === Math.round(start.width)) {
+            sidebar.style.width = start.inlineWidth;
+            return;
+        }
+        sidebar.style.width = `${width}px`;
+        preferences.sidebarWidth = width;
         savePreferences();
     });
 
@@ -5393,15 +5570,19 @@ function closeAllMenus() {
 }
 
 function handleMenuAction(action: string) {
+    if (document.querySelector<HTMLButtonElement>(`.menu-action[data-action="${action}"]`)?.disabled) return;
     switch (action) {
         case "new-project": newProject(); break;
         case "open-project": openProject(); break;
         case "save-project": saveProject(); break;
         case "save-as-project": saveProjectAs(); break;
-        case "reload": location.reload(); break;
+        case "reload": void reloadInterface(); break;
         case "export-csv": exportCsv(); break;
         case "export-trace-csv": exportTraceCsv(); break;
         case "log-to-disk": toggleRecording(); break;
+        case "zoom-in": changeInterfaceZoom(10); break;
+        case "zoom-out": changeInterfaceZoom(-10); break;
+        case "zoom-reset": changeInterfaceZoom(null); break;
         case "about":
             invoke<string>("get_version").then(v => { document.getElementById("about-version")!.textContent = v; }).catch(() => { });
             (document.getElementById("dialog-about") as HTMLDialogElement).showModal();
@@ -5445,10 +5626,11 @@ const traceRowDecoded = new WeakMap<HTMLTableRowElement, Pick<TraceEntry, "dbcMe
 
 type TraceMode = "overwrite" | "append";
 type TraceDataFormat = "hex" | "dec" | "ascii";
+const DEFAULT_TRACE_MAX_ROWS = 1000;
 let traceMode: TraceMode = "overwrite";
 let traceDataFormat: TraceDataFormat = "hex";
 let traceTabActive = true; // trace tab is the default active tab (see index.html)
-let traceMaxRows = 1000;
+let traceMaxRows = DEFAULT_TRACE_MAX_ROWS;
 let traceHeaderEls: HTMLTableCellElement[] = [];
 
 interface TraceColDef { key: string; label: string; defaultWidth: number; }
@@ -5522,6 +5704,7 @@ let traceFilterCycleMax: number | null = null;
 let traceFilterDlcMin: number | null = null;
 let traceFilterDlcMax: number | null = null;
 let traceFilterDir: Set<string> | null = null;
+let traceFilterFormats: Set<string> | null = null;
 type TraceSortCol = "ts" | "dir" | "channel" | "canId" | "pgn" | "prio" | "sa" | "da" | "msg" | "format" | "dlc" | "data" | "cycle" | null;
 let traceSortCol: TraceSortCol = null;
 let traceSortDir: "asc" | "desc" = "asc";
@@ -5566,10 +5749,11 @@ function parseByte(s: string): number | null {
     return /^(?:0x)?[0-9a-f]{1,2}$/i.test(s) ? parseInt(s, 16) : null;
 }
 
-function traceRowVisible(channelHandle: number, canId: number, bytes: number[], dir: string, cycleMs: number | null, dlc: number, msgName: string | null = null, j1939: J1939Info | null = null): boolean {
+function traceRowVisible(channelHandle: number, canId: number, bytes: number[], dir: string, cycleMs: number | null, dlc: number, msgName: string | null = null, j1939: J1939Info | null = null, frame?: Pick<TraceEntry, "format" | "brs" | "esi" | "reassembled" | "direction">): boolean {
     if (traceFilterChannels !== null && !traceFilterChannels.has(channelHandle)) return false;
     if (traceFilterCanIds !== null && !traceFilterCanIds.has(canId)) return false;
     if (traceFilterDir !== null && !traceFilterDir.has(dir)) return false;
+    if (traceFilterFormats !== null && (!frame || !traceFilterFormats.has(traceFormatLabel(frame)[0]))) return false;
     if (traceFilterMsgNames !== null && !traceFilterMsgNames.has(msgName ?? "")) return false;
     // J1939 filters: frames without J1939 info match the -1 "(non-J1939)" key.
     if (traceFilterPgns !== null && !traceFilterPgns.has(j1939 ? j1939.pgn : -1)) return false;
@@ -5671,7 +5855,13 @@ function applyTraceFilter() {
                 da: parseInt(tr.dataset.da ?? "255"),
             }
             : null;
-        const visible = traceRowVisible(ch, id, bytes, dir, cycleMs, dlc, msgName, j1939);
+        const visible = traceRowVisible(ch, id, bytes, dir, cycleMs, dlc, msgName, j1939, {
+            format: tr.dataset.format === "fd" ? "fd" : "classical",
+            brs: tr.dataset.brs === "1",
+            esi: tr.dataset.esi === "1",
+            reassembled: tr.dataset.reassembled === "1",
+            direction: dir === "err" ? "err" : dir === "tx" ? "tx" : "rx",
+        });
         tr.style.display = visible ? "" : "none";
         // If hiding a row that has an open expansion, close it
         if (!visible) {
@@ -5864,7 +6054,7 @@ function buildTraceRow(entry: TraceEntry): HTMLTableRowElement {
         tr.dataset.da = String(entry.j1939.da);
     }
     if (entry.messageName) tr.classList.add("dbc-match");
-    if (!traceRowVisible(entry.channelHandle, entry.canId, entry.data, entry.direction, entry.cycleTimeMs, entry.dlc, entry.messageName, entry.j1939)) tr.style.display = "none";
+    if (!traceRowVisible(entry.channelHandle, entry.canId, entry.data, entry.direction, entry.cycleTimeMs, entry.dlc, entry.messageName, entry.j1939, entry)) tr.style.display = "none";
     tr.innerHTML = visibleTraceCols().map(k => buildTraceCellHtml(k, entry)).join("");
     return tr;
 }
@@ -5902,7 +6092,7 @@ function updateTraceRowEl(tr: HTMLTableRowElement, entry: TraceEntry) {
         else tr.dataset.err = error;
         tr.classList.toggle("dbc-match", entry.messageName !== null);
     }
-    const visible = traceRowVisible(entry.channelHandle, entry.canId, entry.data, entry.direction, entry.cycleTimeMs, entry.dlc, entry.messageName, entry.j1939);
+    const visible = traceRowVisible(entry.channelHandle, entry.canId, entry.data, entry.direction, entry.cycleTimeMs, entry.dlc, entry.messageName, entry.j1939, entry);
     tr.style.display = visible ? "" : "none";
     const gc = (k: string) => tr.querySelector<HTMLTableCellElement>(`[data-col="${k}"]`);
     const tsCell = gc("ts"); if (tsCell) tsCell.textContent = fmtElapsed(entry.timestampMs);
@@ -6176,7 +6366,7 @@ function renderAppendTrace() {
     const tbody = document.getElementById("trace-tbody") as HTMLTableSectionElement;
     const frag = document.createDocumentFragment();
     for (const entry of traceLocalBuffer) {
-        if (!traceRowVisible(entry.channelHandle, entry.canId, entry.data, entry.direction, entry.cycleTimeMs, entry.dlc, entry.messageName, entry.j1939)) continue;
+        if (!traceRowVisible(entry.channelHandle, entry.canId, entry.data, entry.direction, entry.cycleTimeMs, entry.dlc, entry.messageName, entry.j1939, entry)) continue;
         // Detached rows missed any column or data format changes.
         const cached = traceEntryRows.get(entry);
         const row = cached?.parentElement === tbody ? cached : buildTraceRow(entry);
@@ -6227,7 +6417,7 @@ function appendTraceEntries(entries: TraceEntry[]) {
     }
 
     const tbody = document.getElementById("trace-tbody") as HTMLTableSectionElement;
-    const isVisible = (e: TraceEntry) => traceRowVisible(e.channelHandle, e.canId, e.data, e.direction, e.cycleTimeMs, e.dlc, e.messageName, e.j1939);
+    const isVisible = (e: TraceEntry) => traceRowVisible(e.channelHandle, e.canId, e.data, e.direction, e.cycleTimeMs, e.dlc, e.messageName, e.j1939, e);
     if (delayed) {
         // A channel can release buffered frames after other channels have
         // displayed newer traffic. Insert them in place to preserve expansions.
@@ -6430,6 +6620,7 @@ function anyFilterActive(): boolean {
         || traceFilterCanIds !== null
         || traceFilterMsgNames !== null
         || traceFilterDir !== null
+        || traceFilterFormats !== null
         || traceFilterPgns !== null
         || traceFilterPrios !== null
         || traceFilterSas !== null
@@ -6451,6 +6642,7 @@ function traceFilterCriteria(): { key: string; text: string; clear: () => void }
     addSet("canId", "CAN ID", traceFilterCanIds, id => fmtId(id, id > 0x7FF), () => { traceFilterCanIds = null; });
     addSet("msg", "Message", traceFilterMsgNames, name => name || "(no message)", () => { traceFilterMsgNames = null; });
     addSet("dir", "Direction", traceFilterDir, dir => dir.toUpperCase(), () => { traceFilterDir = null; });
+    addSet("format", "Format", traceFilterFormats, String, () => { traceFilterFormats = null; });
     const j1939 = (format: (v: number) => string) => (v: number) => v === -1 ? "(non-J1939)" : format(v);
     addSet("pgn", "PGN", traceFilterPgns, j1939(fmtPgn), () => { traceFilterPgns = null; });
     addSet("prio", "Priority", traceFilterPrios, j1939(String), () => { traceFilterPrios = null; });
@@ -6509,6 +6701,7 @@ function clearAllFilters() {
     traceFilterCanIds = null;
     traceFilterMsgNames = null;
     traceFilterDir = null;
+    traceFilterFormats = null;
     traceFilterPgns = null;
     traceFilterPrios = null;
     traceFilterSas = null;
@@ -6936,6 +7129,7 @@ function setupTraceHeaders() {
                     // lose their filter.
                     traceFilterData = Array.from({ length: n }, (_, i) => traceFilterData[i] ?? null);
                     buildGrid();
+                    positionTraceMenu(menu, e.clientX, e.clientY);
                     syncFilteredHeaders();
                     applyTraceFilter();
                     scheduleAutoSave("trace data filter length changed");
@@ -6952,11 +7146,8 @@ function setupTraceHeaders() {
                     syncFilteredHeaders(); applyTraceFilter();
                 });
                 menu.appendChild(clearBtn);
-                menu.style.left = `${e.clientX}px`; menu.style.top = `${e.clientY}px`;
                 document.body.appendChild(menu); ctxMenu = menu;
-                const rect = menu.getBoundingClientRect();
-                if (rect.right > window.innerWidth) menu.style.left = `${e.clientX - rect.width}px`;
-                if (rect.bottom > window.innerHeight) menu.style.top = `${e.clientY - rect.height}px`;
+                positionTraceMenu(menu, e.clientX, e.clientY);
             });
         } else if (key === "dir") {
             onFilterOpen((e) => {
@@ -6964,6 +7155,15 @@ function setupTraceHeaders() {
                 showFilterMenu(e.clientX, e.clientY,
                     [{ label: "RX", key: "rx" }, { label: "TX", key: "tx" }, { label: "ERR", key: "err" }],
                     traceFilterDir, (active) => { traceFilterDir = active; syncFilteredHeaders(); applyTraceFilter(); });
+            });
+        } else if (key === "format") {
+            onFilterOpen((e) => {
+                e.preventDefault();
+                const items = ["Classical CAN", "FD", "FD · BRS", "FD · ESI", "FD · BRS · ESI", "J1939 TP", "Error"]
+                    .map(label => ({ label, key: label }));
+                showFilterMenu(e.clientX, e.clientY, items, traceFilterFormats, (active) => {
+                    traceFilterFormats = active; syncFilteredHeaders(); applyTraceFilter();
+                });
             });
         } else if (key === "dlc") {
             onFilterOpen((e) => {
@@ -7131,10 +7331,10 @@ async function toggleTracePlot(sigRow: HTMLTableRowElement, handle: number, msgI
                     type: "linear",
                     min: Math.max(0, now - windowSizeSec),
                     max: Math.max(windowSizeSec, now),
-                    ticks: { color: "#71717a", maxTicksLimit: 6, callback: (v: any) => `${Math.round(Number(v))}s` },
+                    ticks: { color: "#a1a1aa", maxTicksLimit: 6, callback: (v: any) => `${Math.round(Number(v))}s` },
                     grid: { color: "#2a2b30" },
                 },
-                y: { ticks: { color: "#71717a" }, grid: { color: "#2a2b30" } },
+                y: { ticks: { color: "#a1a1aa" }, grid: { color: "#2a2b30" } },
             },
             plugins: {
                 legend: { display: false },
@@ -7273,9 +7473,7 @@ function setupTrace() {
         const btn = e.currentTarget as HTMLElement;
         const rect = btn.getBoundingClientRect();
         const menu = document.createElement("div");
-        menu.className = "ctx-menu";
-        menu.style.left = `${rect.left}px`;
-        menu.style.top = `${rect.bottom + 4}px`;
+        menu.className = "ctx-menu columns-menu";
         menu.addEventListener("click", ev => ev.stopPropagation());
         const showJ1939 = anyJ1939Channel();
         for (const def of TRACE_COL_DEFS) {
@@ -7312,6 +7510,7 @@ function setupTrace() {
         menu.appendChild(resetBtn);
         ctxMenu = menu;
         document.body.appendChild(menu);
+        positionTraceMenu(menu, rect.left, rect.bottom + 4);
     });
 
     // ── Trace row expansion ───────────────────────────────────────────────────
@@ -7838,6 +8037,8 @@ window.addEventListener("DOMContentLoaded", async () => {
 
     // Channel dialog
     const chanDialog = document.getElementById("dialog-channel") as HTMLDialogElement;
+    chanDialog.addEventListener("close", scheduleTimingOptions);
+    chanDialog.addEventListener("cancel", e => { if (applyingChannelDialog) e.preventDefault(); });
     document.getElementById("btn-add-channel")!.addEventListener("click", async () => {
         if (!await confirmAndStop("Stop live capture to add a channel?", "Stop & add channel")) return;
         openChannelDialog("add");
@@ -7855,13 +8056,17 @@ window.addEventListener("DOMContentLoaded", async () => {
     document.getElementById("input-bitrate-custom")!.addEventListener("input", updateChannelTimingInDialog);
     document.getElementById("select-data-bitrate")!.addEventListener("change", updateChannelTimingInDialog);
     document.getElementById("input-data-bitrate-custom")!.addEventListener("input", updateChannelTimingInDialog);
-    document.getElementById("btn-timing-options")!.addEventListener("click", openCalculatedTimingDialog);
     document.getElementById("btn-clear-timing-option")!.addEventListener("click", () => {
         dialogCalculatedTiming = undefined;
+        document.querySelectorAll<HTMLInputElement>('#timing-options-rows input').forEach(input => { input.checked = false; });
         updateChannelTimingInDialog();
+        document.getElementById("input-nominal-sample-point")!.focus();
     });
     const advancedTiming = document.getElementById("advanced-timing") as HTMLDetailsElement;
-    advancedTiming.addEventListener("input", updateChannelTimingInDialog);
+    advancedTiming.addEventListener("toggle", scheduleTimingOptions);
+    advancedTiming.addEventListener("input", e => {
+        if ((e.target as HTMLElement).matches('input[type="number"]')) updateChannelTimingInDialog();
+    });
     advancedTiming.addEventListener("invalid", () => { advancedTiming.open = true; }, true);
     advancedTiming.querySelector("summary")!.addEventListener("click", () => {
         requestAnimationFrame(() => {
@@ -7886,6 +8091,7 @@ window.addEventListener("DOMContentLoaded", async () => {
     // Play / Stop
     const runButton = document.getElementById("btn-app-run") as HTMLButtonElement;
     runButton.addEventListener("click", async () => {
+        if (restoringProject) return;
         runButton.disabled = true;
         try {
             if (appRunning) await stopApp();
@@ -7903,6 +8109,22 @@ window.addEventListener("DOMContentLoaded", async () => {
         else resumeFromPause();
     });
 
+    // Queue menu actions and shortcuts behind the initial preference restore.
+    const zoomRestored = loadPreferences().then(() => setInterfaceZoom(preferences.interfaceZoomPercent ?? 100));
+    interfaceZoomQueue = zoomRestored;
+    let windowClosing = false;
+    void getCurrentWindow().onCloseRequested(async event => {
+        if (windowClosing) {
+            event.preventDefault();
+            return;
+        }
+        windowClosing = true;
+        await flushPreferences();
+    }).catch(e => log("error", `Could not prepare to save preferences on close: ${e}`));
+    setupMenuBar();
+    setupInterfaceZoomShortcuts();
+    await zoomRestored;
+
     // Log panel
     const logPanel = document.getElementById("log-panel")!;
     const pinLogBtn = document.getElementById("btn-pin-log")!;
@@ -7919,6 +8141,10 @@ window.addEventListener("DOMContentLoaded", async () => {
         pinLogBtn.setAttribute("aria-label", pinLogBtn.title);
         pinLogBtn.setAttribute("aria-pressed", String(pinned));
     };
+    if (preferences.logPinned) {
+        setLogPinned(true);
+        logPanel.hidden = false;
+    }
     pinLogBtn.addEventListener("click", () => {
         setLogPinned(!logPinned);
         preferences.logPinned = logPinned;
@@ -7949,19 +8175,9 @@ window.addEventListener("DOMContentLoaded", async () => {
         if (e.key === "Escape" && !logPinned) logPanel.hidden = true;
     });
 
-    // Menu bar
-    setupMenuBar();
-
     const demo = await invoke<{ dbc: ParsedDbc; start_ms: number; duration_ms: number } | null>("demo_scene").catch(() => null);
     demoMode = demo !== null;
     await initializeUpdates();
-
-    // Preferences (per-user, persisted across restarts)
-    await loadPreferences();
-    if (preferences.logPinned) {
-        setLogPinned(true);
-        logPanel.hidden = false;
-    }
 
     // Check for a newer release. Only nag on real release builds; dev builds can
     // still check manually via About → Check for Updates. Fire-and-forget so a
@@ -7995,9 +8211,19 @@ window.addEventListener("DOMContentLoaded", async () => {
 
     if (demo) {
         await showDemoScene(demo);
-        return;
+    } else {
+        await restoreLastSession();
+        document.querySelectorAll<HTMLButtonElement>("#btn-app-run, #btn-add-channel, #btn-reload-backends")
+            .forEach(button => { button.disabled = false; });
     }
+    restoringProject = false;
+    document.querySelectorAll<HTMLButtonElement>("#menu-project .menu-action:disabled").forEach(button => { button.disabled = false; });
 
+    // Auto-start only when at least one channel has been configured.
+    if (!demo && channels.size > 0) await startApp(false);
+});
+
+async function restoreLastSession() {
     // Resolve paths
     const dir = await invoke<string>("get_app_data_dir");
     const sess = `${dir}/last-session.canvaz`;
@@ -8034,19 +8260,12 @@ window.addEventListener("DOMContentLoaded", async () => {
         refreshChannelList();
         renderDbcTree();
     }
-
-    // Auto-start only when at least one channel has been configured.
-    if (channels.size > 0) {
-        await startApp(false);
-    }
-    // Otherwise the app stays in stopped state; user adds channels then presses Start.
-});
+}
 
 // Build the screenshot scene through the same decoded-frame and expansion paths
 // used during capture. No session is restored or saved for a demo.
 async function showDemoScene(scene: { dbc: ParsedDbc; start_ms: number; duration_ms: number }) {
-    preferences.sidebarWidth = 440;
-    applySidebarWidth();
+    if (typeof preferences.sidebarWidth !== "number") document.getElementById("sidebar")!.style.width = "440px";
     appStartTime = scene.start_ms;
     windowSizeSec = scene.duration_ms / 1000;
     reflectWindowSize();

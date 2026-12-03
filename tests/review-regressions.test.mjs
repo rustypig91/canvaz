@@ -18,6 +18,7 @@ function harness(names, globals = {}) {
     }).outputText;
     const context = vm.createContext({
         log() {}, firstCaptureFrameSequence: 0, startupFirstFrameSequence: null, startupPreviousChannels: null,
+        channelDialogGeneration: 0,
         nextChannelOpenAttempt: 0, traceAppendRenderPending: false, tracePendingAppend: [], traceSeenNoMsg: false,
         lastTraceSequence: 0, clearedTraceSequence: 0, pendingTraceClear: null, viewPaused: false, signalLastSequences: new Map(),
         appStartTime: 0, stoppedPlotWindowEnd: 0, plotPanes: [], tracePlots: new Map(), ...globals,
@@ -167,6 +168,7 @@ test("canceling Open Project preserves unsaved work and project identity", async
 test("New Project keeps session saving and dirty tracking active for subsequent edits", async () => {
     const writes = [], timers = new Map();
     let nextTimer = 0, value = 0;
+    let formats = ["FD · BRS"];
     const ctx = harness(["newProject", "scheduleAutoSave"], {
         startingCapture: null, stoppingCapture: null,
         sessionFilePath: "session.canvaz", projectPath: "old.canvaz", projectDirty: false, projectRevision: 0, restoringProject: false,
@@ -174,13 +176,16 @@ test("New Project keeps session saving and dirty tracking active for subsequent 
         signalLastValues: new Map(), signalLastRaw: new Map(), signalMinValues: new Map(), signalMaxValues: new Map(),
         document: { getElementById: () => ({ innerHTML: "" }) },
         clearTrace() {}, updateWindowTitle() {}, refreshChannelList() {}, rebuildTraceColumns() {}, renderDbcTree() {},
-        persistLastProjectPath: path => assert.equal(path, ""), buildProject: () => ({ value }),
+        restoreTraceFilters: filters => { formats = filters.formats ?? null; },
+        persistLastProjectPath: path => assert.equal(path, ""), buildProject: () => ({ value, trace_filters: { formats } }),
         setTimeout: fn => { timers.set(++nextTimer, fn); return nextTimer; }, clearTimeout: id => timers.delete(id),
         invoke: async (command, args) => { writes.push({ command, ...args }); },
     });
     await ctx.newProject();
+    assert.equal(ctx.channelDialogGeneration, 1);
     assert.equal(ctx.sessionFilePath, "session.canvaz");
     assert.equal(ctx.projectPath, null);
+    assert.equal(formats, null);
     value = 2;
     ctx.scheduleAutoSave("edit after New");
     assert.equal(ctx.projectDirty, true);
@@ -337,7 +342,7 @@ test("raw frame edits and DBC period edits schedule persistence while stopped", 
     assert.equal(message.periodMs, 500);
 });
 
-test("opening another project resets backend registrations and cached traffic before registering channels", async () => {
+test("opening an older project resets backend registrations, cached traffic, and trace filters", async () => {
     const calls = [];
     const oldChannels = new Map([[7, { info: { name: "old" } }]]);
     const caches = Object.fromEntries(["signalLastValues", "signalLastRaw", "signalMinValues", "signalMaxValues", "sigKeyCache", "pgnMapCache"].map(k => [k, new Map([["old", 1]])]));
@@ -360,9 +365,14 @@ test("opening another project resets backend registrations and cached traffic be
         document: { getElementById: () => ({ innerHTML: "" }) },
         refreshChannelList() {}, renderDbcTree() {}, rebuildTraceColumns() {}, setWindowSize() {},
         restoreProjectEntries: async () => {},
+        restoreTraceFilters: filters => {
+            assert.deepEqual(Object.keys(filters), []);
+            calls.push("restore default filters");
+        },
     });
     await ctx.applyProject({ channels: [{ name: "new" }], plot_panes: [] });
-    assert.deepEqual(calls, ["stop", "reset", "clear trace", "register new"]);
+    assert.equal(ctx.channelDialogGeneration, 1);
+    assert.deepEqual(calls, ["stop", "reset", "clear trace", "register new", "restore default filters"]);
 });
 
 test("restored raw payloads transmit the chosen length and retain bytes beyond it", async () => {
@@ -381,7 +391,7 @@ test("restored raw payloads transmit the chosen length and retain bytes beyond i
             clearTrace() {}, idToHandle: () => 1,
             document: { getElementById: () => ({ innerHTML: "", appendChild() {} }) }, createSimEntryEl() {},
             refreshChannelList() {}, renderDbcTree() {}, rebuildTraceColumns() {}, setWindowSize() {},
-            restoreProjectEntries: async () => {}, updateSimTxStatus() {}, scheduleAutoSave() {},
+            restoreProjectEntries: async () => {}, restoreTraceFilters() {}, updateSimTxStatus() {}, scheduleAutoSave() {},
         });
         await ctx.applyProject({ channels: [], plot_panes: [], simulate_raw_frames: [{
             channel: "socketcan:vcan0", can_id: 0x123, is_extended: false,

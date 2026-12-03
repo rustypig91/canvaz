@@ -12,7 +12,7 @@ const bitrateOptions = Object.fromEntries(["select-bitrate", "select-data-bitrat
 }));
 const names = ["openChannelDialog", "saveChannelDialog", "updateChannelInterfaceInDialog",
     "setBitrateInDialog", "getBitrateFromDialog", "setChannelTimingInDialog", "readTimingTargetsFromDialog", "updateChannelTimingInDialog", "setListenOnlyInDialog", "getListenOnlyFromDialog",
-    "setProtocolInDialog", "getProtocolFromDialog", "setDbcLabel", "setSocketcandAddressError", "removeChannel"];
+    "setProtocolInDialog", "getProtocolFromDialog", "setDbcLabel", "setSocketcandAddressError", "timingOptionMatches", "removeChannel"];
 const code = ts.transpileModule(source.statements.filter(n => ts.isFunctionDeclaration(n) && names.includes(n.name?.text))
     .map(n => n.getText(source)).join("\n"), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
@@ -24,6 +24,7 @@ function harness(ifaces = []) {
         if (!elements.has(id)) elements.set(id, {
             value: "", options: bitrateOptions[id]?.map(value => ({ value })) ?? [{}, {}],
             get valueAsNumber() { return this.value === "" ? NaN : Number(this.value); },
+            validity: { valid: true },
             checked: false, style: {}, textContent: "", open: false,
             set innerHTML(html) {
                 this.html = html;
@@ -44,7 +45,10 @@ function harness(ifaces = []) {
     const context = vm.createContext({
         document: { activeElement: null, getElementById: element },
         dialogExternalTiming: false, dialogCanMode: "classical", dialogMode: "add", dialogEditTarget: null, dialogPendingDbc: null,
-        dialogTimingInterface: null, dialogTimingKey: null, dialogCalculatedTiming: undefined,
+        channelDialogGeneration: 0,
+        appRunning: false, startingCapture: null, stoppingCapture: null, restoringProject: false,
+        dialogTimingInterface: null, dialogTimingKey: null, dialogCalculatedTiming: undefined, dialogCalculatedTimingUnavailable: false,
+        scheduleTimingOptions() {},
         availableIfaces: [], channels: new Map(), ghostChannels: [], selectedChannel: null,
         escapeHtml: text => text, channelName: () => "Remote", selectChannel() {},
         invoke: async command => {
@@ -205,7 +209,7 @@ test("switching between FD, virtual, and Classical-only interfaces keeps the phy
     assert.equal(h.saved[0].timing.data, undefined);
 });
 
-test("physical CAN FD channels can use the default data bitrate and automatic bit timing", async () => {
+test("physical CAN FD channels start at an explicit 2 Mbps and keep automatic bit timing", async () => {
     const h = harness([{ backend: "pcan", name: "USB", capabilities: { fd: true, external_timing: false } }]);
     await h.context.openChannelDialog("add");
     assert.equal(h.element("advanced-timing").open, false);
@@ -214,19 +218,41 @@ test("physical CAN FD channels can use the default data bitrate and automatic bi
     h.context.updateChannelTimingInDialog();
     const select = h.element("select-data-bitrate");
     const customData = h.element("input-data-bitrate-custom");
-    assert.equal(select.value, "auto");
+    assert.equal(select.value, "2000000");
     assert.equal(customData.hidden, true);
-    assert.equal(select.options[0].textContent, "Default (2 Mbps)");
+    assert.equal(select.options.some(option => option.value === "auto"), false);
+    await h.context.saveChannelDialog();
+    assert.equal(h.saved[0].data_bitrate, 2000000);
+    assert.equal(h.saved[0].timing, undefined);
+});
 
+test("timing options refresh when a sample point becomes invalid at the same rounded value", async () => {
+    const h = harness([{ backend: "socketcan", name: "can0" }]);
+    await h.context.openChannelDialog("add");
+    let refreshes = 0;
+    h.context.scheduleTimingOptions = () => { refreshes++; };
+    const point = h.element("input-nominal-sample-point");
+    point.value = "80";
+    h.context.updateChannelTimingInDialog();
+    point.value = "80.04";
+    point.validity.valid = false;
+    h.context.updateChannelTimingInDialog();
+    point.value = "80";
+    point.validity.valid = true;
+    h.context.updateChannelTimingInDialog();
+    assert.equal(refreshes, 3);
+});
+
+test("data bitrate presets below the nominal rate are disabled", async () => {
+    const h = harness([{ backend: "pcan", name: "USB", capabilities: { fd: true, external_timing: false } }]);
+    await h.context.openChannelDialog("add");
+    h.element("select-can-mode").value = "fd";
     h.element("select-bitrate").value = "custom";
     h.element("input-bitrate-custom").value = "2500000";
     h.context.updateChannelTimingInDialog();
-    assert.equal(select.options[0].textContent, "Default (2.5 Mbps)");
+    const select = h.element("select-data-bitrate");
     assert.equal(select.options.find(option => option.value === "2000000").disabled, true);
     assert.equal(select.options.find(option => option.value === "4000000").disabled, false);
-    await h.context.saveChannelDialog();
-    assert.equal(h.saved[0].data_bitrate, null);
-    assert.equal(h.saved[0].timing, undefined);
 });
 
 test("saved calculated timing survives reopening and clears when the bitrate changes", async () => {
@@ -235,6 +261,8 @@ test("saved calculated timing survives reopening and clears when the bitrate cha
     const h = harness([iface]);
     const channel = { info: iface, config: { ...iface, bitrate: 500000, timing: { calculated } } };
     h.context.channels.set(7, channel);
+    const invoke = h.context.invoke;
+    h.context.invoke = async (command, args) => command === "timing_options" ? [calculated] : invoke(command, args);
     await h.context.openChannelDialog("edit", 7);
     assert.equal(h.element("advanced-timing-status").textContent, "Calculated option selected");
     await h.context.saveChannelDialog();
@@ -245,6 +273,150 @@ test("saved calculated timing survives reopening and clears when the bitrate cha
     h.context.updateChannelTimingInDialog();
     await h.context.saveChannelDialog();
     assert.equal(channel.config.timing, undefined);
+});
+
+test("a slow interface lookup cannot replace the timing draft for a newer channel dialog", async () => {
+    const first = { backend: "socketcan", name: "can0" };
+    const second = { backend: "pcan", name: "USB", capabilities: { fd: true, external_timing: false } };
+    const h = harness();
+    h.context.channels.set(7, { info: first, config: { ...first, bitrate: 250000 } });
+    h.context.channels.set(8, { info: second, config: { ...second, bitrate: 500000, mode: "fd", data_bitrate: 4000000 } });
+    const lookups = [];
+    h.context.invoke = () => new Promise(resolve => lookups.push(resolve));
+    const oldDialog = h.context.openChannelDialog("edit", 7);
+    const newDialog = h.context.openChannelDialog("edit", 8);
+    lookups[1]([first, second]);
+    await newDialog;
+    lookups[0]([first, second]);
+    await oldDialog;
+    assert.equal(h.context.dialogEditTarget, 8);
+    assert.equal(h.context.dialogTimingInterface.name, "USB");
+    assert.equal(h.context.getBitrateFromDialog(), 500000);
+    assert.equal(h.context.getBitrateFromDialog("data-bitrate"), 4000000);
+});
+
+test("a delayed interface lookup cannot open channel settings after capture restarts", async () => {
+    const h = harness();
+    let finishLookup;
+    h.context.invoke = () => new Promise(resolve => { finishLookup = resolve; });
+    const opening = h.context.openChannelDialog("add");
+    h.context.startingCapture = Promise.resolve();
+    finishLookup([]);
+    await opening;
+    assert.equal(h.element("dialog-channel").open, false);
+});
+
+test("a delayed edit cannot open settings for a replacement at the same handle", async () => {
+    const original = { name: "can0", backend: "socketcan" };
+    const replacement = { name: "can1", backend: "socketcan" };
+    const h = harness();
+    let finishLookup;
+    h.context.invoke = () => new Promise(resolve => { finishLookup = resolve; });
+    h.context.channels.set(7, { info: original, config: original });
+    const opening = h.context.openChannelDialog("edit", 7);
+    h.context.channels.set(7, { info: replacement, config: replacement });
+    finishLookup([original, replacement]);
+    await opening;
+    assert.equal(h.element("dialog-channel").open, false);
+});
+
+test("a delayed channel save keeps its validated settings and leaves a newer dialog open", async () => {
+    const iface = { backend: "pcan", name: "USB", capabilities: { fd: true, external_timing: false } };
+    const remote = { backend: "socketcand", name: "can://localhost:29536/can0" };
+    const calculated = {
+        clock_hz: 60000000,
+        nominal: { bitrate: 500000, brp: 2, tseg1: 47, tseg2: 12, sjw: 4 },
+        data: { bitrate: 2000000, brp: 3, tseg1: 6, tseg2: 3, sjw: 2 },
+    };
+    const h = harness([iface, remote]);
+    const first = { info: iface, config: { ...iface, bitrate: 500000, mode: "fd", data_bitrate: 2000000, timing: { calculated }, dbc_path: "first.dbc" } };
+    h.context.channels.set(7, first);
+    h.context.channels.set(8, { info: remote, config: { ...remote, dbc_path: "other.dbc" } });
+    const invoke = h.context.invoke;
+    h.context.invoke = async (command, args) => command === "timing_options" ? [calculated] : invoke(command, args);
+    let finishAssignment;
+    const started = new Promise(resolve => {
+        h.context.changeChannelAssignment = () => new Promise(finish => { finishAssignment = finish; resolve(); });
+    });
+
+    await h.context.openChannelDialog("edit", 7);
+    const save = h.context.saveChannelDialog();
+    await started;
+    h.element("dialog-channel").close();
+    await h.context.openChannelDialog("edit", 8);
+    finishAssignment(true);
+    await save;
+
+    assert.equal(first.config.bitrate, 500000);
+    assert.equal(first.config.data_bitrate, 2000000);
+    assert.equal(first.config.dbc_path, "first.dbc");
+    assert.equal(first.config.timing.calculated, calculated);
+    assert.equal(h.element("dialog-channel").open, true);
+    assert.equal(h.context.dialogEditTarget, 8);
+});
+
+test("an adapter lookup failure allows a saved channel to be edited offline", async () => {
+    const iface = { backend: "socketcan", name: "can0" };
+    const h = harness([]);
+    const calculated = { clock_hz: 8000000, nominal: { bitrate: 500000, brp: 1, tseg1: 13, tseg2: 2, sjw: 1 }, data: null };
+    const channel = { info: iface, config: { ...iface, bitrate: 500000, timing: { calculated } } };
+    h.context.channels.set(7, channel);
+    const invoke = h.context.invoke;
+    h.context.invoke = async (command, args) => {
+        if (command === "timing_options") throw "CAN interface is no longer available";
+        return invoke(command, args);
+    };
+    await h.context.openChannelDialog("edit", 7);
+    h.element("input-channel-name").value = "Offline channel";
+    await h.context.saveChannelDialog();
+    assert.equal(channel.config.display_name, "Offline channel");
+    assert.equal(channel.config.timing.calculated, calculated);
+});
+
+test("an adapter lookup failure blocks a new calculated timing selection until it can be checked", async () => {
+    const iface = { backend: "socketcan", name: "can0" };
+    const h = harness([iface]);
+    const calculated = { clock_hz: 8000000, nominal: { bitrate: 500000, brp: 1, tseg1: 13, tseg2: 2, sjw: 1 }, data: null };
+    await h.context.openChannelDialog("add");
+    h.context.dialogCalculatedTiming = calculated;
+    h.context.invoke = async () => { throw "CAN interface is no longer available"; };
+
+    await h.context.saveChannelDialog();
+
+    assert.equal(h.saved.length, 0);
+    assert.equal(h.element("dialog-channel").open, true);
+    assert.match(h.element("error-can-timing").textContent, /selected timing is unavailable/i);
+
+    h.context.invoke = async () => [calculated];
+    await h.context.saveChannelDialog();
+    assert.equal(h.saved[0].timing.calculated, calculated);
+});
+
+test("offline edits to saved exact timing recover after an earlier unavailable result", async () => {
+    const iface = { backend: "socketcan", name: "can0" };
+    const h = harness([iface]);
+    const calculated = { clock_hz: 8000000, nominal: { bitrate: 500000, brp: 1, tseg1: 13, tseg2: 2, sjw: 1 }, data: null };
+    const channel = { info: iface, config: { ...iface, bitrate: 500000, timing: { calculated } } };
+    h.context.channels.set(7, channel);
+    const invoke = h.context.invoke;
+    let offline = false;
+    h.context.invoke = async (command, args) => {
+        if (command !== "timing_options") return invoke(command, args);
+        if (offline) throw "CAN interface is no longer available";
+        return [];
+    };
+    await h.context.openChannelDialog("edit", 7);
+    await h.context.saveChannelDialog();
+    assert.equal(h.context.dialogCalculatedTimingUnavailable, true);
+    assert.equal(h.element("dialog-channel").open, true);
+
+    offline = true;
+    h.element("input-channel-name").value = "Offline channel";
+    await h.context.saveChannelDialog();
+
+    assert.equal(channel.config.display_name, "Offline channel");
+    assert.equal(channel.config.timing.calculated, calculated);
+    assert.equal(h.element("dialog-channel").open, false);
 });
 
 test("Socketcand can save an FD channel with server-configured timing", async () => {
