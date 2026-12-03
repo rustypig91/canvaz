@@ -91,7 +91,12 @@ try {
                     // Field order can differ between a saved project and a freshly calculated option.
                     return fdTimingRequests++ === 0 ? options : options.map(({ clock_hz, nominal, data }) => ({ data, nominal, clock_hz }));
                 }
-                if (command === "create_channel") return { handle: 1, backend: "socketcan", available: true };
+                if (command === "create_channel") {
+                    if (window.holdChannelRegistration) {
+                        await new Promise(resolve => { window.finishChannelRegistration = resolve; });
+                    }
+                    return { handle: 1, backend: "socketcan", available: true };
+                }
                 if (command === "plugin:dialog|open") {
                     if (args.options.filters[0].extensions.includes("canvaz")) {
                         window.projectPickerCalls++;
@@ -109,7 +114,12 @@ try {
                         window.finishPreferenceLoad = () => resolve('{"interfaceZoomPercent":150,"sidebarWidth":340}');
                     });
                 }
-                if (command === "read_text_file" || command === "load_project") throw new Error("No saved data");
+                if (command === "load_project") {
+                    return new Promise((_, reject) => {
+                        window.finishSessionLoad = () => reject(new Error("No saved session"));
+                    });
+                }
+                if (command === "read_text_file") throw new Error("No saved data");
                 return null;
             },
         };
@@ -118,6 +128,9 @@ try {
     await page.waitForFunction(() => window.finishPreferenceLoad);
     const openProjectAction = page.locator('[data-action="open-project"]');
     assert.equal(await openProjectAction.isDisabled(), true, "projects cannot be opened before startup restores the session");
+    for (const id of ["btn-add-channel", "btn-reload-backends", "btn-app-run"]) {
+        assert.equal(await page.locator(`#${id}`).isDisabled(), true, `${id} waits for session restore`);
+    }
     await page.keyboard.press("Control+o");
     assert.equal(await page.evaluate(() => window.projectPickerCalls), 0);
     await page.locator("#menu-view .menu-trigger").click();
@@ -128,8 +141,13 @@ try {
     assert.deepEqual(await page.evaluate(() => window.zoomFactors), [1.5, 1.6, 1.7]);
     assert.deepEqual(await page.evaluate(() => window.preferenceWrites.at(-1)), { interfaceZoomPercent: 170, sidebarWidth: 340 });
     await page.keyboard.press("ControlOrMeta+0");
+    await page.waitForFunction(() => window.finishSessionLoad);
+    const addChannel = page.locator("#btn-add-channel");
+    assert.equal(await addChannel.isDisabled(), true, "loading preferences does not enable channel actions early");
+    await page.evaluate(() => window.finishSessionLoad());
     await page.waitForSelector(".plot-pane", { state: "attached" });
     assert.equal(await openProjectAction.isEnabled(), true);
+    assert.equal(await addChannel.isEnabled(), true);
     async function tabTo(selector) {
         for (let n = 0; n < 150; n++) {
             if (await page.evaluate(s => document.activeElement?.matches(s), selector)) return;
@@ -275,7 +293,15 @@ try {
     await tabTo("#btn-browse-dbc");
     await page.keyboard.press("Enter");
     await tabTo("#btn-channel-apply");
+    await page.evaluate(() => { window.holdChannelRegistration = true; });
     await page.keyboard.press("Enter");
+    await page.waitForFunction(() => window.finishChannelRegistration);
+    await page.keyboard.press("Escape");
+    assert.equal(await channelDialog.isVisible(), true, "an in-flight channel save keeps the project behind the dialog");
+    assert.equal(await page.locator("#btn-channel-cancel").isDisabled(), true);
+    await page.keyboard.press("Control+o");
+    assert.equal(await page.evaluate(() => window.projectPickerCalls), 0);
+    await page.evaluate(() => { window.holdChannelRegistration = false; window.finishChannelRegistration(); });
     await focused("#btn-add-channel");
     await page.waitForSelector(".msg-group");
     assert.match(await page.locator(".ch-name").textContent(), /Keyboard CAN/);

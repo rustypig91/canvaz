@@ -63,7 +63,7 @@
         </div>
 
       </nav>
-      <button id="btn-app-run" title="Start live capture">▶ Start</button>
+      <button id="btn-app-run" title="Start live capture" disabled>▶ Start</button>
       <button id="btn-pause-view" class="btn btn-sm" title="Freeze the view. Capture and configured transmissions continue." disabled>Pause view</button>
       <div id="window-size-ctrl" title="Discard signal data older than this">
         <label for="select-window">Window</label>
@@ -90,8 +90,8 @@
         <section class="sidebar-section">
           <div class="section-header">
             <span>CAN Channels</span>
-            <button id="btn-reload-backends" class="btn-icon" title="Reload CAN backends (re-detect hardware)" aria-label="Reload CAN backends (re-detect hardware)">&#8635;</button>
-            <button id="btn-add-channel" class="btn-icon" title="Add CAN channel" aria-label="Add CAN channel">+</button>
+            <button id="btn-reload-backends" class="btn-icon" title="Reload CAN backends (re-detect hardware)" aria-label="Reload CAN backends (re-detect hardware)" disabled>&#8635;</button>
+            <button id="btn-add-channel" class="btn-icon" title="Add CAN channel" aria-label="Add CAN channel" disabled>+</button>
           </div>
           <div id="channel-list"></div>
         </section>

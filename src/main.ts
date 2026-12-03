@@ -1879,7 +1879,7 @@ let sessionFilePath: string | null = null;
 let autoSaveTimer: ReturnType<typeof setTimeout> | null = null;
 
 let projectDirty = false;
-let restoringProject = false;
+let restoringProject = true;
 let projectRevision = 0;
 function scheduleAutoSave(reason: string) {
     if (import.meta.env.DEV) {
@@ -2203,6 +2203,7 @@ function setSocketcandAddressError(message: string) {
 }
 
 async function openChannelDialog(mode: DialogMode, handle?: number) {
+    if (restoringProject) return;
     const opener = document.activeElement as HTMLElement | null;
     const channel = handle === undefined ? undefined : channels.get(handle);
     const generation = ++channelDialogGeneration;
@@ -2620,9 +2621,21 @@ async function changeChannelAssignment(handle: number, target: ChannelInfo | nul
 let applyingChannelDialog = false;
 async function applyChannelDialog() {
     if (applyingChannelDialog) return;
+    const apply = document.getElementById("btn-channel-apply") as HTMLButtonElement;
+    const cancel = document.getElementById("btn-channel-cancel") as HTMLButtonElement;
+    // Keep project and capture actions behind the modal until the backend update completes.
     applyingChannelDialog = true;
-    try { await saveChannelDialog(); }
-    finally { applyingChannelDialog = false; }
+    apply.disabled = true;
+    cancel.disabled = true;
+    try {
+        await saveChannelDialog();
+    } finally {
+        applyingChannelDialog = false;
+        apply.disabled = false;
+        cancel.disabled = false;
+        const dialog = document.getElementById("dialog-channel") as HTMLDialogElement;
+        if (dialog.open && !dialog.contains(document.activeElement)) apply.focus();
+    }
 }
 
 async function saveChannelDialog() {
@@ -3142,6 +3155,7 @@ async function renderChannelList() {
     `;
         item.querySelector(".btn-close-ch")!.addEventListener("click", (e) => {
             e.stopPropagation();
+            if (restoringProject) return;
             ghostChannels.splice(ghostChannels.indexOf(ghost), 1);
             renderChannelList();
             rebuildTraceColumns();
@@ -4853,12 +4867,13 @@ function showConfirm(message: string, actionLabel: string): Promise<boolean> {
 
 // Shows a confirm dialog if running, stops capture, then returns true so the caller can proceed.
 async function confirmAndStop(prompt: string, actionLabel: string): Promise<boolean> {
+    if (restoringProject) return false;
     if (startingCapture) await startingCapture;
     if (stoppingCapture) await stoppingCapture;
-    if (!appRunning) return true;
+    if (!appRunning) return !restoringProject;
     if (!await showConfirm(prompt, actionLabel)) return false;
     await stopApp();
-    return true;
+    return !restoringProject;
 }
 
 async function removeChannel(handle: number, name: string) {
@@ -8023,6 +8038,7 @@ window.addEventListener("DOMContentLoaded", async () => {
     // Channel dialog
     const chanDialog = document.getElementById("dialog-channel") as HTMLDialogElement;
     chanDialog.addEventListener("close", scheduleTimingOptions);
+    chanDialog.addEventListener("cancel", e => { if (applyingChannelDialog) e.preventDefault(); });
     document.getElementById("btn-add-channel")!.addEventListener("click", async () => {
         if (!await confirmAndStop("Stop live capture to add a channel?", "Stop & add channel")) return;
         openChannelDialog("add");
@@ -8075,6 +8091,7 @@ window.addEventListener("DOMContentLoaded", async () => {
     // Play / Stop
     const runButton = document.getElementById("btn-app-run") as HTMLButtonElement;
     runButton.addEventListener("click", async () => {
+        if (restoringProject) return;
         runButton.disabled = true;
         try {
             if (appRunning) await stopApp();
@@ -8107,9 +8124,6 @@ window.addEventListener("DOMContentLoaded", async () => {
     setupMenuBar();
     setupInterfaceZoomShortcuts();
     await zoomRestored;
-    const enableProjectActions = () => {
-        document.querySelectorAll<HTMLButtonElement>("#menu-project .menu-action:disabled").forEach(button => { button.disabled = false; });
-    };
 
     // Log panel
     const logPanel = document.getElementById("log-panel")!;
@@ -8197,10 +8211,19 @@ window.addEventListener("DOMContentLoaded", async () => {
 
     if (demo) {
         await showDemoScene(demo);
-        enableProjectActions();
-        return;
+    } else {
+        await restoreLastSession();
+        document.querySelectorAll<HTMLButtonElement>("#btn-app-run, #btn-add-channel, #btn-reload-backends")
+            .forEach(button => { button.disabled = false; });
     }
+    restoringProject = false;
+    document.querySelectorAll<HTMLButtonElement>("#menu-project .menu-action:disabled").forEach(button => { button.disabled = false; });
 
+    // Auto-start only when at least one channel has been configured.
+    if (!demo && channels.size > 0) await startApp(false);
+});
+
+async function restoreLastSession() {
     // Resolve paths
     const dir = await invoke<string>("get_app_data_dir");
     const sess = `${dir}/last-session.canvaz`;
@@ -8237,15 +8260,7 @@ window.addEventListener("DOMContentLoaded", async () => {
         refreshChannelList();
         renderDbcTree();
     }
-
-    enableProjectActions();
-
-    // Auto-start only when at least one channel has been configured.
-    if (channels.size > 0) {
-        await startApp(false);
-    }
-    // Otherwise the app stays in stopped state; user adds channels then presses Start.
-});
+}
 
 // Build the screenshot scene through the same decoded-frame and expansion paths
 // used during capture. No session is restored or saved for a demo.
