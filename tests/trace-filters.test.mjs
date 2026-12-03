@@ -109,10 +109,11 @@ test("Format selections survive project save and restore, including empty select
     Object.assign(h, {
         channels: new Map(), ghostChannels: [], plotPanes: [], pendingSimMessages: [], simEntries: new Map(),
         windowSizeSec: 10, traceColOrder: [], traceColHidden: new Set(), traceDataFormat: "hex", traceMaxRows: 100,
-        MAX_DATA_FILTER_BYTES: 64, traceSeenPgns: new Set(), traceSeenPrios: new Set(),
+        DEFAULT_TRACE_MAX_ROWS: 1000, MAX_DATA_FILTER_BYTES: 64, traceSeenPgns: new Set(), traceSeenPrios: new Set(),
         traceSeenSas: new Set(), traceSeenDas: new Set(), updateClearFiltersBtn() {},
     });
-    h.document.getElementById = () => ({});
+    const rowLimit = { value: "" };
+    h.document.getElementById = () => rowLimit;
     for (const selection of [null, [], ["FD · BRS", "J1939 TP"]]) {
         h.traceFilterFormats = selection === null ? null : new Set(selection);
         const saved = JSON.parse(JSON.stringify(h.buildProject())).trace_filters;
@@ -121,11 +122,17 @@ test("Format selections survive project save and restore, including empty select
         h.restoreTraceFilters(saved);
         assert.deepEqual(h.traceFilterFormats === null ? null : [...h.traceFilterFormats], selection);
     }
+    h.restoreTraceFilters({ formats: ["FD"], data_format: "ascii", max_rows: 4200 });
+    assert.equal(h.traceDataFormat, "ascii");
+    assert.equal(rowLimit.value, "4200");
     let menuRemoved = false;
     h.ctxMenu = { remove() { menuRemoved = true; } };
     h.traceFilterMenuAnchors.set(h.ctxMenu, { x: 0, y: 0 });
     h.restoreTraceFilters({});
     assert.equal(h.traceFilterFormats, null);
+    assert.equal(h.traceDataFormat, "hex");
+    assert.equal(h.traceMaxRows, 1000);
+    assert.equal(rowLimit.value, "1000");
     assert.equal(menuRemoved, true, "a popup from the previous project closes on restore");
     assert.equal(h.ctxMenu, null);
 });

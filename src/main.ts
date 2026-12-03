@@ -2204,7 +2204,10 @@ function setSocketcandAddressError(message: string) {
 
 async function openChannelDialog(mode: DialogMode, handle?: number) {
     const opener = document.activeElement as HTMLElement | null;
-    ++channelDialogGeneration;
+    const generation = ++channelDialogGeneration;
+    const ifaces = await invoke<ChannelInfo[]>("list_can_interfaces").catch(() => []);
+    if (generation !== channelDialogGeneration) return;
+    availableIfaces = ifaces;
     dialogMode = mode;
     dialogEditTarget = handle ?? null;
 
@@ -2235,9 +2238,6 @@ async function openChannelDialog(mode: DialogMode, handle?: number) {
         setListenOnlyInDialog(false);
         nameInput.value = "";
         nameInput.placeholder = "Uses interface name";
-        const ifaces = await invoke<ChannelInfo[]>("list_can_interfaces").catch(() => [] as ChannelInfo[]);
-        availableIfaces = ifaces;
-
         // Filter out interfaces already configured.
         const configured = new Set([...channels.values()].map(c => `${c.info.backend}:${c.info.name}`));
         // Keep each option tied to its backend, even when interface names coincide.
@@ -2268,7 +2268,6 @@ async function openChannelDialog(mode: DialogMode, handle?: number) {
         title.textContent = `Channel: ${channelName(handle!)}`;
         applyBtn.textContent = "Save changes";
         ifaceRow.style.display = "";
-        availableIfaces = await invoke<ChannelInfo[]>("list_can_interfaces").catch(() => []);
         if (ch && ch.info.backend !== "none" && !availableIfaces.some(i => i.backend === ch.info.backend && i.name === ch.info.name)) availableIfaces.push(ch.info);
         sel.innerHTML = '<option value="">No hardware channel</option>' + availableIfaces.map((i, index) =>
             `<option value="${index}">${escapeHtml(i.name)} (${escapeHtml(i.backend)})</option>`).join("");
@@ -4343,13 +4342,9 @@ function restoreTraceFilters(f: TraceFiltersConfig) {
     const dataLen = Math.min(MAX_DATA_FILTER_BYTES, Math.max(1, savedData.length || 8));
     traceFilterData = Array.from({ length: dataLen }, (_, i) => savedData[i] ?? null);
 
-    if (f.data_format === "hex" || f.data_format === "dec" || f.data_format === "ascii")
-        traceDataFormat = f.data_format;
-
-    if (f.max_rows != null) {
-        traceMaxRows = f.max_rows;
-        (document.getElementById("input-trace-max") as HTMLInputElement).value = String(traceMaxRows);
-    }
+    traceDataFormat = f.data_format === "dec" || f.data_format === "ascii" ? f.data_format : "hex";
+    traceMaxRows = f.max_rows ?? DEFAULT_TRACE_MAX_ROWS;
+    (document.getElementById("input-trace-max") as HTMLInputElement).value = String(traceMaxRows);
 
     // Seed "seen" sets from saved filter values so the filter menus open correctly
     traceFilterChannels?.forEach(v => traceSeenChannels.add(v));
@@ -5017,9 +5012,19 @@ function changeInterfaceZoom(delta: number | null) {
         setInterfaceZoom(delta === null ? 100 : interfaceZoomPercent + delta, true));
 }
 
+async function flushPreferences() {
+    let zoomQueue: Promise<void>;
+    let writeQueue: Promise<void>;
+    do {
+        zoomQueue = interfaceZoomQueue;
+        await zoomQueue;
+        writeQueue = preferencesWriteQueue;
+        await writeQueue;
+    } while (zoomQueue !== interfaceZoomQueue || writeQueue !== preferencesWriteQueue);
+}
+
 async function reloadInterface() {
-    await interfaceZoomQueue;
-    await preferencesWriteQueue;
+    await flushPreferences();
     location.reload();
 }
 
@@ -5574,10 +5579,11 @@ const traceRowDecoded = new WeakMap<HTMLTableRowElement, Pick<TraceEntry, "dbcMe
 
 type TraceMode = "overwrite" | "append";
 type TraceDataFormat = "hex" | "dec" | "ascii";
+const DEFAULT_TRACE_MAX_ROWS = 1000;
 let traceMode: TraceMode = "overwrite";
 let traceDataFormat: TraceDataFormat = "hex";
 let traceTabActive = true; // trace tab is the default active tab (see index.html)
-let traceMaxRows = 1000;
+let traceMaxRows = DEFAULT_TRACE_MAX_ROWS;
 let traceHeaderEls: HTMLTableCellElement[] = [];
 
 interface TraceColDef { key: string; label: string; defaultWidth: number; }
@@ -8058,6 +8064,15 @@ window.addEventListener("DOMContentLoaded", async () => {
     // Queue menu actions and shortcuts behind the initial preference restore.
     const zoomRestored = loadPreferences().then(() => setInterfaceZoom(preferences.interfaceZoomPercent ?? 100));
     interfaceZoomQueue = zoomRestored;
+    let windowClosing = false;
+    void getCurrentWindow().onCloseRequested(async event => {
+        if (windowClosing) {
+            event.preventDefault();
+            return;
+        }
+        windowClosing = true;
+        await flushPreferences();
+    }).catch(e => log("error", `Could not prepare to save preferences on close: ${e}`));
     setupMenuBar();
     setupInterfaceZoomShortcuts();
     await zoomRestored;

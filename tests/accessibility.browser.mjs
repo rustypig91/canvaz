@@ -26,19 +26,36 @@ try {
     await page.addInitScript(() => {
         const signal = { name: "Speed", message_id: 123, message_name: "Engine", start_bit: 0, length: 8,
             little_endian: true, signed: false, factor: 1, offset: 0, min: 0, max: 255, unit: "km/h", enum_values: [] };
+        const callbacks = new Map();
         let fdTimingRequests = 0;
         window.zoomFactors = [];
         window.preferenceWrites = [];
         window.__TAURI_INTERNALS__ = {
             metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
-            transformCallback: () => 1,
+            transformCallback: handler => {
+                const id = callbacks.size + 1;
+                callbacks.set(id, handler);
+                return id;
+            },
             invoke: async (command, args) => {
+                if (command === "plugin:event|listen" && args.event === "tauri://close-requested") {
+                    window.requestNativeClose = () => callbacks.get(args.handler)({ id: 1, event: args.event });
+                    return 1;
+                }
+                if (command === "plugin:window|destroy") {
+                    window.destroyedWith = window.preferenceWrites.at(-1);
+                    return null;
+                }
                 if (command === "plugin:webview|set_webview_zoom") {
                     window.zoomFactors.push(args.value);
                     return null;
                 }
                 if (command === "write_text_file" && args.path.endsWith("/preferences.json")) {
-                    window.preferenceWrites.push(JSON.parse(args.content));
+                    const prefs = JSON.parse(args.content);
+                    if (window.holdZoomWrite && prefs.interfaceZoomPercent === 110) {
+                        await new Promise(resolve => { window.finishZoomWrite = resolve; });
+                    }
+                    window.preferenceWrites.push(prefs);
                     return null;
                 }
                 if (command === "list_can_interfaces") return [
@@ -364,8 +381,17 @@ try {
     await page.keyboard.press("Escape");
     await focused("#menu-about .menu-trigger");
     assert.equal(await page.locator("#menu-about .menu-trigger").getAttribute("aria-expanded"), "false");
+
+    await page.evaluate(() => { window.holdZoomWrite = true; });
+    await page.keyboard.press("ControlOrMeta+=");
+    await page.waitForFunction(() => window.finishZoomWrite);
+    await page.evaluate(() => { window.pendingClose = window.requestNativeClose(); });
+    await page.evaluate(() => window.requestNativeClose());
+    assert.equal(await page.evaluate(() => window.destroyedWith), undefined);
+    await page.evaluate(async () => { window.finishZoomWrite(); await window.pendingClose; });
+    assert.equal(await page.evaluate(() => window.destroyedWith.interfaceZoomPercent), 110);
     assert.deepEqual(errors, []);
-    console.log("PASS: startup zoom, keyboard channel editing, live timing selection, DBC navigation, plot signal, simulation, tabs, trace filters, menus and focus restoration");
+    console.log("PASS: startup and close zoom preferences, keyboard channel editing, live timing selection, DBC navigation, plot signal, simulation, tabs, trace filters, menus and focus restoration");
 } finally {
     await browser?.close();
     await new Promise(resolve => server.close(resolve));

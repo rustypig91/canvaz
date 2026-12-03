@@ -274,6 +274,26 @@ test("saved calculated timing survives reopening and clears when the bitrate cha
     assert.equal(channel.config.timing, undefined);
 });
 
+test("a slow interface lookup cannot replace the timing draft for a newer channel dialog", async () => {
+    const first = { backend: "socketcan", name: "can0" };
+    const second = { backend: "pcan", name: "USB", capabilities: { fd: true, external_timing: false } };
+    const h = harness();
+    h.context.channels.set(7, { info: first, config: { ...first, bitrate: 250000 } });
+    h.context.channels.set(8, { info: second, config: { ...second, bitrate: 500000, mode: "fd", data_bitrate: 4000000 } });
+    const lookups = [];
+    h.context.invoke = () => new Promise(resolve => lookups.push(resolve));
+    const oldDialog = h.context.openChannelDialog("edit", 7);
+    const newDialog = h.context.openChannelDialog("edit", 8);
+    lookups[1]([first, second]);
+    await newDialog;
+    lookups[0]([first, second]);
+    await oldDialog;
+    assert.equal(h.context.dialogEditTarget, 8);
+    assert.equal(h.context.dialogTimingInterface.name, "USB");
+    assert.equal(h.context.getBitrateFromDialog(), 500000);
+    assert.equal(h.context.getBitrateFromDialog("data-bitrate"), 4000000);
+});
+
 test("an adapter lookup failure allows a saved channel to be edited offline", async () => {
     const iface = { backend: "socketcan", name: "can0" };
     const h = harness([]);
