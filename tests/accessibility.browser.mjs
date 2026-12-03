@@ -564,6 +564,15 @@ try {
     }), [255, 255, 255, 255]);
     await page.locator("#view-trace").click();
     await waitForCanvasColor(inlinePlot, [29, 91, 198], [59, 130, 246]);
+    const inlinePlotImage = () => page.locator(inlinePlot).evaluate(canvas => canvas.toDataURL());
+    const pausedPlotImage = await inlinePlotImage();
+    await page.evaluate(() => {
+        window.emitFrames([{
+            sequence: 3, timestamp_ms: window.captureStart + 26_000, channel_handle: 1, can_id: 123,
+            dbc_message_id: 123, is_extended: false, dlc: 8, data: [240, 0, 0, 0, 0, 0, 0, 0],
+            direction: "rx", signals: [240, 240],
+        }]);
+    });
     await chooseTheme("system");
     await page.waitForFunction(() => window.preferenceWrites.at(-1)?.theme === "system");
     await page.emulateMedia({ colorScheme: "dark" });
@@ -571,6 +580,15 @@ try {
     await waitForCanvasColor(inlinePlot, [59, 130, 246]);
     assert.equal(await page.evaluate(() => window.preferenceWrites.at(-1)?.theme), "system");
     await chooseTheme("light");
+    await waitForCanvasColor(inlinePlot, [29, 91, 198], [59, 130, 246]);
+    assert.ok((await inlinePlotImage()) === pausedPlotImage, "retheming keeps the paused Trace sample data");
+    await page.locator("#btn-pause-view").click();
+    await page.waitForFunction(({ selector, paused }) => {
+        const canvas = document.querySelector(selector);
+        return canvas && canvas.toDataURL() !== paused;
+    }, {
+        selector: inlinePlot, paused: pausedPlotImage,
+    });
 
     await page.evaluate(() => { window.holdZoomWrite = true; });
     await page.keyboard.press("ControlOrMeta+=");

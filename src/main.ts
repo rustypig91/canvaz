@@ -836,6 +836,11 @@ function snapshotPlotPanes() {
         // undefined (setting 'x')".
         pane.chart.update("none");
     }
+    for (const plot of tracePlots.values()) {
+        // Leave the chart attached to its current data so theme and resize
+        // redraws cannot pick up samples received during the pause.
+        if (plot.chart.data.datasets[0].data === plot.data) plot.data = plot.data.slice();
+    }
     // Freeze the sidebar value maps too, so signal rows built during the pause
     // match the frozen view instead of showing live values.
     sidebarSnapshot = {
@@ -7378,6 +7383,7 @@ async function toggleTracePlot(sigRow: HTMLTableRowElement, handle: number, msgI
 
     const sigKey = plotKey(handle, msgId, sig.name, dbcRevision);
     const data: PlotPoint[] = [];
+    const initialPausedData: PlotPoint[] | undefined = viewPaused ? [] : undefined;
     const now = plotWindowEnd();
     const xStyle = plotScaleStyle();
     const chart = new Chart(canvas, {
@@ -7385,7 +7391,7 @@ async function toggleTracePlot(sigRow: HTMLTableRowElement, handle: number, msgI
         data: {
             datasets: [{
                 label: sig.name,
-                data,
+                data: initialPausedData ?? data,
                 ...plotDatasetColors(0),
                 backgroundColor: "transparent",
                 borderWidth: 1.5,
@@ -7432,7 +7438,11 @@ async function toggleTracePlot(sigRow: HTMLTableRowElement, handle: number, msgI
         );
         if (tracePlots.get(plotTr) !== tp) return; // closed while awaiting
         mergePlotHistory(tp, history, captureStart, firstSequence);
-        tp.chart.data.datasets[0].data = tp.data;
+        const dataset = tp.chart.data.datasets[0];
+        // A plot opened during a pause can show its initial history. If the
+        // view froze while the request was pending, keep the existing snapshot.
+        if (viewPaused && dataset.data !== initialPausedData) return;
+        dataset.data = viewPaused ? tp.data.slice() : tp.data;
         tp.chart.update("none");
     } catch {
         // History is best-effort; the plot still fills from live frames.
@@ -7766,6 +7776,9 @@ function resumeFromPause() {
         xScale.min = Math.max(0, now - windowSizeSec);
         xScale.max = Math.max(windowSizeSec, now);
         pane.chart.update();
+    }
+    for (const { chart, data } of tracePlots.values()) {
+        chart.data.datasets[0].data = data;
     }
     startScrollLoop();
 }
