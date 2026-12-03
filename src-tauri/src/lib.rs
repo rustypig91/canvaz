@@ -657,6 +657,10 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .setup(|app| {
+            #[cfg(all(target_os = "linux", not(feature = "demo")))]
+            if let Some(window) = app.get_webview_window("main") {
+                window.set_decorations(false)?;
+            }
             #[cfg(feature = "demo")]
             if let Some(window) = app.get_webview_window("main") {
                 window.set_decorations(false)?;

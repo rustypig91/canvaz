@@ -27,11 +27,12 @@ plots, simulator settings, and trace configuration.
 
 ## Keyboard controls
 
-Use **View > Zoom In / Zoom Out** or **Ctrl++ / Ctrl+−** to resize the entire
-interface, including text, controls, tables, and plots, from 50% to 200%.
-**Ctrl+=** also zooms in; **Ctrl+0** resets to 100%. On macOS, Command works
-for these shortcuts too. Zoom works in dialogs and is remembered between
-launches as a user preference, independently of the current project.
+Use **View > Zoom In / Zoom Out**, **Ctrl++ / Ctrl+−**, or **Ctrl+mouse wheel**
+to resize the entire interface, including text, controls, tables, and plots,
+from 50% to 200%. **Ctrl+=** also zooms in, and **Ctrl+0** resets to 100%.
+On macOS, Command works for these shortcuts too. The zoom percentage briefly
+appears in the center of the window after a change. Zoom works in dialogs
+and is remembered between launches, independently of the current project.
 
 Use Tab to reach channel selection, Edit, and Add channel buttons. In the DBC
 browser, Up/Down and Home/End navigate visible items; Right expands groups and

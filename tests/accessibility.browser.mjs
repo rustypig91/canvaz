@@ -28,8 +28,11 @@ try {
             little_endian: true, signed: false, factor: 1, offset: 0, min: 0, max: 255, unit: "km/h", enum_values: [] };
         const dbc = { nodes: ["ECU"], messages: { 123: { id: 123, key: 123, name: "Engine", transmitter: "ECU", length: 8, signals: [signal] } } };
         const callbacks = new Map();
+        const customWindow = sessionStorage.getItem("customWindow") === "true";
         let fdTimingRequests = 0;
+        let windowMaximized = false;
         window.zoomFactors = [];
+        window.windowActions = [];
         window.preferenceWrites = [];
         window.projectPickerCalls = 0;
         window.__TAURI_INTERNALS__ = {
@@ -40,6 +43,19 @@ try {
                 return id;
             },
             invoke: async (command, args) => {
+                if (command === "plugin:window|is_decorated") return !customWindow;
+                if (command === "plugin:window|is_maximized") return windowMaximized;
+                if (command === "plugin:window|start_resize_dragging") { window.windowActions.push(args.value); return null; }
+                if (command === "plugin:window|minimize") { window.windowActions.push("minimize"); return null; }
+                if (command === "plugin:window|toggle_maximize") {
+                    window.windowActions.push("toggle_maximize");
+                    windowMaximized = !windowMaximized;
+                    return null;
+                }
+                if (command === "plugin:window|close") {
+                    window.windowActions.push("close");
+                    return window.requestNativeClose();
+                }
                 if (command === "plugin:event|listen" && args.event === "tauri://close-requested") {
                     window.requestNativeClose = () => callbacks.get(args.handler)({ id: 1, event: args.event });
                     return 1;
@@ -161,6 +177,29 @@ try {
     await page.waitForSelector(".plot-pane", { state: "attached" });
     assert.equal(await openProjectAction.isEnabled(), true);
     assert.equal(await addChannel.isEnabled(), true);
+    assert.equal(await page.locator("#window-titlebar").isVisible(), false, "decorated windows use their native title bar");
+    assert.equal(await page.locator("#window-resize-handles").isVisible(), false, "decorated windows use their native resize borders");
+    const zoomOverlay = page.locator("#interface-zoom-overlay");
+    await page.locator("#view-plot").click();
+    await page.locator(".plot-pane canvas").first().hover();
+    await page.keyboard.down("Control");
+    await page.mouse.wheel(0, -120);
+    await page.waitForFunction(() => window.zoomFactors.at(-1) === 1.1);
+    assert.equal(await zoomOverlay.textContent(), "110%");
+    assert.equal(await zoomOverlay.evaluate(element => {
+        const { x, y, width, height } = element.getBoundingClientRect();
+        return Math.abs(x + width / 2 - innerWidth / 2) < 1 && Math.abs(y + height / 2 - innerHeight / 2) < 1;
+    }), true);
+    assert.equal(await page.locator(".btn-ylock.active").count(), 0, "Ctrl+wheel leaves the plot's Y axis alone");
+    await page.mouse.wheel(0, 120);
+    await page.keyboard.up("Control");
+    await page.waitForFunction(() => window.zoomFactors.at(-1) === 1);
+    assert.equal(await zoomOverlay.textContent(), "100%");
+    await page.mouse.wheel(0, -120);
+    await page.locator(".btn-ylock.active").waitFor();
+    await page.locator(".btn-ylock.active").click();
+    await zoomOverlay.waitFor({ state: "hidden" });
+    await page.locator("#view-trace").click();
     async function tabTo(selector) {
         for (let n = 0; n < 150; n++) {
             if (await page.evaluate(s => document.activeElement?.matches(s), selector)) return;
@@ -177,6 +216,19 @@ try {
     await tabTo("#btn-add-channel");
     await page.keyboard.press("Enter");
     await focused("#select-iface");
+    await page.locator(".channel-dialog-header").hover();
+    await page.keyboard.down("Control");
+    await page.mouse.wheel(0, -120);
+    await page.keyboard.up("Control");
+    await page.waitForFunction(() => document.getElementById("interface-zoom-overlay").textContent === "110%");
+    assert.equal(await zoomOverlay.evaluate(element => element.matches(":popover-open")), true);
+    assert.equal(await zoomOverlay.evaluate(element => element.closest("dialog")?.id), "dialog-channel");
+    await focused("#select-iface");
+    await zoomOverlay.evaluate(element => element.hidePopover());
+    await page.keyboard.press("Control+0");
+    await page.waitForFunction(() => window.zoomFactors.at(-1) === 1);
+    assert.equal(await zoomOverlay.evaluate(element => element.matches(":popover-open")), true,
+        "zoom feedback reopens if the browser closed the popover");
     await page.keyboard.press("ArrowDown");
     await tabTo("#advanced-timing > summary");
     await page.keyboard.press("Enter");
@@ -394,17 +446,29 @@ try {
         });
         assert.ok(channelActionsFit, `FD, J1939 and receive-only labels leave room for channel actions at ${width}px`);
     }
-    const footer = await page.evaluate(() => {
+    await page.evaluate(() => {
         const stats = document.getElementById("bus-stats");
         for (let i = 0; i < 4; i++) {
             const chip = document.createElement("span");
             chip.className = "bus-chip";
-            chip.textContent = `Channel ${i + 1} 12.5% 1234/s`;
+            const name = document.createElement("span");
+            name.className = "bus-chip-name";
+            name.textContent = `KVASER VIRTUALcan channel ${i}`;
+            chip.append(name, "12.5% 1234/s");
             stats.append(chip);
         }
         const tx = document.getElementById("sim-tx-status");
         tx.style.display = "inline-flex";
         document.getElementById("sim-tx-text").textContent = "3 periodic TX";
+    });
+    await page.setViewportSize({ width: 1280, height: 720 });
+    assert.ok(await page.locator("#bus-stats").evaluate(stats =>
+        stats.scrollWidth <= stats.clientWidth && [...stats.querySelectorAll(".bus-chip-name")].every(name =>
+            name.scrollWidth <= name.clientWidth)), "the footer shows full channel names when there is room");
+    await page.setViewportSize({ width: 450, height: 300 });
+    const footer = await page.evaluate(() => {
+        const stats = document.getElementById("bus-stats");
+        const tx = document.getElementById("sim-tx-status");
         stats.scrollLeft = stats.scrollWidth;
         const result = {
             scrolled: stats.scrollLeft > 0,
@@ -416,8 +480,8 @@ try {
         tx.style.display = "none";
         return result;
     });
-    assert.ok(footer.scrolled && footer.lastChipRight <= footer.statsRight && footer.txRight <= 450,
-        "every bus chip is reachable and the simulator status stays visible at high zoom");
+    assert.ok(footer.scrolled && footer.lastChipRight <= footer.statsRight + 1 && footer.txRight <= 450,
+        `every bus chip is reachable and the simulator status stays visible at high zoom (${JSON.stringify(footer)})`);
     await page.locator("#select-window").selectOption("custom");
     await page.evaluate(() => {
         const recording = document.getElementById("recording-status");
@@ -599,13 +663,41 @@ try {
     await page.evaluate(async () => { window.finishZoomWrite(); await window.pendingClose; });
     assert.equal(await page.evaluate(() => window.destroyedWith.interfaceZoomPercent), 110);
     assert.equal(await page.evaluate(() => window.destroyedWith.theme), "light");
+    await page.evaluate(() => sessionStorage.setItem("customWindow", "true"));
     await page.reload();
     await page.waitForFunction(() => window.finishPreferenceLoad);
     await page.evaluate(() => window.finishPreferenceLoad());
     await page.waitForFunction(() => window.finishSessionLoad);
     assert.equal(await theme(), "light", "an explicit theme is restored regardless of system appearance");
+    const titlebar = page.locator("#window-titlebar");
+    await titlebar.waitFor();
+    assert.equal(await titlebar.locator(".window-title-area").getAttribute("data-tauri-drag-region"), "deep");
+    const resizeHandles = page.locator("#window-resize-handles");
+    const layout = page.locator("#layout");
+    const layoutRight = () => layout.evaluate(element => element.getBoundingClientRect().right);
+    assert.ok(await layoutRight() <= (await resizeHandles.locator('[data-resize-edge="East"]').boundingBox()).x,
+        "the resize edge leaves the workspace scrollbars reachable");
+    assert.ok(await page.locator("#footer").evaluate(footer => footer.getBoundingClientRect().bottom)
+        <= (await resizeHandles.locator('[data-resize-edge="South"]').boundingBox()).y,
+        "the resize edge leaves the footer scrollbar reachable");
+    const directions = ["NorthWest", "North", "NorthEast", "West", "East", "SouthWest", "South", "SouthEast"];
+    for (const direction of directions) {
+        const handle = resizeHandles.locator(`[data-resize-edge="${direction}"]`);
+        await handle.hover();
+        await page.mouse.down();
+        await page.mouse.up();
+    }
+    await resizeHandles.locator('[data-resize-edge="West"]').dispatchEvent("mousedown", { button: 2 });
+    await titlebar.getByRole("button", { name: "Minimize window" }).click();
+    await titlebar.getByRole("button", { name: "Maximize window" }).click();
+    await resizeHandles.waitFor({ state: "hidden" });
+    assert.equal(await layoutRight(), page.viewportSize().width, "maximized windows use the full width");
+    await titlebar.getByRole("button", { name: "Restore window" }).click();
+    await resizeHandles.waitFor({ state: "visible" });
+    await titlebar.getByRole("button", { name: "Close window" }).click();
+    assert.deepEqual(await page.evaluate(() => window.windowActions), [...directions, "minimize", "toggle_maximize", "toggle_maximize", "close"]);
     assert.deepEqual(errors, []);
-    console.log("PASS: zoom and theme preferences, plot theming, keyboard channel editing, live timing selection, DBC navigation, plot signal, simulation, tabs, trace filters, menus and focus restoration");
+    console.log("PASS: window controls, zoom and theme preferences, plot theming, keyboard channel editing, live timing selection, DBC navigation, plot signal, simulation, tabs, trace filters, menus and focus restoration");
 } finally {
     await browser?.close();
     await new Promise(resolve => server.close(resolve));

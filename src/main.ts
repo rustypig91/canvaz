@@ -908,23 +908,23 @@ function createPlotPane(): PlotPane {
     el.id = id;
     el.dataset.paneId = id;
     el.innerHTML = `
-    <div class="pane-header">
+    <div class="pane-header toolbar">
       <span class="pane-title">Plot ${paneCounter}</span>
-      <button class="btn-reset-zoom pane-btn" title="Reset zoom" style="display:none" aria-label="Reset zoom">⟲</button>
-      <button class="btn-show-points pane-btn" title="Show data points: off" aria-label="Show data points" aria-pressed="false">•</button>
-      <select class="sel-interp" aria-label="Interpolation" title="Interpolation">
+      <button class="btn btn-icon btn-reset-zoom" title="Reset zoom" style="display:none" aria-label="Reset zoom">⟲</button>
+      <button class="btn btn-icon btn-show-points" title="Show data points: off" aria-label="Show data points" aria-pressed="false">•</button>
+      <select class="control sel-interp" aria-label="Interpolation" title="Interpolation">
         <option value="none">None</option>
         <option value="linear">Linear</option>
         <option value="smooth">Smooth</option>
       </select>
-      <button class="btn-cursors pane-btn" title="Measurement cursors" aria-label="Measurement cursors">⌖</button>
-      <button class="btn-ylock pane-btn" title="Lock Y axis to current range" aria-label="Lock Y axis to current range">Y</button>
+      <button class="btn btn-icon btn-cursors" title="Measurement cursors" aria-label="Measurement cursors">⌖</button>
+      <button class="btn btn-icon btn-ylock" title="Lock Y axis to current range" aria-label="Lock Y axis to current range">Y</button>
       <span class="ylock-inputs" style="display:none">
-        <input type="number" step="any" class="ylock-min" title="Y axis minimum">
-        <input type="number" step="any" class="ylock-max" title="Y axis maximum">
+        <input type="number" step="any" class="control ylock-min" title="Y axis minimum">
+        <input type="number" step="any" class="control ylock-max" title="Y axis maximum">
       </span>
-      <button class="btn-export-png pane-btn" title="Save pane as PNG" aria-label="Save pane as PNG">⤓</button>
-      <button class="btn-close-pane" title="Close plot" aria-label="Close plot">×</button>
+      <button class="btn btn-icon btn-export-png" title="Save pane as PNG" aria-label="Save pane as PNG">⤓</button>
+      <button class="btn btn-icon btn-danger btn-close-pane" title="Close plot" aria-label="Close plot">×</button>
     </div>
     <div class="pane-legend"></div>
     <div class="pane-canvas-wrap">
@@ -3012,9 +3012,9 @@ function showFilterMenu(
     const controls = document.createElement("div");
     controls.className = "filter-controls";
     const allBtn = document.createElement("button");
-    allBtn.textContent = "All"; allBtn.className = "filter-ctrl-btn";
+    allBtn.textContent = "All"; allBtn.className = "btn btn-sm filter-ctrl-btn";
     const noneBtn = document.createElement("button");
-    noneBtn.textContent = "None"; noneBtn.className = "filter-ctrl-btn";
+    noneBtn.textContent = "None"; noneBtn.className = "btn btn-sm filter-ctrl-btn";
     controls.append(allBtn, noneBtn);
     menu.appendChild(controls);
 
@@ -3076,7 +3076,7 @@ function showRangeFilterMenu(
         const inp = document.createElement("input");
         inp.type = "number"; inp.min = "0";
         inp.setAttribute("aria-label", `${label} ${key === "min" ? "minimum" : "maximum"}`);
-        inp.className = "range-filter-inp";
+        inp.className = "control range-filter-inp";
         inp.placeholder = "—";
         if (state[key] !== null) inp.value = String(state[key]);
         inp.addEventListener("input", () => {
@@ -3090,7 +3090,7 @@ function showRangeFilterMenu(
 
     const clearBtn = document.createElement("button");
     clearBtn.textContent = "Clear";
-    clearBtn.className = "filter-ctrl-btn";
+    clearBtn.className = "btn btn-sm filter-ctrl-btn";
     clearBtn.style.cssText = "margin-top:6px;width:100%";
     clearBtn.addEventListener("click", () => { onChange(null, null); menu.remove(); ctxMenu = null; });
     menu.appendChild(clearBtn);
@@ -3156,7 +3156,7 @@ async function renderChannelList() {
       <span class="ch-dbc"${dbcPath ? ` title="${escapeHtml(dbcPath)}"` : ""}>${dbcPath ? escapeHtml(dbcPath.replace(/.*[/\\]/, "")) : "No DBC"}</span>
       <span class="ch-baud label-muted">${bitrateLabel}${modeLabel}${protoLabel}${listenOnlyLabel}</span>
       <button class="btn-edit-ch btn btn-sm" type="button" aria-label="Configure ${escapeHtml(name)}">Edit</button>
-      <button class="btn-close-ch" aria-label="Remove channel" title="Remove channel">×</button>
+      <button class="btn btn-sm btn-icon btn-danger btn-close-ch" aria-label="Remove channel" title="Remove channel">×</button>
     `;
         item.addEventListener("click", (e) => {
             if ((e.target as HTMLElement).closest(".btn-close-ch, .btn-edit-ch")) return;
@@ -3203,7 +3203,7 @@ async function renderChannelList() {
       <span class="ch-name" title="${escapeHtml(ghostName === config.name ? ghostName : `${ghostName} (${config.name})`)}">${escapeHtml(ghostName)}<span class="ch-backend label-muted"> ${escapeHtml(config.backend)}</span></span>
       <span class="ch-dbc"${dbcPath ? ` title="${escapeHtml(dbcPath)}"` : ""}>${dbcPath ? escapeHtml(dbcPath.replace(/.*[/\\]/, "")) : "No DBC"}</span>
       <span class="ch-baud label-muted">${bitrateLabel}${modeLabel}${protoLabel}${listenOnlyLabel}</span>
-      <button class="btn-close-ch" title="Remove channel" aria-label="Remove channel">×</button>
+      <button class="btn btn-sm btn-icon btn-danger btn-close-ch" title="Remove channel" aria-label="Remove channel">×</button>
     `;
         item.querySelector(".btn-close-ch")!.addEventListener("click", (e) => {
             e.stopPropagation();
@@ -3417,7 +3417,7 @@ function simFormatControls(entry: SimEntry): string {
     const bytes = entry.kind === "message" && entry.format !== null
         ? (fd ? FD_LENGTHS.find(len => len >= entry.dlc) : entry.dlc <= 8 ? entry.dlc : undefined) : undefined;
     return `<label class="label-muted">Frame
-        <select class="sim-format-sel" aria-label="Transmit frame format"${declared ? ' disabled title="Defined by the DBC"' : ""}>
+        <select class="control sim-format-sel" aria-label="Transmit frame format"${declared ? ' disabled title="Defined by the DBC"' : ""}>
             ${entry.format === null ? '<option value="" disabled selected>Select format</option>' : ""}
             <option value="classical"${entry.format === "classical" ? " selected" : ""}>Classical CAN</option>
             <option value="fd"${fd ? " selected" : ""}>CAN FD</option>
@@ -3447,19 +3447,21 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
         };
         const muxRaw0 = currentMuxRaw();
         el.innerHTML = `
-      <div class="sim-group-header">
+      <div class="sim-group-header toolbar">
         <span class="sim-kind-badge kind-msg">MSG</span>
         <span class="sim-msg-name">${escapeHtml(entry.messageName)}</span>
         <span class="label-muted sim-msg-id">${idHex}</span>
         <span class="ch-badge">${escapeHtml(channelName(entry.channel))}</span>
-        <span class="label-muted">Period</span>
-        <input type="number" class="sim-period small-input" aria-label="Transmission period in milliseconds" value="${entry.periodMs}" min="10">
-        <span class="label-muted">ms</span>
+        <div class="toolbar-group">
+          <span class="label-muted">Period</span>
+          <input type="number" class="sim-period small-input" aria-label="Transmission period in milliseconds" value="${entry.periodMs}" min="10">
+          <span class="label-muted">ms</span>
+        </div>
         <span class="sim-state" role="status" aria-live="polite"></span>
         <div class="sim-actions">
-          <button class="btn btn-sm sim-send-once">Send</button>
-          <button class="btn btn-sm sim-toggle">Start</button>
-          <button class="btn btn-sm btn-danger sim-remove" aria-label="Remove simulation entry">✕</button>
+          <button class="btn sim-send-once">Send</button>
+          <button class="btn sim-toggle">Start</button>
+          <button class="btn btn-icon btn-danger sim-remove" aria-label="Remove simulation entry">✕</button>
         </div>
       </div>
       <div class="sim-group-body${hasEnums ? " has-enums" : ""}">
@@ -3475,7 +3477,7 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
             const enums = s.def.enum_values ?? [];
             const generated = s.gen != null;
             const enumSel = enums.length ? `
-            <select class="sim-enum-sel" aria-label="${escapeHtml(s.def.name)}: Named signal value" data-idx="${i}" title="Named values"${generated ? " disabled" : ""}>
+            <select class="control sim-enum-sel" aria-label="${escapeHtml(s.def.name)}: Named signal value" data-idx="${i}" title="Named values"${generated ? " disabled" : ""}>
               <option value="" hidden disabled${enums.some(e => e.value === raw) ? "" : " selected"}>—</option>
               ${enums.map(e => `<option value="${e.value}"${e.value === raw ? " selected" : ""}>${escapeHtml(e.description)} (${e.value})</option>`).join("")}
             </select>` : "";
@@ -3487,7 +3489,7 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
             const inactive = s.def.mux_value != null && s.def.mux_value !== muxRaw0;
             const genVal = simGenSelValue(s.gen);
             const genSel = `
-            <select class="sim-gen-sel" aria-label="${escapeHtml(s.def.name)}: Signal generator" data-idx="${i}" title="${simGenTooltip(genVal)}">
+            <select class="control sim-gen-sel" aria-label="${escapeHtml(s.def.name)}: Signal generator" data-idx="${i}" title="${simGenTooltip(genVal)}">
               ${SIM_GEN_OPTIONS.map(([v, label, tip]) => `<option value="${v}" title="${tip}"${v === genVal ? " selected" : ""}>${label}</option>`).join("")}
             </select>`;
             const wave = isWaveformGen(s.gen);
@@ -3495,9 +3497,9 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
           <div class="sim-signal-row${inactive ? " sim-sig-inactive" : ""}">
             <span class="sim-sig-name" title="${rangeTitle}">${escapeHtml(s.def.name)}${muxBadge}</span>
             ${genSel}
-            <input type="number" class="sim-phys-input" aria-label="${escapeHtml(s.def.name)}: Physical signal value" data-idx="${i}" value="${fmtNum(phys)}" step="${physStep}"${rangeTitle ? ` min="${s.def.min}" max="${s.def.max}"` : ""}${generated ? " disabled" : ""} title="Physical value${isFloat ? "" : ` — step ${fmtNum(Math.abs(s.def.factor))}`}${s.def.unit ? " " + escapeHtml(s.def.unit) : ""}${rangeTitle ? " — " + rangeTitle : ""}">
+            <input type="number" class="control sim-phys-input" aria-label="${escapeHtml(s.def.name)}: Physical signal value" data-idx="${i}" value="${fmtNum(phys)}" step="${physStep}"${rangeTitle ? ` min="${s.def.min}" max="${s.def.max}"` : ""}${generated ? " disabled" : ""} title="Physical value${isFloat ? "" : ` — step ${fmtNum(Math.abs(s.def.factor))}`}${s.def.unit ? " " + escapeHtml(s.def.unit) : ""}${rangeTitle ? " — " + rangeTitle : ""}">
             <span class="sim-sig-unit label-muted">${escapeHtml(s.def.unit || "")}</span>
-            <input type="number" class="sim-raw-input" aria-label="${escapeHtml(s.def.name)}: Raw signal value" data-idx="${i}" value="${isFloat ? fmtNum(raw) : raw}"${generated ? " disabled" : ""}${isFloat ? ` step="any" title="Unscaled IEEE float value"` : ` step="1" min="${rr.min}" max="${rr.max}" title="Raw value — range ${rr.min} … ${rr.max}"`}>
+            <input type="number" class="control sim-raw-input" aria-label="${escapeHtml(s.def.name)}: Raw signal value" data-idx="${i}" value="${isFloat ? fmtNum(raw) : raw}"${generated ? " disabled" : ""}${isFloat ? ` step="any" title="Unscaled IEEE float value"` : ` step="1" min="${rr.min}" max="${rr.max}" title="Raw value — range ${rr.min} … ${rr.max}"`}>
             <span class="sim-sig-raw-lbl label-muted">raw</span>
             ${enumSel}
           </div>
@@ -3628,20 +3630,22 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
             ? `<option value="" selected disabled>${escapeHtml(entry.pendingChannelId)}</option>`
             : "";
         el.innerHTML = `
-      <div class="sim-group-header">
+      <div class="sim-group-header toolbar">
         <span class="sim-kind-badge kind-raw">RAW</span>
-        <select class="sim-channel-sel" aria-label="CAN channel">
+        <select class="control sim-channel-sel" aria-label="CAN channel">
           ${pendingChannelOption}
           ${[...channels].map(([h, ch]) => `<option value="${h}"${h === entry.channel ? " selected" : ""}>${escapeHtml(ch.config.display_name || (ch.info.backend === "none" ? "Unassigned" : ch.info.name))}</option>`).join("")}
         </select>
-        <span class="label-muted">Period</span>
-        <input type="number" class="sim-period small-input" aria-label="Transmission period in milliseconds" value="${entry.periodMs}" min="10">
-        <span class="label-muted">ms</span>
+        <div class="toolbar-group">
+          <span class="label-muted">Period</span>
+          <input type="number" class="sim-period small-input" aria-label="Transmission period in milliseconds" value="${entry.periodMs}" min="10">
+          <span class="label-muted">ms</span>
+        </div>
         <span class="sim-state" role="status" aria-live="polite"></span>
         <div class="sim-actions">
-          <button class="btn btn-sm sim-send-once">Send</button>
-          <button class="btn btn-sm sim-toggle">Start</button>
-          <button class="btn btn-sm btn-danger sim-remove" aria-label="Remove simulation entry">✕</button>
+          <button class="btn sim-send-once">Send</button>
+          <button class="btn sim-toggle">Start</button>
+          <button class="btn btn-icon btn-danger sim-remove" aria-label="Remove simulation entry">✕</button>
         </div>
       </div>
       <div class="sim-group-body">
@@ -3653,13 +3657,13 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
         </div>
         <div class="sim-raw-data-row">
           <span class="label-muted">Bytes</span>
-          <select class="sim-dlc-sel" aria-label="Data length">
+          <select class="control sim-dlc-sel" aria-label="Data length">
             ${lengths.includes(entry.dlc) ? "" : '<option value="" disabled selected>Select length</option>'}
             ${lengths.map(n => `<option value="${n}"${n === entry.dlc ? " selected" : ""}>${n}</option>`).join("")}
           </select>
           <span class="label-muted">Data</span>
           <div class="sim-bytes">
-            ${entry.data.slice(0, entry.format === "fd" ? 64 : 8).map((b, i) => `<input type="text" class="sim-byte" aria-label="Data byte ${i + 1} in hexadecimal" data-idx="${i}" value="${b.toString(16).toUpperCase().padStart(2, "0")}" maxlength="2"${i >= entry.dlc ? " disabled" : ""}>`).join("")}
+            ${entry.data.slice(0, entry.format === "fd" ? 64 : 8).map((b, i) => `<input type="text" class="control sim-byte" aria-label="Data byte ${i + 1} in hexadecimal" data-idx="${i}" value="${b.toString(16).toUpperCase().padStart(2, "0")}" maxlength="2"${i >= entry.dlc ? " disabled" : ""}>`).join("")}
           </div>
         </div>
       </div>`;
@@ -3846,6 +3850,7 @@ function updateSimEntryStatus(el: HTMLElement, entry: SimEntry) {
     toggle.textContent = state.action;
     toggle.disabled = state.toggleDisabled;
     toggle.title = state.toggleDisabled ? state.reason || state.detail : "";
+    toggle.classList.toggle("btn-primary", state.action === "Start");
     toggle.classList.toggle("running", state.active);
     const send = el.querySelector<HTMLButtonElement>(".sim-send-once")!;
     send.disabled = state.sendDisabled;
@@ -4800,9 +4805,9 @@ async function finishStartingCapture(reportMissing: boolean) {
     }
 
     const btn = document.getElementById("btn-app-run")!;
-    btn.textContent = "■ Stop";
+    btn.textContent = "Stop";
     btn.classList.add("running");
-    btn.title = "Pause live capture";
+    btn.title = "Stop live capture";
     log("info", "Live capture started");
 }
 
@@ -4875,7 +4880,7 @@ async function finishStoppingCapture() {
     updateSimTxStatus();
     renderChannelList();
     const btn = document.getElementById("btn-app-run")!;
-    btn.textContent = "▶ Start";
+    btn.textContent = "Start";
     btn.classList.remove("running");
     btn.title = "Start live capture";
     log("info", "Stopped");
@@ -5103,6 +5108,21 @@ function setTheme(value: unknown, persist = false) {
 // pointer coordinates and the available layout viewport in the same units.
 let interfaceZoomPercent = 100;
 let interfaceZoomQueue: Promise<void> = Promise.resolve();
+let interfaceZoomOverlayTimer: ReturnType<typeof setTimeout>;
+
+function showInterfaceZoomOverlay(percent: number) {
+    const overlay = document.getElementById("interface-zoom-overlay")!;
+    const container = document.activeElement?.closest("dialog[open]") ?? document.querySelector("dialog[open]") ?? document.body;
+    if (overlay.parentElement !== container) container.append(overlay);
+    overlay.textContent = `${percent}%`;
+    overlay.hidden = false;
+    if (typeof overlay.showPopover === "function" && !overlay.matches(":popover-open")) overlay.showPopover();
+    clearTimeout(interfaceZoomOverlayTimer);
+    interfaceZoomOverlayTimer = setTimeout(() => {
+        overlay.hidePopover?.();
+        overlay.hidden = true;
+    }, 1000);
+}
 
 async function setInterfaceZoom(percent: number, persist = false) {
     const next = Number.isFinite(percent) ? Math.max(50, Math.min(200, Math.round(percent / 10) * 10)) : 100;
@@ -5120,11 +5140,12 @@ async function setInterfaceZoom(percent: number, persist = false) {
     if (persist) {
         preferences.interfaceZoomPercent = next;
         void savePreferences();
+        showInterfaceZoomOverlay(next);
     }
 }
 
 function changeInterfaceZoom(delta: number | null) {
-    // Serialize key repeats so every step uses the last successfully applied
+    // Serialize repeated zoom requests so every step uses the last successfully applied
     // zoom level, and a failed native call does not leave a stale preference.
     interfaceZoomQueue = interfaceZoomQueue.then(() =>
         setInterfaceZoom(delta === null ? 100 : interfaceZoomPercent + delta, true));
@@ -5162,6 +5183,13 @@ function setupInterfaceZoomShortcuts() {
         e.preventDefault();
         changeInterfaceZoom(delta);
     });
+    document.addEventListener("wheel", e => {
+        if (e.defaultPrevented || e.altKey || !(e.ctrlKey || e.metaKey) || e.deltaY === 0) return;
+        e.preventDefault();
+        // Keep modified wheel gestures from also zooming the plot's Y axis.
+        e.stopPropagation();
+        changeInterfaceZoom(e.deltaY < 0 ? 10 : -10);
+    }, { capture: true, passive: false });
 }
 
 // ── Update checker ────────────────────────────────────────────────────────────
@@ -7097,7 +7125,7 @@ function setupTraceHeaders() {
                 for (const [value, label] of [[null, "Any"], [true, "Broadcast"], [false, "Dest."]] as const) {
                     const btn = document.createElement("button");
                     btn.textContent = label;
-                    btn.className = "data-fmt-btn" + (traceFilterBroadcast === value ? " active" : "");
+                    btn.className = "btn btn-sm data-fmt-btn" + (traceFilterBroadcast === value ? " active" : "");
                     btn.addEventListener("click", () => {
                         traceFilterBroadcast = value;
                         bRow.querySelectorAll<HTMLButtonElement>(".data-fmt-btn").forEach(b => b.classList.remove("active"));
@@ -7153,7 +7181,7 @@ function setupTraceHeaders() {
                 for (const [value, label] of [["hex", "Hex"], ["dec", "Dec"], ["ascii", "ASCII"]] as const) {
                     const btn = document.createElement("button");
                     btn.textContent = label;
-                    btn.className = "data-fmt-btn" + (traceDataFormat === value ? " active" : "");
+                    btn.className = "btn btn-sm data-fmt-btn" + (traceDataFormat === value ? " active" : "");
                     btn.addEventListener("click", () => {
                         traceDataFormat = value;
                         fmtRow.querySelectorAll<HTMLButtonElement>(".data-fmt-btn").forEach(b => b.classList.remove("active"));
@@ -7171,7 +7199,7 @@ function setupTraceHeaders() {
                 const countLbl = document.createElement("span"); countLbl.className = "range-filter-lbl"; countLbl.textContent = "Bytes:";
                 const countInp = document.createElement("input");
                 countInp.type = "number"; countInp.min = "1"; countInp.max = String(MAX_DATA_FILTER_BYTES);
-                countInp.className = "range-filter-inp";
+                countInp.className = "control range-filter-inp";
                 countInp.setAttribute("aria-label", "Bytes to check");
                 countInp.value = String(traceFilterData.length);
                 countRow.append(countLbl, countInp);
@@ -7187,7 +7215,7 @@ function setupTraceHeaders() {
                         const cell = document.createElement("div"); cell.className = "data-filter-cell";
                         const lbl = document.createElement("span"); lbl.className = "data-filter-lbl"; lbl.textContent = String(idx + 1);
                         const inp = document.createElement("input");
-                        inp.type = "text"; inp.className = "data-filter-inp"; inp.placeholder = "—"; inp.maxLength = 4;
+                        inp.type = "text"; inp.className = "control data-filter-inp"; inp.placeholder = "—"; inp.maxLength = 4;
                         inp.setAttribute("aria-label", `Data byte ${idx + 1}`);
                         const cur = traceFilterData[idx];
                         if (cur !== null) inp.value = `0x${cur.toString(16).toUpperCase().padStart(2, "0")}`;
@@ -7218,7 +7246,7 @@ function setupTraceHeaders() {
                 const hint = document.createElement("div"); hint.className = "data-filter-hint";
                 hint.textContent = "Hex (0x10 or FF), decimal (255), empty = any"; menu.appendChild(hint);
                 const clearBtn = document.createElement("button");
-                clearBtn.textContent = "Clear all"; clearBtn.className = "filter-ctrl-btn";
+                clearBtn.textContent = "Clear all"; clearBtn.className = "btn btn-sm filter-ctrl-btn";
                 clearBtn.style.marginTop = "6px"; clearBtn.style.width = "100%";
                 clearBtn.addEventListener("click", () => {
                     traceFilterData.fill(null);
@@ -7586,7 +7614,7 @@ function setupTrace() {
         menu.appendChild(sep);
         const resetBtn = document.createElement("button");
         resetBtn.textContent = "Reset columns";
-        resetBtn.className = "filter-ctrl-btn";
+        resetBtn.className = "btn btn-sm filter-ctrl-btn";
         resetBtn.style.cssText = "width:100%;margin:0";
         resetBtn.addEventListener("click", () => {
             traceColOrder = TRACE_COL_DEFS.map(d => d.key);
@@ -7801,7 +7829,49 @@ const MAX_LOG_ENTRIES = 300;
 function updateWindowTitle() {
     const appName = "Rusty's Canvaz - CAN Analyzer";
     const base = projectPath ? `${appName} — ${projectPath}` : appName;
-    getCurrentWindow().setTitle(projectDirty ? `${base} ●` : base);
+    const title = projectDirty ? `${base} ●` : base;
+    const label = document.getElementById("window-title")!;
+    label.textContent = title;
+    label.title = title;
+    void getCurrentWindow().setTitle(title);
+}
+
+async function setupWindowTitlebar() {
+    const appWindow = getCurrentWindow();
+    if (await appWindow.isDecorated() !== false) return;
+
+    const root = document.documentElement;
+    const maximize = document.getElementById("btn-window-maximize")!;
+    const syncMaximized = async () => {
+        const maximized = await appWindow.isMaximized();
+        root.classList.toggle("window-maximized", maximized);
+        const title = maximized ? "Restore window" : "Maximize window";
+        maximize.setAttribute("aria-label", title);
+        maximize.title = title;
+    };
+    const reportWindowError = (error: unknown) => log("error", `Window control failed: ${error}`);
+
+    document.getElementById("btn-window-minimize")!.addEventListener("click", () => {
+        void appWindow.minimize().catch(reportWindowError);
+    });
+    maximize.addEventListener("click", () => {
+        void appWindow.toggleMaximize().then(syncMaximized).catch(reportWindowError);
+    });
+    document.getElementById("btn-window-close")!.addEventListener("click", () => {
+        void appWindow.close().catch(reportWindowError);
+    });
+    document.getElementById("window-resize-handles")!.addEventListener("mousedown", e => {
+        if (e.button !== 0 || !(e.target instanceof HTMLElement)) return;
+        const direction = e.target.dataset.resizeEdge as Parameters<typeof appWindow.startResizeDragging>[0] | undefined;
+        if (!direction) return;
+        e.preventDefault();
+        void appWindow.startResizeDragging(direction).catch(reportWindowError);
+    });
+
+    root.classList.add("custom-window");
+    document.getElementById("window-titlebar")!.hidden = false;
+    void syncMaximized().catch(reportWindowError);
+    await appWindow.onResized(() => { void syncMaximized().catch(reportWindowError); });
 }
 
 // Escape a string for interpolation into innerHTML (element text or a
@@ -8275,6 +8345,7 @@ window.addEventListener("DOMContentLoaded", async () => {
 
     const demo = await invoke<{ dbc: ParsedDbc; start_ms: number; duration_ms: number } | null>("demo_scene").catch(() => null);
     demoMode = demo !== null;
+    if (!demo) void setupWindowTitlebar().catch(e => log("error", `Could not set up the window title bar: ${e}`));
     await initializeUpdates();
 
     // Check for a newer release. Only nag on real release builds; dev builds can
@@ -8374,9 +8445,9 @@ async function showDemoScene(scene: { dbc: ParsedDbc; start_ms: number; duration
     });
     appRunning = true;
     const runButton = document.getElementById("btn-app-run")!;
-    runButton.textContent = "■ Stop";
+    runButton.textContent = "Stop";
     runButton.classList.add("running");
-    runButton.title = "Pause live capture";
+    runButton.title = "Stop live capture";
     renderChannelList();
     selectChannel(1);
     document.querySelector<HTMLButtonElement>('[data-tab="trace"]')!.click();
