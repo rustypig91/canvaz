@@ -2686,7 +2686,7 @@ async function saveChannelDialog() {
                 const sameInterface = channel?.info.backend === dialogTimingInterface.backend
                     && channel.info.name === dialogTimingInterface.name;
                 const saved = sameInterface ? channel?.config.timing?.calculated : undefined;
-                if (!saved || !timingOptionMatches(saved, selected)) dialogCalculatedTimingUnavailable = true;
+                dialogCalculatedTimingUnavailable = !saved || !timingOptionMatches(saved, selected);
             }
             updateChannelTimingInDialog();
         }

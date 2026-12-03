@@ -392,6 +392,33 @@ test("an adapter lookup failure blocks a new calculated timing selection until i
     assert.equal(h.saved[0].timing.calculated, calculated);
 });
 
+test("offline edits to saved exact timing recover after an earlier unavailable result", async () => {
+    const iface = { backend: "socketcan", name: "can0" };
+    const h = harness([iface]);
+    const calculated = { clock_hz: 8000000, nominal: { bitrate: 500000, brp: 1, tseg1: 13, tseg2: 2, sjw: 1 }, data: null };
+    const channel = { info: iface, config: { ...iface, bitrate: 500000, timing: { calculated } } };
+    h.context.channels.set(7, channel);
+    const invoke = h.context.invoke;
+    let offline = false;
+    h.context.invoke = async (command, args) => {
+        if (command !== "timing_options") return invoke(command, args);
+        if (offline) throw "CAN interface is no longer available";
+        return [];
+    };
+    await h.context.openChannelDialog("edit", 7);
+    await h.context.saveChannelDialog();
+    assert.equal(h.context.dialogCalculatedTimingUnavailable, true);
+    assert.equal(h.element("dialog-channel").open, true);
+
+    offline = true;
+    h.element("input-channel-name").value = "Offline channel";
+    await h.context.saveChannelDialog();
+
+    assert.equal(channel.config.display_name, "Offline channel");
+    assert.equal(channel.config.timing.calculated, calculated);
+    assert.equal(h.element("dialog-channel").open, false);
+});
+
 test("Socketcand can save an FD channel with server-configured timing", async () => {
     const h = harness([]);
     await h.context.openChannelDialog("add");
