@@ -9,7 +9,7 @@ const names = ["traceFilterCriteria", "anyFilterActive", "clearAllFilters", "par
 const code = ts.transpileModule(source.statements.filter(n => ts.isFunctionDeclaration(n) && names.includes(n.name?.text)).map(n => n.getText(source)).join("\n"), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
 function harness() {
     const context = vm.createContext({
-        ctxMenu: null, traceFilterMenuAnchors: new WeakMap(),
+        ctxMenu: null, traceMenuAnchors: new WeakMap(),
         traceFilterChannels: null, traceFilterCanIds: null, traceFilterMsgNames: null, traceFilterDir: null,
         traceFilterFormats: null,
         traceFilterPgns: null, traceFilterPrios: null, traceFilterSas: null, traceFilterDas: null,
@@ -127,7 +127,7 @@ test("Format selections survive project save and restore, including empty select
     assert.equal(rowLimit.value, "4200");
     let menuRemoved = false;
     h.ctxMenu = { remove() { menuRemoved = true; } };
-    h.traceFilterMenuAnchors.set(h.ctxMenu, { x: 0, y: 0 });
+    h.traceMenuAnchors.set(h.ctxMenu, { x: 0, y: 0 });
     h.restoreTraceFilters({});
     assert.equal(h.traceFilterFormats, null);
     assert.equal(h.traceDataFormat, "hex");

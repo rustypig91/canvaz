@@ -347,6 +347,13 @@ try {
     await page.mouse.move(startX - 40, resizeY, { steps: 4 });
     await page.mouse.up();
     assert.ok((await sidebar.boundingBox()).width <= 150, "the sidebar remains resizable at high zoom");
+    await page.locator('#btn-trace-cols').click();
+    const columns = page.locator('.ctx-menu').filter({ hasText: 'Reset columns' });
+    const columnsBounds = await columns.boundingBox();
+    assert.ok(columnsBounds.x >= 0 && columnsBounds.x + columnsBounds.width <= 450
+        && columnsBounds.y >= 0 && columnsBounds.y + columnsBounds.height <= 300,
+    "the Columns menu and its reset action fit at high zoom");
+    await columns.getByRole('button', { name: 'Reset columns' }).click();
     await page.locator('th[data-col="format"] .trace-filter-button').focus();
     await page.keyboard.press("Enter");
     const formatBounds = await page.locator('.ctx-menu[aria-label="Format filter"]').boundingBox();

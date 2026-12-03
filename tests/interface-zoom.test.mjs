@@ -17,7 +17,7 @@ function harness(saved = {}) {
     const buttons = new Map(["zoom-in", "zoom-out"].map(action => [action, { disabled: false }]));
     const context = vm.createContext({
         interfaceZoomPercent: 100, interfaceZoomQueue: Promise.resolve(),
-        preferences: {}, preferencesPath: null, preferencesWriteQueue: Promise.resolve(),
+        preferences: {}, preferencesPath: null, preferencesWriteQueue: Promise.resolve(true),
         document: {
             addEventListener: events.addEventListener.bind(events),
             getElementById: () => status,
@@ -230,6 +230,23 @@ test("Reload waits for another zoom change made during a pending preference writ
     await reload;
     assert.equal(reloaded, true);
     assert.deepEqual(h.writes, [{ interfaceZoomPercent: 110 }, { interfaceZoomPercent: 120 }]);
+});
+
+test("Reload retries the latest zoom preference after a transient write failure", async () => {
+    const h = harness({ sidebarWidth: 340 });
+    await h.context.loadPreferences();
+    const invoke = h.context.invoke;
+    let attempts = 0;
+    h.context.invoke = async (command, args) => {
+        if (command === "write_text_file" && ++attempts === 1) throw new Error("Temporary write failure");
+        return invoke(command, args);
+    };
+    let reloaded = false;
+    h.context.location = { reload() { reloaded = true; } };
+    h.context.changeInterfaceZoom(10);
+    await h.context.reloadInterface();
+    assert.equal(reloaded, true);
+    assert.deepEqual(h.writes, [{ sidebarWidth: 340, interfaceZoomPercent: 110 }]);
 });
 
 test("native zoom failure leaves the display and saved preference unchanged and permits retry", async () => {

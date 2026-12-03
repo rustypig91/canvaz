@@ -294,6 +294,41 @@ test("a slow interface lookup cannot replace the timing draft for a newer channe
     assert.equal(h.context.getBitrateFromDialog("data-bitrate"), 4000000);
 });
 
+test("a delayed channel save keeps its validated settings and leaves a newer dialog open", async () => {
+    const iface = { backend: "pcan", name: "USB", capabilities: { fd: true, external_timing: false } };
+    const remote = { backend: "socketcand", name: "can://localhost:29536/can0" };
+    const calculated = {
+        clock_hz: 60000000,
+        nominal: { bitrate: 500000, brp: 2, tseg1: 47, tseg2: 12, sjw: 4 },
+        data: { bitrate: 2000000, brp: 3, tseg1: 6, tseg2: 3, sjw: 2 },
+    };
+    const h = harness([iface, remote]);
+    const first = { info: iface, config: { ...iface, bitrate: 500000, mode: "fd", data_bitrate: 2000000, timing: { calculated }, dbc_path: "first.dbc" } };
+    h.context.channels.set(7, first);
+    h.context.channels.set(8, { info: remote, config: { ...remote, dbc_path: "other.dbc" } });
+    const invoke = h.context.invoke;
+    h.context.invoke = async (command, args) => command === "timing_options" ? [calculated] : invoke(command, args);
+    let finishAssignment;
+    const started = new Promise(resolve => {
+        h.context.changeChannelAssignment = () => new Promise(finish => { finishAssignment = finish; resolve(); });
+    });
+
+    await h.context.openChannelDialog("edit", 7);
+    const save = h.context.saveChannelDialog();
+    await started;
+    h.element("dialog-channel").close();
+    await h.context.openChannelDialog("edit", 8);
+    finishAssignment(true);
+    await save;
+
+    assert.equal(first.config.bitrate, 500000);
+    assert.equal(first.config.data_bitrate, 2000000);
+    assert.equal(first.config.dbc_path, "first.dbc");
+    assert.equal(first.config.timing.calculated, calculated);
+    assert.equal(h.element("dialog-channel").open, true);
+    assert.equal(h.context.dialogEditTarget, 8);
+});
+
 test("an adapter lookup failure allows a saved channel to be edited offline", async () => {
     const iface = { backend: "socketcan", name: "can0" };
     const h = harness([]);

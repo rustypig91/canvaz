@@ -2625,6 +2625,8 @@ async function applyChannelDialog() {
 
 async function saveChannelDialog() {
     const dialog = document.getElementById("dialog-channel") as HTMLDialogElement;
+    const generation = channelDialogGeneration;
+    const current = () => dialog.open && generation === channelDialogGeneration;
     const bitrate = getBitrateFromDialog();
     const modeSelect = document.getElementById("select-can-mode") as HTMLSelectElement;
     const mode: FrameFormat = modeSelect.value === "fd" ? "fd" : "classical";
@@ -2653,14 +2655,13 @@ async function saveChannelDialog() {
         const targets = readTimingTargetsFromDialog(mode);
         const selected = dialogCalculatedTiming;
         if (selected && dialogTimingInterface) {
-            const generation = channelDialogGeneration;
             const timingKey = dialogTimingKey;
             // The live table only refreshes while expanded. Check exact timing
             // on save even if the table is collapsed or still loading.
             const options = await invoke<CalculatedTiming[]>("timing_options", {
                 ...dialogTimingInterface, mode, bitrate, dataBitrate, timing: targets,
             }).catch(() => undefined); // Keep saved timing editable when hardware is offline.
-            if (!dialog.open || generation !== channelDialogGeneration || timingKey !== dialogTimingKey || selected !== dialogCalculatedTiming) return;
+            if (!current() || timingKey !== dialogTimingKey || selected !== dialogCalculatedTiming) return;
             if (options) {
                 dialogCalculatedTimingUnavailable = !options.some(option => timingOptionMatches(option, selected));
                 updateChannelTimingInDialog();
@@ -2681,6 +2682,7 @@ async function saveChannelDialog() {
     const protocol = getProtocolFromDialog();
     const listenOnly = getListenOnlyFromDialog();
     const customName = (document.getElementById("input-channel-name") as HTMLInputElement).value.trim() || null;
+    const dbcPath = dialogPendingDbc;
 
     if (dialogMode === "add") {
         const ifaceSelect = document.getElementById("select-iface") as HTMLSelectElement;
@@ -2701,7 +2703,7 @@ async function saveChannelDialog() {
             else log("error", error);
             return;
         }
-        const config: ChannelConfig = { name, display_name: customName, backend, dbc_path: dialogPendingDbc, bitrate: dialogExternalTiming ? null : bitrate, mode, data_bitrate: dataBitrate, timing: timingOverride, protocol, listen_only: listenOnly };
+        const config: ChannelConfig = { name, display_name: customName, backend, dbc_path: dbcPath, bitrate, mode, data_bitrate: dataBitrate, timing: timingOverride, protocol, listen_only: listenOnly };
         // Register channel with backend (allocates handle); hardware opens (and
         // the DBC is loaded) on Start. If the name exists in no backend the
         // channel is still added, as a ghost — same as a project channel whose
@@ -2712,7 +2714,7 @@ async function saveChannelDialog() {
             if (!res.notFound) {
                 if (!socketcandInput) {
                     log("error", `Failed to add channel: ${res.error}`);
-                } else if (dialog.open && ifaceSelect.value === selected && socketcandInput.value.trim() === name) {
+                } else if (current() && ifaceSelect.value === selected && socketcandInput.value.trim() === name) {
                     setSocketcandAddressError(res.error || "Could not add the Socketcand channel.");
                 }
                 return;
@@ -2722,7 +2724,7 @@ async function saveChannelDialog() {
             rebuildTraceColumns(); // J1939 columns appear/disappear with the protocol
             log("warn", `Added channel: ${customName ?? name} (hardware not available)`);
             scheduleAutoSave("channel added (hardware unavailable)");
-            dialog.close();
+            if (current()) dialog.close();
             return;
         }
 
@@ -2751,10 +2753,13 @@ async function saveChannelDialog() {
                 }
                 target = { backend: "socketcand", name };
             }
-            if (!await changeChannelAssignment(h, target, remote ? setSocketcandAddressError : undefined)) return;
+            if (!await changeChannelAssignment(h, target, remote ? message => {
+                if (current()) setSocketcandAddressError(message);
+                else log("error", `Failed to change hardware channel: ${message}`);
+            } : undefined)) return;
             ch.config.display_name = customName;
-            ch.config.dbc_path = dialogPendingDbc;
-            ch.config.bitrate = dialogExternalTiming ? null : bitrate;
+            ch.config.dbc_path = dbcPath;
+            ch.config.bitrate = bitrate;
             ch.config.mode = mode;
             ch.config.data_bitrate = dataBitrate;
             ch.config.timing = timingOverride;
@@ -2777,7 +2782,7 @@ async function saveChannelDialog() {
         scheduleAutoSave("channel updated");
     }
 
-    dialog.close();
+    if (current()) dialog.close();
 }
 
 // ── Context menu ──────────────────────────────────────────────────────────────
@@ -2894,10 +2899,10 @@ function hideTooltip() {
     if (tooltipEl) tooltipEl.style.display = "none";
 }
 
-const traceFilterMenuAnchors = new WeakMap<HTMLElement, { x: number; y: number }>();
+const traceMenuAnchors = new WeakMap<HTMLElement, { x: number; y: number }>();
 
-function positionTraceFilterMenu(menu: HTMLElement, x: number, y: number) {
-    traceFilterMenuAnchors.set(menu, { x, y });
+function positionTraceMenu(menu: HTMLElement, x: number, y: number) {
+    traceMenuAnchors.set(menu, { x, y });
     menu.style.left = "0px";
     const { width, height } = menu.getBoundingClientRect();
     const maxTop = window.innerHeight - height;
@@ -2908,8 +2913,8 @@ function positionTraceFilterMenu(menu: HTMLElement, x: number, y: number) {
 
 window.addEventListener("resize", () => {
     if (!ctxMenu) return;
-    const anchor = traceFilterMenuAnchors.get(ctxMenu);
-    if (anchor) positionTraceFilterMenu(ctxMenu, anchor.x, anchor.y);
+    const anchor = traceMenuAnchors.get(ctxMenu);
+    if (anchor) positionTraceMenu(ctxMenu, anchor.x, anchor.y);
 });
 
 function showFilterMenu(
@@ -2963,7 +2968,7 @@ function showFilterMenu(
 
     document.body.appendChild(menu);
     ctxMenu = menu;
-    positionTraceFilterMenu(menu, x, y);
+    positionTraceMenu(menu, x, y);
 }
 
 function showRangeFilterMenu(
@@ -3014,7 +3019,7 @@ function showRangeFilterMenu(
 
     document.body.appendChild(menu);
     ctxMenu = menu;
-    positionTraceFilterMenu(menu, x, y);
+    positionTraceMenu(menu, x, y);
 }
 
 // ── Channel management ────────────────────────────────────────────────────────
@@ -4314,7 +4319,7 @@ function syncFilteredHeaders() {
 }
 
 function restoreTraceFilters(f: TraceFiltersConfig) {
-    if (ctxMenu && traceFilterMenuAnchors.has(ctxMenu)) {
+    if (ctxMenu && traceMenuAnchors.has(ctxMenu)) {
         ctxMenu.remove();
         ctxMenu = null;
     }
@@ -4955,7 +4960,7 @@ interface Preferences {
 
 let preferencesPath: string | null = null;
 let preferences: Preferences = {};
-let preferencesWriteQueue: Promise<void> = Promise.resolve();
+let preferencesWriteQueue: Promise<boolean> = Promise.resolve(true);
 
 async function loadPreferences() {
     try {
@@ -4975,9 +4980,15 @@ function savePreferences() {
         path: preferencesPath,
         content: JSON.stringify(preferences, null, 2),
     };
-    preferencesWriteQueue = preferencesWriteQueue
-        .then(() => invoke<void>("write_text_file", args))
-        .catch(e => log("debug", `Failed to save preferences: ${e}`));
+    preferencesWriteQueue = preferencesWriteQueue.then(async () => {
+        try {
+            await invoke<void>("write_text_file", args);
+            return true;
+        } catch (e) {
+            log("debug", `Failed to save preferences: ${e}`);
+            return false;
+        }
+    });
     return preferencesWriteQueue;
 }
 
@@ -5013,14 +5024,18 @@ function changeInterfaceZoom(delta: number | null) {
 }
 
 async function flushPreferences() {
-    let zoomQueue: Promise<void>;
-    let writeQueue: Promise<void>;
-    do {
-        zoomQueue = interfaceZoomQueue;
+    let retried = false;
+    while (true) {
+        const zoomQueue = interfaceZoomQueue;
         await zoomQueue;
-        writeQueue = preferencesWriteQueue;
-        await writeQueue;
-    } while (zoomQueue !== interfaceZoomQueue || writeQueue !== preferencesWriteQueue);
+        const writeQueue = preferencesWriteQueue;
+        const saved = await writeQueue;
+        if (zoomQueue !== interfaceZoomQueue || writeQueue !== preferencesWriteQueue) continue;
+        if (saved || retried) return;
+        // Give the latest snapshot one more chance before closing or reloading.
+        retried = true;
+        savePreferences();
+    }
 }
 
 async function reloadInterface() {
@@ -7082,7 +7097,7 @@ function setupTraceHeaders() {
                     // lose their filter.
                     traceFilterData = Array.from({ length: n }, (_, i) => traceFilterData[i] ?? null);
                     buildGrid();
-                    positionTraceFilterMenu(menu, e.clientX, e.clientY);
+                    positionTraceMenu(menu, e.clientX, e.clientY);
                     syncFilteredHeaders();
                     applyTraceFilter();
                     scheduleAutoSave("trace data filter length changed");
@@ -7100,7 +7115,7 @@ function setupTraceHeaders() {
                 });
                 menu.appendChild(clearBtn);
                 document.body.appendChild(menu); ctxMenu = menu;
-                positionTraceFilterMenu(menu, e.clientX, e.clientY);
+                positionTraceMenu(menu, e.clientX, e.clientY);
             });
         } else if (key === "dir") {
             onFilterOpen((e) => {
@@ -7426,9 +7441,7 @@ function setupTrace() {
         const btn = e.currentTarget as HTMLElement;
         const rect = btn.getBoundingClientRect();
         const menu = document.createElement("div");
-        menu.className = "ctx-menu";
-        menu.style.left = `${rect.left}px`;
-        menu.style.top = `${rect.bottom + 4}px`;
+        menu.className = "ctx-menu columns-menu";
         menu.addEventListener("click", ev => ev.stopPropagation());
         const showJ1939 = anyJ1939Channel();
         for (const def of TRACE_COL_DEFS) {
@@ -7465,6 +7478,7 @@ function setupTrace() {
         menu.appendChild(resetBtn);
         ctxMenu = menu;
         document.body.appendChild(menu);
+        positionTraceMenu(menu, rect.left, rect.bottom + 4);
     });
 
     // ── Trace row expansion ───────────────────────────────────────────────────
