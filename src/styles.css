@@ -140,7 +140,7 @@ option {
 /* ── Window title bar ────────────────────────────────────────────────────── */
 :root.custom-window { --window-titlebar-height: 34px; }
 .custom-window:not(.window-maximized) {
-  --window-resize-gutter: 8px;
+  --window-resize-gutter: 3px;
 }
 body { padding: var(--window-resize-gutter); }
 .custom-window:not(.window-maximized) body::after {

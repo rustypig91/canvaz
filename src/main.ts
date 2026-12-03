@@ -8345,7 +8345,7 @@ window.addEventListener("DOMContentLoaded", async () => {
 
     const demo = await invoke<{ dbc: ParsedDbc; start_ms: number; duration_ms: number } | null>("demo_scene").catch(() => null);
     demoMode = demo !== null;
-    if (!demo) void setupWindowTitlebar().catch(e => log("error", `Could not set up the window title bar: ${e}`));
+    await setupWindowTitlebar().catch(e => log("error", `Could not set up the window title bar: ${e}`));
     await initializeUpdates();
 
     // Check for a newer release. Only nag on real release builds; dev builds can
