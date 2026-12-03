@@ -30,6 +30,7 @@ try {
         let fdTimingRequests = 0;
         window.zoomFactors = [];
         window.preferenceWrites = [];
+        window.projectPickerCalls = 0;
         window.__TAURI_INTERNALS__ = {
             metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
             transformCallback: handler => {
@@ -91,7 +92,13 @@ try {
                     return fdTimingRequests++ === 0 ? options : options.map(({ clock_hz, nominal, data }) => ({ data, nominal, clock_hz }));
                 }
                 if (command === "create_channel") return { handle: 1, backend: "socketcan", available: true };
-                if (command === "plugin:dialog|open") return "keyboard.dbc";
+                if (command === "plugin:dialog|open") {
+                    if (args.options.filters[0].extensions.includes("canvaz")) {
+                        window.projectPickerCalls++;
+                        return null;
+                    }
+                    return "keyboard.dbc";
+                }
                 if (command === "parse_dbc") return { nodes: ["ECU"], messages: { 123: { id: 123, key: 123, name: "Engine", transmitter: "ECU", length: 8, signals: [signal] } } };
                 if (["get_logs", "get_signal_history", "get_frames", "get_bus_stats"].includes(command)) return [];
                 if (command === "get_version") return "dev";
@@ -109,6 +116,10 @@ try {
     });
     await page.goto(`http://127.0.0.1:${server.address().port}`);
     await page.waitForFunction(() => window.finishPreferenceLoad);
+    const openProjectAction = page.locator('[data-action="open-project"]');
+    assert.equal(await openProjectAction.isDisabled(), true, "projects cannot be opened before startup restores the session");
+    await page.keyboard.press("Control+o");
+    assert.equal(await page.evaluate(() => window.projectPickerCalls), 0);
     await page.locator("#menu-view .menu-trigger").click();
     await page.locator('[data-action="zoom-in"]').click();
     await page.keyboard.press("ControlOrMeta+=");
@@ -118,6 +129,7 @@ try {
     assert.deepEqual(await page.evaluate(() => window.preferenceWrites.at(-1)), { interfaceZoomPercent: 170, sidebarWidth: 340 });
     await page.keyboard.press("ControlOrMeta+0");
     await page.waitForSelector(".plot-pane", { state: "attached" });
+    assert.equal(await openProjectAction.isEnabled(), true);
     async function tabTo(selector) {
         for (let n = 0; n < 150; n++) {
             if (await page.evaluate(s => document.activeElement?.matches(s), selector)) return;
@@ -183,6 +195,13 @@ try {
         "the table stays inside the scrollable body without overflowing the dialog");
     const timingRows = page.locator("#timing-options-rows tr");
     assert.equal(await timingRows.count(), 2);
+    await page.setViewportSize({ width: 450, height: 300 });
+    const timingScroll = page.locator(".timing-table-scroll");
+    assert.ok(await timingScroll.evaluate(el => el.scrollWidth > el.clientWidth));
+    await tabTo(".timing-table-scroll");
+    await page.keyboard.press("ArrowRight");
+    await page.waitForFunction(() => document.querySelector(".timing-table-scroll").scrollLeft > 0);
+    await page.setViewportSize({ width: 900, height: 600 });
     assert.equal(await timingRows.first().locator("td").nth(3).textContent(), "80.00%");
     await tabTo("#select-timing-options-phase");
     await page.keyboard.press("End");

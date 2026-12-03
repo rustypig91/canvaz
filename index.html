@@ -15,15 +15,15 @@
         <div class="menu-item" id="menu-project">
           <button class="menu-trigger">Project</button>
           <div class="menu-dropdown">
-            <button class="menu-action" data-action="new-project">New Project</button>
+            <button class="menu-action" data-action="new-project" disabled>New Project</button>
             <div class="menu-separator"></div>
-            <button class="menu-action" data-action="open-project">
+            <button class="menu-action" data-action="open-project" disabled>
               Open Project… <kbd>Ctrl+O</kbd>
             </button>
-            <button class="menu-action" data-action="save-project">
+            <button class="menu-action" data-action="save-project" disabled>
               Save Project <kbd>Ctrl+S</kbd>
             </button>
-            <button class="menu-action" data-action="save-as-project">
+            <button class="menu-action" data-action="save-as-project" disabled>
               Save Project As… <kbd>Ctrl+Shift+S</kbd>
             </button>
             <div class="menu-separator"></div>
@@ -348,7 +348,7 @@
                       </select>
                       <small>Each option includes both phases.</small>
                     </div>
-                    <div class="timing-table-scroll">
+                    <div class="timing-table-scroll" tabindex="0" role="region" aria-labelledby="timing-options-title">
                       <table class="timing-options-table" aria-label="Calculated timing options">
                         <thead>
                           <tr>

@@ -2662,12 +2662,20 @@ async function saveChannelDialog() {
             // on save even if the table is collapsed or still loading.
             const options = await invoke<CalculatedTiming[]>("timing_options", {
                 ...dialogTimingInterface, mode, bitrate, dataBitrate, timing: targets,
-            }).catch(() => undefined); // Keep saved timing editable when hardware is offline.
+            }).catch(() => undefined);
             if (!current() || timingKey !== dialogTimingKey || selected !== dialogCalculatedTiming) return;
             if (options) {
                 dialogCalculatedTimingUnavailable = !options.some(option => timingOptionMatches(option, selected));
-                updateChannelTimingInDialog();
+            } else {
+                // Allow edits to an offline channel with saved exact timing. A
+                // new selection needs a successful check before it can be saved.
+                const channel = dialogEditTarget === null ? undefined : channels.get(dialogEditTarget);
+                const sameInterface = channel?.info.backend === dialogTimingInterface.backend
+                    && channel.info.name === dialogTimingInterface.name;
+                const saved = sameInterface ? channel?.config.timing?.calculated : undefined;
+                if (!saved || !timingOptionMatches(saved, selected)) dialogCalculatedTimingUnavailable = true;
             }
+            updateChannelTimingInDialog();
         }
         if (dialogCalculatedTimingUnavailable) {
             timingError.textContent = "The selected timing is unavailable. Choose another option or clear the selection.";
@@ -5547,6 +5555,7 @@ function closeAllMenus() {
 }
 
 function handleMenuAction(action: string) {
+    if (document.querySelector<HTMLButtonElement>(`.menu-action[data-action="${action}"]`)?.disabled) return;
     switch (action) {
         case "new-project": newProject(); break;
         case "open-project": openProject(); break;
@@ -8098,6 +8107,9 @@ window.addEventListener("DOMContentLoaded", async () => {
     setupMenuBar();
     setupInterfaceZoomShortcuts();
     await zoomRestored;
+    const enableProjectActions = () => {
+        document.querySelectorAll<HTMLButtonElement>("#menu-project .menu-action:disabled").forEach(button => { button.disabled = false; });
+    };
 
     // Log panel
     const logPanel = document.getElementById("log-panel")!;
@@ -8185,6 +8197,7 @@ window.addEventListener("DOMContentLoaded", async () => {
 
     if (demo) {
         await showDemoScene(demo);
+        enableProjectActions();
         return;
     }
 
@@ -8224,6 +8237,8 @@ window.addEventListener("DOMContentLoaded", async () => {
         refreshChannelList();
         renderDbcTree();
     }
+
+    enableProjectActions();
 
     // Auto-start only when at least one channel has been configured.
     if (channels.size > 0) {
