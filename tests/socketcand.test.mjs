@@ -12,7 +12,7 @@ const bitrateOptions = Object.fromEntries(["select-bitrate", "select-data-bitrat
 }));
 const names = ["openChannelDialog", "saveChannelDialog", "updateChannelInterfaceInDialog",
     "setBitrateInDialog", "getBitrateFromDialog", "setChannelTimingInDialog", "readTimingTargetsFromDialog", "updateChannelTimingInDialog", "setListenOnlyInDialog", "getListenOnlyFromDialog",
-    "setProtocolInDialog", "getProtocolFromDialog", "setDbcLabel", "setSocketcandAddressError", "removeChannel"];
+    "setProtocolInDialog", "getProtocolFromDialog", "setDbcLabel", "setSocketcandAddressError", "timingOptionMatches", "removeChannel"];
 const code = ts.transpileModule(source.statements.filter(n => ts.isFunctionDeclaration(n) && names.includes(n.name?.text))
     .map(n => n.getText(source)).join("\n"), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
@@ -45,6 +45,7 @@ function harness(ifaces = []) {
     const context = vm.createContext({
         document: { activeElement: null, getElementById: element },
         dialogExternalTiming: false, dialogCanMode: "classical", dialogMode: "add", dialogEditTarget: null, dialogPendingDbc: null,
+        channelDialogGeneration: 0,
         dialogTimingInterface: null, dialogTimingKey: null, dialogCalculatedTiming: undefined, dialogCalculatedTimingUnavailable: false,
         scheduleTimingOptions() {},
         availableIfaces: [], channels: new Map(), ghostChannels: [], selectedChannel: null,
@@ -259,6 +260,8 @@ test("saved calculated timing survives reopening and clears when the bitrate cha
     const h = harness([iface]);
     const channel = { info: iface, config: { ...iface, bitrate: 500000, timing: { calculated } } };
     h.context.channels.set(7, channel);
+    const invoke = h.context.invoke;
+    h.context.invoke = async (command, args) => command === "timing_options" ? [calculated] : invoke(command, args);
     await h.context.openChannelDialog("edit", 7);
     assert.equal(h.element("advanced-timing-status").textContent, "Calculated option selected");
     await h.context.saveChannelDialog();
@@ -269,6 +272,24 @@ test("saved calculated timing survives reopening and clears when the bitrate cha
     h.context.updateChannelTimingInDialog();
     await h.context.saveChannelDialog();
     assert.equal(channel.config.timing, undefined);
+});
+
+test("an adapter lookup failure allows a saved channel to be edited offline", async () => {
+    const iface = { backend: "socketcan", name: "can0" };
+    const h = harness([]);
+    const calculated = { clock_hz: 8000000, nominal: { bitrate: 500000, brp: 1, tseg1: 13, tseg2: 2, sjw: 1 }, data: null };
+    const channel = { info: iface, config: { ...iface, bitrate: 500000, timing: { calculated } } };
+    h.context.channels.set(7, channel);
+    const invoke = h.context.invoke;
+    h.context.invoke = async (command, args) => {
+        if (command === "timing_options") throw "CAN interface is no longer available";
+        return invoke(command, args);
+    };
+    await h.context.openChannelDialog("edit", 7);
+    h.element("input-channel-name").value = "Offline channel";
+    await h.context.saveChannelDialog();
+    assert.equal(channel.config.display_name, "Offline channel");
+    assert.equal(channel.config.timing.calculated, calculated);
 });
 
 test("Socketcand can save an FD channel with server-configured timing", async () => {

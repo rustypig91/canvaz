@@ -9,6 +9,7 @@ const names = ["traceFilterCriteria", "anyFilterActive", "clearAllFilters", "par
 const code = ts.transpileModule(source.statements.filter(n => ts.isFunctionDeclaration(n) && names.includes(n.name?.text)).map(n => n.getText(source)).join("\n"), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
 function harness() {
     const context = vm.createContext({
+        ctxMenu: null, traceFilterMenuAnchors: new WeakMap(),
         traceFilterChannels: null, traceFilterCanIds: null, traceFilterMsgNames: null, traceFilterDir: null,
         traceFilterFormats: null,
         traceFilterPgns: null, traceFilterPrios: null, traceFilterSas: null, traceFilterDas: null,
@@ -120,8 +121,13 @@ test("Format selections survive project save and restore, including empty select
         h.restoreTraceFilters(saved);
         assert.deepEqual(h.traceFilterFormats === null ? null : [...h.traceFilterFormats], selection);
     }
+    let menuRemoved = false;
+    h.ctxMenu = { remove() { menuRemoved = true; } };
+    h.traceFilterMenuAnchors.set(h.ctxMenu, { x: 0, y: 0 });
     h.restoreTraceFilters({});
     assert.equal(h.traceFilterFormats, null);
+    assert.equal(menuRemoved, true, "a popup from the previous project closes on restore");
+    assert.equal(h.ctxMenu, null);
 });
 
 for (const mode of ["append", "overwrite"]) {

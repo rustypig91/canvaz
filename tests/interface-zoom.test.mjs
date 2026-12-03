@@ -5,7 +5,7 @@ import vm from "node:vm";
 import ts from "typescript";
 
 const source = ts.createSourceFile("main.ts", readFileSync(new URL("../src/main.ts", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
-const names = ["setInterfaceZoom", "changeInterfaceZoom", "setupInterfaceZoomShortcuts", "loadPreferences", "savePreferences", "handleMenuAction"];
+const names = ["setInterfaceZoom", "changeInterfaceZoom", "setupInterfaceZoomShortcuts", "loadPreferences", "savePreferences", "handleMenuAction", "reloadInterface"];
 const code = ts.transpileModule(source.statements.filter(n => ts.isFunctionDeclaration(n) && names.includes(n.name?.text)).map(n => n.getText(source)).join("\n"), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
 }).outputText;
@@ -178,6 +178,31 @@ test("a pending preference write cannot overwrite a newer zoom preference", asyn
         { sidebarWidth: 340, interfaceZoomPercent: 110 },
         { sidebarWidth: 340, interfaceZoomPercent: 120 },
     ]);
+});
+
+test("Reload waits for queued zoom changes and their preference writes", async () => {
+    const h = harness();
+    await h.context.loadPreferences();
+    let finishZoom, finishWrite, reloaded = false;
+    const zoom = new Promise(resolve => { finishZoom = resolve; });
+    const write = new Promise(resolve => { finishWrite = resolve; });
+    h.context.getCurrentWebview = () => ({ setZoom: () => zoom });
+    const invoke = h.context.invoke;
+    h.context.invoke = async (command, args) => {
+        if (command === "write_text_file") await write;
+        return invoke(command, args);
+    };
+    h.context.location = { reload() { reloaded = true; } };
+    h.context.handleMenuAction("zoom-in");
+    h.context.handleMenuAction("reload");
+    assert.equal(reloaded, false);
+    finishZoom();
+    await h.context.interfaceZoomQueue;
+    assert.equal(reloaded, false);
+    finishWrite();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(reloaded, true);
+    assert.deepEqual(h.writes, [{ interfaceZoomPercent: 110 }]);
 });
 
 test("native zoom failure leaves the display and saved preference unchanged and permits retry", async () => {

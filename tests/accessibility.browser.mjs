@@ -186,13 +186,12 @@ try {
     await page.evaluate(() => { window.hideSelectedTimingOption = true; });
     await page.locator("#advanced-timing > summary").click();
     await page.waitForSelector("#advanced-timing:not([open])");
-    await page.locator("#advanced-timing > summary").click();
-    await page.waitForSelector("#timing-options-results:not([hidden])");
-    assert.equal(await timingRows.count(), 1);
-    assert.equal(await page.locator("#advanced-timing-status").textContent(), "Selected option unavailable");
     await page.locator("#btn-channel-apply").click();
+    await page.waitForFunction(() => document.getElementById("advanced-timing-status").textContent === "Selected option unavailable", null, { timeout: 1500 });
     assert.equal(await channelDialog.isVisible(), true);
     assert.match(await page.locator("#error-can-timing").textContent(), /choose another option or clear/i);
+    await page.waitForSelector("#timing-options-results:not([hidden])");
+    assert.equal(await timingRows.count(), 1);
     await tabTo("#btn-clear-timing-option");
     await page.keyboard.press("Enter");
     assert.equal(await page.locator("#advanced-timing-status").textContent(), "Automatic");
@@ -295,6 +294,17 @@ try {
     assert.equal(await page.locator('th[data-col="format"] .trace-filter-button').getAttribute("aria-label"), "Filter Format: not filtered");
     // At 200% zoom a 900 × 600 window has a 450 × 300 CSS viewport.
     await page.setViewportSize({ width: 450, height: 300 });
+    await page.locator("#select-window").selectOption("custom");
+    await page.evaluate(() => {
+        const recording = document.getElementById("recording-status");
+        recording.hidden = false;
+        recording.textContent = "● Recording · 123,456 frames · 345.00 MB · Stop";
+    });
+    for (const id of ["input-window-custom", "recording-status", "btn-show-log"]) {
+        const bounds = await page.locator(`#${id}`).boundingBox();
+        assert.ok(bounds.width > 0 && bounds.x + bounds.width <= 450, `${id} fits at high zoom`);
+    }
+    await page.evaluate(() => { document.getElementById("recording-status").hidden = true; });
     await page.locator('#btn-show-log').click();
     await page.locator('#btn-pin-log').click();
     const narrowLayout = await page.evaluate(() => {

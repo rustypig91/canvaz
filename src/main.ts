@@ -1932,6 +1932,7 @@ type DialogMode = "add" | "edit";
 let dialogMode: DialogMode = "add";
 let dialogEditTarget: number | null = null;
 let dialogPendingDbc: string | null = null;
+let channelDialogGeneration = 0;
 
 function setDbcLabel(path: string | null) {
     const lbl = document.getElementById("lbl-dbc-path")!;
@@ -2092,6 +2093,12 @@ function scheduleTimingOptions() {
     timingOptionsTimer = setTimeout(() => { void refreshTimingOptions(request, timingKey); }, 150);
 }
 
+function timingOptionMatches(option: CalculatedTiming, saved: CalculatedTiming): boolean {
+    const samePhase = (a: BitTiming | null, b: BitTiming | null) => a === b || Boolean(a && b
+        && a.bitrate === b.bitrate && a.brp === b.brp && a.tseg1 === b.tseg1 && a.tseg2 === b.tseg2 && a.sjw === b.sjw);
+    return option.clock_hz === saved.clock_hz && samePhase(option.nominal, saved.nominal) && samePhase(option.data, saved.data);
+}
+
 async function refreshTimingOptions(request: number, timingKey: string | null) {
     const current = () => request === timingOptionsRequest && timingKey === dialogTimingKey
         && (document.getElementById("dialog-channel") as HTMLDialogElement).open
@@ -2121,12 +2128,9 @@ async function refreshTimingOptions(request: number, timingKey: string | null) {
             ...dialogTimingInterface, mode, bitrate, dataBitrate, timing: readTimingTargetsFromDialog(mode),
         });
         if (!current()) return;
-        const samePhase = (a: BitTiming | null, b: BitTiming | null) => a === b || Boolean(a && b
-            && a.bitrate === b.bitrate && a.brp === b.brp && a.tseg1 === b.tseg1 && a.tseg2 === b.tseg2 && a.sjw === b.sjw);
         const selectedOption = () => {
             const saved = dialogCalculatedTiming;
-            return saved ? options.findIndex(option => option.clock_hz === saved.clock_hz
-                && samePhase(option.nominal, saved.nominal) && samePhase(option.data, saved.data)) : -1;
+            return saved ? options.findIndex(option => timingOptionMatches(option, saved)) : -1;
         };
         const unavailable = dialogCalculatedTiming !== undefined && selectedOption() === -1;
         if (unavailable !== dialogCalculatedTimingUnavailable) {
@@ -2200,6 +2204,7 @@ function setSocketcandAddressError(message: string) {
 
 async function openChannelDialog(mode: DialogMode, handle?: number) {
     const opener = document.activeElement as HTMLElement | null;
+    ++channelDialogGeneration;
     dialogMode = mode;
     dialogEditTarget = handle ?? null;
 
@@ -2646,13 +2651,29 @@ async function saveChannelDialog() {
     }
     let timing: ChannelTiming = {};
     if (!document.getElementById("row-advanced-timing")!.hidden) {
+        const targets = readTimingTargetsFromDialog(mode);
+        const selected = dialogCalculatedTiming;
+        if (selected && dialogTimingInterface) {
+            const generation = channelDialogGeneration;
+            const timingKey = dialogTimingKey;
+            // The live table only refreshes while expanded. Check exact timing
+            // on save even if the table is collapsed or still loading.
+            const options = await invoke<CalculatedTiming[]>("timing_options", {
+                ...dialogTimingInterface, mode, bitrate, dataBitrate, timing: targets,
+            }).catch(() => undefined); // Keep saved timing editable when hardware is offline.
+            if (!dialog.open || generation !== channelDialogGeneration || timingKey !== dialogTimingKey || selected !== dialogCalculatedTiming) return;
+            if (options) {
+                dialogCalculatedTimingUnavailable = !options.some(option => timingOptionMatches(option, selected));
+                updateChannelTimingInDialog();
+            }
+        }
         if (dialogCalculatedTimingUnavailable) {
             timingError.textContent = "The selected timing is unavailable. Choose another option or clear the selection.";
             (document.getElementById("advanced-timing") as HTMLDetailsElement).open = true;
             document.getElementById("btn-clear-timing-option")!.focus();
             return;
         }
-        timing = { ...readTimingTargetsFromDialog(mode), calculated: dialogCalculatedTiming };
+        timing = { ...targets, calculated: selected };
     } else if (!dialogExternalTiming && dialogEditTarget !== null) {
         const previous = channels.get(dialogEditTarget)?.config.timing;
         timing = { nominal: previous?.nominal, data: mode === "fd" ? previous?.data : undefined };
@@ -4294,6 +4315,10 @@ function syncFilteredHeaders() {
 }
 
 function restoreTraceFilters(f: TraceFiltersConfig) {
+    if (ctxMenu && traceFilterMenuAnchors.has(ctxMenu)) {
+        ctxMenu.remove();
+        ctxMenu = null;
+    }
     // Channels are persisted as stable "backend:name" ids; map back to handles
     // (channels are already created by this point in applyProject).
     traceFilterChannels = f.channels
@@ -4992,6 +5017,12 @@ function changeInterfaceZoom(delta: number | null) {
         setInterfaceZoom(delta === null ? 100 : interfaceZoomPercent + delta, true));
 }
 
+async function reloadInterface() {
+    await interfaceZoomQueue;
+    await preferencesWriteQueue;
+    location.reload();
+}
+
 function setupInterfaceZoomShortcuts() {
     document.addEventListener("keydown", e => {
         if (e.defaultPrevented || e.altKey || !(e.ctrlKey || e.metaKey)) return;
@@ -5493,7 +5524,7 @@ function handleMenuAction(action: string) {
         case "open-project": openProject(); break;
         case "save-project": saveProject(); break;
         case "save-as-project": saveProjectAs(); break;
-        case "reload": location.reload(); break;
+        case "reload": void reloadInterface(); break;
         case "export-csv": exportCsv(); break;
         case "export-trace-csv": exportTraceCsv(); break;
         case "log-to-disk": toggleRecording(); break;
@@ -8167,8 +8198,7 @@ window.addEventListener("DOMContentLoaded", async () => {
 // Build the screenshot scene through the same decoded-frame and expansion paths
 // used during capture. No session is restored or saved for a demo.
 async function showDemoScene(scene: { dbc: ParsedDbc; start_ms: number; duration_ms: number }) {
-    preferences.sidebarWidth = 440;
-    applySidebarWidth();
+    if (typeof preferences.sidebarWidth !== "number") document.getElementById("sidebar")!.style.width = "440px";
     appStartTime = scene.start_ms;
     windowSizeSec = scene.duration_ms / 1000;
     reflectWindowSize();
