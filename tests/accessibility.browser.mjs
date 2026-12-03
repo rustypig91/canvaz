@@ -403,6 +403,28 @@ try {
     await page.waitForSelector(".signal-row.in-plot");
     assert.equal(await page.locator("#view-plot").getAttribute("aria-selected"), "true");
     await focused(".signal-row");
+    await page.locator(".signal-row").dragTo(page.locator("#drop-zone-new"));
+    assert.equal(await page.locator(".plot-pane").count(), 2);
+    // Wrapped toolbars and legends must leave room for every chart. These
+    // viewports correspond to 100%, 150% and 200% zoom in a 900 x 600 window.
+    for (const [width, height] of [[900, 600], [600, 400], [450, 300]]) {
+        await page.setViewportSize({ width, height });
+        const plotsFit = await page.locator(".plot-pane").evaluateAll(panes => panes.every(pane => {
+            const chart = pane.querySelector("canvas").getBoundingClientRect();
+            return chart.height >= 80 && chart.bottom <= pane.getBoundingClientRect().bottom;
+        }));
+        assert.ok(plotsFit, `multiple plots retain usable chart space at ${width}px`);
+        await page.locator("#drop-zone-new").scrollIntoViewIfNeeded();
+        assert.ok(await page.locator("#drop-zone-new").evaluate(zone => {
+            const bounds = zone.getBoundingClientRect();
+            const container = zone.parentElement.getBoundingClientRect();
+            return bounds.top >= container.top && bounds.bottom <= container.bottom;
+        }), "the new-plot drop zone remains reachable below the plots");
+    }
+    await page.locator(".plot-pane .btn-close-pane").last().click();
+    assert.equal(await page.locator(".plot-pane").count(), 1);
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.locator(".signal-row").focus();
     await tabTo("#view-plot");
     await page.keyboard.press("ArrowRight");
     await tabTo(".signal-row");
