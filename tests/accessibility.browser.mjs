@@ -82,6 +82,10 @@ try {
                         { clock_hz: 60000000, nominal: { bitrate: 500000, brp: 4, tseg1: 23, tseg2: 6, sjw: 4 },
                             data: { bitrate: 3000000, brp: 2, tseg1: 7, tseg2: 2, sjw: 2 } },
                     ];
+                    if (window.holdTimingOptions) {
+                        window.holdTimingOptions = false;
+                        return new Promise(resolve => { window.finishTimingOptions = () => resolve(options); });
+                    }
                     if (window.hideSelectedTimingOption) return options.slice(0, 1);
                     // Field order can differ between a saved project and a freshly calculated option.
                     return fdTimingRequests++ === 0 ? options : options.map(({ clock_hz, nominal, data }) => ({ data, nominal, clock_hz }));
@@ -200,14 +204,19 @@ try {
     await page.keyboard.press("Enter");
     await page.waitForSelector("#timing-options-results:not([hidden])");
     assert.equal(await timingRows.nth(1).locator("input").isChecked(), true);
-    await page.evaluate(() => { window.hideSelectedTimingOption = true; });
+    await page.evaluate(() => { window.holdTimingOptions = true; });
     await page.locator("#advanced-timing > summary").click();
     await page.waitForSelector("#advanced-timing:not([open])");
+    await page.locator("#advanced-timing > summary").click();
+    await page.waitForFunction(() => window.finishTimingOptions);
+    await page.evaluate(() => { window.hideSelectedTimingOption = true; });
     await page.locator("#btn-channel-apply").click();
     await page.waitForFunction(() => document.getElementById("advanced-timing-status").textContent === "Selected option unavailable", null, { timeout: 1500 });
     assert.equal(await channelDialog.isVisible(), true);
     assert.match(await page.locator("#error-can-timing").textContent(), /choose another option or clear/i);
+    await page.evaluate(() => window.finishTimingOptions());
     await page.waitForSelector("#timing-options-results:not([hidden])");
+    assert.equal(await page.locator("#advanced-timing-status").textContent(), "Selected option unavailable");
     assert.equal(await timingRows.count(), 1);
     await tabTo("#btn-clear-timing-option");
     await page.keyboard.press("Enter");
@@ -311,6 +320,30 @@ try {
     assert.equal(await page.locator('th[data-col="format"] .trace-filter-button').getAttribute("aria-label"), "Filter Format: not filtered");
     // At 200% zoom a 900 × 600 window has a 450 × 300 CSS viewport.
     await page.setViewportSize({ width: 450, height: 300 });
+    const footer = await page.evaluate(() => {
+        const stats = document.getElementById("bus-stats");
+        for (let i = 0; i < 4; i++) {
+            const chip = document.createElement("span");
+            chip.className = "bus-chip";
+            chip.textContent = `Channel ${i + 1} 12.5% 1234/s`;
+            stats.append(chip);
+        }
+        const tx = document.getElementById("sim-tx-status");
+        tx.style.display = "inline-flex";
+        document.getElementById("sim-tx-text").textContent = "3 periodic TX";
+        stats.scrollLeft = stats.scrollWidth;
+        const result = {
+            scrolled: stats.scrollLeft > 0,
+            lastChipRight: stats.lastElementChild.getBoundingClientRect().right,
+            statsRight: stats.getBoundingClientRect().right,
+            txRight: tx.getBoundingClientRect().right,
+        };
+        stats.replaceChildren();
+        tx.style.display = "none";
+        return result;
+    });
+    assert.ok(footer.scrolled && footer.lastChipRight <= footer.statsRight && footer.txRight <= 450,
+        "every bus chip is reachable and the simulator status stays visible at high zoom");
     await page.locator("#select-window").selectOption("custom");
     await page.evaluate(() => {
         const recording = document.getElementById("recording-status");

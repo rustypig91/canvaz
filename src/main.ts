@@ -2669,7 +2669,10 @@ async function saveChannelDialog() {
         }
         if (dialogCalculatedTimingUnavailable) {
             timingError.textContent = "The selected timing is unavailable. Choose another option or clear the selection.";
-            (document.getElementById("advanced-timing") as HTMLDetailsElement).open = true;
+            const details = document.getElementById("advanced-timing") as HTMLDetailsElement;
+            details.open = true;
+            // Replace any live request that started before the save-time check.
+            scheduleTimingOptions();
             document.getElementById("btn-clear-timing-option")!.focus();
             return;
         }
@@ -5198,6 +5201,7 @@ function openUpdateDialog(opts: {
             if (autoSaveTimer) clearTimeout(autoSaveTimer);
             const sessionPath = sessionFilePath ?? `${await invoke<string>("get_app_data_dir")}/last-session.canvaz`;
             await invoke("save_project", { path: sessionPath, project: buildProject() });
+            await flushPreferences();
             await invoke("install_update");
         } catch (e) {
             message.textContent = `Update failed: ${e}. You can retry or download manually.`;
