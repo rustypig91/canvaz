@@ -248,10 +248,53 @@ interface Project {
 
 // ── Plot pane state ───────────────────────────────────────────────────────────
 
-const PLOT_COLORS = [
-    "#3b82f6", "#22c55e", "#f59e0b", "#ef4444",
-    "#8b5cf6", "#06b6d4", "#f97316", "#ec4899",
-];
+const PLOT_COLOR_PROPERTIES = Array.from({ length: 8 }, (_, index) => `--plot-series-${index + 1}`);
+let plotColors: ReturnType<typeof readPlotColors>;
+
+function readPlotColors() {
+    // Canvas needs resolved colors. Cache them when the theme changes so
+    // live chart redraws don't query the DOM for every tick and data point.
+    const rootStyle = getComputedStyle(document.documentElement);
+    const color = (property: string) => rootStyle.getPropertyValue(property).trim();
+    return {
+        series: PLOT_COLOR_PROPERTIES.map(color),
+        ticks: color("--text-muted"),
+        grid: color("--plot-grid"),
+        border: color("--plot-border"),
+        tooltipBackground: color("--plot-tooltip-bg"),
+        tooltipText: color("--plot-tooltip-text"),
+        cursorA: color("--cursor-a"),
+        cursorB: color("--cursor-b"),
+        cursorLabel: color("--cursor-label"),
+    };
+}
+
+function plotScaleStyle() {
+    return {
+        border: { color: plotColors.border },
+        grid: { color: () => plotColors.grid },
+        ticks: { color: () => plotColors.ticks },
+    };
+}
+
+function plotDatasetColors(colorIndex: number) {
+    // Static colors let Chart.js share options across all points in a series.
+    const color = plotColors.series[colorIndex];
+    return { borderColor: color, pointBackgroundColor: color };
+}
+
+function updatePlotTheme(chart: Chart, colorIndices: readonly number[]) {
+    chart.data.datasets.forEach((dataset, index) => {
+        Object.assign(dataset, plotDatasetColors(colorIndices[index]));
+    });
+    for (const axis of ["x", "y"]) {
+        const scale = chart.options.scales?.[axis];
+        if (scale && "border" in scale && scale.border) scale.border.color = plotColors.border;
+    }
+    // Both chart types disable animations. The default update mode also
+    // refreshes Chart.js's shared point options after the color change.
+    chart.update();
+}
 
 interface SignalSample {
     sequence: number;
@@ -276,7 +319,7 @@ interface PlotSeries extends PlotSamples {
     dbcRevision?: number;
     followsChannelDbc: boolean; // Trace plots stay with their frame's DBC until a fresh capture.
     unit: string;
-    color: string;
+    colorIndex: number;
     channel: number;
     lastValue: number | null;
     // Copy of `data` taken at pause time and shown while paused; null = not frozen.
@@ -434,8 +477,6 @@ let preZoomX: { min: number; max: number } | null = null;
 // Values and Δs are shown in a readout overlay; lines are drawn by a chart
 // plugin so they survive every Chart.js redraw.
 
-const CURSOR_COLOR_A = "#facc15";
-const CURSOR_COLOR_B = "#38bdf8";
 const CURSOR_GRAB_PX = 6;
 
 // The array a series currently renders from (frozen copy while paused).
@@ -487,7 +528,7 @@ const cursorPlugin = {
         if (!area || !xs) return;
         const ctx = chart.ctx;
         ctx.save();
-        for (const [label, x, color] of [["A", pane.cursorA, CURSOR_COLOR_A], ["B", pane.cursorB, CURSOR_COLOR_B]] as const) {
+        for (const [label, x, color] of [["A", pane.cursorA, plotColors.cursorA], ["B", pane.cursorB, plotColors.cursorB]] as const) {
             if (x === null) continue;
             const px = xs.getPixelForValue(x);
             if (px < area.left || px > area.right) continue;
@@ -501,7 +542,7 @@ const cursorPlugin = {
             ctx.setLineDash([]);
             ctx.fillStyle = color;
             ctx.fillRect(px - 7, area.top, 14, 13);
-            ctx.fillStyle = "#18181b";
+            ctx.fillStyle = plotColors.cursorLabel;
             ctx.font = "bold 9px sans-serif";
             ctx.textAlign = "center";
             ctx.textBaseline = "middle";
@@ -545,7 +586,7 @@ function updateCursorReadout(pane: PlotPane) {
     const dt = Math.abs(b - a);
     const freq = dt > 0 ? ` · ${(1 / dt).toFixed(1 / dt >= 100 ? 0 : 2)} Hz` : "";
     let html = `<div class="cr-head">Δt ${fmtCursorDt(dt)}${freq}</div>`;
-    html += `<table><tr><th></th><th style="color:${CURSOR_COLOR_A}">A</th><th style="color:${CURSOR_COLOR_B}">B</th><th>Δ</th></tr>`;
+    html += '<table><tr><th></th><th style="color:var(--cursor-a)">A</th><th style="color:var(--cursor-b)">B</th><th>Δ</th></tr>';
     for (const s of pane.series.values()) {
         const va = seriesValueAt(s, a);
         const vb = seriesValueAt(s, b);
@@ -553,7 +594,7 @@ function updateCursorReadout(pane: PlotPane) {
         const dv = va !== null && vb !== null
             ? `${vb - va >= 0 ? "+" : ""}${formatSigValue(vb - va, s.frozenUnit ?? s.unit)}`
             : "—";
-        html += `<tr><td><span class="cr-dot" style="background:${s.color}"></span>${s.signalName}</td><td>${f(va)}</td><td>${f(vb)}</td><td>${dv}</td></tr>`;
+        html += `<tr><td><span class="cr-dot" style="background:var(${PLOT_COLOR_PROPERTIES[s.colorIndex]})"></span>${s.signalName}</td><td>${f(va)}</td><td>${f(vb)}</td><td>${dv}</td></tr>`;
     }
     readout.innerHTML = html + "</table>";
 }
@@ -596,8 +637,7 @@ async function exportPanePng(pane: PlotPane) {
     out.width = src.width;
     out.height = src.height;
     const ctx = out.getContext("2d")!;
-    const bg = getComputedStyle(pane.el).backgroundColor;
-    ctx.fillStyle = bg && bg !== "rgba(0, 0, 0, 0)" ? bg : "#1b1c20";
+    ctx.fillStyle = getComputedStyle(pane.el).getPropertyValue("--bg").trim();
     ctx.fillRect(0, 0, out.width, out.height);
     ctx.drawImage(src, 0, 0);
     const names = [...pane.series.values()].map(s => s.signalName).join("_") || "plot";
@@ -773,6 +813,7 @@ function resetAllZoom() {
 }
 
 function snapshotPlotPanes() {
+    tracePlotPause = { windowEnd: plotWindowEnd(), lastSequence: lastTraceSequence };
     for (const pane of plotPanes) {
         const seriesArray = [...pane.series.values()];
         for (let i = 0; i < seriesArray.length; i++) {
@@ -796,6 +837,11 @@ function snapshotPlotPanes() {
         // undefined (setting 'x')".
         pane.chart.update("none");
     }
+    for (const plot of tracePlots.values()) {
+        // Leave the chart attached to its current data so theme and resize
+        // redraws cannot pick up samples received during the pause.
+        if (plot.chart.data.datasets[0].data === plot.data) plot.data = plot.data.slice();
+    }
     // Freeze the sidebar value maps too, so signal rows built during the pause
     // match the frozen view instead of showing live values.
     sidebarSnapshot = {
@@ -817,11 +863,11 @@ function removeSigFromPane(pane: PlotPane, key: string) {
     scheduleAutoSave("plot signal removed");
 }
 
-// First PLOT_COLORS entry not already used by another series in the pane;
-// falls back to cycling through the palette once every color is taken.
-function pickPlotColor(pane: PlotPane): string {
-    const used = new Set([...pane.series.values()].map(s => s.color));
-    return PLOT_COLORS.find(c => !used.has(c)) ?? PLOT_COLORS[pane.series.size % PLOT_COLORS.length];
+// Keep the palette position stable across theme changes.
+function pickPlotColor(pane: PlotPane): number {
+    const used = new Set([...pane.series.values()].map(s => s.colorIndex));
+    const available = PLOT_COLOR_PROPERTIES.findIndex((_, index) => !used.has(index));
+    return available >= 0 ? available : pane.series.size % PLOT_COLOR_PROPERTIES.length;
 }
 
 // Moves a signal from one pane's legend to another (drag-and-drop between
@@ -838,7 +884,7 @@ function moveSigBetweenPanes(source: PlotPane, target: PlotPane, key: string) {
     }
     source.series.delete(key);
     if (!existing) {
-        series.color = pickPlotColor(target);
+        series.colorIndex = pickPlotColor(target);
         target.series.set(key, series);
     }
     source.hoveredDatasetIndex = null;
@@ -1021,6 +1067,7 @@ function createPlotPane(): PlotPane {
     });
 
     const now = plotWindowEnd();
+    const xStyle = plotScaleStyle();
     const chart = new Chart(canvas, {
         type: "line",
         data: { datasets: [] },
@@ -1034,6 +1081,13 @@ function createPlotPane(): PlotPane {
                 // Legend is rendered as HTML (see renderPaneLegend) instead of on the
                 // canvas so entries are real, draggable DOM nodes.
                 legend: { display: false },
+                tooltip: {
+                    backgroundColor: () => plotColors.tooltipBackground,
+                    titleColor: () => plotColors.tooltipText,
+                    bodyColor: () => plotColors.tooltipText,
+                    borderColor: () => plotColors.border,
+                    borderWidth: 1,
+                },
                 zoom: {
                     zoom: {
                         drag: {
@@ -1076,6 +1130,7 @@ function createPlotPane(): PlotPane {
             },
             scales: {
                 x: {
+                    ...xStyle,
                     type: "linear" as const,
                     min: Math.max(0, now - windowSizeSec),
                     max: Math.max(windowSizeSec, now),
@@ -1096,7 +1151,7 @@ function createPlotPane(): PlotPane {
                         axis.ticks = ticks;
                     },
                     ticks: {
-                        color: "#a1a1aa",
+                        ...xStyle.ticks,
                         maxTicksLimit: 8,
                         maxRotation: 0,
                         callback: function (v, index, ticks) {
@@ -1117,9 +1172,8 @@ function createPlotPane(): PlotPane {
                             return label;
                         },
                     },
-                    grid: { color: "#2a2b30" },
                 },
-                y: { border: { display: true, color: "#2a2b30" }, ticks: { color: "#a1a1aa" }, grid: { color: "#2a2b30" } },
+                y: plotScaleStyle(),
             },
         },
     });
@@ -1208,10 +1262,9 @@ async function addSignalToPane(pane: PlotPane, handle: number, sig: DbcSignal, d
     }
     const key = plotKey(handle, sig.message_id, sig.name);
     if (pane.series.has(key)) return;
-    const color = pickPlotColor(pane);
     const series: PlotSeries = {
         signalName: sig.name, messageName: sig.message_name, messageId: sig.message_id, unit: sig.unit,
-        dbcRevision, followsChannelDbc, color, channel: handle, data: [], lastValue: null, frozenData: null,
+        dbcRevision, followsChannelDbc, colorIndex: pickPlotColor(pane), channel: handle, data: [], lastValue: null, frozenData: null,
     };
     // Register the series NOW so live signal-value events are captured immediately
     // while we await the history fetch below.
@@ -1309,8 +1362,7 @@ function syncDatasets(pane: PlotPane) {
         const ds = pane.chart.data.datasets[i] as any;
         ds.label = s.signalName;
         ds.data = viewPaused && s.frozenData ? s.frozenData : s.data;
-        ds.borderColor = s.color;
-        ds.pointBackgroundColor = s.color;
+        Object.assign(ds, plotDatasetColors(s.colorIndex));
         ds.backgroundColor = "transparent";
         ds.borderWidth = hovered ? 2.5 : 1.5;
         ds.pointRadius = showDot ? 3 : 0;
@@ -1369,7 +1421,7 @@ function renderPaneLegend(pane: PlotPane, seriesEntries: [string, PlotSeries][])
         const item = container.children[i] as HTMLElement;
         item.dataset.key = key;
         item.classList.toggle("hovered", pane.hoveredDatasetIndex === i);
-        item.querySelector<HTMLElement>(".legend-swatch")!.style.background = s.color;
+        item.querySelector<HTMLElement>(".legend-swatch")!.style.background = `var(${PLOT_COLOR_PROPERTIES[s.colorIndex]})`;
         item.querySelector<HTMLElement>(".legend-label")!.textContent = s.signalName;
     }
 }
@@ -4973,12 +5025,13 @@ async function exportTraceCsv() {
 }
 
 // ── Preferences ─────────────────────────────────────────────────────────────
-// Per-user global preferences, persisted across restarts in the user's app data
-// dir (next to the session file, not in the project file). The whole object is
-// loaded into memory on startup and written back as a whole so new keys added
-// in the future are preserved. Sidebar width is the first such preference.
+// Per-user preferences live alongside the session file in the app data directory.
+// Keep unknown keys when reading and writing the complete object.
+
+type Theme = "light" | "dark" | "system";
 
 interface Preferences {
+    theme?: Theme;
     sidebarWidth?: number;
     interfaceZoomPercent?: number;
     // Latest release version the user chose to skip. While this matches the
@@ -5020,6 +5073,30 @@ function savePreferences() {
         }
     });
     return preferencesWriteQueue;
+}
+
+const systemColorScheme = window.matchMedia("(prefers-color-scheme: dark)");
+
+function setTheme(value: unknown, persist = false) {
+    const theme = value === "light" || value === "system" ? value : "dark";
+    const resolved = theme === "system" ? (systemColorScheme.matches ? "dark" : "light") : theme;
+    const root = document.documentElement;
+    if (root.dataset.theme !== resolved) {
+        root.dataset.theme = resolved;
+        plotColors = readPlotColors();
+        for (const pane of plotPanes) {
+            updatePlotTheme(pane.chart, Array.from(pane.series.values(), series => series.colorIndex));
+        }
+        for (const { chart } of tracePlots.values()) updatePlotTheme(chart, [0]);
+    }
+    document.querySelectorAll<HTMLButtonElement>("#menu-theme-label ~ .menu-action").forEach(button => {
+        button.setAttribute("aria-pressed", String(button.dataset.action === `theme-${theme}`));
+        button.disabled = false;
+    });
+    if (persist) {
+        preferences.theme = theme;
+        void savePreferences();
+    }
 }
 
 // Native page zoom scales canvas plots and controls along with text, keeping
@@ -5583,6 +5660,9 @@ function handleMenuAction(action: string) {
         case "zoom-in": changeInterfaceZoom(10); break;
         case "zoom-out": changeInterfaceZoom(-10); break;
         case "zoom-reset": changeInterfaceZoom(null); break;
+        case "theme-light": setTheme("light", true); break;
+        case "theme-dark": setTheme("dark", true); break;
+        case "theme-system": setTheme("system", true); break;
         case "about":
             invoke<string>("get_version").then(v => { document.getElementById("about-version")!.textContent = v; }).catch(() => { });
             (document.getElementById("dialog-about") as HTMLDialogElement).showModal();
@@ -7203,6 +7283,7 @@ interface TracePlot extends PlotSamples {
 
 // Keyed by the plot's own <tr> inside the expansion's signal table.
 const tracePlots = new Map<HTMLTableRowElement, TracePlot>();
+let tracePlotPause: { windowEnd: number; lastSequence: number } | null = null;
 // Membership test used in the hot per-frame decode loop.
 let tracePlotSigKeys = new Set<string>();
 let tracePlotRaf: number | null = null;
@@ -7304,20 +7385,21 @@ async function toggleTracePlot(sigRow: HTMLTableRowElement, handle: number, msgI
 
     const sigKey = plotKey(handle, msgId, sig.name, dbcRevision);
     const data: PlotPoint[] = [];
-    const now = plotWindowEnd();
+    const openingPause = viewPaused ? tracePlotPause : null;
+    const now = openingPause?.windowEnd ?? plotWindowEnd();
+    const xStyle = plotScaleStyle();
     const chart = new Chart(canvas, {
         type: "line",
         data: {
             datasets: [{
                 label: sig.name,
-                data,
-                borderColor: PLOT_COLORS[0],
+                data: openingPause ? [] : data,
+                ...plotDatasetColors(0),
                 backgroundColor: "transparent",
                 borderWidth: 1.5,
                 // Every sample is marked and the line steps between them — the
                 // inline plot never interpolates.
                 pointRadius: 3,
-                pointBackgroundColor: PLOT_COLORS[0],
                 tension: 0,
                 stepped: "before",
             }],
@@ -7328,13 +7410,13 @@ async function toggleTracePlot(sigRow: HTMLTableRowElement, handle: number, msgI
             animation: false,
             scales: {
                 x: {
+                    ...xStyle,
                     type: "linear",
                     min: Math.max(0, now - windowSizeSec),
                     max: Math.max(windowSizeSec, now),
-                    ticks: { color: "#a1a1aa", maxTicksLimit: 6, callback: (v: any) => `${Math.round(Number(v))}s` },
-                    grid: { color: "#2a2b30" },
+                    ticks: { ...xStyle.ticks, maxTicksLimit: 6, callback: (v: any) => `${Math.round(Number(v))}s` },
                 },
-                y: { ticks: { color: "#a1a1aa" }, grid: { color: "#2a2b30" } },
+                y: plotScaleStyle(),
             },
             plugins: {
                 legend: { display: false },
@@ -7358,7 +7440,14 @@ async function toggleTracePlot(sigRow: HTMLTableRowElement, handle: number, msgI
         );
         if (tracePlots.get(plotTr) !== tp) return; // closed while awaiting
         mergePlotHistory(tp, history, captureStart, firstSequence);
-        tp.chart.data.datasets[0].data = tp.data;
+        const dataset = tp.chart.data.datasets[0];
+        if (viewPaused) {
+            // A newer pause already froze the chart while history was loading.
+            if (!openingPause || openingPause !== tracePlotPause) return;
+            dataset.data = tp.data.filter(point => point.sequence <= openingPause.lastSequence);
+        } else {
+            dataset.data = tp.data;
+        }
         tp.chart.update("none");
     } catch {
         // History is best-effort; the plot still fills from live frames.
@@ -7641,6 +7730,7 @@ function refreshSidebarValues() {
 }
 
 function resumeFromPause() {
+    tracePlotPause = null;
     // Sidebar values/min/max were frozen during the pause; snap them to current.
     const pausedDbcs = sidebarSnapshot?.dbcs;
     sidebarSnapshot = null;
@@ -7692,6 +7782,9 @@ function resumeFromPause() {
         xScale.min = Math.max(0, now - windowSizeSec);
         xScale.max = Math.max(windowSizeSec, now);
         pane.chart.update();
+    }
+    for (const { chart, data } of tracePlots.values()) {
+        chart.data.datasets[0].data = data;
     }
     startScrollLoop();
 }
@@ -8109,8 +8202,13 @@ window.addEventListener("DOMContentLoaded", async () => {
         else resumeFromPause();
     });
 
-    // Queue menu actions and shortcuts behind the initial preference restore.
-    const zoomRestored = loadPreferences().then(() => setInterfaceZoom(preferences.interfaceZoomPercent ?? 100));
+    const zoomRestored = loadPreferences().then(() => {
+        setTheme(preferences.theme);
+        systemColorScheme.addEventListener("change", () => {
+            if (preferences.theme === "system") setTheme("system");
+        });
+        return setInterfaceZoom(preferences.interfaceZoomPercent ?? 100);
+    });
     interfaceZoomQueue = zoomRestored;
     let windowClosing = false;
     void getCurrentWindow().onCloseRequested(async event => {

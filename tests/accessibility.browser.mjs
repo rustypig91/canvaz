@@ -20,12 +20,13 @@ await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 let browser;
 try {
     browser = await chromium.launch({ headless: true });
-    const page = await browser.newPage({ reducedMotion: "reduce" });
+    const page = await browser.newPage({ reducedMotion: "reduce", colorScheme: "light" });
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
     await page.addInitScript(() => {
         const signal = { name: "Speed", message_id: 123, message_name: "Engine", start_bit: 0, length: 8,
             little_endian: true, signed: false, factor: 1, offset: 0, min: 0, max: 255, unit: "km/h", enum_values: [] };
+        const dbc = { nodes: ["ECU"], messages: { 123: { id: 123, key: 123, name: "Engine", transmitter: "ECU", length: 8, signals: [signal] } } };
         const callbacks = new Map();
         let fdTimingRequests = 0;
         window.zoomFactors = [];
@@ -43,6 +44,10 @@ try {
                     window.requestNativeClose = () => callbacks.get(args.handler)({ id: 1, event: args.event });
                     return 1;
                 }
+                if (command === "plugin:event|listen" && args.event === "can-frame-batch") {
+                    window.emitFrames = payload => callbacks.get(args.handler)({ id: 2, event: args.event, payload });
+                    return 2;
+                }
                 if (command === "plugin:window|destroy") {
                     window.destroyedWith = window.preferenceWrites.at(-1);
                     return null;
@@ -57,6 +62,7 @@ try {
                         await new Promise(resolve => { window.finishZoomWrite = resolve; });
                     }
                     window.preferenceWrites.push(prefs);
+                    sessionStorage.setItem("preferences", args.content);
                     return null;
                 }
                 if (command === "list_can_interfaces") return [
@@ -104,14 +110,21 @@ try {
                     }
                     return "keyboard.dbc";
                 }
-                if (command === "parse_dbc") return { nodes: ["ECU"], messages: { 123: { id: 123, key: 123, name: "Engine", transmitter: "ECU", length: 8, signals: [signal] } } };
-                if (["get_logs", "get_signal_history", "get_frames", "get_bus_stats"].includes(command)) return [];
+                if (command === "plugin:dialog|save") return "/mock/plot.png";
+                if (command === "write_binary_file") { window.exportedPlot = args.data; return null; }
+                if (command === "parse_dbc" || command === "open_channel") return dbc;
+                if (command === "reload_backends") {
+                    return { remapped: [{ old_handle: 1, new_handle: 1, backend: "socketcan", available: true }], first_frame_sequence: 1 };
+                }
+                if (command === "finish_capture_start") return window.captureStart = Date.now() - 25_000;
+                if (command === "get_signal_history") return window.capturedSamples ?? [];
+                if (["get_logs", "get_frames", "get_bus_stats"].includes(command)) return [];
                 if (command === "get_version") return "dev";
                 if (command === "update_channel") return "github";
                 if (command === "get_app_data_dir") return "/mock";
                 if (command === "read_text_file" && args.path.endsWith("/preferences.json")) {
                     return new Promise(resolve => {
-                        window.finishPreferenceLoad = () => resolve('{"interfaceZoomPercent":150,"sidebarWidth":340}');
+                        window.finishPreferenceLoad = () => resolve(sessionStorage.getItem("preferences") ?? '{"interfaceZoomPercent":150,"sidebarWidth":340}');
                     });
                 }
                 if (command === "load_project") {
@@ -483,6 +496,100 @@ try {
     await focused("#menu-about .menu-trigger");
     assert.equal(await page.locator("#menu-about .menu-trigger").getAttribute("aria-expanded"), "false");
 
+    // Both plot types should recolor in place, including when capture is paused.
+    const theme = () => page.locator("html").evaluate(el => getComputedStyle(el).colorScheme);
+    const viewMenu = page.locator("#menu-view .menu-trigger");
+    async function chooseTheme(mode) {
+        await viewMenu.click();
+        await page.locator(`[data-action="theme-${mode}"]`).click();
+        assert.equal(await page.locator(`[data-action="theme-${mode}"]`).getAttribute("aria-pressed"), "true");
+    }
+    assert.equal(await theme(), "dark", "an older preference file keeps the dark default");
+    await page.locator("#select-window").selectOption("30");
+    await page.locator("#btn-app-run").click();
+    await page.waitForSelector("#btn-app-run.running");
+    await page.evaluate(() => {
+        window.capturedSamples = [8, 22].map((seconds, i) => ({ sequence: i + 1, timestamp_ms: window.captureStart + seconds * 1000, value: seconds }));
+        window.emitFrames(window.capturedSamples.map(({ sequence, timestamp_ms, value }) => ({
+            sequence, timestamp_ms, channel_handle: 1, can_id: 123, dbc_message_id: 123,
+            is_extended: false, dlc: 8, data: [value, 0, 0, 0, 0, 0, 0, 0], direction: "rx", signals: [value, value],
+        })));
+    });
+    await page.locator("#trace-tbody .dbc-match").click();
+    await page.locator('.trace-expand-table [data-sig="Speed"]').click();
+    const inlinePlot = ".te-plot canvas";
+    const mainPlot = ".plot-pane:has(.legend-item) canvas";
+    async function waitForCanvasColor(selector, expected, previous = []) {
+        await page.waitForFunction(({ selector, expected: [r, g, b], previous: [oldR, oldG, oldB] }) => {
+            const canvas = document.querySelector(selector);
+            if (!canvas?.width || !canvas?.height) return false;
+            const { data } = canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height);
+            let hasExpectedColor = false;
+            for (let i = 0; i < data.length; i += 4) {
+                if (data[i + 3] !== 255) continue;
+                if (data[i] === oldR && data[i + 1] === oldG && data[i + 2] === oldB) return false;
+                if (data[i] === r && data[i + 1] === g && data[i + 2] === b) hasExpectedColor = true;
+            }
+            return hasExpectedColor;
+        }, { selector, expected, previous }, { timeout: 5000 });
+    }
+    await waitForCanvasColor(inlinePlot, [59, 130, 246]);
+    await page.locator("#view-plot").click();
+    await page.locator("#btn-pause-view").click();
+    await page.locator(".plot-pane:has(.legend-item) .btn-show-points").click();
+    await page.locator(".plot-pane:has(.legend-item) .btn-cursors").click();
+    await waitForCanvasColor(mainPlot, [59, 130, 246]);
+    await waitForCanvasColor(mainPlot, [250, 204, 21]);
+    await viewMenu.focus();
+    await page.keyboard.press("End");
+    await page.keyboard.press("ArrowUp");
+    await page.keyboard.press("ArrowUp");
+    await page.keyboard.press("Enter");
+    await focused("#menu-view .menu-trigger");
+    assert.equal(await theme(), "light");
+    assert.equal(await page.locator('[data-action="theme-light"]').getAttribute("aria-pressed"), "true");
+    await waitForCanvasColor(mainPlot, [29, 91, 198], [59, 130, 246]);
+    await waitForCanvasColor(mainPlot, [136, 85, 0]);
+    assert.equal(await page.locator(".legend-swatch").first().evaluate(el => getComputedStyle(el).backgroundColor), "rgb(29, 91, 198)");
+    await page.locator(".plot-pane:has(.legend-item) .btn-export-png").click();
+    await page.waitForFunction(() => window.exportedPlot);
+    assert.deepEqual(await page.evaluate(async () => {
+        const bitmap = await createImageBitmap(new Blob([Uint8Array.from(window.exportedPlot)], { type: "image/png" }));
+        const canvas = document.createElement("canvas");
+        canvas.width = bitmap.width;
+        canvas.height = bitmap.height;
+        const context = canvas.getContext("2d");
+        context.drawImage(bitmap, 0, 0);
+        return Array.from(context.getImageData(0, 0, 1, 1).data);
+    }), [255, 255, 255, 255]);
+    await page.locator("#view-trace").click();
+    await waitForCanvasColor(inlinePlot, [29, 91, 198], [59, 130, 246]);
+    const inlinePlotImage = () => page.locator(inlinePlot).evaluate(canvas => canvas.toDataURL());
+    const pausedPlotImage = await inlinePlotImage();
+    await page.evaluate(() => {
+        window.emitFrames([{
+            sequence: 3, timestamp_ms: window.captureStart + 26_000, channel_handle: 1, can_id: 123,
+            dbc_message_id: 123, is_extended: false, dlc: 8, data: [240, 0, 0, 0, 0, 0, 0, 0],
+            direction: "rx", signals: [240, 240],
+        }]);
+    });
+    await chooseTheme("system");
+    await page.waitForFunction(() => window.preferenceWrites.at(-1)?.theme === "system");
+    await page.emulateMedia({ colorScheme: "dark" });
+    await page.waitForFunction(() => document.documentElement.dataset.theme === "dark");
+    await waitForCanvasColor(inlinePlot, [59, 130, 246]);
+    assert.equal(await page.evaluate(() => window.preferenceWrites.at(-1)?.theme), "system");
+    await chooseTheme("light");
+    await waitForCanvasColor(inlinePlot, [29, 91, 198], [59, 130, 246]);
+    assert.ok((await inlinePlotImage()) === pausedPlotImage, "retheming keeps the paused Trace sample data");
+    await page.locator("#btn-pause-view").click();
+    await page.waitForFunction(({ selector, paused }) => {
+        const canvas = document.querySelector(selector);
+        return canvas && canvas.toDataURL() !== paused;
+    }, {
+        selector: inlinePlot, paused: pausedPlotImage,
+    });
+
     await page.evaluate(() => { window.holdZoomWrite = true; });
     await page.keyboard.press("ControlOrMeta+=");
     await page.waitForFunction(() => window.finishZoomWrite);
@@ -491,8 +598,14 @@ try {
     assert.equal(await page.evaluate(() => window.destroyedWith), undefined);
     await page.evaluate(async () => { window.finishZoomWrite(); await window.pendingClose; });
     assert.equal(await page.evaluate(() => window.destroyedWith.interfaceZoomPercent), 110);
+    assert.equal(await page.evaluate(() => window.destroyedWith.theme), "light");
+    await page.reload();
+    await page.waitForFunction(() => window.finishPreferenceLoad);
+    await page.evaluate(() => window.finishPreferenceLoad());
+    await page.waitForFunction(() => window.finishSessionLoad);
+    assert.equal(await theme(), "light", "an explicit theme is restored regardless of system appearance");
     assert.deepEqual(errors, []);
-    console.log("PASS: startup and close zoom preferences, keyboard channel editing, live timing selection, DBC navigation, plot signal, simulation, tabs, trace filters, menus and focus restoration");
+    console.log("PASS: zoom and theme preferences, plot theming, keyboard channel editing, live timing selection, DBC navigation, plot signal, simulation, tabs, trace filters, menus and focus restoration");
 } finally {
     await browser?.close();
     await new Promise(resolve => server.close(resolve));
