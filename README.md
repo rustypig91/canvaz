@@ -18,6 +18,13 @@ Store builds use [separate settings and session data](docs/store-data.md).
 - **Offline channels** — missing interfaces appear red (disconnected), while DBC browsing, plots, and simulator configuration remain editable. Click *Start* to rescan and run available channels; channels that cannot start report an error without blocking the others. Use *Reload backends* to refresh their status.
 - **System resources** — built-in dialog showing the app's CPU and memory usage
 
+## Appearance
+
+Under **View > Theme**, choose **Light**, **Dark**, or **Use system theme**.
+Theme and interface zoom are saved per user in `preferences.json` in the app
+data directory. Each `.canvaz` project stores its CAN channels, DBC references,
+plots, simulator settings, and trace configuration.
+
 ## Keyboard controls
 
 Use **View > Zoom In / Zoom Out** or **Ctrl++ / Ctrl+−** to resize the entire

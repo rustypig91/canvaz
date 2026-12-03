@@ -1735,9 +1735,10 @@ test("an inline plot opened after Stop shows samples in the stopped capture's wi
     const makeElement = () => ({ dataset: {}, appendChild() {} });
     const signalRow = { cells: [], classList: { add() {} }, after() {} };
     let chart;
-    const ctx = harness(["toggleTracePlot", "plotWindowEnd", "mergePlotHistory"], {
+    const ctx = harness(["toggleTracePlot", "plotWindowEnd", "mergePlotHistory", "plotScaleStyle"], {
         appRunning: false, appStartTime: 100, stoppedPlotWindowEnd: 120, windowSizeSec: 60,
-        Date: { now: () => 300_100 }, traceMode: "overwrite", PLOT_COLORS: ["red"],
+        Date: { now: () => 300_100 }, traceMode: "overwrite",
+        plotColors: { series: ["red"], border: "gray", grid: "gray", ticks: "black" },
         document: { createElement: makeElement }, plotKey: () => "sample",
         Chart: class { constructor(_canvas, config) { Object.assign(this, config); chart = this; } update() {} },
         invoke: async () => [{ sequence: 10, timestamp_ms: 100_100, value: 42 }],
