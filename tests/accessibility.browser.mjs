@@ -19,16 +19,19 @@ const server = createServer(async (req, res) => {
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 let browser;
 try {
+    const windowCapability = JSON.parse(await readFile(new URL("../src-tauri/capabilities/desktop.json", import.meta.url), "utf8"));
     browser = await chromium.launch({ headless: true });
     const page = await browser.newPage({ reducedMotion: "reduce", colorScheme: "light" });
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
-    await page.addInitScript(() => {
+    await page.addInitScript(({ platforms, permissions }) => {
         const signal = { name: "Speed", message_id: 123, message_name: "Engine", start_bit: 0, length: 8,
             little_endian: true, signed: false, factor: 1, offset: 0, min: 0, max: 255, unit: "km/h", enum_values: [] };
         const dbc = { nodes: ["ECU"], messages: { 123: { id: 123, key: 123, name: "Engine", transmitter: "ECU", length: 8, signals: [signal] } } };
         const callbacks = new Map();
         const customWindow = sessionStorage.getItem("customWindow") === "true";
+        const platform = sessionStorage.getItem("windowPlatform") ?? "linux";
+        const windowControls = new Set(["close", "minimize", "start_dragging", "start_resize_dragging", "toggle_maximize"]);
         let fdTimingRequests = 0;
         let windowMaximized = false;
         window.zoomFactors = [];
@@ -43,6 +46,11 @@ try {
                 return id;
             },
             invoke: async (command, args) => {
+                const operation = command.replace("plugin:window|", "");
+                if (windowControls.has(operation) && (!platforms.includes(platform)
+                    || !permissions.includes(`core:window:allow-${operation.replaceAll("_", "-")}`))) {
+                    throw new Error(`Window control ${operation} is not permitted on ${platform}`);
+                }
                 if (command === "plugin:window|is_decorated") return !customWindow;
                 if (command === "plugin:window|is_maximized") return windowMaximized;
                 if (command === "plugin:window|start_resize_dragging") { window.windowActions.push(args.value); return null; }
@@ -152,7 +160,7 @@ try {
                 return null;
             },
         };
-    });
+    }, windowCapability);
     await page.goto(`http://127.0.0.1:${server.address().port}`);
     await page.waitForFunction(() => window.finishPreferenceLoad);
     const openProjectAction = page.locator('[data-action="open-project"]');
@@ -663,39 +671,46 @@ try {
     await page.evaluate(async () => { window.finishZoomWrite(); await window.pendingClose; });
     assert.equal(await page.evaluate(() => window.destroyedWith.interfaceZoomPercent), 110);
     assert.equal(await page.evaluate(() => window.destroyedWith.theme), "light");
-    await page.evaluate(() => sessionStorage.setItem("customWindow", "true"));
-    await page.reload();
-    await page.waitForFunction(() => window.finishPreferenceLoad);
-    await page.evaluate(() => window.finishPreferenceLoad());
-    await page.waitForFunction(() => window.finishSessionLoad);
-    assert.equal(await theme(), "light", "an explicit theme is restored regardless of system appearance");
-    const titlebar = page.locator("#window-titlebar");
-    await titlebar.waitFor();
-    assert.equal(await titlebar.locator(".window-title-area").getAttribute("data-tauri-drag-region"), "deep");
-    const resizeHandles = page.locator("#window-resize-handles");
-    const layout = page.locator("#layout");
-    const layoutRight = () => layout.evaluate(element => element.getBoundingClientRect().right);
-    assert.ok(await layoutRight() <= (await resizeHandles.locator('[data-resize-edge="East"]').boundingBox()).x,
-        "the resize edge leaves the workspace scrollbars reachable");
-    assert.ok(await page.locator("#footer").evaluate(footer => footer.getBoundingClientRect().bottom)
-        <= (await resizeHandles.locator('[data-resize-edge="South"]').boundingBox()).y,
-        "the resize edge leaves the footer scrollbar reachable");
-    const directions = ["NorthWest", "North", "NorthEast", "West", "East", "SouthWest", "South", "SouthEast"];
-    for (const direction of directions) {
-        const handle = resizeHandles.locator(`[data-resize-edge="${direction}"]`);
-        await handle.hover();
-        await page.mouse.down();
-        await page.mouse.up();
+    // Demo builds use an undecorated window on every desktop platform.
+    for (const platform of ["linux", "windows", "macOS"]) {
+        await page.evaluate(platform => {
+            sessionStorage.setItem("customWindow", "true");
+            sessionStorage.setItem("windowPlatform", platform);
+        }, platform);
+        await page.reload();
+        await page.waitForFunction(() => window.finishPreferenceLoad);
+        await page.evaluate(() => window.finishPreferenceLoad());
+        await page.waitForFunction(() => window.finishSessionLoad);
+        assert.equal(await theme(), "light", "an explicit theme is restored regardless of system appearance");
+        const titlebar = page.locator("#window-titlebar");
+        await titlebar.waitFor();
+        assert.equal(await titlebar.locator(".window-title-area").getAttribute("data-tauri-drag-region"), "deep");
+        const resizeHandles = page.locator("#window-resize-handles");
+        const layout = page.locator("#layout");
+        const layoutRight = () => layout.evaluate(element => element.getBoundingClientRect().right);
+        assert.ok(await layoutRight() <= (await resizeHandles.locator('[data-resize-edge="East"]').boundingBox()).x,
+            "the resize edge leaves the workspace scrollbars reachable");
+        assert.ok(await page.locator("#footer").evaluate(footer => footer.getBoundingClientRect().bottom)
+            <= (await resizeHandles.locator('[data-resize-edge="South"]').boundingBox()).y,
+            "the resize edge leaves the footer scrollbar reachable");
+        const directions = ["NorthWest", "North", "NorthEast", "West", "East", "SouthWest", "South", "SouthEast"];
+        for (const direction of directions) {
+            const handle = resizeHandles.locator(`[data-resize-edge="${direction}"]`);
+            await handle.hover();
+            await page.mouse.down();
+            await page.mouse.up();
+        }
+        assert.deepEqual(await page.evaluate(() => window.windowActions), directions, `${platform} permits resizing the custom window`);
+        await resizeHandles.locator('[data-resize-edge="West"]').dispatchEvent("mousedown", { button: 2 });
+        await titlebar.getByRole("button", { name: "Minimize window" }).click();
+        await titlebar.getByRole("button", { name: "Maximize window" }).click();
+        await resizeHandles.waitFor({ state: "hidden" });
+        assert.equal(await layoutRight(), page.viewportSize().width, "maximized windows use the full width");
+        await titlebar.getByRole("button", { name: "Restore window" }).click();
+        await resizeHandles.waitFor({ state: "visible" });
+        await titlebar.getByRole("button", { name: "Close window" }).click();
+        assert.deepEqual(await page.evaluate(() => window.windowActions), [...directions, "minimize", "toggle_maximize", "toggle_maximize", "close"]);
     }
-    await resizeHandles.locator('[data-resize-edge="West"]').dispatchEvent("mousedown", { button: 2 });
-    await titlebar.getByRole("button", { name: "Minimize window" }).click();
-    await titlebar.getByRole("button", { name: "Maximize window" }).click();
-    await resizeHandles.waitFor({ state: "hidden" });
-    assert.equal(await layoutRight(), page.viewportSize().width, "maximized windows use the full width");
-    await titlebar.getByRole("button", { name: "Restore window" }).click();
-    await resizeHandles.waitFor({ state: "visible" });
-    await titlebar.getByRole("button", { name: "Close window" }).click();
-    assert.deepEqual(await page.evaluate(() => window.windowActions), [...directions, "minimize", "toggle_maximize", "toggle_maximize", "close"]);
     assert.deepEqual(errors, []);
     console.log("PASS: window controls, zoom and theme preferences, plot theming, keyboard channel editing, live timing selection, DBC navigation, plot signal, simulation, tabs, trace filters, menus and focus restoration");
 } finally {

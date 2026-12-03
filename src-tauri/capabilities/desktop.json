@@ -1,7 +1,7 @@
 {
   "identifier": "desktop-capability",
-  "description": "Window controls for the custom Linux title bar",
-  "platforms": ["linux"],
+  "description": "Window controls for the custom title bar, including desktop demo builds",
+  "platforms": ["linux", "windows", "macOS"],
   "windows": [
     "main"
   ],
