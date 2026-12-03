@@ -277,6 +277,25 @@ function plotScaleStyle() {
     };
 }
 
+function plotDatasetColors(colorIndex: number) {
+    // Static colors let Chart.js share options across all points in a series.
+    const color = plotColors.series[colorIndex];
+    return { borderColor: color, pointBackgroundColor: color };
+}
+
+function updatePlotTheme(chart: Chart, colorIndices: readonly number[]) {
+    chart.data.datasets.forEach((dataset, index) => {
+        Object.assign(dataset, plotDatasetColors(colorIndices[index]));
+    });
+    for (const axis of ["x", "y"]) {
+        const scale = chart.options.scales?.[axis];
+        if (scale && "border" in scale && scale.border) scale.border.color = plotColors.border;
+    }
+    // Both chart types disable animations. The default update mode also
+    // refreshes Chart.js's shared point options after the color change.
+    chart.update();
+}
+
 interface SignalSample {
     sequence: number;
     timestamp_ms: number;
@@ -1337,8 +1356,7 @@ function syncDatasets(pane: PlotPane) {
         const ds = pane.chart.data.datasets[i] as any;
         ds.label = s.signalName;
         ds.data = viewPaused && s.frozenData ? s.frozenData : s.data;
-        ds.borderColor = () => plotColors.series[s.colorIndex];
-        ds.pointBackgroundColor = ds.borderColor;
+        Object.assign(ds, plotDatasetColors(s.colorIndex));
         ds.backgroundColor = "transparent";
         ds.borderWidth = hovered ? 2.5 : 1.5;
         ds.pointRadius = showDot ? 3 : 0;
@@ -5060,13 +5078,10 @@ function setTheme(value: unknown, persist = false) {
     if (root.dataset.theme !== resolved) {
         root.dataset.theme = resolved;
         plotColors = readPlotColors();
-        for (const { chart } of [...plotPanes, ...tracePlots.values()]) {
-            for (const axis of ["x", "y"]) {
-                const scale = chart.options.scales?.[axis];
-                if (scale && "border" in scale && scale.border) scale.border.color = plotColors.border;
-            }
-            chart.update("none");
+        for (const pane of plotPanes) {
+            updatePlotTheme(pane.chart, Array.from(pane.series.values(), series => series.colorIndex));
         }
+        for (const { chart } of tracePlots.values()) updatePlotTheme(chart, [0]);
     }
     document.querySelectorAll<HTMLButtonElement>("#menu-theme-label ~ .menu-action").forEach(button => {
         button.setAttribute("aria-pressed", String(button.dataset.action === `theme-${theme}`));
@@ -7371,13 +7386,12 @@ async function toggleTracePlot(sigRow: HTMLTableRowElement, handle: number, msgI
             datasets: [{
                 label: sig.name,
                 data,
-                borderColor: () => plotColors.series[0],
+                ...plotDatasetColors(0),
                 backgroundColor: "transparent",
                 borderWidth: 1.5,
                 // Every sample is marked and the line steps between them — the
                 // inline plot never interpolates.
                 pointRadius: 3,
-                pointBackgroundColor: () => plotColors.series[0],
                 tension: 0,
                 stepped: "before",
             }],

@@ -519,21 +519,26 @@ try {
     await page.locator('.trace-expand-table [data-sig="Speed"]').click();
     const inlinePlot = ".te-plot canvas";
     const mainPlot = ".plot-pane:has(.legend-item) canvas";
-    async function waitForCanvasColor(selector, [r, g, b]) {
-        await page.waitForFunction(({ selector, r, g, b }) => {
+    async function waitForCanvasColor(selector, expected, previous = []) {
+        await page.waitForFunction(({ selector, expected: [r, g, b], previous: [oldR, oldG, oldB] }) => {
             const canvas = document.querySelector(selector);
             if (!canvas?.width || !canvas?.height) return false;
             const { data } = canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height);
+            let hasExpectedColor = false;
             for (let i = 0; i < data.length; i += 4) {
-                if (data[i] === r && data[i + 1] === g && data[i + 2] === b && data[i + 3] === 255) return true;
+                if (data[i + 3] !== 255) continue;
+                if (data[i] === oldR && data[i + 1] === oldG && data[i + 2] === oldB) return false;
+                if (data[i] === r && data[i + 1] === g && data[i + 2] === b) hasExpectedColor = true;
             }
-            return false;
-        }, { selector, r, g, b }, { timeout: 5000 });
+            return hasExpectedColor;
+        }, { selector, expected, previous }, { timeout: 5000 });
     }
     await waitForCanvasColor(inlinePlot, [59, 130, 246]);
     await page.locator("#view-plot").click();
     await page.locator("#btn-pause-view").click();
+    await page.locator(".plot-pane:has(.legend-item) .btn-show-points").click();
     await page.locator(".plot-pane:has(.legend-item) .btn-cursors").click();
+    await waitForCanvasColor(mainPlot, [59, 130, 246]);
     await waitForCanvasColor(mainPlot, [250, 204, 21]);
     await viewMenu.focus();
     await page.keyboard.press("End");
@@ -543,6 +548,7 @@ try {
     await focused("#menu-view .menu-trigger");
     assert.equal(await theme(), "light");
     assert.equal(await page.locator('[data-action="theme-light"]').getAttribute("aria-pressed"), "true");
+    await waitForCanvasColor(mainPlot, [29, 91, 198], [59, 130, 246]);
     await waitForCanvasColor(mainPlot, [136, 85, 0]);
     assert.equal(await page.locator(".legend-swatch").first().evaluate(el => getComputedStyle(el).backgroundColor), "rgb(29, 91, 198)");
     await page.locator(".plot-pane:has(.legend-item) .btn-export-png").click();
@@ -557,7 +563,7 @@ try {
         return Array.from(context.getImageData(0, 0, 1, 1).data);
     }), [255, 255, 255, 255]);
     await page.locator("#view-trace").click();
-    await waitForCanvasColor(inlinePlot, [29, 91, 198]);
+    await waitForCanvasColor(inlinePlot, [29, 91, 198], [59, 130, 246]);
     await chooseTheme("system");
     await page.waitForFunction(() => window.preferenceWrites.at(-1)?.theme === "system");
     await page.emulateMedia({ colorScheme: "dark" });

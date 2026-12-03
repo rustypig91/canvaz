@@ -1735,7 +1735,7 @@ test("an inline plot opened after Stop shows samples in the stopped capture's wi
     const makeElement = () => ({ dataset: {}, appendChild() {} });
     const signalRow = { cells: [], classList: { add() {} }, after() {} };
     let chart;
-    const ctx = harness(["toggleTracePlot", "plotWindowEnd", "mergePlotHistory", "plotScaleStyle"], {
+    const ctx = harness(["toggleTracePlot", "plotWindowEnd", "mergePlotHistory", "plotScaleStyle", "plotDatasetColors"], {
         appRunning: false, appStartTime: 100, stoppedPlotWindowEnd: 120, windowSizeSec: 60,
         Date: { now: () => 300_100 }, traceMode: "overwrite",
         plotColors: { series: ["red"], border: "gray", grid: "gray", ticks: "black" },
@@ -1746,8 +1746,11 @@ test("an inline plot opened after Stop shows samples in the stopped capture's wi
     });
     await ctx.toggleTracePlot(signalRow, 1, 0x123, { name: "Status" }, 2);
     const { min, max } = chart.options.scales.x;
-    const [point] = chart.data.datasets[0].data;
+    const { data: [point], borderColor, pointBackgroundColor } = chart.data.datasets[0];
     assert.deepEqual([min, point.x, max], [60, 100, 120]);
+    // Scalar colors keep Chart.js point options shareable on each live update.
+    assert.equal(borderColor, "red");
+    assert.equal(pointBackgroundColor, "red");
 });
 
 test("a failed local reopen keeps delayed frames from the previous connection", async () => {
