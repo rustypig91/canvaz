@@ -18,6 +18,7 @@ function harness(names, globals = {}) {
     }).outputText;
     const context = vm.createContext({
         log() {}, firstCaptureFrameSequence: 0, startupFirstFrameSequence: null, startupPreviousChannels: null,
+        channelDialogGeneration: 0,
         nextChannelOpenAttempt: 0, traceAppendRenderPending: false, tracePendingAppend: [], traceSeenNoMsg: false,
         lastTraceSequence: 0, clearedTraceSequence: 0, pendingTraceClear: null, viewPaused: false, signalLastSequences: new Map(),
         appStartTime: 0, stoppedPlotWindowEnd: 0, plotPanes: [], tracePlots: new Map(), ...globals,
@@ -181,6 +182,7 @@ test("New Project keeps session saving and dirty tracking active for subsequent 
         invoke: async (command, args) => { writes.push({ command, ...args }); },
     });
     await ctx.newProject();
+    assert.equal(ctx.channelDialogGeneration, 1);
     assert.equal(ctx.sessionFilePath, "session.canvaz");
     assert.equal(ctx.projectPath, null);
     assert.equal(formats, null);
@@ -369,6 +371,7 @@ test("opening an older project resets backend registrations, cached traffic, and
         },
     });
     await ctx.applyProject({ channels: [{ name: "new" }], plot_panes: [] });
+    assert.equal(ctx.channelDialogGeneration, 1);
     assert.deepEqual(calls, ["stop", "reset", "clear trace", "register new", "restore default filters"]);
 });
 

@@ -2204,9 +2204,11 @@ function setSocketcandAddressError(message: string) {
 
 async function openChannelDialog(mode: DialogMode, handle?: number) {
     const opener = document.activeElement as HTMLElement | null;
+    const channel = handle === undefined ? undefined : channels.get(handle);
     const generation = ++channelDialogGeneration;
     const ifaces = await invoke<ChannelInfo[]>("list_can_interfaces").catch(() => []);
-    if (generation !== channelDialogGeneration) return;
+    if (generation !== channelDialogGeneration || restoringProject || appRunning || startingCapture || stoppingCapture) return;
+    if (mode === "edit" && (!channel || channels.get(handle!) !== channel)) return;
     availableIfaces = ifaces;
     dialogMode = mode;
     dialogEditTarget = handle ?? null;
@@ -2263,7 +2265,7 @@ async function openChannelDialog(mode: DialogMode, handle?: number) {
         sel.onchange = updateSocketcand;
         updateSocketcand();
     } else {
-        const ch = channels.get(handle!);
+        const ch = channel!;
         const hwName = ch?.info.backend === "none" ? "Unassigned" : ch?.info.name ?? String(handle!);
         title.textContent = `Channel: ${channelName(handle!)}`;
         applyBtn.textContent = "Save changes";
@@ -4083,6 +4085,7 @@ async function newProject() {
         if (!await showConfirm("Discard unsaved changes and start a new project?", "Discard changes")) return;
     }
     restoringProject = true;
+    ++channelDialogGeneration;
     ++projectRevision;
     if (autoSaveTimer) clearTimeout(autoSaveTimer);
     try {
@@ -4190,6 +4193,7 @@ async function openProject() {
 }
 
 async function applyProject(project: Project) {
+    ++channelDialogGeneration;
     // Stop any active capture before applying a new project.
     if (appRunning || startingCapture || stoppingCapture) await stopApp();
     // Remove old hardware registrations before reusing any channel identities.

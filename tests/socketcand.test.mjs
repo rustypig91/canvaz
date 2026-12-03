@@ -46,6 +46,7 @@ function harness(ifaces = []) {
         document: { activeElement: null, getElementById: element },
         dialogExternalTiming: false, dialogCanMode: "classical", dialogMode: "add", dialogEditTarget: null, dialogPendingDbc: null,
         channelDialogGeneration: 0,
+        appRunning: false, startingCapture: null, stoppingCapture: null, restoringProject: false,
         dialogTimingInterface: null, dialogTimingKey: null, dialogCalculatedTiming: undefined, dialogCalculatedTimingUnavailable: false,
         scheduleTimingOptions() {},
         availableIfaces: [], channels: new Map(), ghostChannels: [], selectedChannel: null,
@@ -292,6 +293,31 @@ test("a slow interface lookup cannot replace the timing draft for a newer channe
     assert.equal(h.context.dialogTimingInterface.name, "USB");
     assert.equal(h.context.getBitrateFromDialog(), 500000);
     assert.equal(h.context.getBitrateFromDialog("data-bitrate"), 4000000);
+});
+
+test("a delayed interface lookup cannot open channel settings after capture restarts", async () => {
+    const h = harness();
+    let finishLookup;
+    h.context.invoke = () => new Promise(resolve => { finishLookup = resolve; });
+    const opening = h.context.openChannelDialog("add");
+    h.context.startingCapture = Promise.resolve();
+    finishLookup([]);
+    await opening;
+    assert.equal(h.element("dialog-channel").open, false);
+});
+
+test("a delayed edit cannot open settings for a replacement at the same handle", async () => {
+    const original = { name: "can0", backend: "socketcan" };
+    const replacement = { name: "can1", backend: "socketcan" };
+    const h = harness();
+    let finishLookup;
+    h.context.invoke = () => new Promise(resolve => { finishLookup = resolve; });
+    h.context.channels.set(7, { info: original, config: original });
+    const opening = h.context.openChannelDialog("edit", 7);
+    h.context.channels.set(7, { info: replacement, config: replacement });
+    finishLookup([original, replacement]);
+    await opening;
+    assert.equal(h.element("dialog-channel").open, false);
 });
 
 test("a delayed channel save keeps its validated settings and leaves a newer dialog open", async () => {

@@ -1777,6 +1777,18 @@ input:focus-visible, select:focus-visible, textarea:focus-visible {
   text-align: left;
   cursor: pointer;
 }
+#channel-list { container-type: inline-size; }
+.channel-item .ch-name { min-width: 3ch; }
+.channel-item .ch-baud { min-width: 0; flex-shrink: 1; overflow-wrap: anywhere; }
+@container (max-width: 260px) {
+  .channel-item {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto auto;
+    row-gap: 2px;
+  }
+  .channel-item .ch-baud { grid-area: 2 / 2 / 3 / -1; }
+  .channel-item .ch-dbc { display: none; }
+}
 
 /* Hardware assignment status, visually distinct from a user-chosen name. */
 .channel-item .ch-unassigned {

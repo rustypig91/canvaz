@@ -318,8 +318,24 @@ try {
     await page.keyboard.press("Enter");
     assert.equal(await page.locator("#trace-filter-summary").isVisible(), false);
     assert.equal(await page.locator('th[data-col="format"] .trace-filter-button').getAttribute("aria-label"), "Filter Format: not filtered");
-    // At 200% zoom a 900 × 600 window has a 450 × 300 CSS viewport.
-    await page.setViewportSize({ width: 450, height: 300 });
+    await page.locator(".btn-edit-ch").click();
+    await page.locator("#select-can-mode").selectOption("fd");
+    await page.locator("#select-protocol").selectOption("j1939");
+    await page.locator("#input-listen-only").check();
+    await page.locator("#btn-channel-apply").click();
+    await page.waitForSelector("#dialog-channel:not([open])", { state: "attached" });
+    // At 100%, 150% and 200% zoom a 900 × 600 window has these CSS viewport sizes.
+    for (const [width, height] of [[900, 600], [600, 400], [450, 300]]) {
+        await page.setViewportSize({ width, height });
+        const channelActionsFit = await page.locator(".channel-item").evaluate(row => {
+            const rowRight = row.getBoundingClientRect().right;
+            return [".ch-name", ".btn-edit-ch", ".btn-close-ch"].every(selector => {
+                const { width, right } = row.querySelector(selector).getBoundingClientRect();
+                return width > 0 && right <= rowRight;
+            });
+        });
+        assert.ok(channelActionsFit, `FD, J1939 and receive-only labels leave room for channel actions at ${width}px`);
+    }
     const footer = await page.evaluate(() => {
         const stats = document.getElementById("bus-stats");
         for (let i = 0; i < 4; i++) {
