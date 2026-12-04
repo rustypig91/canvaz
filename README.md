@@ -26,8 +26,8 @@ data directory. Each `.canvaz` project stores its CAN channels, DBC references,
 plots, simulator settings, and trace configuration.
 
 Linux and Windows use the same title bar with drag, resize, minimize,
-maximize, and close controls. Resize borders stay outside the workspace
-and footer so their scrollbars remain usable at every interface zoom level.
+maximize, and close controls. The workspace extends to the window edges,
+with room to grab the resize targets and scrollbars at every interface zoom level.
 
 ## Keyboard controls
 

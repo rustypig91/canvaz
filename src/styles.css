@@ -43,13 +43,12 @@
   --plot-series-8: #ec4899;
   --sidebar-width: 280px;
   --window-titlebar-height: 0px;
-  --window-resize-top-gutter: 0px;
   --window-resize-gutter: 0px;
   --menubar-row-height: 36px;
   --menubar-height: var(--menubar-row-height);
   --app-header-height: calc(var(--window-titlebar-height) + var(--menubar-height));
   --footer-height: 26px;
-  --workspace-height: calc(100vh - var(--app-header-height) - var(--footer-height) - var(--window-resize-top-gutter) - var(--window-resize-gutter));
+  --workspace-height: calc(100vh - var(--app-header-height) - var(--footer-height) - 2 * var(--window-resize-gutter));
   --control-height: 28px;
   --control-height-compact: 24px;
   --control-radius: 5px;
@@ -141,13 +140,10 @@ option {
 /* ── Window title bar ────────────────────────────────────────────────────── */
 :root.custom-window { --window-titlebar-height: 34px; }
 .custom-window:not(.window-maximized) {
-  /* The native Windows resize hit area stays the same size when the webview zoom changes. */
-  --window-resize-top-gutter: calc(5px / var(--interface-zoom, 1));
+  /* Keep the resize target the same size at every interface zoom. */
+  --window-resize-gutter: calc(5px / var(--interface-zoom, 1));
 }
-.custom-window:not(.window-maximized, .native-window-resize) {
-  --window-resize-gutter: var(--window-resize-top-gutter);
-}
-body { padding: var(--window-resize-top-gutter) var(--window-resize-gutter) var(--window-resize-gutter); }
+body { padding-block: var(--window-resize-gutter); }
 #window-resize-handles {
   display: none;
   position: fixed;
@@ -182,9 +178,10 @@ body { padding: var(--window-resize-top-gutter) var(--window-resize-gutter) var(
   display: flex;
   align-items: stretch;
   height: var(--window-titlebar-height);
+  padding-inline: var(--window-resize-gutter);
   background: var(--bg2);
   /* Paint into the resize gutter while keeping the title bar controls inside it. */
-  box-shadow: 0 calc(-1 * var(--window-resize-top-gutter)) 0 var(--window-resize-top-gutter) var(--bg2);
+  box-shadow: 0 calc(-1 * var(--window-resize-gutter)) var(--bg2);
   border-bottom: 1px solid var(--border);
   user-select: none;
 }
@@ -242,9 +239,8 @@ body { padding: var(--window-resize-top-gutter) var(--window-resize-gutter) var(
   display: flex;
   align-items: center;
   height: var(--menubar-height);
+  padding-inline: var(--window-resize-gutter);
   background: var(--bar-bg);
-  box-shadow: var(--window-resize-gutter) 0 var(--bar-bg),
-    calc(-1 * var(--window-resize-gutter)) 0 var(--bar-bg);
   border-bottom: 1px solid var(--bar-border);
   flex-shrink: 0;
   user-select: none;
@@ -430,7 +426,7 @@ kbd {
 
 #log-panel {
   position: fixed;
-  top: calc(var(--app-header-height) + var(--window-resize-top-gutter));
+  top: calc(var(--app-header-height) + var(--window-resize-gutter));
   right: var(--window-resize-gutter);
   width: 520px;
   max-height: var(--workspace-height);
@@ -631,9 +627,9 @@ select.control, .form-row select { cursor: pointer; }
   display: flex;
   align-items: center;
   height: var(--footer-height);
-  padding: 0 8px;
+  padding-inline: calc(8px + var(--window-resize-gutter));
   background: var(--bar-bg);
-  box-shadow: 0 var(--window-resize-gutter) 0 var(--window-resize-gutter) var(--bar-bg);
+  box-shadow: 0 var(--window-resize-gutter) var(--bar-bg);
   border-top: 1px solid var(--border);
   flex-shrink: 0;
   user-select: none;
@@ -644,8 +640,8 @@ select.control, .form-row select { cursor: pointer; }
   width: var(--sidebar-width);
   min-width: 200px;
   flex-shrink: 0;
+  padding-left: var(--window-resize-gutter);
   background: var(--bg2);
-  box-shadow: calc(-1 * var(--window-resize-gutter)) 0 var(--bg2);
   border-right: 1px solid var(--border);
   display: flex;
   flex-direction: column;
@@ -1267,6 +1263,7 @@ body.resizing {
 #trace-table > thead th:hover { color: var(--text); }
 #trace-table > thead th.th-filtered { color: var(--accent-text); }
 #trace-table > thead th.th-filterable { padding-right: 24px; }
+#trace-table > thead th.th-filterable:last-child { padding-right: calc(24px + var(--window-resize-gutter)); }
 .trace-filter-button {
   position: absolute; right: 5px; top: 2px; bottom: 2px;
   width: 18px; padding: 2px; border: 0; border-radius: var(--control-radius);
@@ -1299,6 +1296,8 @@ body.resizing {
   position: absolute; right: 0; top: 0; bottom: 0; width: 5px;
   cursor: col-resize; z-index: 2;
 }
+#trace-table > thead th:last-child .col-resizer { right: var(--window-resize-gutter); }
+#trace-table > thead th:last-child .trace-filter-button { right: calc(5px + var(--window-resize-gutter)); }
 .col-resizer::after {
   content: "";
   position: absolute;
@@ -1753,11 +1752,22 @@ dialog { min-width: 380px; }
 /* ── Misc ────────────────────────────────────────────────────────────────── */
 .label-muted { color: var(--text-muted); font-size: 12px; }
 .small-input { width: 70px; padding-inline: 6px; }
-::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar { width: calc(6px + var(--window-scrollbar-inset, 0px)); height: 6px; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
 ::-webkit-scrollbar-thumb:hover { background: var(--text-muted); }
 * { scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
+
+/* Inset the scrollbar thumb so it clears the resize target while the pane paints to the window edge. */
+.custom-window:not(.window-maximized) :is(#trace-container, #trace-filter-summary, #plot-panes-container, #sim-entries, #log-panel.pinned #log-entries) {
+  --window-scrollbar-inset: var(--window-resize-gutter);
+  scrollbar-width: auto;
+  scrollbar-color: auto;
+}
+::-webkit-scrollbar-thumb:vertical {
+  border-right: var(--window-scrollbar-inset, 0px) solid transparent;
+  background-clip: padding-box;
+}
 
 /* ── Focus & interaction ─────────────────────────────────────────────────── */
 input::placeholder, textarea::placeholder {

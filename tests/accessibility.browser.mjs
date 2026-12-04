@@ -709,6 +709,7 @@ try {
         assert.equal(await theme(), "light", "an explicit theme is restored regardless of system appearance");
         const titlebar = page.locator("#window-titlebar");
         await titlebar.waitFor();
+        await page.locator("#view-trace").click();
         assert.equal(await titlebar.locator(".window-title-area").getAttribute("data-tauri-drag-region"), "deep");
         const resizeHandles = page.locator("#window-resize-handles");
         const layout = page.locator("#layout");
@@ -720,21 +721,25 @@ try {
                 await page.keyboard.press(shortcut);
             }
             await page.waitForFunction(percent => window.zoomFactors.at(-1) === percent / 100, percent);
-            const borderFits = await page.evaluate(([percent, nativeResize]) => {
+            const resizeLayoutFits = await page.evaluate(([percent, nativeResize]) => {
                 const workspace = document.getElementById("layout").getBoundingClientRect();
                 const footer = document.getElementById("footer").getBoundingClientRect();
-                if (nativeResize) {
-                    const titlebar = document.getElementById("window-titlebar").getBoundingClientRect();
-                    return Math.abs(workspace.right - innerWidth) < 1 && Math.abs(footer.bottom - innerHeight) < 1
-                        && Math.abs(titlebar.top * percent / 100 - 5) < 0.05;
-                }
+                const titlebar = document.getElementById("window-titlebar").getBoundingClientRect();
+                const trace = document.getElementById("trace-container");
+                const gutter = 5 * 100 / percent;
+                const edgesMatch = [titlebar, workspace, footer].every(rect => rect.left === 0 && rect.right === innerWidth);
+                const overflow = trace.style.overflowY;
+                trace.style.overflowY = "scroll";
+                const scrollbarsFit = Math.abs(trace.offsetWidth - trace.clientWidth - (6 + gutter)) < 1;
+                trace.style.overflowY = overflow;
                 const edge = document.querySelector('[data-resize-edge="East"]').getBoundingClientRect();
                 const bottom = document.querySelector('[data-resize-edge="South"]').getBoundingClientRect();
-                return Math.abs(edge.width * percent / 100 - 5) < 0.05
-                    && Math.abs(bottom.height * percent / 100 - 5) < 0.05
-                    && workspace.right <= edge.left && footer.bottom <= bottom.top;
+                const resizeTargetsFit = nativeResize || (Math.abs(edge.width - gutter) < 0.05
+                    && Math.abs(bottom.height - gutter) < 0.05 && footer.bottom <= bottom.top + 0.05);
+                return edgesMatch && scrollbarsFit && resizeTargetsFit
+                    && Math.abs(titlebar.top - gutter) < 0.05 && Math.abs(innerHeight - footer.bottom - gutter) < 0.05;
             }, [percent, nativeResize]);
-            assert.ok(borderFits, `${platform} lays out resize space at ${percent}% zoom (native: ${nativeResize})`);
+            assert.ok(resizeLayoutFits, `${platform} paints to the window edge and leaves room for resizing at ${percent}% zoom`);
         }
         await page.keyboard.press("Control+0");
         await page.waitForFunction(() => window.zoomFactors.at(-1) === 1);
