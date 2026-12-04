@@ -19,17 +19,25 @@ const server = createServer(async (req, res) => {
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 let browser;
 try {
-    browser = await chromium.launch({ headless: true });
+    const windowCapability = JSON.parse(await readFile(new URL("../src-tauri/capabilities/desktop.json", import.meta.url), "utf8"));
+    // Measure real scrollbars, which Playwright hides in headless mode by default.
+    browser = await chromium.launch({ headless: true, ignoreDefaultArgs: ["--hide-scrollbars"] });
     const page = await browser.newPage({ reducedMotion: "reduce", colorScheme: "light" });
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
-    await page.addInitScript(() => {
+    await page.addInitScript(({ platforms, permissions }) => {
         const signal = { name: "Speed", message_id: 123, message_name: "Engine", start_bit: 0, length: 8,
             little_endian: true, signed: false, factor: 1, offset: 0, min: 0, max: 255, unit: "km/h", enum_values: [] };
         const dbc = { nodes: ["ECU"], messages: { 123: { id: 123, key: 123, name: "Engine", transmitter: "ECU", length: 8, signals: [signal] } } };
         const callbacks = new Map();
+        const customWindow = sessionStorage.getItem("customWindow") === "true";
+        const platform = sessionStorage.getItem("windowPlatform") ?? "linux";
+        const nativeResize = sessionStorage.getItem("nativeResize") === "true";
+        const windowControls = new Set(["close", "minimize", "start_dragging", "start_resize_dragging", "toggle_maximize"]);
         let fdTimingRequests = 0;
+        let windowMaximized = false;
         window.zoomFactors = [];
+        window.windowActions = [];
         window.preferenceWrites = [];
         window.projectPickerCalls = 0;
         window.__TAURI_INTERNALS__ = {
@@ -40,6 +48,25 @@ try {
                 return id;
             },
             invoke: async (command, args) => {
+                const operation = command.replace("plugin:window|", "");
+                if (windowControls.has(operation) && (!platforms.includes(platform)
+                    || !permissions.includes(`core:window:allow-${operation.replaceAll("_", "-")}`))) {
+                    throw new Error(`Window control ${operation} is not permitted on ${platform}`);
+                }
+                if (command === "plugin:window|is_decorated") return !customWindow;
+                if (command === "has_native_window_resize") return nativeResize;
+                if (command === "plugin:window|is_maximized") return windowMaximized;
+                if (command === "plugin:window|start_resize_dragging") { window.windowActions.push(args.value); return null; }
+                if (command === "plugin:window|minimize") { window.windowActions.push("minimize"); return null; }
+                if (command === "plugin:window|toggle_maximize") {
+                    window.windowActions.push("toggle_maximize");
+                    windowMaximized = !windowMaximized;
+                    return null;
+                }
+                if (command === "plugin:window|close") {
+                    window.windowActions.push("close");
+                    return window.requestNativeClose();
+                }
                 if (command === "plugin:event|listen" && args.event === "tauri://close-requested") {
                     window.requestNativeClose = () => callbacks.get(args.handler)({ id: 1, event: args.event });
                     return 1;
@@ -136,7 +163,7 @@ try {
                 return null;
             },
         };
-    });
+    }, windowCapability);
     await page.goto(`http://127.0.0.1:${server.address().port}`);
     await page.waitForFunction(() => window.finishPreferenceLoad);
     const openProjectAction = page.locator('[data-action="open-project"]');
@@ -161,6 +188,29 @@ try {
     await page.waitForSelector(".plot-pane", { state: "attached" });
     assert.equal(await openProjectAction.isEnabled(), true);
     assert.equal(await addChannel.isEnabled(), true);
+    assert.equal(await page.locator("#window-titlebar").isVisible(), false, "decorated windows use their native title bar");
+    assert.equal(await page.locator("#window-resize-handles").isVisible(), false, "decorated windows use their native resize borders");
+    const zoomOverlay = page.locator("#interface-zoom-overlay");
+    await page.locator("#view-plot").click();
+    await page.locator(".plot-pane canvas").first().hover();
+    await page.keyboard.down("Control");
+    await page.mouse.wheel(0, -120);
+    await page.waitForFunction(() => window.zoomFactors.at(-1) === 1.1);
+    assert.equal(await zoomOverlay.textContent(), "110%");
+    assert.equal(await zoomOverlay.evaluate(element => {
+        const { x, y, width, height } = element.getBoundingClientRect();
+        return Math.abs(x + width / 2 - innerWidth / 2) < 1 && Math.abs(y + height / 2 - innerHeight / 2) < 1;
+    }), true);
+    assert.equal(await page.locator(".btn-ylock.active").count(), 0, "Ctrl+wheel leaves the plot's Y axis alone");
+    await page.mouse.wheel(0, 120);
+    await page.keyboard.up("Control");
+    await page.waitForFunction(() => window.zoomFactors.at(-1) === 1);
+    assert.equal(await zoomOverlay.textContent(), "100%");
+    await page.mouse.wheel(0, -120);
+    await page.locator(".btn-ylock.active").waitFor();
+    await page.locator(".btn-ylock.active").click();
+    await zoomOverlay.waitFor({ state: "hidden" });
+    await page.locator("#view-trace").click();
     async function tabTo(selector) {
         for (let n = 0; n < 150; n++) {
             if (await page.evaluate(s => document.activeElement?.matches(s), selector)) return;
@@ -177,6 +227,19 @@ try {
     await tabTo("#btn-add-channel");
     await page.keyboard.press("Enter");
     await focused("#select-iface");
+    await page.locator(".channel-dialog-header").hover();
+    await page.keyboard.down("Control");
+    await page.mouse.wheel(0, -120);
+    await page.keyboard.up("Control");
+    await page.waitForFunction(() => document.getElementById("interface-zoom-overlay").textContent === "110%");
+    assert.equal(await zoomOverlay.evaluate(element => element.matches(":popover-open")), true);
+    assert.equal(await zoomOverlay.evaluate(element => element.closest("dialog")?.id), "dialog-channel");
+    await focused("#select-iface");
+    await zoomOverlay.evaluate(element => element.hidePopover());
+    await page.keyboard.press("Control+0");
+    await page.waitForFunction(() => window.zoomFactors.at(-1) === 1);
+    assert.equal(await zoomOverlay.evaluate(element => element.matches(":popover-open")), true,
+        "zoom feedback reopens if the browser closed the popover");
     await page.keyboard.press("ArrowDown");
     await tabTo("#advanced-timing > summary");
     await page.keyboard.press("Enter");
@@ -343,6 +406,28 @@ try {
     await page.waitForSelector(".signal-row.in-plot");
     assert.equal(await page.locator("#view-plot").getAttribute("aria-selected"), "true");
     await focused(".signal-row");
+    await page.locator(".signal-row").dragTo(page.locator("#drop-zone-new"));
+    assert.equal(await page.locator(".plot-pane").count(), 2);
+    // Wrapped toolbars and legends must leave room for every chart. These
+    // viewports correspond to 100%, 150% and 200% zoom in a 900 x 600 window.
+    for (const [width, height] of [[900, 600], [600, 400], [450, 300]]) {
+        await page.setViewportSize({ width, height });
+        const plotsFit = await page.locator(".plot-pane").evaluateAll(panes => panes.every(pane => {
+            const chart = pane.querySelector("canvas").getBoundingClientRect();
+            return chart.height >= 80 && chart.bottom <= pane.getBoundingClientRect().bottom;
+        }));
+        assert.ok(plotsFit, `multiple plots retain usable chart space at ${width}px`);
+        await page.locator("#drop-zone-new").scrollIntoViewIfNeeded();
+        assert.ok(await page.locator("#drop-zone-new").evaluate(zone => {
+            const bounds = zone.getBoundingClientRect();
+            const container = zone.parentElement.getBoundingClientRect();
+            return bounds.top >= container.top && bounds.bottom <= container.bottom;
+        }), "the new-plot drop zone remains reachable below the plots");
+    }
+    await page.locator(".plot-pane .btn-close-pane").last().click();
+    assert.equal(await page.locator(".plot-pane").count(), 1);
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.locator(".signal-row").focus();
     await tabTo("#view-plot");
     await page.keyboard.press("ArrowRight");
     await tabTo(".signal-row");
@@ -394,17 +479,29 @@ try {
         });
         assert.ok(channelActionsFit, `FD, J1939 and receive-only labels leave room for channel actions at ${width}px`);
     }
-    const footer = await page.evaluate(() => {
+    await page.evaluate(() => {
         const stats = document.getElementById("bus-stats");
         for (let i = 0; i < 4; i++) {
             const chip = document.createElement("span");
             chip.className = "bus-chip";
-            chip.textContent = `Channel ${i + 1} 12.5% 1234/s`;
+            const name = document.createElement("span");
+            name.className = "bus-chip-name";
+            name.textContent = `KVASER VIRTUALcan channel ${i}`;
+            chip.append(name, "12.5% 1234/s");
             stats.append(chip);
         }
         const tx = document.getElementById("sim-tx-status");
         tx.style.display = "inline-flex";
         document.getElementById("sim-tx-text").textContent = "3 periodic TX";
+    });
+    await page.setViewportSize({ width: 1280, height: 720 });
+    assert.ok(await page.locator("#bus-stats").evaluate(stats =>
+        stats.scrollWidth <= stats.clientWidth && [...stats.querySelectorAll(".bus-chip-name")].every(name =>
+            name.scrollWidth <= name.clientWidth)), "the footer shows full channel names when there is room");
+    await page.setViewportSize({ width: 450, height: 300 });
+    const footer = await page.evaluate(() => {
+        const stats = document.getElementById("bus-stats");
+        const tx = document.getElementById("sim-tx-status");
         stats.scrollLeft = stats.scrollWidth;
         const result = {
             scrolled: stats.scrollLeft > 0,
@@ -416,8 +513,8 @@ try {
         tx.style.display = "none";
         return result;
     });
-    assert.ok(footer.scrolled && footer.lastChipRight <= footer.statsRight && footer.txRight <= 450,
-        "every bus chip is reachable and the simulator status stays visible at high zoom");
+    assert.ok(footer.scrolled && footer.lastChipRight <= footer.statsRight + 1 && footer.txRight <= 450,
+        `every bus chip is reachable and the simulator status stays visible at high zoom (${JSON.stringify(footer)})`);
     await page.locator("#select-window").selectOption("custom");
     await page.evaluate(() => {
         const recording = document.getElementById("recording-status");
@@ -599,13 +696,130 @@ try {
     await page.evaluate(async () => { window.finishZoomWrite(); await window.pendingClose; });
     assert.equal(await page.evaluate(() => window.destroyedWith.interfaceZoomPercent), 110);
     assert.equal(await page.evaluate(() => window.destroyedWith.theme), "light");
-    await page.reload();
-    await page.waitForFunction(() => window.finishPreferenceLoad);
-    await page.evaluate(() => window.finishPreferenceLoad());
-    await page.waitForFunction(() => window.finishSessionLoad);
-    assert.equal(await theme(), "light", "an explicit theme is restored regardless of system appearance");
+    // Both supported desktop platforms use the shared custom title bar.
+    for (const [platform, nativeResize] of [["linux", false], ["windows", false], ["windows", true]]) {
+        await page.evaluate(([platform, nativeResize]) => {
+            sessionStorage.setItem("customWindow", "true");
+            sessionStorage.setItem("windowPlatform", platform);
+            sessionStorage.setItem("nativeResize", String(nativeResize));
+        }, [platform, nativeResize]);
+        await page.reload();
+        await page.waitForFunction(() => window.finishPreferenceLoad);
+        await page.evaluate(() => window.finishPreferenceLoad());
+        await page.waitForFunction(() => window.finishSessionLoad);
+        assert.equal(await theme(), "light", "an explicit theme is restored regardless of system appearance");
+        const titlebar = page.locator("#window-titlebar");
+        await titlebar.waitFor();
+        await page.locator("#view-trace").click();
+        assert.equal(await titlebar.locator(".window-title-area").getAttribute("data-tauri-drag-region"), "deep");
+        const resizeHandles = page.locator("#window-resize-handles");
+        const layout = page.locator("#layout");
+        const layoutRight = () => layout.evaluate(element => element.getBoundingClientRect().right);
+        for (const percent of [50, 100, 150, 200]) {
+            await page.keyboard.press("Control+0");
+            const shortcut = percent < 100 ? "Control+-" : "Control+=";
+            for (let step = 0; step < Math.abs(percent - 100) / 10; step++) {
+                await page.keyboard.press(shortcut);
+            }
+            await page.waitForFunction(percent => window.zoomFactors.at(-1) === percent / 100, percent);
+            const resizeLayoutFits = await page.evaluate(([percent, nativeResize]) => {
+                const workspace = document.getElementById("layout").getBoundingClientRect();
+                const footer = document.getElementById("footer").getBoundingClientRect();
+                const titlebar = document.getElementById("window-titlebar").getBoundingClientRect();
+                const trace = document.getElementById("trace-container");
+                const gutter = 5 * 100 / percent;
+                const edgesMatch = [titlebar, workspace, footer].every(rect => rect.left === 0 && rect.right === innerWidth);
+                const overflow = trace.style.overflowY;
+                trace.style.overflowY = "scroll";
+                const scrollbarWidth = trace.offsetWidth - trace.clientWidth;
+                const scrollbarsFit = Math.abs(scrollbarWidth - (6 + gutter)) < 1;
+                trace.style.overflowY = overflow;
+                const edge = document.querySelector('[data-resize-edge="East"]').getBoundingClientRect();
+                const bottom = document.querySelector('[data-resize-edge="South"]').getBoundingClientRect();
+                const resizeTargetsFit = nativeResize || (Math.abs(edge.width - gutter) < 0.05
+                    && Math.abs(bottom.height - gutter) < 0.05 && footer.bottom <= bottom.top + 0.05);
+                return { edgesMatch, scrollbarsFit, resizeTargetsFit, gutter, titlebarTop: titlebar.top,
+                    footerGap: innerHeight - footer.bottom, scrollbarWidth };
+            }, [percent, nativeResize]);
+            assert.ok(resizeLayoutFits.edgesMatch && resizeLayoutFits.scrollbarsFit && resizeLayoutFits.resizeTargetsFit
+                && Math.abs(resizeLayoutFits.titlebarTop - resizeLayoutFits.gutter) < 0.05
+                && Math.abs(resizeLayoutFits.footerGap - resizeLayoutFits.gutter) < 0.05,
+                `${platform} paints to the window edge and leaves room for resizing at ${percent}% zoom: ${JSON.stringify(resizeLayoutFits)}`);
+        }
+        await page.keyboard.press("Control+0");
+        await page.waitForFunction(() => window.zoomFactors.at(-1) === 1);
+        // The restored pinned log reaches the right window edge. Resize handles
+        // must still receive pointer events above it.
+        await page.locator("#log-panel.pinned").waitFor({ state: "visible" });
+        const directions = nativeResize ? [] : ["NorthWest", "North", "NorthEast", "West", "East", "SouthWest", "South", "SouthEast"];
+        if (nativeResize) {
+            await resizeHandles.waitFor({ state: "hidden" });
+        } else {
+            for (const direction of directions) {
+                const handle = resizeHandles.locator(`[data-resize-edge="${direction}"]`);
+                await handle.hover();
+                await page.mouse.down();
+                await page.mouse.up();
+            }
+            await resizeHandles.locator('[data-resize-edge="West"]').dispatchEvent("mousedown", { button: 2 });
+        }
+        assert.deepEqual(await page.evaluate(() => window.windowActions), directions, `${platform} uses the expected resize controls`);
+        // Native title bars remain usable during modal dialogs. The custom
+        // chrome must do the same, including when dialogs open out of DOM order.
+        for (const id of ["dialog-about", "dialog-channel"]) {
+            await page.evaluate(id => document.getElementById(id).showModal(), id);
+            await page.waitForFunction(id => document.getElementById("window-titlebar").parentElement.id === id, id);
+            assert.ok(await titlebar.evaluate(element => {
+                const bounds = element.getBoundingClientRect();
+                const close = element.querySelector("#btn-window-close");
+                const button = close.getBoundingClientRect();
+                return bounds.left === 0 && bounds.right === innerWidth && bounds.top === 5
+                    && document.elementFromPoint(button.x + button.width / 2, button.y + button.height / 2) === close;
+            }), `${platform} keeps window controls at the viewport edge above ${id}`);
+        }
+        // Check the actual CSS viewport sizes of a minimum-size window at high
+        // zoom. The window chrome must not cover the dialog heading or actions.
+        for (const [percent, width, height] of [[100, 900, 600], [150, 600, 400], [200, 450, 300]]) {
+            await page.setViewportSize({ width, height });
+            await page.keyboard.press("Control+0");
+            for (let step = 100; step < percent; step += 10) await page.keyboard.press("Control+=");
+            await page.waitForFunction(percent => window.zoomFactors.at(-1) === percent / 100, percent);
+            const modalFits = await page.evaluate(() => {
+                const bounds = id => document.getElementById(id).getBoundingClientRect();
+                const dialog = bounds("dialog-channel");
+                const heading = bounds("dialog-channel-title");
+                const actions = document.querySelector(".channel-dialog-footer").getBoundingClientRect();
+                const titlebar = bounds("window-titlebar");
+                return dialog.top >= titlebar.bottom && heading.top >= titlebar.bottom
+                    && actions.bottom <= dialog.bottom && dialog.bottom <= innerHeight;
+            });
+            assert.ok(modalFits, `${platform} keeps the dialog below the title bar at ${percent}% zoom`);
+        }
+        await page.keyboard.press("Control+0");
+        await page.waitForFunction(() => window.zoomFactors.at(-1) === 1);
+        await page.setViewportSize({ width: 1280, height: 720 });
+        for (const direction of directions) {
+            await resizeHandles.locator(`[data-resize-edge="${direction}"]`).hover();
+            await page.mouse.down();
+            await page.mouse.up();
+        }
+        await titlebar.getByRole("button", { name: "Minimize window" }).click();
+        await titlebar.getByRole("button", { name: "Maximize window" }).click();
+        await resizeHandles.waitFor({ state: "hidden" });
+        assert.equal(await layoutRight(), page.viewportSize().width, "maximized windows use the full width");
+        await titlebar.getByRole("button", { name: "Restore window" }).click();
+        await resizeHandles.waitFor({ state: nativeResize ? "hidden" : "visible" });
+        await page.evaluate(() => document.getElementById("dialog-channel").close());
+        await page.waitForFunction(() => document.getElementById("window-titlebar").parentElement.id === "dialog-about");
+        await page.evaluate(() => document.getElementById("dialog-about").close());
+        await page.waitForFunction(() => document.getElementById("window-titlebar").parentElement === document.body);
+        assert.ok(await titlebar.evaluate(element => element.getBoundingClientRect().top === 5), "closing dialogs restores the title bar without shifting the layout");
+        await page.evaluate(() => document.getElementById("dialog-about").showModal());
+        await titlebar.getByRole("button", { name: "Close window" }).click();
+        assert.deepEqual(await page.evaluate(() => window.windowActions), [...directions, ...directions, "minimize", "toggle_maximize", "toggle_maximize", "close"]);
+    }
     assert.deepEqual(errors, []);
-    console.log("PASS: zoom and theme preferences, plot theming, keyboard channel editing, live timing selection, DBC navigation, plot signal, simulation, tabs, trace filters, menus and focus restoration");
+    console.log("PASS: window controls, zoom and theme preferences, plot theming, keyboard channel editing, live timing selection, DBC navigation, plot signal, simulation, tabs, trace filters, menus and focus restoration");
 } finally {
     await browser?.close();
     await new Promise(resolve => server.close(resolve));

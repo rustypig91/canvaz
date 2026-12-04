@@ -318,7 +318,7 @@ test("Socketcand startup waits for the capture view, then leaves a slow handshak
     assert.deepEqual(opened, [2, 1]);
     assert.equal(local.open, true);
     assert.equal(h.ch.open, false);
-    assert.equal(h.count.textContent, "■ Stop");
+    assert.equal(h.count.textContent, "Stop");
     handshake.resolve(null);
     await h.ctx.channelRecoveryTasks.get(1);
     assert.equal(h.ch.open, true);

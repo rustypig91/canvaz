@@ -74,7 +74,7 @@ doing so would change [the Store edition's existing data locations](store-data.m
 The application version in `src-tauri/Cargo.toml` is the single source for all
 release versions. The Store manifest and package filename use that version with
 an appended `.0`: **1.0.0 → 1.0.0.0**, **1.1.0 → 1.1.0.0**, and
-**1.1.2 → 1.1.2.0**. The current application version is **1.1.0**.
+**1.1.2 → 1.1.2.0**. The current application version is **1.2.0**.
 There is no separate version in the identity JSON or command-line override.
 
 Store packaging requires a numeric `major.minor.patch` application version with

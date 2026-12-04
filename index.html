@@ -8,6 +8,27 @@
     <script type="module" src="/src/main.ts" defer></script>
   </head>
   <body>
+    <div id="window-titlebar" hidden>
+      <div class="window-title-area" data-tauri-drag-region="deep">
+        <img src="/src-tauri/icons/32x32.png" alt="" draggable="false" />
+        <span id="window-title">Rusty's Canvaz - CAN Analyzer</span>
+      </div>
+      <div class="window-actions" role="group" aria-label="Window controls">
+        <button id="btn-window-minimize" type="button" aria-label="Minimize window" title="Minimize window"></button>
+        <button id="btn-window-maximize" type="button" aria-label="Maximize window" title="Maximize window"></button>
+        <button id="btn-window-close" type="button" aria-label="Close window" title="Close window">×</button>
+      </div>
+    </div>
+    <div id="window-resize-handles" aria-hidden="true">
+      <div data-resize-edge="NorthWest"></div>
+      <div data-resize-edge="North"></div>
+      <div data-resize-edge="NorthEast"></div>
+      <div data-resize-edge="West"></div>
+      <div data-resize-edge="East"></div>
+      <div data-resize-edge="SouthWest"></div>
+      <div data-resize-edge="South"></div>
+      <div data-resize-edge="SouthEast"></div>
+    </div>
     <!-- Menu bar -->
     <header id="menubar">
       <nav id="menu-nav">
@@ -70,23 +91,27 @@
         </div>
 
       </nav>
-      <button id="btn-app-run" title="Start live capture" disabled>▶ Start</button>
-      <button id="btn-pause-view" class="btn btn-sm" title="Freeze the view. Capture and configured transmissions continue." disabled>Pause view</button>
-      <div id="window-size-ctrl" title="Discard signal data older than this">
-        <label for="select-window">Window</label>
-        <select id="select-window">
-          <option value="30">30 s</option>
-          <option value="60">1 min</option>
-          <option value="300">5 min</option>
-          <option value="900">15 min</option>
-          <option value="1800">30 min</option>
-          <option value="custom">Custom…</option>
-        </select>
-        <input id="input-window-custom" aria-label="Window duration in seconds" type="number" min="1" placeholder="sec" />
+      <div id="capture-controls">
+        <button id="btn-app-run" class="btn" title="Start live capture" disabled>Start</button>
+        <button id="btn-pause-view" class="btn" title="Freeze the view. Capture and configured transmissions continue." disabled>Pause view</button>
       </div>
-      <span id="status-bar"><span id="status-text"></span></span>
-      <button id="recording-status" hidden type="button" aria-label="Stop logging to disk"></button>
-      <button id="btn-show-log" title="View message log">Log</button>
+      <div id="header-utilities">
+        <div id="window-size-ctrl" title="Discard signal data older than this">
+          <label for="select-window">Window</label>
+          <select id="select-window" class="control">
+            <option value="30">30 s</option>
+            <option value="60">1 min</option>
+            <option value="300">5 min</option>
+            <option value="900">15 min</option>
+            <option value="1800">30 min</option>
+            <option value="custom">Custom…</option>
+          </select>
+          <input id="input-window-custom" class="control" aria-label="Window duration in seconds" type="number" min="1" placeholder="sec" />
+        </div>
+        <span id="status-bar"><span id="status-text"></span></span>
+        <button id="recording-status" class="btn" hidden type="button" aria-label="Stop logging to disk"></button>
+        <button id="btn-show-log" class="btn" title="View message log">Log</button>
+      </div>
     </header>
 
     <!-- Main layout -->
@@ -95,20 +120,24 @@
       <aside id="sidebar">
         <!-- Channel management -->
         <section class="sidebar-section">
-          <div class="section-header">
+          <div class="section-header toolbar">
             <span>CAN Channels</span>
-            <button id="btn-reload-backends" class="btn-icon" title="Reload CAN backends (re-detect hardware)" aria-label="Reload CAN backends (re-detect hardware)" disabled>&#8635;</button>
-            <button id="btn-add-channel" class="btn-icon" title="Add CAN channel" aria-label="Add CAN channel" disabled>+</button>
+            <div class="toolbar-group">
+              <button id="btn-reload-backends" class="btn btn-sm btn-icon" title="Reload CAN backends (re-detect hardware)" aria-label="Reload CAN backends (re-detect hardware)" disabled>&#8635;</button>
+              <button id="btn-add-channel" class="btn btn-sm btn-icon" title="Add CAN channel" aria-label="Add CAN channel" disabled>+</button>
+            </div>
           </div>
           <div id="channel-list"></div>
         </section>
 
         <!-- DBC signal browser -->
         <section class="sidebar-section sidebar-dbc">
-          <div class="section-header">
+          <div class="section-header toolbar">
             <span>DBC Signals</span>
-            <button id="btn-expand-all" class="btn-icon" title="Expand all" aria-label="Expand all">+</button>
-            <button id="btn-collapse-all" class="btn-icon" title="Collapse all" aria-label="Collapse all">−</button>
+            <div class="toolbar-group">
+              <button id="btn-expand-all" class="btn btn-sm btn-icon" title="Expand all" aria-label="Expand all">+</button>
+              <button id="btn-collapse-all" class="btn btn-sm btn-icon" title="Collapse all" aria-label="Collapse all">−</button>
+            </div>
             <input id="signal-search" aria-label="Filter DBC messages and signals" type="text" placeholder="Filter…" class="search-input" />
           </div>
           <div id="dbc-tree" aria-label="DBC messages and signals"></div>
@@ -132,38 +161,40 @@
           <div id="plot-panes-container">
             <!-- plot panes injected here by JS -->
             <div id="drop-zone-new" class="drop-zone">
-              <span>↓ Drop a signal or message here to create a new plot</span>
+              <span>Drop a signal or message here to create a plot</span>
             </div>
           </div>
         </div>
 
         <!-- Simulate tab -->
         <div id="tab-simulate" role="tabpanel" aria-labelledby="view-simulate" class="tab-content">
-          <div id="sim-toolbar">
-            <button id="btn-add-raw-frame" class="btn btn-sm">+ Raw Frame</button>
-            <span class="hint">Drag or double-click a DBC signal or message to add its message</span>
+          <div id="sim-toolbar" class="toolbar">
+            <button id="btn-add-raw-frame" class="btn">+ Raw Frame</button>
           </div>
           <div id="drop-zone-sim" class="drop-zone">
-            <span>↓ Drop a signal or message here to add it</span>
+            <span>Drop a signal or message here, or double-click it in the DBC sidebar</span>
           </div>
           <div id="sim-entries"></div>
         </div>
         <!-- Trace tab -->
         <div id="tab-trace" role="tabpanel" aria-labelledby="view-trace" class="tab-content active">
-          <div id="trace-toolbar">
-            <button id="btn-clear-trace" class="btn btn-sm">Clear</button>
-            <div id="trace-mode-control" class="trace-mode-control" role="group" aria-label="Trace display mode">
-              <span class="label-muted">Trace:</span>
-              <button id="btn-trace-latest" class="btn btn-sm active" type="button" aria-pressed="true" title="Show the latest frame for each channel, CAN ID, frame format, and direction.">Latest per ID</button>
-              <button id="btn-trace-all" class="btn btn-sm" type="button" aria-pressed="false" title="Show every captured frame in chronological order.">All frames</button>
+          <div id="trace-toolbar" class="toolbar">
+            <button id="btn-clear-trace" class="btn">Clear</button>
+            <div id="trace-mode-control" class="segmented-control" role="group" aria-label="Trace display mode">
+              <button id="btn-trace-latest" class="btn active" type="button" aria-pressed="true" title="Show the latest frame for each channel, CAN ID, frame format, and direction.">Latest per ID</button>
+              <button id="btn-trace-all" class="btn" type="button" aria-pressed="false" title="Show every captured frame in chronological order.">All frames</button>
             </div>
-            <button id="btn-trace-expand-all" class="btn btn-sm" title="Expand all decoded messages">Expand all</button>
-            <button id="btn-trace-collapse-all" class="btn btn-sm" title="Collapse all expanded messages">Collapse all</button>
-            <label for="input-trace-max" class="label-muted">Max rows:</label>
-            <input id="input-trace-max" type="number" value="1000" min="100" max="10000" step="100" class="small-input" />
-            <button id="btn-trace-cols" class="btn btn-sm" title="Show/hide columns">Columns ▾</button>
+            <div class="toolbar-group">
+              <button id="btn-trace-expand-all" class="btn" title="Expand all decoded messages">Expand all</button>
+              <button id="btn-trace-collapse-all" class="btn" title="Collapse all expanded messages">Collapse all</button>
+            </div>
+            <div class="toolbar-group">
+              <label for="input-trace-max" class="label-muted">Max rows</label>
+              <input id="input-trace-max" type="number" value="1000" min="100" max="10000" step="100" class="small-input" />
+            </div>
+            <button id="btn-trace-cols" class="btn" title="Show/hide columns">Columns ▾</button>
           </div>
-          <div id="trace-filter-summary" role="group" aria-label="Active trace filters" hidden>
+          <div id="trace-filter-summary" class="toolbar" role="group" aria-label="Active trace filters" hidden>
             <div id="trace-filter-criteria"></div>
             <button id="btn-clear-filters" class="btn btn-sm" title="Clear all column filters">Clear filters</button>
           </div>
@@ -188,15 +219,15 @@
       <!-- Message log panel: floating overlay by default, docked right pane
            when pinned (position:fixed escapes the flex flow while unpinned) -->
       <div id="log-panel" hidden>
-        <div id="log-panel-header">
+        <div id="log-panel-header" class="toolbar">
           <span>Message Log</span>
-          <button id="btn-clear-log" class="btn btn-sm">Clear</button>
-          <button id="btn-pin-log" class="btn-icon" title="Pin log panel to the layout" aria-label="Pin log panel to the layout">
+          <button id="btn-clear-log" class="btn">Clear</button>
+          <button id="btn-pin-log" class="btn btn-icon" title="Pin log panel to the layout" aria-label="Pin log panel to the layout">
             <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
               <path d="M5 1h6v1l-1 1v3l2 2v1H9v4l-1 2-1-2V9H4V8l2-2V3L5 2V1z"/>
             </svg>
           </button>
-          <button id="btn-close-log" class="btn-icon" title="Close" aria-label="Close">✕</button>
+          <button id="btn-close-log" class="btn btn-icon" title="Close" aria-label="Close">✕</button>
         </div>
         <div id="log-entries"></div>
       </div>
@@ -466,5 +497,6 @@
         </div>
       </div>
     </dialog>
+    <div id="interface-zoom-overlay" popover="manual" role="status" hidden></div>
   </body>
 </html>

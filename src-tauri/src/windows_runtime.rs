@@ -1,7 +1,43 @@
-//! Recover from a missing Evergreen runtime before creating any webview.
+//! Windows-specific startup and window configuration.
+
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+};
 
 const DOWNLOAD_URL: &str = "https://developer.microsoft.com/en-us/microsoft-edge/webview2/#download-section";
 const TITLE: &str = "Canvaz - WebView2 required";
+
+pub fn configure_main_window(window: &tauri::WebviewWindow) -> tauri::Result<bool> {
+    window.set_decorations(false)?;
+
+    // Tauri's shadow-backed frame puts the side and bottom resize targets outside the webview.
+    // Windows 11 can hide its outline. Older versions keep the app's resize handles.
+    let hwnd = window.hwnd()?;
+    const DWMWA_COLOR_NONE: u32 = 0xffff_fffe;
+    let native_resize = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&DWMWA_COLOR_NONE as *const u32).cast(),
+            size_of::<u32>() as u32,
+        )
+    }
+    .is_ok();
+    window.set_shadow(native_resize)?;
+    if native_resize {
+        let preference = DWMWCP_DONOTROUND.0;
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&preference as *const i32).cast(),
+                size_of::<i32>() as u32,
+            )
+        };
+    }
+
+    Ok(native_resize)
+}
 
 pub fn prepare() -> bool {
     let available = match tauri::webview_version() {

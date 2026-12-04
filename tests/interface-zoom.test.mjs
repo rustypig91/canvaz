@@ -5,7 +5,7 @@ import vm from "node:vm";
 import ts from "typescript";
 
 const source = ts.createSourceFile("main.ts", readFileSync(new URL("../src/main.ts", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
-const names = ["setInterfaceZoom", "changeInterfaceZoom", "setupInterfaceZoomShortcuts", "loadPreferences", "savePreferences", "handleMenuAction", "reloadInterface", "flushPreferences"];
+const names = ["setInterfaceZoom", "changeInterfaceZoom", "showInterfaceZoomOverlay", "setupInterfaceZoomShortcuts", "loadPreferences", "savePreferences", "handleMenuAction", "reloadInterface", "flushPreferences"];
 const code = ts.transpileModule(source.statements.filter(n => ts.isFunctionDeclaration(n) && names.includes(n.name?.text)).map(n => n.getText(source)).join("\n"), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
 }).outputText;
@@ -14,15 +14,29 @@ function harness(saved = {}) {
     const zooms = [], writes = [], errors = [];
     const events = new EventTarget();
     const status = { textContent: "Interface zoom: 100%" };
+    const body = {};
+    const overlay = {
+        textContent: "", hidden: true, parentElement: body, open: false,
+        matches() { return this.open; },
+        showPopover() { this.open = true; },
+        hidePopover() { this.open = false; },
+    };
+    const timers = new Map();
+    const rootStyles = new Map();
+    let timerId = 0;
     const buttons = new Map(["zoom-in", "zoom-out"].map(action => [action, { disabled: false }]));
     const context = vm.createContext({
-        interfaceZoomPercent: 100, interfaceZoomQueue: Promise.resolve(),
+        interfaceZoomPercent: 100, interfaceZoomQueue: Promise.resolve(), interfaceZoomOverlayTimer: undefined,
         preferences: {}, preferencesPath: null, preferencesWriteQueue: Promise.resolve(true),
         document: {
+            body,
+            documentElement: { style: { setProperty: (name, value) => rootStyles.set(name, value) } },
             addEventListener: events.addEventListener.bind(events),
-            getElementById: () => status,
-            querySelector: selector => buttons.get(selector.match(/data-action="([^"]+)"/)[1]),
+            getElementById: id => id === "interface-zoom-overlay" ? overlay : status,
+            querySelector: selector => buttons.get(selector.match(/data-action="([^"]+)"/)?.[1]),
         },
+        setTimeout: callback => { timers.set(++timerId, callback); return timerId; },
+        clearTimeout: id => timers.delete(id),
         getCurrentWebview: () => ({ setZoom: async factor => { zooms.push(factor); } }),
         invoke: async (command, args) => {
             if (command === "get_app_data_dir") return "/mock";
@@ -43,7 +57,13 @@ function harness(saved = {}) {
         events.dispatchEvent(event);
         return event;
     }
-    return { context, status, buttons, zooms, writes, errors, shortcut };
+    function wheel(deltaY, modifiers = { ctrlKey: true }) {
+        const event = new Event("wheel", { cancelable: true });
+        Object.assign(event, { deltaY, ...modifiers });
+        events.dispatchEvent(event);
+        return event;
+    }
+    return { context, status, overlay, timers, rootStyles, buttons, zooms, writes, errors, shortcut, wheel };
 }
 
 test("restores native zoom and preserves unrelated user preferences when saving", async () => {
@@ -52,10 +72,14 @@ test("restores native zoom and preserves unrelated user preferences when saving"
     await h.context.setInterfaceZoom(h.context.preferences.interfaceZoomPercent);
     assert.deepEqual(h.zooms, [1.5]);
     assert.equal(h.status.textContent, "Interface zoom: 150%");
+    assert.equal(h.rootStyles.get("--interface-zoom"), "1.5");
+    assert.equal(h.overlay.hidden, true, "restoring a preference does not show the overlay");
     assert.deepEqual(h.writes, []);
     h.context.handleMenuAction("zoom-in");
     await h.context.interfaceZoomQueue;
     assert.deepEqual(h.writes, [{ interfaceZoomPercent: 160, sidebarWidth: 340, logPinned: true }]);
+    assert.equal(h.overlay.textContent, "160%");
+    assert.equal(h.rootStyles.get("--interface-zoom"), "1.6");
     h.context.handleMenuAction("zoom-out");
     h.context.handleMenuAction("zoom-reset");
     await h.context.interfaceZoomQueue;
@@ -123,15 +147,36 @@ test("Ctrl, Command, shifted plus, equals, and numpad zoom shortcuts prevent nat
 
 test("zoom shortcuts remain available with a dialog or text field focused", async () => {
     const h = harness();
-    h.context.document.activeElement = { tagName: "INPUT" };
-    h.context.document.querySelector = selector => {
-        if (selector === "dialog[open]") return { open: true };
-        return h.buttons.get(selector.match(/data-action="([^"]+)"/)[1]);
-    };
+    const dialog = { append(element) { element.parentElement = this; } };
+    h.context.document.activeElement = { tagName: "INPUT", closest: () => dialog };
     h.context.setupInterfaceZoomShortcuts();
     assert.equal(h.shortcut("+").defaultPrevented, true);
     await h.context.interfaceZoomQueue;
     assert.deepEqual(h.zooms, [1.1]);
+    assert.equal(h.overlay.parentElement, dialog);
+});
+
+test("modified vertical wheel steps zoom and refresh the percentage overlay", async () => {
+    const h = harness();
+    h.context.setupInterfaceZoomShortcuts();
+    for (const [deltaY, modifiers] of [[-120, {}], [120, { ctrlKey: true, altKey: true }], [0, { ctrlKey: true }]]) {
+        assert.equal(h.wheel(deltaY, modifiers).defaultPrevented, false);
+    }
+    assert.equal(h.wheel(-120).defaultPrevented, true);
+    await h.context.interfaceZoomQueue;
+    assert.equal(h.overlay.textContent, "110%");
+    assert.equal(h.overlay.hidden, false);
+    const [firstTimer] = h.timers.keys();
+
+    assert.equal(h.wheel(120, { metaKey: true }).defaultPrevented, true);
+    await h.context.interfaceZoomQueue;
+    assert.deepEqual(h.zooms, [1.1, 1]);
+    assert.equal(h.overlay.textContent, "100%");
+    assert.equal(h.timers.has(firstTimer), false);
+    assert.equal(h.timers.size, 1);
+    const [hideOverlay] = h.timers.values();
+    hideOverlay();
+    assert.equal(h.overlay.hidden, true);
 });
 
 test("rapid key repeats wait for native zoom and apply every step in order", async () => {
@@ -259,6 +304,8 @@ test("native zoom failure leaves the display and saved preference unchanged and 
     assert.equal(h.context.interfaceZoomPercent, 120);
     assert.equal(h.context.preferences.interfaceZoomPercent, 120);
     assert.equal(h.status.textContent, "Interface zoom: 120%");
+    assert.equal(h.rootStyles.get("--interface-zoom"), "1.2", "failed native zoom preserves the resize gutter scale");
+    assert.equal(h.overlay.hidden, true, "failed zoom does not show the overlay");
     assert.deepEqual(h.writes, []);
     assert.match(h.errors[0][1], /Could not change interface zoom/);
     h.context.getCurrentWebview = () => ({ setZoom: async factor => { h.zooms.push(factor); } });
