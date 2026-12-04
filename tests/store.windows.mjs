@@ -63,6 +63,11 @@ try {
         "Build with CANVAZ_VERSION=v<app-version> to exercise release startup update checks.");
     assert.equal(await page.evaluate(() => window.__TAURI_INTERNALS__.invoke("update_channel")), "microsoft-store");
     assert.equal(await page.evaluate(() => window.__TAURI_INTERNALS__.invoke("demo_scene")), null);
+    assert.equal(await page.evaluate(() => window.__TAURI_INTERNALS__.invoke("plugin:window|is_decorated", { label: "main" })), false);
+    const titlebar = page.locator("#window-titlebar");
+    await titlebar.getByRole("button", { name: "Maximize window" }).click();
+    await titlebar.getByRole("button", { name: "Restore window" }).click();
+    await page.locator("#window-resize-handles").waitFor({ state: "visible" });
     const dataPath = await page.evaluate(() => window.__TAURI_INTERNALS__.invoke("get_app_data_dir"));
     assert.ok(dataPath.endsWith("com.christoffer.canvaz.store"), dataPath);
     for (const [command, args] of [["update_support", {}], ["download_update", { version: "v999.0.0" }], ["install_update", {}]]) {

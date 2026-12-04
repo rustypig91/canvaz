@@ -5134,6 +5134,7 @@ async function setInterfaceZoom(percent: number, persist = false) {
         return;
     }
     interfaceZoomPercent = next;
+    document.documentElement.style.setProperty("--interface-zoom", String(next / 100));
     document.getElementById("interface-zoom-value")!.textContent = `Interface zoom: ${next}%`;
     document.querySelector<HTMLButtonElement>('[data-action="zoom-in"]')!.disabled = next >= 200;
     document.querySelector<HTMLButtonElement>('[data-action="zoom-out"]')!.disabled = next <= 50;

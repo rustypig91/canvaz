@@ -22,6 +22,7 @@ function harness(saved = {}) {
         hidePopover() { this.open = false; },
     };
     const timers = new Map();
+    const rootStyles = new Map();
     let timerId = 0;
     const buttons = new Map(["zoom-in", "zoom-out"].map(action => [action, { disabled: false }]));
     const context = vm.createContext({
@@ -29,6 +30,7 @@ function harness(saved = {}) {
         preferences: {}, preferencesPath: null, preferencesWriteQueue: Promise.resolve(true),
         document: {
             body,
+            documentElement: { style: { setProperty: (name, value) => rootStyles.set(name, value) } },
             addEventListener: events.addEventListener.bind(events),
             getElementById: id => id === "interface-zoom-overlay" ? overlay : status,
             querySelector: selector => buttons.get(selector.match(/data-action="([^"]+)"/)?.[1]),
@@ -61,7 +63,7 @@ function harness(saved = {}) {
         events.dispatchEvent(event);
         return event;
     }
-    return { context, status, overlay, timers, buttons, zooms, writes, errors, shortcut, wheel };
+    return { context, status, overlay, timers, rootStyles, buttons, zooms, writes, errors, shortcut, wheel };
 }
 
 test("restores native zoom and preserves unrelated user preferences when saving", async () => {
@@ -70,12 +72,14 @@ test("restores native zoom and preserves unrelated user preferences when saving"
     await h.context.setInterfaceZoom(h.context.preferences.interfaceZoomPercent);
     assert.deepEqual(h.zooms, [1.5]);
     assert.equal(h.status.textContent, "Interface zoom: 150%");
+    assert.equal(h.rootStyles.get("--interface-zoom"), "1.5");
     assert.equal(h.overlay.hidden, true, "restoring a preference does not show the overlay");
     assert.deepEqual(h.writes, []);
     h.context.handleMenuAction("zoom-in");
     await h.context.interfaceZoomQueue;
     assert.deepEqual(h.writes, [{ interfaceZoomPercent: 160, sidebarWidth: 340, logPinned: true }]);
     assert.equal(h.overlay.textContent, "160%");
+    assert.equal(h.rootStyles.get("--interface-zoom"), "1.6");
     h.context.handleMenuAction("zoom-out");
     h.context.handleMenuAction("zoom-reset");
     await h.context.interfaceZoomQueue;
@@ -300,6 +304,7 @@ test("native zoom failure leaves the display and saved preference unchanged and 
     assert.equal(h.context.interfaceZoomPercent, 120);
     assert.equal(h.context.preferences.interfaceZoomPercent, 120);
     assert.equal(h.status.textContent, "Interface zoom: 120%");
+    assert.equal(h.rootStyles.get("--interface-zoom"), "1.2", "failed native zoom preserves the resize gutter scale");
     assert.equal(h.overlay.hidden, true, "failed zoom does not show the overlay");
     assert.deepEqual(h.writes, []);
     assert.match(h.errors[0][1], /Could not change interface zoom/);

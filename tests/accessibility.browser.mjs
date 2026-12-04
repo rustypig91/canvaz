@@ -693,8 +693,8 @@ try {
     await page.evaluate(async () => { window.finishZoomWrite(); await window.pendingClose; });
     assert.equal(await page.evaluate(() => window.destroyedWith.interfaceZoomPercent), 110);
     assert.equal(await page.evaluate(() => window.destroyedWith.theme), "light");
-    // Demo builds use an undecorated window on every desktop platform.
-    for (const platform of ["linux", "windows", "macOS"]) {
+    // Both supported desktop platforms use the shared custom title bar.
+    for (const platform of ["linux", "windows"]) {
         await page.evaluate(platform => {
             sessionStorage.setItem("customWindow", "true");
             sessionStorage.setItem("windowPlatform", platform);
@@ -710,6 +710,26 @@ try {
         const resizeHandles = page.locator("#window-resize-handles");
         const layout = page.locator("#layout");
         const layoutRight = () => layout.evaluate(element => element.getBoundingClientRect().right);
+        for (const percent of [50, 100, 150, 200]) {
+            await page.keyboard.press("Control+0");
+            const shortcut = percent < 100 ? "Control+-" : "Control+=";
+            for (let step = 0; step < Math.abs(percent - 100) / 10; step++) {
+                await page.keyboard.press(shortcut);
+            }
+            await page.waitForFunction(percent => window.zoomFactors.at(-1) === percent / 100, percent);
+            const borderFits = await page.evaluate(percent => {
+                const edge = document.querySelector('[data-resize-edge="East"]').getBoundingClientRect();
+                const bottom = document.querySelector('[data-resize-edge="South"]').getBoundingClientRect();
+                const workspace = document.getElementById("layout").getBoundingClientRect();
+                const footer = document.getElementById("footer").getBoundingClientRect();
+                return Math.abs(edge.width * percent / 100 - 5) < 0.05
+                    && Math.abs(bottom.height * percent / 100 - 5) < 0.05
+                    && workspace.right <= edge.left && footer.bottom <= bottom.top;
+            }, percent);
+            assert.ok(borderFits, `${platform} keeps a 5px resize border outside the workspace at ${percent}% zoom`);
+        }
+        await page.keyboard.press("Control+0");
+        await page.waitForFunction(() => window.zoomFactors.at(-1) === 1);
         assert.ok(await layoutRight() <= (await resizeHandles.locator('[data-resize-edge="East"]').boundingBox()).x,
             "the resize edge leaves the workspace scrollbars reachable");
         assert.ok(await page.locator("#footer").evaluate(footer => footer.getBoundingClientRect().bottom)

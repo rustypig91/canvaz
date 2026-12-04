@@ -140,7 +140,8 @@ option {
 /* ── Window title bar ────────────────────────────────────────────────────── */
 :root.custom-window { --window-titlebar-height: 34px; }
 .custom-window:not(.window-maximized) {
-  --window-resize-gutter: 3px;
+  /* The native Windows resize hit area stays the same size when the webview zoom changes. */
+  --window-resize-gutter: calc(5px / var(--interface-zoom, 1));
 }
 body { padding: var(--window-resize-gutter); }
 .custom-window:not(.window-maximized) body::after {

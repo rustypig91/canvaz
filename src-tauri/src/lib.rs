@@ -657,14 +657,12 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .setup(|app| {
-            #[cfg(all(target_os = "linux", not(feature = "demo")))]
+            #[cfg(any(target_os = "linux", windows))]
             if let Some(window) = app.get_webview_window("main") {
                 window.set_decorations(false)?;
-            }
-            #[cfg(feature = "demo")]
-            if let Some(window) = app.get_webview_window("main") {
-                window.set_decorations(false)?;
-                window.set_size(tauri::LogicalSize::new(1600.0, 900.0))?;
+                // Windows otherwise adds a system border and rounded corners.
+                #[cfg(windows)]
+                window.set_shadow(false)?;
             }
             logger::set_app(app.handle().clone());
             let app_state = AppState::new(app.handle().clone());

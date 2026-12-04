@@ -25,14 +25,18 @@ Theme and interface zoom are saved per user in `preferences.json` in the app
 data directory. Each `.canvaz` project stores its CAN channels, DBC references,
 plots, simulator settings, and trace configuration.
 
+Linux and Windows use the same title bar with drag, resize, minimize,
+maximize, and close controls. Resize borders stay outside the workspace
+and footer so their scrollbars remain usable at every interface zoom level.
+
 ## Keyboard controls
 
 Use **View > Zoom In / Zoom Out**, **Ctrl++ / Ctrl+−**, or **Ctrl+mouse wheel**
 to resize the entire interface, including text, controls, tables, and plots,
 from 50% to 200%. **Ctrl+=** also zooms in, and **Ctrl+0** resets to 100%.
-On macOS, Command works for these shortcuts too. The zoom percentage briefly
-appears in the center of the window after a change. Zoom works in dialogs
-and is remembered between launches, independently of the current project.
+The zoom percentage briefly appears in the center of the window after a
+change. Zoom works in dialogs and is remembered between launches,
+independently of the current project.
 
 Use Tab to reach channel selection, Edit, and Add channel buttons. In the DBC
 browser, Up/Down and Home/End navigate visible items; Right expands groups and
@@ -61,7 +65,7 @@ node tests/accessibility.browser.mjs
 | Kvaser CANlib (`canlib32.dll` / `libcanlib.so.1`) | Windows, Linux | Classical CAN and ISO CAN FD on FD-capable adapters | [Kvaser CANlib drivers](https://www.kvaser.com/download/) |
 | PEAK PCAN-Basic (`PCANBasic.dll` / `libpcanbasic.so`) | Windows, Linux | Classical CAN and ISO CAN FD on FD-capable adapters | [PCAN-Basic with the native FD APIs](https://www.peak-system.com/products/software/development-packages/pcan-basic/) |
 | SocketCAN | Linux | Classical CAN and ISO CAN FD, including mixed traffic on `vcan` | Linux SocketCAN and `iproute2` |
-| Socketcand (TCP) | Windows, Linux, macOS | Classical CAN and ISO CAN FD on compatible servers and buses | Reachable Socketcand server. The server configures bus timing. [Socketcand protocol](https://github.com/linux-can/socketcand/blob/master/doc/protocol.md#can-fd-frames) |
+| Socketcand (TCP) | Windows, Linux | Classical CAN and ISO CAN FD on compatible servers and buses | Reachable Socketcand server. The server configures bus timing. [Socketcand protocol](https://github.com/linux-can/socketcand/blob/master/doc/protocol.md#can-fd-frames) |
 
 Kvaser and PCAN drivers are loaded at runtime. The corresponding backend is
 available when its driver is installed. SocketCAN is included by default on Linux.
