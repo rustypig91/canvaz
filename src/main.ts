@@ -7869,6 +7869,8 @@ async function setupWindowTitlebar() {
         void appWindow.startResizeDragging(direction).catch(reportWindowError);
     });
 
+    const nativeResize = await invoke<boolean>("has_native_window_resize").catch(() => false);
+    root.classList.toggle("native-window-resize", nativeResize === true);
     root.classList.add("custom-window");
     document.getElementById("window-titlebar")!.hidden = false;
     void syncMaximized().catch(reportWindowError);

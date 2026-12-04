@@ -43,6 +43,7 @@ tauri = { version = "2", features = ["test"] }
 libloading = { version = "0.8" }
 # Native startup recovery must work before a WebView/Tauri window exists.
 rfd = { version = "0.16", default-features = false }
+windows = { version = "0.61", features = ["Win32_Graphics_Dwm"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 socketcan = { version = "3" }

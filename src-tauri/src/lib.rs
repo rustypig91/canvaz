@@ -35,6 +35,7 @@ use log::{debug, error, info};
 // ── Tauri managed state ───────────────────────────────────────────────────────
 
 struct TauriState {
+    native_window_resize: bool,
     #[cfg(feature = "demo")]
     demo_dir: tempfile::TempDir,
     app_state: Arc<AppState>,
@@ -639,6 +640,11 @@ fn demo_ready(state: State<'_, TauriState>) -> Result<(), String> {
 
 // ── Entry point ───────────────────────────────────────────────────────────────
 
+#[tauri::command]
+fn has_native_window_resize(state: State<'_, TauriState>) -> bool {
+    state.native_window_resize
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg(target_os = "linux")]
@@ -657,17 +663,23 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .setup(|app| {
-            #[cfg(any(target_os = "linux", windows))]
+            #[cfg(windows)]
+            let native_window_resize = if let Some(window) = app.get_webview_window("main") {
+                windows_runtime::configure_main_window(&window)?
+            } else {
+                false
+            };
+            #[cfg(not(windows))]
+            let native_window_resize = false;
+            #[cfg(target_os = "linux")]
             if let Some(window) = app.get_webview_window("main") {
                 window.set_decorations(false)?;
-                // Windows otherwise adds a system border and rounded corners.
-                #[cfg(windows)]
-                window.set_shadow(false)?;
             }
             logger::set_app(app.handle().clone());
             let app_state = AppState::new(app.handle().clone());
             let manager = CanManager::new(Arc::clone(&app_state));
             app.manage(TauriState {
+                native_window_resize,
                 #[cfg(feature = "demo")]
                 demo_dir: tempfile::tempdir()?,
                 app_state,
@@ -679,6 +691,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            has_native_window_resize,
             updater::update_channel,
             updater::open_store_updates,
             updater::update_support,
