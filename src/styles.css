@@ -1467,6 +1467,11 @@ dialog {
 }
 dialog::backdrop { background: rgba(0,0,0,0.6); }
 dialog[open] { animation: dialog-in 0.15s ease-out; }
+/* Leave the custom title bar and resize targets outside the dialog's bounds. */
+.custom-window dialog {
+  inset-block: calc(var(--window-titlebar-height) + var(--window-resize-gutter)) var(--window-resize-gutter);
+  max-height: calc(100% - var(--window-titlebar-height) - 2 * var(--window-resize-gutter) - 32px);
+}
 /* Fixed window controls inside a modal must remain relative to the viewport. */
 .custom-window dialog[open] { animation-name: backdrop-in; }
 dialog[open]::backdrop { animation: backdrop-in 0.15s ease-out; }
@@ -1503,7 +1508,7 @@ dialog { min-width: 380px; }
   height: fit-content;
   min-width: 0;
   max-width: none;
-  max-height: calc(100% - 32px);
+  max-height: calc(100% - var(--window-titlebar-height) - 2 * var(--window-resize-gutter) - 32px);
   padding: 0;
   overflow: hidden;
 }

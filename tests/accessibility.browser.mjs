@@ -777,6 +777,27 @@ try {
                     && document.elementFromPoint(button.x + button.width / 2, button.y + button.height / 2) === close;
             }), `${platform} keeps window controls at the viewport edge above ${id}`);
         }
+        // Check the actual CSS viewport sizes of a minimum-size window at high
+        // zoom. The window chrome must not cover the dialog heading or actions.
+        for (const [percent, width, height] of [[100, 900, 600], [150, 600, 400], [200, 450, 300]]) {
+            await page.setViewportSize({ width, height });
+            await page.keyboard.press("Control+0");
+            for (let step = 100; step < percent; step += 10) await page.keyboard.press("Control+=");
+            await page.waitForFunction(percent => window.zoomFactors.at(-1) === percent / 100, percent);
+            const modalFits = await page.evaluate(() => {
+                const bounds = id => document.getElementById(id).getBoundingClientRect();
+                const dialog = bounds("dialog-channel");
+                const heading = bounds("dialog-channel-title");
+                const actions = document.querySelector(".channel-dialog-footer").getBoundingClientRect();
+                const titlebar = bounds("window-titlebar");
+                return dialog.top >= titlebar.bottom && heading.top >= titlebar.bottom
+                    && actions.bottom <= dialog.bottom && dialog.bottom <= innerHeight;
+            });
+            assert.ok(modalFits, `${platform} keeps the dialog below the title bar at ${percent}% zoom`);
+        }
+        await page.keyboard.press("Control+0");
+        await page.waitForFunction(() => window.zoomFactors.at(-1) === 1);
+        await page.setViewportSize({ width: 1280, height: 720 });
         for (const direction of directions) {
             await resizeHandles.locator(`[data-resize-edge="${direction}"]`).hover();
             await page.mouse.down();
