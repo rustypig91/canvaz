@@ -149,7 +149,8 @@ body { padding-block: var(--window-resize-gutter); }
   position: fixed;
   inset: 0;
   pointer-events: none;
-  z-index: 99;
+  /* Keep resize targets above pinned logs and other workspace overlays. */
+  z-index: 10000;
 }
 .custom-window:not(.window-maximized, .native-window-resize) #window-resize-handles { display: block; }
 #window-resize-handles > div {

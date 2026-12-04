@@ -20,7 +20,8 @@ await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 let browser;
 try {
     const windowCapability = JSON.parse(await readFile(new URL("../src-tauri/capabilities/desktop.json", import.meta.url), "utf8"));
-    browser = await chromium.launch({ headless: true });
+    // Measure real scrollbars, which Playwright hides in headless mode by default.
+    browser = await chromium.launch({ headless: true, ignoreDefaultArgs: ["--hide-scrollbars"] });
     const page = await browser.newPage({ reducedMotion: "reduce", colorScheme: "light" });
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
@@ -730,19 +731,26 @@ try {
                 const edgesMatch = [titlebar, workspace, footer].every(rect => rect.left === 0 && rect.right === innerWidth);
                 const overflow = trace.style.overflowY;
                 trace.style.overflowY = "scroll";
-                const scrollbarsFit = Math.abs(trace.offsetWidth - trace.clientWidth - (6 + gutter)) < 1;
+                const scrollbarWidth = trace.offsetWidth - trace.clientWidth;
+                const scrollbarsFit = Math.abs(scrollbarWidth - (6 + gutter)) < 1;
                 trace.style.overflowY = overflow;
                 const edge = document.querySelector('[data-resize-edge="East"]').getBoundingClientRect();
                 const bottom = document.querySelector('[data-resize-edge="South"]').getBoundingClientRect();
                 const resizeTargetsFit = nativeResize || (Math.abs(edge.width - gutter) < 0.05
                     && Math.abs(bottom.height - gutter) < 0.05 && footer.bottom <= bottom.top + 0.05);
-                return edgesMatch && scrollbarsFit && resizeTargetsFit
-                    && Math.abs(titlebar.top - gutter) < 0.05 && Math.abs(innerHeight - footer.bottom - gutter) < 0.05;
+                return { edgesMatch, scrollbarsFit, resizeTargetsFit, gutter, titlebarTop: titlebar.top,
+                    footerGap: innerHeight - footer.bottom, scrollbarWidth };
             }, [percent, nativeResize]);
-            assert.ok(resizeLayoutFits, `${platform} paints to the window edge and leaves room for resizing at ${percent}% zoom`);
+            assert.ok(resizeLayoutFits.edgesMatch && resizeLayoutFits.scrollbarsFit && resizeLayoutFits.resizeTargetsFit
+                && Math.abs(resizeLayoutFits.titlebarTop - resizeLayoutFits.gutter) < 0.05
+                && Math.abs(resizeLayoutFits.footerGap - resizeLayoutFits.gutter) < 0.05,
+                `${platform} paints to the window edge and leaves room for resizing at ${percent}% zoom: ${JSON.stringify(resizeLayoutFits)}`);
         }
         await page.keyboard.press("Control+0");
         await page.waitForFunction(() => window.zoomFactors.at(-1) === 1);
+        // The restored pinned log reaches the right window edge. Resize handles
+        // must still receive pointer events above it.
+        await page.locator("#log-panel.pinned").waitFor({ state: "visible" });
         const directions = nativeResize ? [] : ["NorthWest", "North", "NorthEast", "West", "East", "SouthWest", "South", "SouthEast"];
         if (nativeResize) {
             await resizeHandles.waitFor({ state: "hidden" });
