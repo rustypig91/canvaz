@@ -7872,7 +7872,31 @@ async function setupWindowTitlebar() {
     const nativeResize = await invoke<boolean>("has_native_window_resize").catch(() => false);
     root.classList.toggle("native-window-resize", nativeResize === true);
     root.classList.add("custom-window");
-    document.getElementById("window-titlebar")!.hidden = false;
+    const titlebar = document.getElementById("window-titlebar")!;
+    const resizeHandles = document.getElementById("window-resize-handles")!;
+    titlebar.hidden = false;
+
+    // A modal dialog makes everything outside it inert, including window
+    // controls. Keep the fixed chrome inside the most recently opened dialog.
+    const dialogs: HTMLDialogElement[] = [];
+    const moveWindowControls = () => {
+        const container = dialogs[dialogs.length - 1] ?? document.body;
+        if (titlebar.parentElement !== container) container.append(titlebar, resizeHandles);
+    };
+    const dialogObserver = new MutationObserver(records => {
+        for (const { target } of records) {
+            const dialog = target as HTMLDialogElement;
+            const index = dialogs.indexOf(dialog);
+            if (index !== -1) dialogs.splice(index, 1);
+            if (dialog.open) dialogs.push(dialog);
+        }
+        moveWindowControls();
+    });
+    document.querySelectorAll<HTMLDialogElement>("dialog").forEach(dialog => {
+        if (dialog.open) dialogs.push(dialog);
+        dialogObserver.observe(dialog, { attributes: true, attributeFilter: ["open"] });
+    });
+    moveWindowControls();
     void syncMaximized().catch(reportWindowError);
     await appWindow.onResized(() => { void syncMaximized().catch(reportWindowError); });
 }

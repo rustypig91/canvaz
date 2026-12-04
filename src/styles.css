@@ -143,7 +143,10 @@ option {
   /* Keep the resize target the same size at every interface zoom. */
   --window-resize-gutter: calc(5px / var(--interface-zoom, 1));
 }
-body { padding-block: var(--window-resize-gutter); }
+body {
+  padding-top: calc(var(--window-titlebar-height) + var(--window-resize-gutter));
+  padding-bottom: var(--window-resize-gutter);
+}
 #window-resize-handles {
   display: none;
   position: fixed;
@@ -176,6 +179,9 @@ body { padding-block: var(--window-resize-gutter); }
 #window-resize-handles :is([data-resize-edge="NorthWest"], [data-resize-edge="SouthEast"]) { cursor: nwse-resize; }
 #window-resize-handles :is([data-resize-edge="NorthEast"], [data-resize-edge="SouthWest"]) { cursor: nesw-resize; }
 #window-titlebar {
+  position: fixed;
+  top: var(--window-resize-gutter);
+  inset-inline: 0;
   display: flex;
   align-items: stretch;
   height: var(--window-titlebar-height);
@@ -1461,6 +1467,8 @@ dialog {
 }
 dialog::backdrop { background: rgba(0,0,0,0.6); }
 dialog[open] { animation: dialog-in 0.15s ease-out; }
+/* Fixed window controls inside a modal must remain relative to the viewport. */
+.custom-window dialog[open] { animation-name: backdrop-in; }
 dialog[open]::backdrop { animation: backdrop-in 0.15s ease-out; }
 @keyframes dialog-in {
   from { opacity: 0; transform: translateY(6px) scale(0.98); }

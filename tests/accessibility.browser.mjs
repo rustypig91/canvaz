@@ -764,14 +764,38 @@ try {
             await resizeHandles.locator('[data-resize-edge="West"]').dispatchEvent("mousedown", { button: 2 });
         }
         assert.deepEqual(await page.evaluate(() => window.windowActions), directions, `${platform} uses the expected resize controls`);
+        // Native title bars remain usable during modal dialogs. The custom
+        // chrome must do the same, including when dialogs open out of DOM order.
+        for (const id of ["dialog-about", "dialog-channel"]) {
+            await page.evaluate(id => document.getElementById(id).showModal(), id);
+            await page.waitForFunction(id => document.getElementById("window-titlebar").parentElement.id === id, id);
+            assert.ok(await titlebar.evaluate(element => {
+                const bounds = element.getBoundingClientRect();
+                const close = element.querySelector("#btn-window-close");
+                const button = close.getBoundingClientRect();
+                return bounds.left === 0 && bounds.right === innerWidth && bounds.top === 5
+                    && document.elementFromPoint(button.x + button.width / 2, button.y + button.height / 2) === close;
+            }), `${platform} keeps window controls at the viewport edge above ${id}`);
+        }
+        for (const direction of directions) {
+            await resizeHandles.locator(`[data-resize-edge="${direction}"]`).hover();
+            await page.mouse.down();
+            await page.mouse.up();
+        }
         await titlebar.getByRole("button", { name: "Minimize window" }).click();
         await titlebar.getByRole("button", { name: "Maximize window" }).click();
         await resizeHandles.waitFor({ state: "hidden" });
         assert.equal(await layoutRight(), page.viewportSize().width, "maximized windows use the full width");
         await titlebar.getByRole("button", { name: "Restore window" }).click();
         await resizeHandles.waitFor({ state: nativeResize ? "hidden" : "visible" });
+        await page.evaluate(() => document.getElementById("dialog-channel").close());
+        await page.waitForFunction(() => document.getElementById("window-titlebar").parentElement.id === "dialog-about");
+        await page.evaluate(() => document.getElementById("dialog-about").close());
+        await page.waitForFunction(() => document.getElementById("window-titlebar").parentElement === document.body);
+        assert.ok(await titlebar.evaluate(element => element.getBoundingClientRect().top === 5), "closing dialogs restores the title bar without shifting the layout");
+        await page.evaluate(() => document.getElementById("dialog-about").showModal());
         await titlebar.getByRole("button", { name: "Close window" }).click();
-        assert.deepEqual(await page.evaluate(() => window.windowActions), [...directions, "minimize", "toggle_maximize", "toggle_maximize", "close"]);
+        assert.deepEqual(await page.evaluate(() => window.windowActions), [...directions, ...directions, "minimize", "toggle_maximize", "toggle_maximize", "close"]);
     }
     assert.deepEqual(errors, []);
     console.log("PASS: window controls, zoom and theme preferences, plot theming, keyboard channel editing, live timing selection, DBC navigation, plot signal, simulation, tabs, trace filters, menus and focus restoration");
