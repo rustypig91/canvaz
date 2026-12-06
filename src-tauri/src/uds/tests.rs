@@ -321,6 +321,25 @@ impl Bus {
     fn snapshot(&self) -> Value {
         serde_json::to_value(self.uds.snapshot()).unwrap()
     }
+
+    fn sent(&mut self, dispatch: &Dispatch, started: Instant, ms: u64) {
+        self.sequence += 1;
+        let at = self.clock.at(ms);
+        dispatch.ticket.complete(at, Ok(()));
+        self.uds.frame(
+            1,
+            &dispatch.frame,
+            FrameBoundary {
+                instance: dispatch.ticket.instance,
+                at,
+                diagnostic: Some(dispatch.ticket.transaction),
+                send_started: Some(started),
+            },
+            self.sequence,
+            100,
+            true,
+        );
+    }
 }
 
 #[test]
@@ -467,6 +486,77 @@ fn passive_partial_and_overlapping_messages_never_become_a_false_match() {
 }
 
 const HISTORY_FOR_TESTS: usize = 256;
+
+#[test]
+fn reply_after_request_callback_is_visible_before_flow_control() {
+    let mut bus = Bus::new();
+    let live = LiveChannel::new(settings(false));
+    let target = config(1, FrameFormat::Classical, false);
+    bus.uds.open(1, live.clone());
+    let id = bus.uds.save_target(None, target.clone(), "CAN".into()).unwrap();
+    bus.uds.read(id, DID).unwrap();
+    let request = bus.uds.take_dispatches().pop().unwrap();
+    let started = live.begin_diagnostic(&request.ticket).unwrap();
+    bus.clock = Clock(started);
+    bus.sent(&request, started, 1);
+
+    // RX can acquire the capture lock before the TX worker releases its ticket.
+    bus.input(1, live.instance, 2, &target, true, DID_FIRST);
+    live.end_diagnostic();
+    let flow = bus.uds.take_dispatches().pop().unwrap();
+    let flow_started = live.begin_diagnostic(&flow.ticket).unwrap();
+    let flow_ms = (flow_started.duration_since(started).as_millis() as u64 + 1).max(3);
+    bus.sent(&flow, flow_started, flow_ms);
+    live.end_diagnostic();
+    bus.input(1, live.instance, flow_ms + 1, &target, true, DID_LAST);
+    bus.uds.tick(bus.clock.at(flow_ms + 2));
+
+    let snapshot = bus.snapshot();
+    assert_eq!(snapshot["reads"][0]["status"], "positive");
+    assert_eq!(snapshot["history"].as_array().unwrap().len(), 2);
+    assert_eq!(snapshot["history"][0]["pairing"], "matched");
+    assert_eq!(snapshot["history"][0]["sequences"], json!([2, 3, 4]));
+}
+
+#[test]
+fn new_read_checks_buffered_response_pending_after_failed_send() {
+    let mut bus = Bus::new();
+    let live = LiveChannel::new(settings(false));
+    let target = config(1, FrameFormat::Classical, false);
+    bus.uds.open(1, live.clone());
+    let id = bus.uds.save_target(None, target.clone(), "CAN".into()).unwrap();
+    let read = bus.uds.read(id, DID).unwrap();
+    let request = bus.uds.take_dispatches().pop().unwrap();
+    bus.clock = Clock(live.begin_diagnostic(&request.ticket).unwrap());
+    bus.uds.cancel(read);
+    bus.input(1, live.instance, 1, &target, true, &[3, 0x7f, 0x22, 0x78]);
+    request.ticket.complete(bus.clock.at(2), Err("Send failed".into()));
+    live.end_diagnostic();
+
+    assert!(bus.uds.read(id, DID).unwrap_err().contains("exchange in progress"));
+    assert_eq!(bus.snapshot()["history"][0]["result"], "pending");
+    bus.input(1, live.instance, 3, &target, true, DID_REPLY);
+    assert!(bus.uds.read(id, DID).is_ok());
+}
+
+#[test]
+fn malformed_overlapping_request_keeps_negative_reply_uncertain() {
+    let mut bus = Bus::new();
+    let live = LiveChannel::new(settings(false));
+    let target = config(1, FrameFormat::Classical, false);
+    bus.uds.open(1, live.clone());
+    bus.uds.save_target(None, target.clone(), "CAN".into()).unwrap();
+    bus.input(1, live.instance, 1, &target, false, &[3, 0x22, 0xf1, 0x90]);
+    bus.input(1, live.instance, 2, &target, false, &[2, 0x22, 0xf1]);
+    bus.input(1, live.instance, 3, &target, true, &[3, 0x7f, 0x22, 0x13]);
+
+    let snapshot = bus.snapshot();
+    assert_eq!(snapshot["history"][0]["result"], "negative");
+    assert_eq!(snapshot["history"][0]["pairing"], "uncertain");
+    assert_eq!(snapshot["history"][0]["request_id"], Value::Null);
+    assert_eq!(snapshot["history"][1]["result"], "incomplete");
+    assert_eq!(snapshot["history"][2]["pairing"], "uncertain");
+}
 
 #[test]
 fn cancelled_reads_hold_the_channel_until_the_driver_finishes() {

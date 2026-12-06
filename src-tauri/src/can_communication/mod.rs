@@ -507,6 +507,7 @@ pub(crate) struct FrameBoundary {
 pub(crate) struct DiagnosticTxState {
     pub started: Option<Instant>,
     pub completed: Option<(Instant, Result<(), String>)>,
+    pub recorded: bool,
     cancelled: bool,
 }
 
@@ -528,6 +529,10 @@ impl DiagnosticTx {
 
     pub fn cancel(&self) {
         self.state.lock().unwrap().cancelled = true;
+    }
+
+    pub fn mark_recorded(&self) {
+        self.state.lock().unwrap().recorded = true;
     }
 
     pub(super) fn begin(&self, now: Instant) -> bool {

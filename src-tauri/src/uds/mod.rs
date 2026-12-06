@@ -331,6 +331,7 @@ impl Uds {
     pub fn read(&mut self, id: u32, read: Read) -> Result<u64, String> {
         let now = Instant::now();
         self.collect_finished();
+        self.flush_completed_sends();
         self.expire_monitor(now);
         let target = self.monitor.targets.get(&id).ok_or("UDS target no longer exists")?;
         let channel = target.config.channel;
@@ -386,28 +387,32 @@ impl Uds {
             },
             data: &raw.data,
         };
-        let pending_send = if local {
-            None
+        let diagnostic = if local {
+            boundary.diagnostic
         } else {
-            self.live
+            self.transactions
                 .get(&channel)
-                .and_then(LiveChannel::diagnostic_in_driver)
-                .filter(|ticket| {
-                    self.transactions.get(&channel).is_some_and(|tx| {
-                        tx.view.id == ticket.transaction && tx.config.response == frame.endpoint && tx.config.format == frame.format
-                    }) && ticket.state().started.is_some_and(|at| at <= boundary.at)
-                })
+                .filter(|tx| tx.config.response == frame.endpoint && tx.config.format == frame.format)
+                .map(|tx| tx.view.id)
         };
+        let in_driver = diagnostic.and_then(|id| {
+            self.live.get(&channel)?.diagnostic_in_driver().filter(|ticket| ticket.transaction == id)
+        });
+        let pending_send = in_driver.as_ref().filter(|ticket| {
+            if local { return false; }
+            let progress = ticket.state();
+            !progress.recorded && progress.started.is_some_and(|at| at <= boundary.at)
+        });
         if let Some(ticket) = pending_send {
             if self
                 .deferred
                 .get(&channel)
-                .is_some_and(|buffer| !Arc::ptr_eq(&buffer.ticket, &ticket))
+                .is_some_and(|buffer| !Arc::ptr_eq(&buffer.ticket, ticket))
             {
                 self.flush_deferred(channel);
             }
             let buffer = self.deferred.entry(channel).or_insert_with(|| Deferred {
-                ticket,
+                ticket: ticket.clone(),
                 frames: Vec::new(),
             });
             if buffer.frames.len() < 600 {
@@ -433,10 +438,10 @@ impl Uds {
             }
             self.monitor.input(&frame);
         }
-        if boundary
-            .diagnostic
-            .is_some_and(|tx| self.deferred.get(&channel).is_some_and(|buffer| buffer.ticket.transaction == tx))
-        {
+        if let Some(ticket) = in_driver.filter(|_| local) {
+            // The TX worker still holds this ticket until the callback returns.
+            // RX can proceed as soon as the monitor has seen the transmission.
+            ticket.mark_recorded();
             self.flush_deferred(channel);
         }
         if let Some(tx) = self.transactions.get_mut(&channel) {
@@ -507,12 +512,7 @@ impl Uds {
         self.transactions.values_mut().filter_map(Transaction::take_dispatch).collect()
     }
 
-    pub fn tick(&mut self, now: Instant) -> (Vec<Dispatch>, Option<Changed>) {
-        for transaction in self.transactions.values_mut() {
-            transaction.tick(now);
-        }
-        let dispatches = self.take_dispatches();
-        self.collect_finished();
+    fn flush_completed_sends(&mut self) {
         let flush: Vec<_> = self
             .deferred
             .iter()
@@ -524,6 +524,15 @@ impl Uds {
         for channel in flush {
             self.flush_deferred(channel);
         }
+    }
+
+    pub fn tick(&mut self, now: Instant) -> (Vec<Dispatch>, Option<Changed>) {
+        for transaction in self.transactions.values_mut() {
+            transaction.tick(now);
+        }
+        let dispatches = self.take_dispatches();
+        self.collect_finished();
+        self.flush_completed_sends();
         self.expire_monitor(now);
         let old_count = self.results.len();
         self.results.retain(|(at, _)| now.saturating_duration_since(*at) < RESULT_AGE);

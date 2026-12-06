@@ -398,6 +398,10 @@ impl Target {
             }
         };
         let result = if incomplete || malformed.is_some() {
+            if direction == Direction::Request && self.pending.is_some() {
+                self.make_uncertain(end, log.history);
+                pairing = Pairing::Uncertain;
+            }
             ResultKind::Incomplete
         } else if direction == Direction::Request {
             decoded = decode::request_fields(&payload);
