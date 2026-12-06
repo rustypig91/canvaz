@@ -441,7 +441,7 @@ impl Uds {
         }
         if let Some(tx) = self.transactions.get_mut(&channel) {
             if boundary.diagnostic == Some(tx.view.id) {
-                tx.sync_send(boundary.at);
+                tx.on_send_success(boundary.at);
             } else {
                 tx.input(&frame);
             }
@@ -466,15 +466,22 @@ impl Uds {
     }
 
     fn collect_finished(&mut self) {
-        self.transactions.retain(|_, transaction| {
+        self.transactions.retain(|channel, transaction| {
             self.changed |= transaction.changed();
-            if let Some(at) = transaction.finished_at {
-                self.results.push_front((at, transaction.view.clone()));
-                self.changed = true;
-                false
-            } else {
-                true
+            let Some(at) = transaction.finished_at else { return true };
+            // A cancelled or expired send can still succeed in the driver. Keep
+            // its endpoint for passive reply ordering and keep the channel busy.
+            if self
+                .live
+                .get(channel)
+                .and_then(LiveChannel::diagnostic_in_driver)
+                .is_some_and(|ticket| ticket.transaction == transaction.view.id)
+            {
+                return true;
             }
+            self.results.push_front((at, transaction.view.clone()));
+            self.changed = true;
+            false
         });
         self.results.truncate(RESULT_LIMIT);
     }

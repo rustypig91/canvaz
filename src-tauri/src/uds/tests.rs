@@ -469,6 +469,64 @@ fn passive_partial_and_overlapping_messages_never_become_a_false_match() {
 const HISTORY_FOR_TESTS: usize = 256;
 
 #[test]
+fn cancelled_reads_hold_the_channel_until_the_driver_finishes() {
+    for success in [true, false] {
+        let mut bus = Bus::new();
+        let live = LiveChannel::new(settings(false));
+        let target = config(1, FrameFormat::Classical, false);
+        bus.uds.open(1, live.clone());
+        let id = bus.uds.save_target(None, target.clone(), "CAN".into()).unwrap();
+        let cancelled = bus.uds.read(id, DID).unwrap();
+        let send = bus.uds.take_dispatches().pop().unwrap();
+        let started = live.begin_diagnostic(&send.ticket).unwrap();
+        bus.clock = Clock(started);
+
+        bus.uds.cancel(cancelled);
+        assert_eq!(bus.snapshot()["reads"][0]["status"], "cancelled");
+        assert_eq!(bus.snapshot()["targets"][0]["busy"], true);
+        assert!(bus.uds.read(id, DID).is_err());
+
+        bus.input(1, live.instance, 2, &target, true, DID_REPLY);
+        assert_eq!(bus.snapshot()["history"], json!([]));
+        let completed = bus.clock.at(3);
+        if success {
+            send.ticket.complete(completed, Ok(()));
+            bus.uds.frame(
+                1,
+                &send.frame,
+                FrameBoundary {
+                    instance: live.instance,
+                    at: completed,
+                    diagnostic: Some(cancelled),
+                    send_started: Some(started),
+                },
+                2,
+                100,
+                true,
+            );
+            let snapshot = bus.snapshot();
+            assert_eq!(snapshot["history"][0]["pairing"], "matched");
+            assert_eq!(snapshot["history"][0]["sequences"], json!([1]));
+            assert_eq!(snapshot["history"][1]["sequences"], json!([2]));
+        } else {
+            send.ticket.complete(completed, Err("Send failed".into()));
+        }
+        live.end_diagnostic();
+        bus.uds.tick(bus.clock.at(4));
+
+        let snapshot = bus.snapshot();
+        assert_eq!(snapshot["reads"][0]["status"], "cancelled");
+        assert_eq!(snapshot["reads"][0]["sent"], success);
+        assert_eq!(snapshot["targets"][0]["busy"], false);
+        if !success {
+            assert_eq!(snapshot["history"].as_array().unwrap().len(), 1);
+            assert_eq!(snapshot["history"][0]["pairing"], "unmatched");
+        }
+        assert!(bus.uds.read(id, DID).is_ok());
+    }
+}
+
+#[test]
 fn overlapping_first_frames_retain_the_prefix_and_sources_without_claiming_reassembly() {
     let mut bus = Bus::new();
     let live = LiveChannel::new(settings(false));

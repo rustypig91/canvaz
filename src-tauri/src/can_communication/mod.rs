@@ -574,6 +574,20 @@ impl LiveChannel {
         self.diagnostic_in_driver.lock().unwrap().clone()
     }
 
+    pub(crate) fn begin_diagnostic(&self, ticket: &Arc<DiagnosticTx>) -> Option<Instant> {
+        let mut in_driver = self.diagnostic_in_driver.lock().unwrap();
+        let started = Instant::now();
+        if !ticket.begin(started) {
+            return None;
+        }
+        *in_driver = Some(ticket.clone());
+        Some(started)
+    }
+
+    pub(crate) fn end_diagnostic(&self) {
+        *self.diagnostic_in_driver.lock().unwrap() = None;
+    }
+
     pub fn enqueue_diagnostic(&self, frame: CanFrame, ticket: Arc<DiagnosticTx>) -> Result<(), String> {
         if ticket.instance != self.instance {
             return Err("Diagnostic send belongs to a previous channel instance".into());
@@ -1010,14 +1024,12 @@ fn tx_loop(
                 }
             };
             let validation = frame.validate_transmit();
-            let started = Instant::now();
-            if let Some(ticket) = ticket.as_ref() {
-                let mut in_driver = live.diagnostic_in_driver.lock().unwrap();
-                if !ticket.begin(started) {
-                    continue;
-                }
-                *in_driver = Some(ticket.clone());
-            }
+            let send_started = if let Some(ticket) = &ticket {
+                let Some(started) = live.begin_diagnostic(ticket) else { continue };
+                Some(started)
+            } else {
+                None
+            };
             let result = validation.and_then(|()| tx.send(&mut frame));
             let at = Instant::now();
             if let Some(ticket) = ticket.as_ref() {
@@ -1026,10 +1038,10 @@ fn tx_loop(
             if result.is_ok() {
                 last_tx_err = None;
                 let diagnostic = ticket.as_ref().map(|ticket| ticket.transaction);
-                on_tx(channel, frame, FrameBoundary { instance: live.instance, at, diagnostic, send_started: diagnostic.map(|_| started) });
+                on_tx(channel, frame, FrameBoundary { instance: live.instance, at, diagnostic, send_started });
             }
             if ticket.is_some() {
-                *live.diagnostic_in_driver.lock().unwrap() = None;
+                live.end_diagnostic();
             } else if let Err(error) = result {
                 if !live.stop.load(Ordering::Acquire) && last_tx_err.as_deref() != Some(error.as_str()) {
                     debug!("TX error on channel {channel}: {error}");

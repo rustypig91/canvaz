@@ -208,6 +208,12 @@ impl Transaction {
         }
     }
 
+    pub fn on_send_success(&mut self, now: Instant) {
+        self.changed |= !self.view.sent;
+        self.view.sent = true;
+        self.sync_send(now);
+    }
+
     pub fn tick(&mut self, now: Instant) {
         self.sync_send(now);
         if self.view.done {
