@@ -882,12 +882,15 @@ body.resizing {
 /* ── Tab bar ─────────────────────────────────────────────────────────────── */
 #tab-bar {
   display: flex;
-  height: var(--tabbar-height);
+  flex-wrap: wrap;
+  min-height: var(--tabbar-height);
   background: var(--bg2);
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
 }
 .tab-btn {
+  min-height: calc(var(--tabbar-height) - 1px);
+  max-width: 100%;
   padding: 0 20px;
   background: none;
   border: none;
@@ -896,6 +899,7 @@ body.resizing {
   cursor: pointer;
   font-size: 13px;
   font-weight: 500;
+  overflow-wrap: anywhere;
   transition: color 0.15s, border-color 0.15s;
 }
 .tab-btn:hover { color: var(--text-strong); background: rgba(var(--overlay-rgb), 0.05); }

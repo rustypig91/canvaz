@@ -222,6 +222,7 @@ test("Stop cancels a Socketcand reconnect and lets capture restart before its re
     const calls = [];
     const h = harness("raw", async (command, args) => {
         calls.push(command);
+        if (command === "uds_stop_capture") return;
         if (command === "open_channel") {
             assert.equal(args.resumeCapture, true);
             assert.equal(args.openAttempt, 1);
@@ -246,7 +247,7 @@ test("Stop cancels a Socketcand reconnect and lets capture restart before its re
     const starting = h.ctx.startApp();
     assert.equal(h.timers.size, 0);
     await Promise.all([stopping, starting]);
-    assert.deepEqual(calls, ["open_channel", "close_channel", "start"]);
+    assert.deepEqual(calls, ["open_channel", "uds_stop_capture", "close_channel", "start"]);
     open.resolve(null);
     await retry;
     assert.equal(h.ch.open, false);

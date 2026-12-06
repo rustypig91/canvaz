@@ -451,6 +451,7 @@ impl From<&str> for CanOpenError {
 // ── Send queue ────────────────────────────────────────────────────────────────
 
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
+static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
 /// Produces the data bytes for one transmission of a periodic entry. Runs on
 /// the TX thread right before each send, so time-varying payloads (signal
@@ -458,7 +459,7 @@ static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 pub type FrameDataSource = Box<dyn FnMut() -> Vec<u8> + Send>;
 
 enum SendEntry {
-    OneShot(CanFrame),
+    OneShot(CanFrame, Option<Arc<DiagnosticTx>>),
     Periodic {
         handle: u64,
         frame: CanFrame,
@@ -494,12 +495,110 @@ impl FrameUpdate {
 
 type SendQueue = Arc<(Mutex<Vec<SendEntry>>, Condvar)>;
 
+#[derive(Clone, Copy)]
+pub(crate) struct FrameBoundary {
+    pub instance: u64,
+    pub at: Instant,
+    pub diagnostic: Option<u64>,
+    pub send_started: Option<Instant>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct DiagnosticTxState {
+    pub started: Option<Instant>,
+    pub completed: Option<(Instant, Result<(), String>)>,
+    cancelled: bool,
+}
+
+pub(crate) struct DiagnosticTx {
+    pub transaction: u64,
+    pub instance: u64,
+    pub deadline: Instant,
+    state: Mutex<DiagnosticTxState>,
+}
+
+impl DiagnosticTx {
+    pub fn new(transaction: u64, instance: u64, deadline: Instant) -> Self {
+        Self { transaction, instance, deadline, state: Mutex::default() }
+    }
+
+    pub fn state(&self) -> DiagnosticTxState {
+        self.state.lock().unwrap().clone()
+    }
+
+    pub fn cancel(&self) {
+        self.state.lock().unwrap().cancelled = true;
+    }
+
+    pub(super) fn begin(&self, now: Instant) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.cancelled || state.started.is_some() || now >= self.deadline {
+            return false;
+        }
+        state.started = Some(now);
+        true
+    }
+
+    pub(super) fn complete(&self, now: Instant, result: Result<(), String>) {
+        self.state.lock().unwrap().completed = Some((now, result));
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct LiveChannel {
+    pub instance: u64,
+    pub settings: ChannelSettings,
+    queue: SendQueue,
+    stop: Arc<AtomicBool>,
+    pending_rx: Arc<Mutex<Option<Instant>>>,
+    diagnostic_in_driver: Arc<Mutex<Option<Arc<DiagnosticTx>>>>,
+}
+
+impl LiveChannel {
+    pub(crate) fn new(settings: ChannelSettings) -> Self {
+        Self {
+            instance: NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
+            settings,
+            queue: Arc::new((Mutex::new(Vec::new()), Condvar::new())),
+            stop: Arc::new(AtomicBool::new(false)),
+            pending_rx: Arc::new(Mutex::new(None)),
+            diagnostic_in_driver: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn pending_rx(&self) -> Option<Instant> {
+        *self.pending_rx.lock().unwrap()
+    }
+
+    pub fn diagnostic_in_driver(&self) -> Option<Arc<DiagnosticTx>> {
+        self.diagnostic_in_driver.lock().unwrap().clone()
+    }
+
+    pub fn enqueue_diagnostic(&self, frame: CanFrame, ticket: Arc<DiagnosticTx>) -> Result<(), String> {
+        if ticket.instance != self.instance {
+            return Err("Diagnostic send belongs to a previous channel instance".into());
+        }
+        self.enqueue_once(frame, Some(ticket))
+    }
+
+    fn enqueue_once(&self, frame: CanFrame, ticket: Option<Arc<DiagnosticTx>>) -> Result<(), String> {
+        validate_channel_frame(self.settings, frame.metadata)?;
+        frame.validate_transmit()?;
+        let (lock, cvar) = &*self.queue;
+        let mut queue = lock.lock().map_err(|_| "Queue lock poisoned".to_string())?;
+        if self.stop.load(Ordering::Acquire) {
+            return Err("Channel is closed".into());
+        }
+        queue.push(SendEntry::OneShot(frame, ticket));
+        cvar.notify_one();
+        Ok(())
+    }
+}
+
 // ── Per-channel open state ────────────────────────────────────────────────────
 
 struct OpenChannel {
-    settings: ChannelSettings,
-    queue: SendQueue,
-    stop: Arc<AtomicBool>,
+    live: LiveChannel,
     rx_thread: JoinHandle<()>,
     tx_thread: JoinHandle<()>,
 }
@@ -509,24 +608,26 @@ struct OpenChannel {
 pub struct Can {
     backend: Box<dyn CanBackend>,
     channels: HashMap<u8, OpenChannel>,
-    on_rx: Arc<dyn Fn(u8, CanFrame) + Send + Sync + 'static>,
-    on_tx: Arc<dyn Fn(u8, CanFrame) + Send + Sync + 'static>,
+    on_rx: FrameCallback,
+    on_tx: FrameCallback,
     /// Called with (channel, error, fatal). `fatal = true` means the RX loop
     /// died and the channel no longer receives; `fatal = false` is a TX send
     /// failure on an otherwise live channel.
-    on_error: Arc<dyn Fn(u8, String, bool) + Send + Sync + 'static>,
+    on_error: ErrorCallback,
     /// Called ~1/s with the controller status on backends that support it.
     on_status: Arc<dyn Fn(u8, BusStatus) + Send + Sync + 'static>,
+    on_open: Box<dyn Fn(u8, LiveChannel) + Send + 'static>,
     admin_password: Option<String>,
 }
 
 impl Can {
     pub fn new(
         backend: impl CanBackend,
-        on_rx: impl Fn(u8, CanFrame) + Send + Sync + 'static,
-        on_tx: impl Fn(u8, CanFrame) + Send + Sync + 'static,
-        on_error: impl Fn(u8, String, bool) + Send + Sync + 'static,
+        on_rx: impl Fn(u8, CanFrame, FrameBoundary) + Send + Sync + 'static,
+        on_tx: impl Fn(u8, CanFrame, FrameBoundary) + Send + Sync + 'static,
+        on_error: impl Fn(u8, String, bool, u64) + Send + Sync + 'static,
         on_status: impl Fn(u8, BusStatus) + Send + Sync + 'static,
+        on_open: impl Fn(u8, LiveChannel) + Send + 'static,
     ) -> Self {
         Self {
             backend: Box::new(backend),
@@ -535,6 +636,7 @@ impl Can {
             on_tx: Arc::new(on_tx),
             on_error: Arc::new(on_error),
             on_status: Arc::new(on_status),
+            on_open: Box::new(on_open),
             admin_password: None,
         }
     }
@@ -598,33 +700,30 @@ impl Can {
 
     pub(crate) fn start_channel(&mut self, channel: u8, settings: ChannelSettings, tx_handle: Box<dyn TxHandle>, rx_handle: Box<dyn RxHandle>) -> u64 {
         debug_assert!(!self.is_open(channel));
-        let queue: SendQueue = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
-        let stop = Arc::new(AtomicBool::new(false));
+        let live = LiveChannel::new(settings);
 
         // Establish the capture clock before either worker can publish frames.
         let started_ms = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as u64;
+        (self.on_open)(channel, live.clone());
         let rx_thread = {
-            let stop = Arc::clone(&stop);
+            let live = live.clone();
             let on_rx = Arc::clone(&self.on_rx);
             let on_error = Arc::clone(&self.on_error);
             let on_status = Arc::clone(&self.on_status);
-            std::thread::spawn(move || rx_loop(rx_handle, stop, channel, on_rx, on_error, on_status))
+            std::thread::spawn(move || rx_loop(rx_handle, live, channel, on_rx, on_error, on_status))
         };
 
         let tx_thread = {
-            let queue = Arc::clone(&queue);
-            let stop = Arc::clone(&stop);
+            let live = live.clone();
             let on_tx = Arc::clone(&self.on_tx);
             let on_error = Arc::clone(&self.on_error);
-            std::thread::spawn(move || tx_loop(tx_handle, queue, stop, channel, on_tx, on_error))
+            std::thread::spawn(move || tx_loop(tx_handle, live, channel, on_tx, on_error))
         };
 
         self.channels.insert(
             channel,
             OpenChannel {
-                settings,
-                queue,
-                stop,
+                live,
                 rx_thread,
                 tx_thread,
             },
@@ -637,12 +736,12 @@ impl Can {
             error!("Attempted to close channel {channel} which is not open");
             format!("Channel {channel} is not open")
         })?;
-        state.stop.store(true, Ordering::Relaxed);
+        state.live.stop.store(true, Ordering::Release);
         let _ = state.rx_thread.join();
         // Synchronize with the TX worker's stop check and entry into the
         // condition wait. RX closes the shared socket before we take the lock.
         {
-            let (lock, cvar) = state.queue.as_ref();
+            let (lock, cvar) = state.live.queue.as_ref();
             let _queue = lock.lock();
             cvar.notify_one();
         }
@@ -657,14 +756,8 @@ impl Can {
 
     /// Enqueue a frame to be sent exactly once.
     pub fn send_once(&self, channel: u8, frame: CanFrame) -> Result<(), String> {
-        self.validate_channel_frame(channel, frame.metadata)?;
-        frame.validate_transmit()?;
         debug!("Enqueuing one-shot frame on channel {channel}: id=0x{:X}", frame.can_id);
-        let q = self.queue(channel)?;
-        let (lock, cvar) = q.as_ref();
-        lock.lock().map_err(|_| "Queue lock poisoned".to_string())?.push(SendEntry::OneShot(frame));
-        cvar.notify_one();
-        Ok(())
+        self.live(channel)?.enqueue_once(frame, None)
     }
 
     /// Enqueue a frame to be sent repeatedly every `period_ms` milliseconds.
@@ -756,29 +849,36 @@ impl Can {
     }
 
     fn validate_channel_frame(&self, channel: u8, metadata: FrameMetadata) -> Result<(), String> {
-        let settings = self.channels.get(&channel).ok_or_else(|| format!("Channel {channel} is not open"))?.settings;
-        if settings.listen_only {
-            return Err("Channel is listen-only — sending is disabled".into());
-        }
-        if metadata.format == FrameFormat::Fd && settings.mode != FrameFormat::Fd {
-            return Err("Enable CAN FD on the channel before sending FD frames".into());
-        }
-        Ok(())
+        validate_channel_frame(self.live(channel)?.settings, metadata)
     }
 
     fn queue(&self, channel: u8) -> Result<&SendQueue, String> {
+        Ok(&self.live(channel)?.queue)
+    }
+
+    fn live(&self, channel: u8) -> Result<&LiveChannel, String> {
         self.channels
             .get(&channel)
-            .map(|s| &s.queue)
+            .map(|s| &s.live)
             .ok_or_else(|| format!("Channel {channel} is not open"))
     }
+}
+
+fn validate_channel_frame(settings: ChannelSettings, metadata: FrameMetadata) -> Result<(), String> {
+    if settings.listen_only {
+        return Err("Channel is listen-only — sending is disabled".into());
+    }
+    if metadata.format == FrameFormat::Fd && settings.mode != FrameFormat::Fd {
+        return Err("Enable CAN FD on the channel before sending FD frames".into());
+    }
+    Ok(())
 }
 
 impl Drop for Can {
     fn drop(&mut self) {
         for state in self.channels.values() {
-            state.stop.store(true, Ordering::Relaxed);
-            state.queue.1.notify_one();
+            state.live.stop.store(true, Ordering::Release);
+            state.live.queue.1.notify_one();
         }
         // Threads will notice the flag and exit on their next iteration;
         // we don't join here to avoid blocking the drop caller.
@@ -789,26 +889,38 @@ impl Drop for Can {
 
 /// How often the RX loop polls the backend for controller status.
 const STATUS_POLL_INTERVAL: Duration = Duration::from_secs(1);
+type FrameCallback = Arc<dyn Fn(u8, CanFrame, FrameBoundary) + Send + Sync>;
+type ErrorCallback = Arc<dyn Fn(u8, String, bool, u64) + Send + Sync>;
+
+enum ReadyTx {
+    Once(CanFrame, Option<Arc<DiagnosticTx>>),
+    Periodic(u64),
+}
 
 fn rx_loop(
     mut rx: Box<dyn RxHandle>,
-    stop: Arc<AtomicBool>,
+    live: LiveChannel,
     channel: u8,
-    on_rx: Arc<dyn Fn(u8, CanFrame) + Send + Sync>,
-    on_error: Arc<dyn Fn(u8, String, bool) + Send + Sync>,
+    on_rx: FrameCallback,
+    on_error: ErrorCallback,
     on_status: Arc<dyn Fn(u8, BusStatus) + Send + Sync>,
 ) {
     let mut last_status_poll = Instant::now();
-    while !stop.load(Ordering::Relaxed) {
+    while !live.stop.load(Ordering::Acquire) {
         match rx.receive(50) {
-            Ok(Some(frame)) => on_rx(channel, frame),
+            Ok(Some(frame)) => {
+                let at = Instant::now();
+                *live.pending_rx.lock().unwrap() = Some(at);
+                on_rx(channel, frame, FrameBoundary { instance: live.instance, at, diagnostic: None, send_started: None });
+                *live.pending_rx.lock().unwrap() = None;
+            }
             Ok(None) => {}
             Err(e) => {
-                if stop.load(Ordering::Relaxed) { break; }
+                if live.stop.load(Ordering::Acquire) { break; }
                 error!("RX error on channel {channel}: {e}");
                 // Fatal: this loop is the channel's only receive path, so the
                 // channel is dead from here on — let the app surface it.
-                on_error(channel, e, true);
+                on_error(channel, e, true, live.instance);
                 break;
             }
         }
@@ -826,39 +938,18 @@ fn rx_loop(
 
 fn tx_loop(
     mut tx: Box<dyn TxHandle>,
-    queue: SendQueue,
-    stop: Arc<AtomicBool>,
+    live: LiveChannel,
     channel: u8,
-    on_tx: Arc<dyn Fn(u8, CanFrame) + Send + Sync>,
-    on_error: Arc<dyn Fn(u8, String, bool) + Send + Sync>,
+    on_tx: FrameCallback,
+    on_error: ErrorCallback,
 ) {
-    let (lock, cvar) = &*queue;
+    let (lock, cvar) = &*live.queue;
     // Report a TX failure once per distinct error, re-arming after a successful
     // send — a bus-off makes every periodic send fail, and one event per queued
     // frame per tick would flood the app.
     let mut last_tx_err: Option<String> = None;
-    let mut report_tx = |result: Result<(), String>, f: CanFrame| match result {
-        Ok(()) => {
-            last_tx_err = None;
-            on_tx(channel, f);
-        }
-        Err(e) if !stop.load(Ordering::Relaxed) => {
-            // Debug, not error: TX failures are continuously visible in the
-            // bus-stats footer (bus state, error counters), and a failing bus
-            // would otherwise flood the user-facing log via periodic sends.
-            debug!("TX error on channel {channel}: {e}");
-            if last_tx_err.as_deref() != Some(e.as_str()) {
-                on_error(channel, e.clone(), false);
-                last_tx_err = Some(e);
-            }
-        }
-        Err(_) => {}
-    };
-    loop {
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
-
+    let mut ready = Vec::new();
+    while !live.stop.load(Ordering::Acquire) {
         let now = Instant::now();
         let mut next_deadline: Option<Instant> = None;
 
@@ -867,29 +958,16 @@ fn tx_loop(
             Err(_) => break,
         };
         let mut i = 0;
-        while i < q.len() && !stop.load(Ordering::Relaxed) {
+        while i < q.len() {
             match &mut q[i] {
-                SendEntry::OneShot(_) => {
-                    if let SendEntry::OneShot(mut f) = q.remove(i) {
-                        let r = f.validate_transmit().and_then(|()| tx.send(&mut f));
-                        report_tx(r, f);
+                SendEntry::OneShot(..) => {
+                    if let SendEntry::OneShot(frame, ticket) = q.remove(i) {
+                        ready.push(ReadyTx::Once(frame, ticket));
                     }
                 }
-                SendEntry::Periodic {
-                    frame,
-                    period_ms,
-                    next,
-                    source,
-                    ..
-                } => {
+                SendEntry::Periodic { handle, next, .. } => {
                     if now >= *next {
-                        if let Some(src) = source {
-                            frame.data = src();
-                        }
-                        let mut f = frame.clone();
-                        *next = now + Duration::from_millis(*period_ms);
-                        let r = f.validate_transmit().and_then(|()| tx.send(&mut f));
-                        report_tx(r, f);
+                        ready.push(ReadyTx::Periodic(*handle));
                     }
                     next_deadline = Some(match next_deadline {
                         Some(t) => t.min(*next),
@@ -900,15 +978,66 @@ fn tx_loop(
             }
         }
 
-        if stop.load(Ordering::Relaxed) { break; }
-
-        // Sleep until the next periodic deadline, or up to 1 s if there are
-        // none. notify_one() in send_once/add_periodic/close wakes us early
-        // when new work arrives or the channel is shutting down.
-        let timeout = next_deadline
-            .map(|t| t.saturating_duration_since(Instant::now()))
-            .unwrap_or(Duration::from_secs(1));
-        let _ = cvar.wait_timeout(q, timeout);
+        if ready.is_empty() {
+            if live.stop.load(Ordering::Acquire) { break; }
+            let timeout = next_deadline
+                .map(|t| t.saturating_duration_since(Instant::now()))
+                .unwrap_or(Duration::from_secs(1));
+            let _ = cvar.wait_timeout(q, timeout);
+            continue;
+        }
+        // Driver calls and callbacks must not hold the queue lock.
+        drop(q);
+        for ready in ready.drain(..) {
+            if live.stop.load(Ordering::Acquire) { break; }
+            let (mut frame, ticket) = match ready {
+                ReadyTx::Once(frame, ticket) => (frame, ticket),
+                ReadyTx::Periodic(handle) => {
+                    let Ok(mut queue) = lock.lock() else { break };
+                    let Some(frame) = queue.iter_mut().find_map(|entry| match entry {
+                        SendEntry::Periodic { handle: current, frame, period_ms, next, source }
+                            if *current == handle && now >= *next =>
+                        {
+                            if let Some(source) = source {
+                                frame.data = source();
+                            }
+                            *next = now + Duration::from_millis(*period_ms);
+                            Some(frame.clone())
+                        }
+                        _ => None,
+                    }) else { continue };
+                    (frame, None)
+                }
+            };
+            let validation = frame.validate_transmit();
+            let started = Instant::now();
+            if let Some(ticket) = ticket.as_ref() {
+                let mut in_driver = live.diagnostic_in_driver.lock().unwrap();
+                if !ticket.begin(started) {
+                    continue;
+                }
+                *in_driver = Some(ticket.clone());
+            }
+            let result = validation.and_then(|()| tx.send(&mut frame));
+            let at = Instant::now();
+            if let Some(ticket) = ticket.as_ref() {
+                ticket.complete(at, result.clone());
+            }
+            if result.is_ok() {
+                last_tx_err = None;
+                let diagnostic = ticket.as_ref().map(|ticket| ticket.transaction);
+                on_tx(channel, frame, FrameBoundary { instance: live.instance, at, diagnostic, send_started: diagnostic.map(|_| started) });
+            }
+            if ticket.is_some() {
+                *live.diagnostic_in_driver.lock().unwrap() = None;
+            } else if let Err(error) = result {
+                if !live.stop.load(Ordering::Acquire) && last_tx_err.as_deref() != Some(error.as_str()) {
+                    debug!("TX error on channel {channel}: {error}");
+                    on_error(channel, error.clone(), false, live.instance);
+                    last_tx_err = Some(error);
+                }
+            }
+        }
     }
     tx.close();
 }
@@ -978,25 +1107,27 @@ mod tests {
             }
             fn close(&mut self) {}
         }
-        let stop = Arc::new(AtomicBool::new(false));
-        let error_stop = stop.clone();
+        let live = LiveChannel::new(ChannelSettings {
+            mode: FrameFormat::Fd, bitrate: 500_000, data_bitrate: None, timing: Default::default(), listen_only: false,
+        });
+        let error_stop = live.stop.clone();
         let mut fd = frame(1, false, 8);
         fd.metadata = FrameMetadata::fd(false, false);
-        let queue = Arc::new((Mutex::new(vec![SendEntry::Periodic {
+        live.queue.0.lock().unwrap().push(SendEntry::Periodic {
             handle: 1,
             frame: fd,
             period_ms: 1,
             next: Instant::now(),
             source: Some(Box::new(|| vec![0; 9])),
-        }]), Condvar::new()));
-        tx_loop(Box::new(NoSend), queue, stop.clone(), 0,
-            Arc::new(|_, _| panic!("invalid payload reported as transmitted")),
-            Arc::new(move |_, error, fatal| {
+        });
+        tx_loop(Box::new(NoSend), live.clone(), 0,
+            Arc::new(|_, _, _| panic!("invalid payload reported as transmitted")),
+            Arc::new(move |_, error, fatal, _| {
                 assert!(error.contains("CAN FD payload length"));
                 assert!(!fatal);
                 error_stop.store(true, Ordering::Relaxed);
             }));
-        assert!(stop.load(Ordering::Relaxed));
+        assert!(live.stop.load(Ordering::Relaxed));
     }
 
     struct UnusedBackend;
@@ -1008,20 +1139,22 @@ mod tests {
 
     #[test]
     fn invalid_updates_leave_the_previous_periodic_entry_intact() {
-        let mut can = Can::new(UnusedBackend, |_, _| {}, |_, _| {}, |_, _, _| {}, |_, _| {});
-        let queue = Arc::new((Mutex::new(vec![]), Condvar::new()));
+        let mut can = Can::new(UnusedBackend, |_, _, _| {}, |_, _, _| {}, |_, _, _, _| {}, |_, _| {}, |_, _| {});
+        let live = LiveChannel::new(ChannelSettings {
+            mode: FrameFormat::Classical, bitrate: 500_000, data_bitrate: None, timing: Default::default(), listen_only: false,
+        });
+        let queue = live.queue.clone();
         can.channels.insert(0, OpenChannel {
-            settings: ChannelSettings { mode: FrameFormat::Classical, bitrate: 500_000, data_bitrate: None, timing: Default::default(), listen_only: false },
-            queue: queue.clone(), stop: Arc::new(AtomicBool::new(false)),
+            live,
             rx_thread: std::thread::spawn(|| {}), tx_thread: std::thread::spawn(|| {}),
         });
         let mut fd = frame(0x123, true, 64);
         fd.metadata = FrameMetadata::fd(true, false);
         assert!(can.send_once(0, fd.clone()).is_err());
-        can.channels.get_mut(&0).unwrap().settings.mode = FrameFormat::Fd;
-        can.channels.get_mut(&0).unwrap().settings.listen_only = true;
+        can.channels.get_mut(&0).unwrap().live.settings.mode = FrameFormat::Fd;
+        can.channels.get_mut(&0).unwrap().live.settings.listen_only = true;
         assert!(can.add_periodic(0, fd.clone(), 100, None).unwrap_err().contains("listen-only"));
-        can.channels.get_mut(&0).unwrap().settings.listen_only = false;
+        can.channels.get_mut(&0).unwrap().live.settings.listen_only = false;
         assert!(can.send_once(0, frame(0x800, false, 1)).is_err());
         assert!(can.add_periodic(0, frame(1, false, 1), 0, None).is_err());
         assert!(queue.0.lock().unwrap().is_empty());
@@ -1059,5 +1192,65 @@ mod tests {
             _ => panic!("expected updated periodic entry"),
         }
         can.close(0).unwrap();
+    }
+
+    #[test]
+    fn cancelled_and_expired_diagnostic_sends_never_reach_a_busy_driver() {
+        use std::sync::mpsc;
+
+        struct Driver {
+            writes: mpsc::Sender<u32>,
+            release: mpsc::Receiver<()>,
+        }
+
+        impl TxHandle for Driver {
+            fn send(&mut self, frame: &mut CanFrame) -> Result<(), String> {
+                self.writes.send(frame.can_id).unwrap();
+                if frame.can_id == 1 {
+                    self.release.recv_timeout(Duration::from_secs(2)).unwrap();
+                }
+                Ok(())
+            }
+
+            fn close(&mut self) {}
+        }
+
+        let live = LiveChannel::new(ChannelSettings {
+            mode: FrameFormat::Fd, bitrate: 500_000, data_bitrate: None, timing: Default::default(), listen_only: false,
+        });
+        let (writes, observed) = mpsc::channel();
+        let (unblock, release) = mpsc::channel();
+        let (captured, rows) = mpsc::channel();
+        let worker = {
+            let live = live.clone();
+            std::thread::spawn(move || tx_loop(Box::new(Driver { writes, release }), live, 0,
+                Arc::new(move |_, frame, boundary| captured.send((frame.can_id, boundary.diagnostic)).unwrap()),
+                Arc::new(|_, error, _, _| panic!("Unexpected TX error: {error}")),
+            ))
+        };
+        let wait = Duration::from_secs(2);
+        live.enqueue_once(frame(1, false, 1), None).unwrap();
+        assert_eq!(observed.recv_timeout(wait).unwrap(), 1);
+        assert!(live.queue.0.try_lock().is_ok());
+        let cancelled = Arc::new(DiagnosticTx::new(2, live.instance, Instant::now() + wait));
+        live.enqueue_diagnostic(frame(2, false, 1), cancelled.clone()).unwrap();
+        cancelled.cancel();
+        let expired = Arc::new(DiagnosticTx::new(3, live.instance, Instant::now()));
+        live.enqueue_diagnostic(frame(3, false, 1), expired.clone()).unwrap();
+        let valid = Arc::new(DiagnosticTx::new(4, live.instance, Instant::now() + wait));
+        live.enqueue_diagnostic(frame(4, false, 1), valid.clone()).unwrap();
+        unblock.send(()).unwrap();
+        assert_eq!(observed.recv_timeout(wait).unwrap(), 4);
+        assert_eq!(rows.recv_timeout(wait).unwrap(), (1, None));
+        assert_eq!(rows.recv_timeout(wait).unwrap(), (4, Some(4)));
+        assert!(cancelled.state().started.is_none());
+        assert!(expired.state().started.is_none());
+        assert!(matches!(valid.state().completed, Some((_, Ok(())))));
+        {
+            let _queue = live.queue.0.lock().unwrap();
+            live.stop.store(true, Ordering::Release);
+            live.queue.1.notify_one();
+        }
+        worker.join().unwrap();
     }
 }

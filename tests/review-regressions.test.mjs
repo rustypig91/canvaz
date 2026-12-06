@@ -1625,7 +1625,7 @@ test("stopping capture fills in the final frames before freezing Append Trace", 
     });
 
     await ctx.finishStoppingCapture();
-    assert.deepEqual(calls, ["close_channel", "get_frames", "render"]);
+    assert.deepEqual(calls, ["uds_stop_capture", "close_channel", "get_frames", "render"]);
     assert.deepEqual(Array.from(ctx.traceLocalBuffer, entry => entry.sequence), [2, 1]);
 });
 
@@ -1646,6 +1646,7 @@ for (const connected of [true, false]) test(connected
         rebindChannelPlots() {}, updateSimTxStatus() {}, updatePauseViewBtn() {}, stopBusStatsPoll() {}, renderChannelList() {},
         invoke(command, args) {
             if (command === "open_channel") return openReply.promise;
+            if (command === "uds_stop_capture") return Promise.resolve();
             assert.equal(command, "close_channel");
             assert.equal(args.socketcandAttempt, 1);
             return closeReply.promise;

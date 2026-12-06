@@ -1,0 +1,437 @@
+use super::*;
+use crate::can_communication::{ChannelSettings, FrameMetadata};
+use serde_json::{json, Value};
+
+fn settings(listen_only: bool) -> ChannelSettings {
+    ChannelSettings {
+        mode: FrameFormat::Fd,
+        bitrate: 500_000,
+        data_bitrate: Some(2_000_000),
+        timing: Default::default(),
+        listen_only,
+    }
+}
+
+fn config(channel: u32, format: FrameFormat, extended: bool) -> TargetConfig {
+    TargetConfig {
+        name: format!("ECU {channel}"),
+        channel,
+        format,
+        timing: Timing::default(),
+        enabled_at: Instant::now(),
+        request: Endpoint { id: 0x7e0, extended },
+        response: Endpoint { id: 0x7e8, extended },
+    }
+}
+
+struct Clock(Instant);
+
+impl Clock {
+    fn new() -> Self {
+        Self(Instant::now() + Duration::from_millis(10))
+    }
+    fn at(&self, ms: u64) -> Instant {
+        self.0 + Duration::from_millis(ms)
+    }
+}
+
+fn receive(tx: &mut Transaction, clock: &Clock, ms: u64, data: &[u8]) {
+    tx.input(&Input {
+        channel: tx.config.channel,
+        endpoint: tx.config.response,
+        format: FrameFormat::Classical,
+        stamp: Stamp {
+            at: clock.at(ms),
+            timestamp_ms: 0,
+            sequence: ms,
+            local: false,
+            send_started: None,
+        },
+        data,
+    });
+}
+
+fn read_transaction(clock: &Clock, read: Read) -> (Transaction, Arc<DiagnosticTx>) {
+    let mut target = config(1, FrameFormat::Classical, true);
+    target.timing.padding = Some(0xcc);
+    let live = LiveChannel::new(settings(false));
+    let mut tx = Transaction::new(1, 1, target, live, read, clock.at(0));
+    let dispatch = tx.take_dispatch().unwrap();
+    assert_eq!(dispatch.frame.can_id, 0x7e0);
+    assert!(dispatch.frame.is_extended);
+    assert_eq!(dispatch.frame.metadata.format, FrameFormat::Classical);
+    assert_eq!(dispatch.frame.data[0], 3);
+    assert_eq!(&dispatch.frame.data[1..4], read.payload());
+    assert_eq!(&dispatch.frame.data[4..], &[0xcc; 4]);
+    (tx, dispatch.ticket)
+}
+
+const DID: Read = Read::Did { did: 0xf190 };
+const DID_REPLY: &[u8] = &[4, 0x62, 0xf1, 0x90, 0x41, 0xcc, 0xcc, 0xcc];
+const DID_FIRST: &[u8] = &[0x10, 10, 0x62, 0xf1, 0x90, 0x41, 0x42, 0x43];
+const DID_LAST: &[u8] = &[0x21, 0x44, 0x45, 0x46, 0x47, 0xcc, 0xcc, 0xcc];
+
+#[test]
+fn p2_and_p2_star_use_send_and_receive_boundaries_and_accept_fast_segmented_replies() {
+    let clock = Clock::new();
+    let (mut tx, send) = read_transaction(&clock, DID);
+    receive(&mut tx, &clock, 49, DID_REPLY);
+    assert!(send.begin(clock.at(50)));
+    receive(&mut tx, &clock, 49, DID_REPLY);
+    receive(&mut tx, &clock, 55, &[3, 0x7f, 0x22, 0x78]);
+    assert!(!tx.view.done);
+    send.complete(clock.at(80), Ok(()));
+    tx.tick(clock.at(100));
+    assert_eq!(serde_json::to_value(&tx.view).unwrap()["status"], "response_pending");
+    receive(&mut tx, &clock, 5_000, &[3, 0x7f, 0x22, 0x78]);
+    receive(&mut tx, &clock, 9_999, DID_FIRST);
+    let flow = tx.take_dispatch().unwrap();
+    assert_eq!(flow.frame.data, [0x30, 0, 0, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc]);
+    assert_eq!(flow.frame.can_id, 0x7e0);
+    assert!(flow.frame.is_extended);
+    assert!(flow.ticket.begin(clock.at(10_001)));
+    receive(&mut tx, &clock, 10_000, DID_LAST);
+    receive(&mut tx, &clock, 10_003, DID_LAST);
+    assert!(!tx.view.done);
+    flow.ticket.complete(clock.at(10_010), Ok(()));
+    tx.tick(clock.at(10_020));
+    assert!(tx.view.status == Status::Positive);
+    assert_eq!(tx.view.reply, [0x62, 0xf1, 0x90, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47]);
+}
+
+#[test]
+fn late_and_unrelated_first_frames_cannot_generate_flow_control() {
+    let clock = Clock::new();
+    let (mut tx, send) = read_transaction(&clock, DID);
+    assert!(send.begin(clock.at(30)));
+    send.complete(clock.at(40), Ok(()));
+    receive(&mut tx, &clock, 1039, &[0x10, 10, 0x62, 0xf1, 0x91, 1, 2, 3]);
+    receive(&mut tx, &clock, 1040, DID_FIRST);
+    assert!(tx.take_dispatch().is_none());
+    tx.tick(clock.at(1040));
+    assert!(tx.view.status == Status::ResponseTimeout);
+
+    let (mut tx, send) = read_transaction(&clock, DID);
+    assert!(send.begin(clock.at(30)));
+    send.complete(clock.at(40), Ok(()));
+    receive(&mut tx, &clock, 1039, DID_FIRST);
+    let flow = tx.take_dispatch().unwrap();
+    assert!(flow.ticket.begin(clock.at(1042)));
+    flow.ticket.complete(clock.at(1050), Ok(()));
+    tx.tick(clock.at(2049));
+    assert!(tx.view.status == Status::Receiving);
+    tx.tick(clock.at(2050));
+    assert!(tx.view.status == Status::Stalled);
+}
+
+#[test]
+fn early_rx_cannot_hide_a_tx_failure_and_queued_sends_expire() {
+    let clock = Clock::new();
+    let (mut tx, send) = read_transaction(&clock, DID);
+    assert!(send.begin(clock.at(30)));
+    receive(&mut tx, &clock, 31, DID_REPLY);
+    send.complete(clock.at(40), Err("driver rejected frame".into()));
+    tx.tick(clock.at(42));
+    assert!(tx.view.status == Status::TxFailure);
+    assert!(tx.view.reply.is_empty());
+
+    let (mut tx, send) = read_transaction(&clock, DID);
+    tx.tick(clock.at(15_000));
+    assert!(tx.view.status == Status::OverallExpired);
+    assert!(!send.begin(clock.at(15_001)));
+
+    let (mut tx, send) = read_transaction(&clock, DID);
+    assert!(send.begin(clock.at(30)));
+    send.complete(clock.at(40), Ok(()));
+    receive(&mut tx, &clock, 51, DID_FIRST);
+    let flow = tx.take_dispatch().unwrap();
+    tx.tick(clock.at(1051));
+    assert!(tx.view.status == Status::TxFailure);
+    assert!(!flow.ticket.begin(clock.at(1052)));
+}
+
+#[test]
+fn repeated_pending_and_ongoing_transfers_share_the_original_overall_deadline() {
+    let clock = Clock::new();
+    for finish_with_ff in [false, true] {
+        let (mut tx, send) = read_transaction(&clock, DID);
+        assert!(send.begin(clock.at(30)));
+        send.complete(clock.at(50), Ok(()));
+        for ms in [500, 5000, 9950, 14_900] {
+            receive(&mut tx, &clock, ms, &[3, 0x7f, 0x22, 0x78]);
+        }
+        if finish_with_ff {
+            receive(&mut tx, &clock, 14_950, DID_FIRST);
+            let flow = tx.take_dispatch().unwrap();
+            assert!(flow.ticket.begin(clock.at(14_965)));
+            flow.ticket.complete(clock.at(14_970), Ok(()));
+            receive(&mut tx, &clock, 15_000, DID_LAST);
+        }
+        tx.tick(clock.at(15_000));
+        assert!(tx.view.status == Status::OverallExpired);
+    }
+}
+
+#[test]
+fn decodes_empty_and_populated_dtcs_and_distinguishes_bad_payload_and_terminal_nrc() {
+    let clock = Clock::new();
+    for (reply, result, decoded) in [
+        (
+            &[3, 0x59, 2, 0xaa][..],
+            "positive",
+            json!({"kind":"dtc_data", "subfunction":2, "availability":170, "records":[]}),
+        ),
+        (
+            &[7, 0x59, 2, 0xaa, 0x12, 0x34, 0x56, 8],
+            "positive",
+            json!({"kind":"dtc_data", "subfunction":2, "availability":170, "records":[{"code":0x123456, "status":8}]}),
+        ),
+        (&[4, 0x59, 2, 0xaa, 0], "malformed", Value::Null),
+        (
+            &[3, 0x7f, 0x19, 0x31],
+            "negative",
+            json!({"kind":"negative", "code":49, "name":"Request out of range"}),
+        ),
+    ] {
+        let (mut tx, send) = read_transaction(&clock, Read::Dtcs { mask: 8 });
+        assert!(send.begin(clock.at(30)));
+        send.complete(clock.at(40), Ok(()));
+        receive(&mut tx, &clock, 49, &[3, 0x59, 0x03, 0x00]);
+        assert!(!tx.view.done);
+        receive(&mut tx, &clock, 50, reply);
+        let view = serde_json::to_value(&tx.view).unwrap();
+        assert_eq!(view["status"], result);
+        assert_eq!(view["decoded"], decoded);
+    }
+    let (mut tx, send) = read_transaction(&clock, DID);
+    assert!(send.begin(clock.at(30)));
+    send.complete(clock.at(40), Ok(()));
+    receive(&mut tx, &clock, 50, &[3, 0x62, 0xf1, 0x90]);
+    assert!(tx.view.status == Status::Malformed);
+    assert_eq!(tx.view.reply, [0x62, 0xf1, 0x90]);
+}
+
+struct Bus {
+    uds: Uds,
+    clock: Clock,
+    sequence: u64,
+}
+
+impl Bus {
+    fn new() -> Self {
+        Self {
+            uds: Uds::default(),
+            clock: Clock::new(),
+            sequence: 0,
+        }
+    }
+
+    fn input(&mut self, channel: u32, instance: u64, ms: u64, target: &TargetConfig, response: bool, data: &[u8]) {
+        self.sequence += 1;
+        let endpoint = if response { target.response } else { target.request };
+        let raw = CanFrame {
+            metadata: FrameMetadata {
+                format: target.format,
+                ..Default::default()
+            },
+            can_id: endpoint.id,
+            is_extended: endpoint.extended,
+            data: data.to_vec(),
+            timestamp_ms: Some(100),
+            error: None,
+        };
+        self.uds.frame(
+            channel,
+            &raw,
+            FrameBoundary {
+                instance,
+                at: self.clock.at(ms),
+                diagnostic: None,
+                send_started: None,
+            },
+            self.sequence,
+            100,
+            false,
+        );
+    }
+
+    fn snapshot(&self) -> Value {
+        serde_json::to_value(self.uds.snapshot()).unwrap()
+    }
+}
+
+#[test]
+fn monitor_matches_channel_width_frame_format_and_both_transport_directions() {
+    let mut bus = Bus::new();
+    let a = LiveChannel::new(settings(false));
+    let b = LiveChannel::new(settings(true));
+    bus.uds.open(1, a.clone());
+    bus.uds.open(2, b.clone());
+    let classic = config(1, FrameFormat::Classical, false);
+    let fd = config(2, FrameFormat::Fd, true);
+    let other = config(2, FrameFormat::Classical, false);
+    bus.uds.save_target(None, classic.clone(), "mixed".into()).unwrap();
+    bus.uds.save_target(None, fd.clone(), "remote".into()).unwrap();
+    bus.uds.save_target(None, other.clone(), "remote".into()).unwrap();
+    bus.input(1, a.instance, 1, &fd, false, &[0, 8, 0x22, 1, 2, 3, 4, 5, 6, 7, 0, 0]);
+    bus.input(2, b.instance, 2, &other, true, DID_REPLY);
+    bus.input(1, a.instance, 3, &classic, false, &[3, 0x22, 0xf1, 0x90]);
+    bus.input(
+        2,
+        b.instance,
+        4,
+        &fd,
+        false,
+        &[0x10, 13, 0x22, 0xf1, 0x01, 0xf1, 0x02, 0xf1, 0x03, 0xf1, 0x04, 0xf1],
+    );
+    bus.input(1, a.instance, 5, &classic, true, DID_FIRST);
+    bus.input(2, b.instance, 6, &fd, true, &[0x31, 0, 0]);
+    bus.input(2, b.instance, 7, &fd, true, &[0x30, 1, 0]);
+    bus.input(2, b.instance, 8, &fd, false, &[0x21, 0x05, 0xf1, 0x06, 0xcc]);
+    bus.input(1, a.instance, 9, &classic, false, &[0x30, 0, 0]);
+    bus.input(1, a.instance, 10, &classic, true, DID_LAST);
+    bus.input(2, b.instance, 11, &fd, true, &[0, 8, 0x62, 0xf1, 0x01, 1, 2, 3, 4, 5, 0, 0]);
+    assert!(bus.uds.tick(bus.clock.at(11)).0.is_empty());
+
+    let snapshot = bus.snapshot();
+    let history = snapshot["history"].as_array().unwrap();
+    assert_eq!(history.len(), 5);
+    assert_eq!(history[0]["decoded"]["kind"], "did_header");
+    assert_eq!(history[1]["sequences"], json!([5, 9, 10]));
+    assert_eq!(history[1]["decoded"]["data"], json!([65, 66, 67, 68, 69, 70, 71]));
+    assert_eq!(history[1]["pairing"], "matched");
+    assert_eq!(history[1]["latency_ms"], 2.0);
+    assert_eq!(history[2]["sequences"], json!([4, 6, 7, 8]));
+    assert_eq!(history[3]["pairing"], "matched");
+    assert_eq!(history[4]["pairing"], "unmatched");
+    assert!(bus.uds.read(3, DID).unwrap_err().contains("listen-only"));
+}
+
+#[test]
+fn passive_partial_and_overlapping_messages_never_become_a_false_match() {
+    let mut bus = Bus::new();
+    let channel = LiveChannel::new(settings(false));
+    bus.uds.open(1, channel.clone());
+    let target = config(1, FrameFormat::Classical, false);
+    let id = bus.uds.save_target(None, target.clone(), "CAN".into()).unwrap();
+    let instance = channel.instance;
+    bus.input(1, instance, 1, &target, true, DID_REPLY);
+    bus.input(1, instance, 2, &target, true, DID_FIRST);
+    bus.input(1, instance, 3, &target, false, &[0x32, 0, 0]);
+    bus.input(1, instance, 4, &target, true, DID_LAST);
+    bus.input(1, instance, 5, &target, true, &[0x10, 0, 0, 0, 0x10, 0, 0x62, 0xf1]);
+    bus.uds.tick(bus.clock.at(6000));
+    bus.input(1, instance, 6001, &target, false, &[3, 0x22, 0xf1, 0x90]);
+    assert!(bus.uds.read(id, DID).unwrap_err().contains("progress"));
+    bus.input(1, instance, 6002, &target, false, &[3, 0x22, 0xf1, 0x90]);
+    bus.input(1, instance, 6003, &target, true, DID_REPLY);
+    let snapshot = bus.snapshot();
+    let history = snapshot["history"].as_array().unwrap();
+    assert_eq!(history[0]["pairing"], "uncertain");
+    assert_eq!(history[0]["latency_ms"], Value::Null);
+    assert_eq!(history[3]["detail"], "ISO-TP payload exceeds 4095 bytes");
+    assert_eq!(history[4]["result"], "incomplete");
+    assert_eq!(history[5]["sequences"], json!([2, 3]));
+    assert_eq!(history[6]["result"], "positive");
+    assert_eq!(history[6]["pairing"], "unmatched");
+    for at in 7000..7300 {
+        bus.input(1, instance, at, &target, true, &[2, 0x70, 0xde]);
+    }
+    assert_eq!(bus.snapshot()["history"].as_array().unwrap().len(), HISTORY_FOR_TESTS);
+    bus.uds.tick(bus.clock.at(308_000));
+    assert!(bus.snapshot()["history"].as_array().unwrap().is_empty());
+}
+
+const HISTORY_FOR_TESTS: usize = 256;
+
+#[test]
+fn overlapping_first_frames_retain_the_prefix_and_sources_without_claiming_reassembly() {
+    let mut bus = Bus::new();
+    let live = LiveChannel::new(settings(false));
+    bus.uds.open(1, live.clone());
+    let target = config(1, FrameFormat::Classical, false);
+    bus.uds.save_target(None, target.clone(), "CAN".into()).unwrap();
+    bus.input(1, live.instance, 1, &target, true, DID_FIRST);
+    bus.input(1, live.instance, 2, &target, true, &[0x10, 10, 0x62, 0xf1, 0x91, 1, 2, 3]);
+    bus.input(1, live.instance, 3, &target, false, &[0x30, 0, 0]);
+    bus.input(1, live.instance, 4, &target, true, DID_LAST);
+    let view = bus.snapshot();
+    assert_eq!(view["history"][0]["pairing"], "uncertain");
+    assert_eq!(view["history"][0]["result"], "incomplete");
+    assert_eq!(view["history"][0]["payload"], json!([0x62, 0xf1, 0x91, 1, 2, 3]));
+    assert_eq!(view["history"][0]["sequences"], json!([2, 3, 4]));
+    assert_eq!(view["history"][1]["result"], "incomplete");
+}
+
+#[test]
+fn orphaned_response_pending_marks_the_pair_busy_until_a_terminal_reply() {
+    let mut bus = Bus::new();
+    let live = LiveChannel::new(settings(false));
+    bus.uds.open(1, live.clone());
+    let target = config(1, FrameFormat::Classical, false);
+    let id = bus.uds.save_target(None, target.clone(), "CAN".into()).unwrap();
+    bus.input(1, live.instance, 1, &target, true, &[3, 0x7f, 0x22, 0x78]);
+    assert!(bus.uds.read(id, DID).unwrap_err().contains("progress"));
+    assert_eq!(bus.snapshot()["history"][0]["pairing"], "unmatched");
+    bus.input(1, live.instance, 2, &target, true, DID_REPLY);
+    assert!(bus.uds.read(id, DID).is_ok());
+}
+
+#[test]
+fn passive_flow_control_blocks_and_wait_keep_the_exact_capture_sequences() {
+    let mut bus = Bus::new();
+    let channel = LiveChannel::new(settings(false));
+    bus.uds.open(1, channel.clone());
+    let target = config(1, FrameFormat::Classical, false);
+    bus.uds.save_target(None, target.clone(), "CAN".into()).unwrap();
+    let frames: &[(bool, &[u8])] = &[
+        (false, &[3, 0x22, 0xf1, 0x90]),
+        (true, &[0x10, 26, 0x62, 0xf1, 0x90, 1, 2, 3]),
+        (false, &[0x30, 1, 5]),
+        (true, &[0x21, 4, 5, 6, 7, 8, 9, 10]),
+        (false, &[0x31, 0, 0]),
+        (false, &[0x30, 1, 5]),
+        (true, &[0x22, 11, 12, 13, 14, 15, 16, 17]),
+        (false, &[0x30, 1, 5]),
+        (true, &[0x23, 18, 19, 20, 21, 22, 23, 0xcc]),
+    ];
+    for (index, (reply, data)) in frames.iter().enumerate() {
+        bus.input(1, channel.instance, index as u64, &target, *reply, data);
+    }
+    let snapshot = bus.snapshot();
+    let reply = &snapshot["history"][0];
+    assert_eq!(reply["pairing"], "matched");
+    assert_eq!(reply["sequences"], json!([2, 3, 4, 5, 6, 7, 8, 9]));
+    assert_eq!(reply["decoded"]["data"], json!((1..=23).collect::<Vec<_>>()));
+}
+
+#[test]
+fn stopping_and_reopening_cancel_reads_and_ignore_stale_results_or_fragments() {
+    let mut bus = Bus::new();
+    let original = LiveChannel::new(settings(false));
+    let target = config(1, FrameFormat::Classical, false);
+    bus.uds.open(1, original.clone());
+    let id = bus.uds.save_target(None, target.clone(), "CAN".into()).unwrap();
+    let old_read = bus.uds.read(id, DID).unwrap();
+    let mut sends = bus.uds.tick(bus.clock.at(0)).0;
+    let old_send = sends.pop().unwrap();
+    bus.uds.cancel(old_read);
+    assert!(!old_send.ticket.begin(bus.clock.at(1)));
+    bus.input(1, original.instance, 2, &target, true, DID_FIRST);
+    bus.uds.stop_capture();
+    assert!(bus.uds.read(id, DID).unwrap_err().contains("closed"));
+    let reopened = LiveChannel::new(settings(false));
+    bus.uds.start_capture();
+    bus.uds.open(1, reopened.clone());
+    let fresh = bus.uds.read(id, DID).unwrap();
+    old_send.ticket.complete(bus.clock.at(3), Ok(()));
+    bus.input(1, original.instance, 4, &target, true, DID_LAST);
+    assert_eq!(bus.snapshot()["reads"][0]["id"], fresh);
+    assert_eq!(bus.snapshot()["reads"][0]["status"], "queued");
+    bus.uds.disconnected(1, original.instance);
+    assert_eq!(bus.snapshot()["reads"][0]["status"], "queued");
+    bus.uds.disconnected(1, reopened.instance);
+    assert_eq!(bus.snapshot()["reads"][0]["status"], "disconnected");
+    assert_eq!(bus.snapshot()["reads"][1]["status"], "cancelled");
+    assert_eq!(bus.snapshot()["history"][0]["result"], "incomplete");
+}

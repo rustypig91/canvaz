@@ -1,0 +1,172 @@
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { readFile } from "node:fs/promises";
+import { chromium } from "playwright";
+
+// Run after npm run build. See the README for the Playwright setup.
+const server = createServer(async (req, res) => {
+    try {
+        const path = req.url === "/" ? "index.html" : req.url.slice(1);
+        const data = await readFile(new URL(`../dist/${path}`, import.meta.url));
+        res.setHeader("Content-Type", path.endsWith(".js") ? "text/javascript" : path.endsWith(".css") ? "text/css" : "text/html");
+        res.end(data);
+    } catch { res.writeHead(404).end(); }
+});
+await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+let browser;
+try {
+    browser = await chromium.launch({ headless: true });
+    const page = await browser.newPage({ viewport: { width: 1220, height: 900 } });
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    await page.addInitScript(() => {
+        const callbacks = new Map(), listeners = new Map();
+        const network = window.testUds = { targets: [], history: [], reads: [], live: false, transmit: true, calls: [] };
+        network.emit = (event, payload) => callbacks.get(listeners.get(event))?.({ event, payload });
+        network.changed = () => network.emit("uds-changed", { revision: network.calls.length });
+        window.__TAURI_INTERNALS__ = {
+            metadata: { currentWindow: { label: "main" } },
+            transformCallback(callback) { const id = callbacks.size + 1; callbacks.set(id, callback); return id; },
+            async invoke(command, args) {
+                if (command === "plugin:event|listen") {
+                    listeners.set(args.event, args.handler);
+                    return args.handler;
+                }
+                if (command.startsWith("uds_")) network.calls.push([command, args]);
+                switch (command) {
+                    case "get_version": return "dev";
+                    case "update_channel": return "github";
+                    case "get_app_data_dir": return "/mock";
+                    case "read_text_file": throw new Error("No saved data");
+                    case "load_project": return { channels: [{ name: "vcan0", backend: "socketcan", dbc_path: null }], plot_panes: [] };
+                    case "create_channel": return { handle: 1, backend: "socketcan", available: true };
+                    case "reload_backends": return { remapped: [{ old_handle: 1, new_handle: 1, backend: "socketcan", available: true }], first_frame_sequence: 1 };
+                    case "open_channel": network.live = true; return null;
+                    case "finish_capture_start": return Date.now() - 1000;
+                    case "get_logs": case "get_signal_history": case "get_frames": case "get_bus_stats": return [];
+                    case "uds_snapshot": return {
+                        targets: network.targets.map(target => ({ ...target, live: network.live, can_read: network.transmit && network.live })),
+                        history: network.history, reads: network.reads,
+                    };
+                    case "uds_save_target": {
+                        const id = args.id ?? network.targets.length + 1;
+                        network.targets = network.targets.filter(target => target.id !== id);
+                        network.targets.push({ id, config: args.config, channel_name: "vcan0", busy: false, seen: false });
+                        return id;
+                    }
+                    case "uds_read": {
+                        network.targets[0].busy = true;
+                        network.reads = [{
+                            id: 12, target: args.id, channel: 1, instance: 1, read: args.read, requested: [0x19, 2, args.read.mask],
+                            status: "response_pending", done: false, sent: true, reply: [0x7f, 0x19, 0x78], detail: null,
+                            decoded: { kind: "negative", code: 0x78, name: "Response pending" },
+                        }];
+                        return 12;
+                    }
+                    case "uds_cancel":
+                        network.reads[0].status = "cancelled";
+                        network.reads[0].done = true;
+                        network.targets[0].busy = false;
+                        return null;
+                    case "uds_stop_capture": network.live = false; network.changed(); return null;
+                    case "uds_trace_frames":
+                        return [{ sequence: args.sequences[0], timestamp_ms: 100, direction: "rx",
+                            can_id: 0x7e8, is_extended: false, format: "classical", data: [4, 0x62, 0xf1, 0x90, 0x42] }];
+                    default: return null;
+                }
+            },
+        };
+    });
+    await page.goto(`http://127.0.0.1:${server.address().port}`);
+    await page.getByRole("button", { name: "Stop", exact: true }).waitFor();
+    assert.deepEqual(await page.locator("#tab-bar button").allTextContents(), ["Trace", "Diagnostics", "Plot", "Simulate"]);
+
+    await page.evaluate(() => {
+        const base = { channel_handle: 1, can_id: 0x7e8, is_extended: false, format: "classical", dlc: 5, timestamp_ms: Date.now(),
+            direction: "rx", signals: [] };
+        window.testUds.emit("can-frame-batch", [
+            { ...base, sequence: 10, data: [4, 0x62, 0xf1, 0x90, 0x41] },
+            { ...base, sequence: 11, data: [4, 0x62, 0xf1, 0x90, 0x42] },
+        ]);
+    });
+    await page.locator("#trace-tbody tr[data-sequence='11']").click({ button: "right" });
+    await page.getByText("Use as UDS response ID", { exact: true }).click();
+    assert.equal(await page.locator("#uds-response-id").inputValue(), "7E8");
+    const requestId = await page.locator("#uds-request-id").boundingBox();
+    const requestWidth = await page.locator("#uds-request-width").boundingBox();
+    const responseId = await page.locator("#uds-response-id").boundingBox();
+    const responseWidth = await page.locator("#uds-response-width").boundingBox();
+    assert.ok(requestId.y === requestWidth.y && requestId.x < requestWidth.x);
+    assert.ok(responseId.y === responseWidth.y && responseId.x < responseWidth.x);
+    assert.ok(responseId.y >= requestId.y + requestId.height);
+    await page.locator("#uds-name").fill("Example ECU");
+    await page.locator("#uds-request-id").fill("800");
+    await page.getByRole("button", { name: "Enable target" }).click();
+    await page.getByText("Request ID must be a hexadecimal value", { exact: false }).waitFor();
+    await page.locator("#uds-request-id").fill("7E0");
+    await page.getByRole("button", { name: "Enable target" }).click();
+    await page.getByText("Waiting for traffic on these IDs").waitFor();
+    assert.equal(await page.evaluate(() => window.testUds.calls.filter(([cmd]) => cmd === "uds_read").length), 0);
+
+    await page.evaluate(() => {
+        const bus = window.testUds;
+        const base = { target: 1, target_name: "Example ECU", channel: 1, channel_name: "vcan0", timestamp_ms: 100,
+            direction: "response", local: false, request_id: null, latency_ms: null, detail: null };
+        bus.targets[0].seen = true;
+        bus.history = [
+            { ...base, id: 8, sid: 0x62, service: "ReadDataByIdentifier", service_sid: 0x22, result: "positive", pairing: "unmatched",
+                decoded: { kind: "did_header", did: 0xf190 }, payload: [0x62, 0xf1, 0x90, 0x42], sequences: [11, 12] },
+            { ...base, id: 7, sid: 0xaa, service: null, service_sid: null, result: "unknown", pairing: "uncertain",
+                decoded: null, payload: [0xaa, 0x53], sequences: [10] },
+        ];
+        bus.changed();
+    });
+    await page.locator("#uds-history tr").nth(1).waitFor();
+    await page.locator("#uds-filter-channel").selectOption("1");
+    await page.locator("#uds-filter-target").selectOption("1");
+    await page.locator("#uds-filter-result").selectOption("uncertain");
+    assert.equal(await page.locator("#uds-history tr").count(), 1);
+    assert.match(await page.locator("#uds-history").innerText(), /Unknown service.*0xAA/s);
+    await page.locator("#uds-filter-result").selectOption("");
+    await page.locator("#uds-filter-service").selectOption("34");
+    assert.equal(await page.locator("#uds-history tr").count(), 1);
+    await page.getByRole("tab", { name: "Trace" }).click();
+    await page.locator('#trace-table th[data-col="canId"] button').click();
+    await page.getByRole("button", { name: "None", exact: true }).click();
+    await page.keyboard.press("Escape");
+    assert.equal(await page.locator("#trace-tbody tr[data-sequence='11']").isVisible(), false);
+    await page.getByRole("tab", { name: "Diagnostics" }).click();
+    await page.getByRole("button", { name: "Pause view" }).click();
+    await page.getByRole("button", { name: "Show in Trace" }).click();
+    await page.getByText("1 expired from Trace", { exact: false }).waitFor();
+    assert.deepEqual(await page.locator("#trace-uds-rows tr").evaluateAll(rows => rows.map(row => row.dataset.sequence)), ["11"]);
+    assert.match(await page.locator("#trace-uds-rows").innerText(), /04 62 F1 90 42/);
+    assert.deepEqual(await page.evaluate(() => window.testUds.calls.find(([cmd]) => cmd === "uds_trace_frames")[1]), { channel: 1, sequences: [11, 12] });
+
+    await page.getByRole("tab", { name: "Diagnostics" }).click();
+    await page.evaluate(() => { window.testUds.transmit = false; window.testUds.changed(); });
+    await page.getByText("This channel is listen-only.", { exact: true }).waitFor();
+    assert.equal(await page.getByRole("button", { name: "Send read" }).isDisabled(), true);
+    await page.evaluate(() => { window.testUds.live = false; window.testUds.changed(); });
+    await page.getByText("Waiting for a compatible live channel").waitFor();
+    await page.evaluate(() => { window.testUds.live = true; window.testUds.transmit = true; window.testUds.changed(); });
+    await page.locator("#uds-read-service").selectOption("dtcs");
+    await page.locator("#uds-mask").fill("08");
+    await page.getByText("DTC status bits").click();
+    assert.equal(await page.getByLabel("Bit 3 · Confirmed DTC").isChecked(), true);
+    assert.equal(await page.getByLabel("Bit 0 · Test failed", { exact: true }).isChecked(), false);
+    await page.getByRole("button", { name: "Send read" }).click();
+    await page.getByText("Response pending · Request sent", { exact: true }).waitFor();
+    assert.deepEqual(await page.evaluate(() => window.testUds.calls.find(([cmd]) => cmd === "uds_read")[1]),
+        { id: 1, read: { service: "dtcs", mask: 8 } });
+    await page.getByRole("button", { name: "Cancel read" }).click();
+    await page.getByText("Cancelled · Request sent", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "Stop", exact: true }).click();
+    await page.getByRole("button", { name: "Start", exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => window.testUds.calls.filter(([cmd]) => cmd === "uds_read").length), 1);
+    assert.deepEqual(errors, []);
+    console.log("UDS monitoring, Trace references, and active controls passed with mocked Tauri IPC");
+} finally {
+    await browser?.close();
+    await new Promise(resolve => server.close(resolve));
+}

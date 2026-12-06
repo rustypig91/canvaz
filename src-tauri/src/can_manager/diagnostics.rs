@@ -1,0 +1,311 @@
+use super::ManagerShared;
+use crate::can_communication::{FrameFormat, LiveChannel};
+use crate::uds::{TargetConfig, MAX_SOURCE_FRAMES};
+use serde::Serialize;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Serialize)]
+pub(crate) struct TraceSourceFrame {
+    sequence: u64,
+    timestamp_ms: u64,
+    direction: &'static str,
+    can_id: u32,
+    is_extended: bool,
+    format: FrameFormat,
+    data: Vec<u8>,
+}
+
+impl ManagerShared {
+    pub(crate) fn save_uds_target(&mut self, id: Option<u32>, config: TargetConfig) -> Result<u32, String> {
+        let channel = self.channels.get(&config.channel).ok_or("CAN channel is no longer configured")?;
+        if channel.info.backend == "none" {
+            return Err("Assign a CAN interface before enabling a UDS target".into());
+        }
+        self.uds.save_target(id, config, channel.display_name().to_owned())
+    }
+
+    pub(crate) fn uds_trace_frames(&self, channel: u32, sequences: Vec<u64>) -> Result<Vec<TraceSourceFrame>, String> {
+        if sequences.len() > MAX_SOURCE_FRAMES {
+            return Err("Too many UDS source frame references".into());
+        }
+        let wanted: HashSet<_> = sequences.into_iter().collect();
+        let now = Instant::now();
+        let window = Duration::from_millis(self.window_ms);
+        let mut frames = Vec::new();
+        if let Some(channel) = self.channels.get(&channel) {
+            for frame in channel.frames.iter().chain(channel.startup_frames.iter().flatten()) {
+                if !frame.reassembled && now.saturating_duration_since(frame.captured_at) <= window && wanted.contains(&frame.sequence) {
+                    frames.push(TraceSourceFrame {
+                        sequence: frame.sequence,
+                        timestamp_ms: frame.timestamp_ms,
+                        direction: frame.direction,
+                        can_id: frame.can_id,
+                        is_extended: frame.is_extended,
+                        format: frame.metadata.format,
+                        data: frame.data.clone(),
+                    });
+                }
+            }
+        }
+        frames.sort_unstable_by_key(|frame| frame.sequence);
+        Ok(frames)
+    }
+}
+
+pub(super) fn channel_opened(backend: String, shared: Arc<Mutex<ManagerShared>>) -> impl Fn(u8, LiveChannel) + Send + 'static {
+    move |index, live| {
+        let Ok(mut shared) = shared.lock() else { return };
+        if let Some(&handle) = shared.index_to_handle.get(&(backend.clone(), index)) {
+            shared.uds.open(handle, live);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::can_communication::{CanFrame, ChannelSettings, FrameBoundary, FrameMetadata};
+    use crate::can_manager::{make_frame_callback, ChannelData, ChannelInfo, Protocol};
+    use serde_json::{json, Value};
+
+    fn capture(backend: &str, name: &str, index: u8) -> Arc<Mutex<ManagerShared>> {
+        let mut shared = ManagerShared::new();
+        let info = ChannelInfo {
+            backend: backend.into(),
+            name: name.into(),
+            capabilities: None,
+        };
+        let mut channel = ChannelData::new(info);
+        channel.protocol = Protocol::J1939;
+        shared.channels.insert(1, channel);
+        shared.index_to_handle.insert((backend.into(), index), 1);
+        Arc::new(Mutex::new(shared))
+    }
+
+    fn enable(shared: &mut ManagerShared, format: &str, request: u32, response: u32, extended: bool) -> u32 {
+        let config = serde_json::from_value(json!({
+            "name": format, "channel": 1, "format": format, "request": {"id": request, "extended": extended},
+            "response": {"id": response, "extended": extended}
+        }))
+        .unwrap();
+        shared.save_uds_target(None, config).unwrap()
+    }
+
+    fn snapshot(shared: &Arc<Mutex<ManagerShared>>) -> Value {
+        serde_json::to_value(shared.lock().unwrap().uds.snapshot()).unwrap()
+    }
+
+    fn settings() -> ChannelSettings {
+        ChannelSettings {
+            mode: FrameFormat::Fd,
+            bitrate: 500_000,
+            data_bitrate: Some(2_000_000),
+            timing: Default::default(),
+            listen_only: false,
+        }
+    }
+
+    #[test]
+    fn monitoring_mixed_traffic_preserves_recording_and_trace_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        for enabled in [false, true] {
+            let path = dir.path().join(if enabled { "with-uds.csv" } else { "baseline.csv" });
+            let shared = capture("mock", "Mixed CAN", 0);
+            let live = LiveChannel::new(settings());
+            {
+                let mut shared = shared.lock().unwrap();
+                shared.uds.open(1, live.clone());
+                if enabled {
+                    enable(&mut shared, "classical", 0x7e0, 0x7e8, false);
+                }
+                shared.recorder.start(path.to_string_lossy().into_owned(), 100).unwrap();
+            }
+            let receive = make_frame_callback("mock".into(), shared.clone(), "rx");
+            let input = |id, extended, format, bytes: &[u8]| {
+                receive(
+                    0,
+                    CanFrame {
+                        metadata: FrameMetadata {
+                            format,
+                            ..Default::default()
+                        },
+                        can_id: id,
+                        is_extended: extended,
+                        data: bytes.to_vec(),
+                        timestamp_ms: Some(100),
+                        error: None,
+                    },
+                    FrameBoundary {
+                        instance: live.instance,
+                        at: Instant::now(),
+                        diagnostic: None,
+                        send_started: None,
+                    },
+                )
+            };
+
+            input(0x7e0, false, FrameFormat::Classical, &[3, 0x22, 0xf1, 0x90]);
+            input(0x7e8, false, FrameFormat::Classical, &[4, 0x62, 0xf1, 0x90, 0x41]);
+            input(0x7e8, false, FrameFormat::Classical, &[4, 0x62, 0xf1, 0x90, 0x42]);
+            input(0x18ecff01, true, FrameFormat::Classical, &[0x20, 9, 0, 2, 0xff, 0x04, 0xf0, 0]);
+            input(0x18ebff01, true, FrameFormat::Classical, &[1, 1, 2, 3, 4, 5, 6, 7]);
+            input(0x18ebff01, true, FrameFormat::Classical, &[2, 8, 9, 0xff, 0xff, 0xff, 0xff, 0xff]);
+            for frame in 0..4000 {
+                input(0x123, false, FrameFormat::Fd, &[frame as u8; 12]);
+            }
+            let history = snapshot(&shared);
+            if enabled {
+                assert_eq!(history["history"].as_array().unwrap().len(), 3);
+                assert_eq!(history["history"][1]["sequences"], json!([2]));
+            }
+            let mut shared = shared.lock().unwrap();
+            assert!(shared.uds.tick(Instant::now()).0.is_empty());
+            let exact = shared.uds_trace_frames(1, vec![2, 7, 99999]).unwrap();
+            assert_eq!(exact.len(), 1);
+            assert_eq!(exact[0].sequence, 2);
+            assert_eq!(exact[0].data[4], 0x41);
+            assert_eq!(shared.get_frames(None, 5000).len(), 4007);
+            shared.window_ms = 0;
+            assert!(shared.uds_trace_frames(1, vec![2]).unwrap().is_empty());
+            let recording = shared.recorder.stop();
+            assert_eq!(recording.frames, 4007);
+            assert!(recording.error.is_none());
+        }
+        assert_eq!(
+            std::fs::read(dir.path().join("with-uds.csv")).unwrap(),
+            std::fs::read(dir.path().join("baseline.csv")).unwrap()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a configured vcan interface with MTU of at least 72"]
+    fn uds_vcan_passive_and_active_round_trip() {
+        use crate::can_communication::{Can, SocketCanBackend};
+        use crate::uds::Read;
+        use socketcan::embedded_can::{ExtendedId, Id, StandardId};
+        use socketcan::{CanDataFrame, CanFdFrame, CanFdSocket, CanRemoteFrame, CanSocket, EmbeddedFrame, Frame, Socket};
+
+        fn tx(socket: &CanSocket, id: u16, bytes: &[u8]) {
+            let frame = CanDataFrame::new(Id::from(StandardId::new(id).unwrap()), bytes).unwrap();
+            socket.write_frame(&frame).unwrap();
+        }
+
+        fn tx_fd(socket: &CanFdSocket, id: u32, bytes: &[u8]) {
+            let frame = CanFdFrame::new(Id::from(ExtendedId::new(id).unwrap()), bytes).unwrap();
+            socket.write_frame(&frame).unwrap();
+        }
+
+        fn wait(shared: &Arc<Mutex<ManagerShared>>, ready: impl Fn(&Value) -> bool) {
+            let until = Instant::now() + Duration::from_secs(2);
+            loop {
+                let dispatches = shared.lock().unwrap().uds.tick(Instant::now()).0;
+                dispatches.into_iter().for_each(|dispatch| dispatch.enqueue());
+                let view = snapshot(shared);
+                if ready(&view) {
+                    return;
+                }
+                assert!(Instant::now() < until, "UDS did not reach expected state: {view}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        let name = std::env::var("CANVAZ_TEST_VCAN").expect("set CANVAZ_TEST_VCAN to the virtual interface name");
+        let backend_name = "socketcan";
+        let mut backend = SocketCanBackend::default();
+        use crate::can_communication::CanBackend;
+        backend.register_channel(&name).unwrap();
+        let index = backend.channel_index(&name).unwrap();
+        let shared = capture(backend_name, &name, index);
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("diagnostics.csv");
+        shared
+            .lock()
+            .unwrap()
+            .recorder
+            .start(record.to_string_lossy().into_owned(), super::super::now_ms())
+            .unwrap();
+
+        let mut can = Can::new(
+            backend,
+            make_frame_callback(backend_name.into(), shared.clone(), "rx"),
+            make_frame_callback(backend_name.into(), shared.clone(), "tx"),
+            |_, error, _, _| panic!("Unexpected SocketCAN error: {error}"),
+            |_, _| {},
+            channel_opened(backend_name.into(), shared.clone()),
+        );
+        can.open(index, settings(), None).unwrap();
+        let target = enable(&mut shared.lock().unwrap(), "classical", 0x7e0, 0x7e8, false);
+        let fd_request = 0x18da10f1;
+        let fd_response = 0x18daf110;
+        enable(&mut shared.lock().unwrap(), "fd", fd_request, fd_response, true);
+        let tester = CanSocket::open(&name).unwrap();
+        let ecu = CanSocket::open(&name).unwrap();
+        let fd_tester = CanFdSocket::open(&name).unwrap();
+        let fd_ecu = CanFdSocket::open(&name).unwrap();
+        let observer = CanFdSocket::open(&name).unwrap();
+
+        tx(&tester, 0x7e0, &[3, 0x22, 0xf1, 0x90]);
+        tx(&tester, 0x123, &[1, 2, 3]);
+        let remote = CanRemoteFrame::new_remote(StandardId::new(0x7e8).unwrap(), 8).unwrap();
+        tester.write_frame(&remote).unwrap();
+        tx(&ecu, 0x7e8, &[4, 0x62, 0xf1, 0x90, 0x41]);
+        tx_fd(
+            &fd_tester,
+            fd_request,
+            &[0, 9, 0x22, 0xf1, 0x90, 0xf1, 0x91, 0xf1, 0x92, 0xf1, 0x93, 0xcc],
+        );
+        tx_fd(&fd_ecu, fd_response, &[0x10, 15, 0x62, 0xf1, 0x90, 1, 2, 3, 4, 5, 6, 7]);
+        tx_fd(&fd_tester, fd_request, &[0x30, 0, 0]);
+        tx_fd(&fd_ecu, fd_response, &[0x21, 8, 9, 10, 11, 12]);
+        wait(&shared, |view| {
+            view["history"][0]["pairing"] == "matched"
+                && view["history"][0]["service_sid"] == 0x22
+                && view["history"].as_array().unwrap().len() == 4
+        });
+        for id in [0x7e0, 0x123, 0x7e8, 0x7e8, fd_request, fd_response, fd_request, fd_response] {
+            assert_eq!(observer.read_frame_timeout(Duration::from_secs(1)).unwrap().raw_id(), id);
+        }
+        assert!(observer.read_frame_timeout(Duration::from_millis(40)).is_err());
+        let ecu = CanSocket::open(&name).unwrap();
+
+        shared.lock().unwrap().uds.read(target, Read::Did { did: 0xf190 }).unwrap();
+        wait(&shared, |view| view["reads"][0]["status"] == "waiting");
+        let request = ecu.read_frame_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(request.raw_id(), 0x7e0);
+        assert_eq!(request.data(), [3, 0x22, 0xf1, 0x90]);
+        tx(&ecu, 0x7e8, &[0x10, 10, 0x62, 0xf1, 0x90, 0x41, 0x42, 0x43]);
+        wait(&shared, |view| view["reads"][0]["status"] == "receiving");
+        let flow = ecu.read_frame_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(flow.raw_id(), 0x7e0);
+        assert_eq!(flow.data(), [0x30, 0, 0]);
+        tx(&ecu, 0x7e8, &[0x21, 0x44, 0x45, 0x46, 0x47]);
+        wait(&shared, |view| view["reads"][0]["status"] == "positive");
+        can.close(index).unwrap();
+        let view = snapshot(&shared);
+        assert_eq!(
+            view["reads"][0]["reply"],
+            json!([0x62, 0xf1, 0x90, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47])
+        );
+        let mut sources = view["history"][0]["sequences"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|sequence| sequence.as_u64().unwrap())
+            .collect::<Vec<_>>();
+        sources.sort_unstable();
+        assert_eq!(sources, [9, 10, 11]);
+        let mut state = shared.lock().unwrap();
+        let raw_trace = state.get_frames(None, 100);
+        assert_eq!(raw_trace.len(), 11);
+        assert_eq!(raw_trace.iter().filter(|frame| frame.direction == "tx").count(), 2);
+        assert_eq!(state.uds_trace_frames(1, sources).unwrap().len(), 3);
+        assert_eq!(state.recorder.stop().frames, 11);
+        let csv = std::fs::read_to_string(record).unwrap();
+        assert_eq!(csv.lines().filter(|row| row.contains(",7E0,tx,")).count(), 2);
+        assert!(csv.contains(",7E0,tx,4,\"03 22 F1 90\""));
+        assert!(csv.contains(",7E0,tx,3,\"30 00 00\""));
+    }
+}

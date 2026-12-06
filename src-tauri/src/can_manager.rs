@@ -1,6 +1,8 @@
 #[cfg(feature = "demo")]
 mod demo;
 mod recording;
+mod diagnostics;
+pub(crate) use diagnostics::TraceSourceFrame;
 pub use recording::RecordingStatus;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -420,7 +422,6 @@ impl ChannelData {
 // ── Shared state (accessed from RX/TX callbacks without holding the CanManager lock) ──
 
 pub(crate) struct ManagerShared {
-    app: AppHandle,
     window_ms: u64,
     channels: HashMap<u32, ChannelData>,
     /// (backend_name, hw_index) → channel handle
@@ -433,9 +434,23 @@ pub(crate) struct ManagerShared {
     pending_events: Vec<CanFrameEvent>,
     next_frame_sequence: u64,
     recorder: recording::Recorder,
+    pub(crate) uds: crate::uds::Uds,
 }
 
 impl ManagerShared {
+    fn new() -> Self {
+        Self {
+            window_ms: DEFAULT_WINDOW_MS,
+            channels: HashMap::new(),
+            index_to_handle: HashMap::new(),
+            handle_to_index: HashMap::new(),
+            pending_events: Vec::new(),
+            next_frame_sequence: 1,
+            recorder: recording::Recorder::default(),
+            uds: crate::uds::Uds::default(),
+        }
+    }
+
     pub(crate) fn last_frame_sequence(&self) -> u64 {
         self.next_frame_sequence - 1
     }
@@ -469,7 +484,7 @@ const FLUSH_INTERVAL_MS: u64 = 33;
 
 // BTreeMap so the fallback search in `create_channel` visits backends in a
 // deterministic (alphabetical) order when a channel name exists in several.
-fn build_cans(shared: &Arc<Mutex<ManagerShared>>) -> BTreeMap<String, Can> {
+fn build_cans(shared: &Arc<Mutex<ManagerShared>>, app: &AppHandle) -> BTreeMap<String, Can> {
     let mut cans: BTreeMap<String, Can> = BTreeMap::new();
     // Demo builds never load vendor libraries or discover hardware.
     if cfg!(feature = "demo") { return cans; }
@@ -483,8 +498,9 @@ fn build_cans(shared: &Arc<Mutex<ManagerShared>>) -> BTreeMap<String, Can> {
                     backend,
                     make_frame_callback("kvaser".into(), Arc::clone(shared), "rx"),
                     make_frame_callback("kvaser".into(), Arc::clone(shared), "tx"),
-                    make_error_callback("kvaser".into(), Arc::clone(shared)),
+                    make_error_callback("kvaser".into(), Arc::clone(shared), app.clone()),
                     make_status_callback("kvaser".into(), Arc::clone(shared)),
+                    diagnostics::channel_opened("kvaser".into(), Arc::clone(shared)),
                 ),
             );
             info!("Kvaser backend initialized successfully");
@@ -501,8 +517,9 @@ fn build_cans(shared: &Arc<Mutex<ManagerShared>>) -> BTreeMap<String, Can> {
                     backend,
                     make_frame_callback("pcan".into(), Arc::clone(shared), "rx"),
                     make_frame_callback("pcan".into(), Arc::clone(shared), "tx"),
-                    make_error_callback("pcan".into(), Arc::clone(shared)),
+                    make_error_callback("pcan".into(), Arc::clone(shared), app.clone()),
                     make_status_callback("pcan".into(), Arc::clone(shared)),
+                    diagnostics::channel_opened("pcan".into(), Arc::clone(shared)),
                 ),
             );
             info!("PCAN backend initialized successfully");
@@ -520,8 +537,9 @@ fn build_cans(shared: &Arc<Mutex<ManagerShared>>) -> BTreeMap<String, Can> {
                 SocketCanBackend::default(),
                 make_frame_callback("socketcan".into(), Arc::clone(shared), "rx"),
                 make_frame_callback("socketcan".into(), Arc::clone(shared), "tx"),
-                make_error_callback("socketcan".into(), Arc::clone(shared)),
+                make_error_callback("socketcan".into(), Arc::clone(shared), app.clone()),
                 make_status_callback("socketcan".into(), Arc::clone(shared)),
+                diagnostics::channel_opened("socketcan".into(), Arc::clone(shared)),
             ),
         );
         info!("SocketCAN backend initialized successfully");
@@ -531,8 +549,9 @@ fn build_cans(shared: &Arc<Mutex<ManagerShared>>) -> BTreeMap<String, Can> {
         crate::can_communication::SocketcandBackend::default(),
         make_frame_callback("socketcand".into(), Arc::clone(shared), "rx"),
         make_frame_callback("socketcand".into(), Arc::clone(shared), "tx"),
-        make_error_callback("socketcand".into(), Arc::clone(shared)),
+        make_error_callback("socketcand".into(), Arc::clone(shared), app.clone()),
         make_status_callback("socketcand".into(), Arc::clone(shared)),
+        diagnostics::channel_opened("socketcand".into(), Arc::clone(shared)),
     ));
     cans
 }
@@ -553,35 +572,33 @@ struct OpeningSocketcand {
 
 impl CanManager {
     pub fn new(app_state: Arc<AppState>) -> Self {
-        let shared = Arc::new(Mutex::new(ManagerShared {
-            app: app_state.app.clone(),
-            window_ms: DEFAULT_WINDOW_MS,
-            channels: HashMap::new(),
-            index_to_handle: HashMap::new(),
-            handle_to_index: HashMap::new(),
-            pending_events: Vec::new(),
-            next_frame_sequence: 1,
-            recorder: recording::Recorder::default(),
-        }));
+        let shared = Arc::new(Mutex::new(ManagerShared::new()));
 
         // Flusher: drain buffered frame events into one batched webview event per
         // tick. Lives for the whole app; the buffer is bounded by one tick of bus
         // traffic. Emitting happens outside the lock.
         let flush_shared = Arc::clone(&shared);
+        let app = app_state.app.clone();
         std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_millis(FLUSH_INTERVAL_MS));
-            let batch = {
+            let (batch, sends, uds_changed) = {
                 let Ok(mut lock) = flush_shared.lock() else { continue };
-                if lock.pending_events.is_empty() {
-                    continue;
-                }
+                let (sends, uds_changed) = lock.uds.tick(Instant::now());
                 let batch = std::mem::take(&mut lock.pending_events);
-                (lock.app.clone(), batch)
+                (batch, sends, uds_changed)
             };
-            let _ = batch.0.emit("can-frame-batch", &batch.1);
+            for send in sends {
+                send.enqueue();
+            }
+            if !batch.is_empty() {
+                let _ = app.emit("can-frame-batch", &batch);
+            }
+            if let Some(event) = uds_changed {
+                let _ = app.emit("uds-changed", event);
+            }
         });
 
-        let cans = build_cans(&shared);
+        let cans = build_cans(&shared, &app_state.app);
         Self {
             app_state, shared, cans, capture_start_ms: None,
             opening_socketcand: HashMap::new(), cancelled_socketcand: HashMap::new(),
@@ -745,6 +762,9 @@ impl CanManager {
             }
         }
         for ((handle, info), index) in assignments.into_iter().zip(&resolved) {
+            if lock.channels.get(&handle).is_some_and(|channel| channel.info.backend != info.backend || channel.info.name != info.name) {
+                lock.uds.remove_channel(handle);
+            }
             if let Some(index) = index {
                 let key = (info.backend.clone(), *index);
                 lock.index_to_handle.insert(key.clone(), handle);
@@ -764,6 +784,7 @@ impl CanManager {
             lock.channels
                 .remove(&handle)
                 .ok_or_else(|| format!("channel handle {handle} not found"))?;
+            lock.uds.remove_channel(handle);
             self.cancelled_socketcand.remove(&handle);
             return Ok(());
         }
@@ -792,6 +813,7 @@ impl CanManager {
         lock.index_to_handle.remove(&(backend_name.clone(), hw_index));
         lock.handle_to_index.remove(&handle);
         lock.channels.remove(&handle);
+        lock.uds.remove_channel(handle);
         if let Some(opening) = self.opening_socketcand.remove(&handle) {
             opening.connection.cancel();
         }
@@ -813,6 +835,8 @@ impl CanManager {
             .get_mut(&handle)
             .ok_or_else(|| format!("channel handle {handle} not found"))?;
         ch.display_name = display_name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let name = ch.display_name().to_owned();
+        lock.uds.rename_channel(handle, &name);
         Ok(())
     }
 
@@ -929,6 +953,7 @@ impl CanManager {
         if socketcand_attempt.is_some() && !can.is_open(hw_index) {
             return Ok(false);
         }
+        self.shared.lock().map_err(|e| e.to_string())?.uds.stopped(handle);
         can.close(hw_index).map(|()| true)
     }
 
@@ -953,7 +978,10 @@ impl CanManager {
             opening.connection.cancel();
         }
         let indices: Vec<(String, u8)> = match self.shared.lock() {
-            Ok(lock) => lock.handle_to_index.values().cloned().collect(),
+            Ok(mut lock) => {
+                lock.uds.clear_live(keep_history);
+                lock.handle_to_index.values().cloned().collect()
+            }
             Err(_) => return,
         };
         for (backend_name, hw_index) in indices {
@@ -997,6 +1025,7 @@ impl CanManager {
         let first_frame_sequence = {
             let mut lock = self.shared.lock().map_err(|_| "Lock poisoned".to_string())?;
             start_capture.then(|| {
+                lock.uds.start_capture();
                 // Collect startup traffic separately until the restart commits.
                 for channel in lock.channels.values_mut() {
                     channel.begin_capture();
@@ -1380,8 +1409,8 @@ fn make_frame_callback(
     backend: String,
     shared: Arc<Mutex<ManagerShared>>,
     direction: &'static str,
-) -> impl Fn(u8, CanFrame) + Send + Sync + 'static {
-    move |hw_index, raw| {
+) -> impl Fn(u8, CanFrame, crate::can_communication::FrameBoundary) + Send + Sync + 'static {
+    move |hw_index, raw, boundary| {
         let ts = raw.timestamp_ms.unwrap_or_else(now_ms);
 
         // Hold the lock only long enough to decode, store the frame, and queue
@@ -1400,6 +1429,9 @@ fn make_frame_callback(
             Some(ch) => (ch.protocol, ch.dbc.clone()),
             None => return,
         };
+
+        let sequence = lock.next_frame_sequence;
+        lock.uds.frame(handle, &raw, boundary, sequence, ts, direction == "tx");
 
         // J1939: feed transport-protocol frames to the reassembler. A completed
         // transfer yields a synthetic frame (announced PGN as id, data longer
@@ -1439,18 +1471,17 @@ fn make_status_callback(backend: String, shared: Arc<Mutex<ManagerShared>>) -> i
 /// handle and emits a "channel-error" event. The lock is held only for the
 /// lookup — emitting happens outside it (the callback runs on the RX/TX
 /// thread that is about to exit or keep sending).
-fn make_error_callback(backend: String, shared: Arc<Mutex<ManagerShared>>) -> impl Fn(u8, String, bool) + Send + Sync + 'static {
-    move |hw_index, error, fatal| {
-        let resolved = {
-            let Ok(lock) = shared.lock() else { return };
-            lock.index_to_handle
-                .get(&(backend.clone(), hw_index))
-                .map(|&handle| {
-                    let attempt = lock.channels.get(&handle).and_then(|ch| ch.open_attempt);
-                    (handle, attempt, lock.app.clone())
-                })
+fn make_error_callback(backend: String, shared: Arc<Mutex<ManagerShared>>, app: AppHandle) -> impl Fn(u8, String, bool, u64) + Send + Sync + 'static {
+    move |hw_index, error, fatal, instance| {
+        let (handle, open_attempt) = {
+            let Ok(mut lock) = shared.lock() else { return };
+            let Some(&handle) = lock.index_to_handle.get(&(backend.clone(), hw_index)) else { return };
+            if fatal {
+                lock.uds.disconnected(handle, instance);
+            }
+            let attempt = lock.channels.get(&handle).and_then(|ch| ch.open_attempt);
+            (handle, attempt)
         };
-        let Some((handle, open_attempt, app)) = resolved else { return };
         let _ = app.emit(
             "channel-error",
             &ChannelErrorEvent {

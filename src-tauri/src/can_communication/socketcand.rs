@@ -892,8 +892,8 @@ mod tests {
     }
 
     #[test]
-    fn queued_classical_and_fd_transmissions_share_the_mixed_capture_connection() {
-        use super::super::Can;
+    fn queued_diagnostic_and_fd_transmissions_share_the_mixed_capture_connection() {
+        use super::super::{Can, DiagnosticTx, LiveChannel};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let (sent, transmitted) = std::sync::mpsc::channel();
@@ -915,7 +915,7 @@ mod tests {
             let mut periodic = 0;
             while classic_once < 1 || fd_once < 1 || periodic < 2 {
                 match peer.message(Instant::now() + Duration::from_secs(3)).unwrap().as_deref() {
-                    Some("send 123 1 1") => classic_once += 1,
+                    Some("send 7E0 4 3 22 f1 90") => classic_once += 1,
                     Some("fdsend 123 00 0") => fd_once += 1,
                     Some(command) if command == fd_command => periodic += 1,
                     other => panic!("unexpected command: {other:?}"),
@@ -927,10 +927,25 @@ mod tests {
         });
         let (received, events) = std::sync::mpsc::channel();
         let (failed, errors) = std::sync::mpsc::channel();
-        let mut can = Can::new(SocketcandBackend::default(), move |_, f| { received.send(f).unwrap(); }, |_, _| {}, move |_, error, fatal| { failed.send((error, fatal)).unwrap(); }, |_, _| {});
+        let (opened, connection) = std::sync::mpsc::channel::<LiveChannel>();
+        let (sent, local_tx) = std::sync::mpsc::channel();
+        let mut can = Can::new(
+            SocketcandBackend::default(),
+            move |_, frame, _| { received.send(frame).unwrap(); },
+            move |_, frame, boundary| {
+                if boundary.diagnostic.is_some() {
+                    sent.send((frame, boundary)).unwrap();
+                }
+            },
+            move |_, error, fatal, _| { failed.send((error, fatal)).unwrap(); },
+            |_, _| {},
+            move |_, live| { opened.send(live).unwrap(); },
+        );
         can.register_channel(&format!("can://{address}/vcan0")).unwrap();
         can.open(0, ChannelSettings { mode: FrameFormat::Fd, bitrate: 0, data_bitrate: None, timing: Default::default(), listen_only: false }, None).unwrap();
-        can.send_once(0, frame(0x123, false, vec![1])).unwrap();
+        let live = connection.recv_timeout(Duration::from_secs(3)).unwrap();
+        let diagnostic = Arc::new(DiagnosticTx::new(1, live.instance, Instant::now() + Duration::from_secs(3)));
+        live.enqueue_diagnostic(frame(0x7e0, false, vec![3, 0x22, 0xf1, 0x90]), diagnostic.clone()).unwrap();
         let mut empty_fd = frame(0x123, false, vec![]);
         empty_fd.metadata = FrameMetadata::fd(false, false);
         can.send_once(0, empty_fd).unwrap();
@@ -953,6 +968,11 @@ mod tests {
         assert_eq!(long.data, [0xAB; 64]);
         // Wait for observed commands rather than relying on a scheduling delay.
         transmitted.recv_timeout(Duration::from_secs(3)).unwrap();
+        let (sent, boundary) = local_tx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(sent.data, [3, 0x22, 0xf1, 0x90]);
+        assert_eq!(boundary.diagnostic, Some(1));
+        assert_eq!(boundary.instance, live.instance);
+        assert!(matches!(diagnostic.state().completed, Some((at, Ok(()))) if at == boundary.at));
         can.remove_periodic(0, periodic).unwrap();
         can.close(0).unwrap();
         server.join().unwrap();

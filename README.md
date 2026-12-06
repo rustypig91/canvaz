@@ -9,6 +9,7 @@ Store builds use [separate settings and session data](docs/store-data.md).
 ## Features
 
 - **Trace** — live frame table with frame format and flags, with filtering by channel, CAN ID, message name, byte length, direction, cycle time, and data bytes
+- **Diagnostics → UDS** — monitor live ISO-TP conversations and explicitly read DIDs or DTCs without a DBC
 - **Plot** — real-time signal plots with zoom, multi-signal panes, and drag-and-drop from the DBC browser
 - **Simulate** — send DBC-defined messages or raw frames on a configurable interval
 - **DBC browser** — load a DBC file per channel, browse messages and signals, see live decoded values (including value-table enums) and min/max
@@ -139,6 +140,91 @@ Mixed Classical CAN and FD RX/TX also passed on both virtual MTUs through
 [Socketcand 0.6.1 development revision `343fad6`](https://github.com/linux-can/socketcand/commit/343fad6ff62fb3dd1275c4e33a08dc382c987020).
 The localhost tests cover the legacy handshake and mixed periodic transmission.
 Physical SocketCAN, Kvaser CANlib, and PCAN-Basic adapter testing remains pending.
+
+## UDS diagnostics without a DBC
+
+1. Add your CAN channel, leave the DBC field empty, and start capture. Open
+   **Diagnostics → UDS** next to Trace. Give the target a name and select its
+   channel, link format, and the tester request and ECU response IDs. The
+   tester sends on the request ID. The ECU sends on the response ID. Obtain
+   the pair from your network configuration or existing tester. You can also
+   right-click raw frames in **Trace** to copy their IDs and widths into the form.
+   **Example only:** request `0x7E0`, response `0x7E8`, both 11-bit Classical CAN.
+2. Select **Enable target** and run the existing tester. The monitor observes
+   new frames from multiple targets and channels, including listen-only
+   channels. It supports point-to-point ISO-TP with the address entirely in
+   the CAN ID, including configured 29-bit normal-fixed pairs. Select
+   Classical CAN or CAN FD for each target. Classical targets also work on
+   FD-enabled channels. The monitor sends zero requests and Flow Control.
+   Adapter and channel listen-only settings determine physical bus silence
+   and ACK behavior.
+3. Filter **UDS history** by channel, target, service, or result. History shows
+   the raw payload, known services, negative responses, response pending,
+   incomplete transfers and pairing. A DID response with unknown boundaries
+   keeps its original bytes. **Show in Trace** looks up each source frame by
+   capture sequence, including frames hidden by the current display filters.
+   Expired frames are counted in the source panel. Trace display pause leaves
+   the monitor and live CSV recording running. Targets live in memory.
+   History keeps the latest 256 entries for up to five minutes, including
+   after you stop. The raw Trace retention window is configured separately.
+4. To transmit an explicit read, select a Classical CAN target on a live,
+   writable channel. Choose **Read data identifier** and enter one 16-bit
+   DID, or choose **Read DTCs by status mask** and enter an 8-bit mask. The
+   status-bit labels explain each mask bit. Select **Send read** to start.
+   Results show the requested value, raw response, and decoded fields,
+   including a valid empty DTC list. A channel can run one read at a time.
+   Keep the ID pair exclusive while the read is active. UDS has no transaction
+   ID, so another tester or a late identical reply can be mistaken for this
+   reply. Each read has one attempt. **Cancel read** drops sends that are
+   still queued. A send already handed to the driver may appear on the bus.
+
+### UDS timing and padding
+
+| Target setting | Default | What it controls |
+|---|---:|---|
+| P2 | 1 s | Time from successful request send to a matching response starting |
+| P2* | 5 s | Time to a response after each matching Response pending (`0x78`) |
+| N_Cr | 1 s | Time to the next Consecutive Frame after Flow Control or a valid fragment |
+| Overall | 15 s | Fixed limit from acceptance, including queued TX and all reply fragments |
+
+Set overrides between 1 and 120000 ms in **Advanced timing and transmit padding**.
+Outgoing Classical CAN frames are unpadded by default. Enter a hex byte to
+pad requests and Flow Control to eight bytes with that value. Incoming ISO-TP
+lengths delimit the UDS payload and exclude link padding. Active Flow Control
+uses Continue To Send with block size 0 and STmin 0. ISO-TP payloads are capped
+at 4095 bytes.
+
+P2 and N_Cr use successful backend send boundaries. The Kvaser boundary is
+CANlib `canWriteWait` success, which waits for transmission. SocketCAN uses
+a successful raw socket write. PCAN uses `CAN_Write` or `CAN_WriteFD` acceptance
+into the transmit path. Socketcand RAW uses successful local TCP send
+acceptance. Remote bus transmission confirmation is unavailable in RAW mode.
+[Kvaser CANlib reference](https://webhelp.kvaser.com/canlib/group___c_a_n.html),
+[PCAN-Basic reference](https://www.peak-system.com/documentation/API/PCAN-Basic.Net/html/c78920a8-ccf9-a2c7-c93f-19a1ad93998b.htm),
+[Socketcand RAW protocol](https://github.com/linux-can/socketcand/blob/master/doc/protocol.md).
+
+If a target stays **Waiting for traffic**, check the channel, CAN IDs, widths,
+and link format against Trace. For an incomplete message, use **Show in Trace**
+to check for a missing First Frame, Flow Control, or gap in the Consecutive
+Frame sequence. If an active read times out, check that the ECU is reachable,
+the ID pair is available, and the DID or DTC status mask is supported. A
+Socketcand read can time out after local send acceptance if the remote
+server or bus does not deliver the request.
+
+### UDS verification
+
+Run the mocked browser workflow after installing Playwright and building the
+frontend. On Linux, configure an isolated virtual CAN interface for the
+optional SocketCAN round trip. The round trip uses independent tester and ECU
+raw sockets, checks for zero passive transmissions, reads a segmented active
+reply, and checks raw Trace and live CSV records.
+
+```sh
+node tests/uds.browser.mjs
+sudo ip link add dev vcan0 type vcan
+sudo ip link set dev vcan0 mtu 72 up
+CANVAZ_TEST_VCAN=vcan0 cargo test --locked --manifest-path src-tauri/Cargo.toml uds_vcan_passive_and_active_round_trip -- --ignored
+```
 
 ## Building
 

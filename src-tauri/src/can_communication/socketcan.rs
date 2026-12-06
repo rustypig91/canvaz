@@ -956,7 +956,7 @@ mod tests {
         }
         drop((tx, rx));
 
-        let mut channel = super::super::Can::new(backend, |_, _| {}, |_, _| {}, |_, _, _| {}, |_, _| {});
+        let mut channel = super::super::Can::new(backend, |_, _, _| {}, |_, _, _| {}, |_, _, _, _| {}, |_, _| {}, |_, _| {});
         channel.open(index, settings, None).unwrap();
         let outgoing = CanFrame {
             metadata: FrameMetadata::fd(true, false),

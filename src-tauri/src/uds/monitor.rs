@@ -1,0 +1,599 @@
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+
+use crate::can_communication::FrameFormat;
+
+use super::decode::{self, Decoded};
+use super::isotp::{self, Assembly, Flow, Packet};
+use super::{Endpoint, Input, Stamp, TargetConfig};
+
+const HISTORY_LIMIT: usize = 256;
+const HISTORY_AGE: Duration = Duration::from_secs(300);
+pub(crate) const MAX_SOURCE_FRAMES: usize = 1280;
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Direction {
+    Request,
+    Response,
+}
+
+impl Direction {
+    fn index(self) -> usize {
+        usize::from(self == Self::Response)
+    }
+
+    fn opposite(self) -> Self {
+        match self {
+            Self::Request => Self::Response,
+            Self::Response => Self::Request,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ResultKind {
+    Request,
+    Positive,
+    Negative,
+    Pending,
+    Incomplete,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Pairing {
+    Awaiting,
+    Matched,
+    Unmatched,
+    Uncertain,
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct Message {
+    id: u64,
+    target: u32,
+    target_name: String,
+    channel: u32,
+    channel_name: String,
+    timestamp_ms: u64,
+    direction: Direction,
+    local: bool,
+    sid: Option<u8>,
+    service: Option<&'static str>,
+    service_sid: Option<u8>,
+    result: ResultKind,
+    pairing: Pairing,
+    request_id: Option<u64>,
+    latency_ms: Option<f64>,
+    detail: Option<&'static str>,
+    decoded: Option<Decoded>,
+    payload: Vec<u8>,
+    sequences: Vec<u64>,
+    #[serde(skip)]
+    retained_at: Instant,
+}
+
+struct Transfer {
+    assembly: Assembly,
+    start: Stamp,
+    last: Instant,
+    sequences: Vec<u64>,
+    awaiting_flow: bool,
+    block_remaining: Option<u8>,
+    missing_flow: bool,
+    ambiguous_after: Option<usize>,
+}
+
+impl Transfer {
+    fn captured_payload(&mut self) -> Vec<u8> {
+        if let Some(length) = self.ambiguous_after {
+            self.assembly.data.truncate(length);
+        }
+        std::mem::take(&mut self.assembly.data)
+    }
+}
+
+struct Pending {
+    id: u64,
+    payload: Vec<u8>,
+    end: Instant,
+    earliest_reply: Instant,
+    deadline: Instant,
+}
+
+pub(super) struct Target {
+    pub config: TargetConfig,
+    pub channel_name: String,
+    pub seen: bool,
+    transfers: [Option<Transfer>; 2],
+    pending: Option<Pending>,
+    unmatched_pending: Option<(u8, Instant)>,
+    uncertain: Option<Instant>,
+}
+
+impl Target {
+    pub fn new(config: TargetConfig, channel_name: String) -> Self {
+        Self {
+            config,
+            channel_name,
+            seen: false,
+            transfers: [None, None],
+            pending: None,
+            unmatched_pending: None,
+            uncertain: None,
+        }
+    }
+
+    pub fn busy(&self) -> bool {
+        self.pending.is_some() || self.unmatched_pending.is_some() || self.uncertain.is_some() || self.transfers.iter().any(Option::is_some)
+    }
+
+    fn make_uncertain(&mut self, now: Instant, history: &mut VecDeque<Message>) {
+        self.uncertain = Some(now + self.config.timing.p2_star());
+        self.resolve_pending(history, Pairing::Uncertain);
+    }
+
+    fn resolve_pending(&mut self, history: &mut VecDeque<Message>, pairing: Pairing) {
+        if let Some(pending) = self.pending.take() {
+            update_pairing(history, pending.id, pairing);
+        }
+    }
+
+    fn timed_out(&self, transfer: &Transfer, now: Instant) -> bool {
+        now >= transfer.last + self.config.timing.n_cr() || now >= transfer.start.at + self.config.timing.overall()
+    }
+
+    fn expire(&mut self, now: Instant, log: &mut Log<'_>) {
+        for direction in [Direction::Request, Direction::Response] {
+            if let Some(transfer) = self.transfers[direction.index()]
+                .as_ref()
+                .filter(|transfer| self.timed_out(transfer, now))
+            {
+                let reason = if transfer.awaiting_flow {
+                    "ISO-TP transfer expired waiting for Flow Control or further fragments"
+                } else {
+                    "ISO-TP transfer expired waiting for a Consecutive Frame"
+                };
+                self.interrupt(direction, reason, now, log);
+            }
+        }
+        if self.pending.as_ref().is_some_and(|pending| now >= pending.deadline) && self.transfers[Direction::Response.index()].is_none() {
+            self.resolve_pending(log.history, Pairing::Unmatched);
+            *log.changed = true;
+        }
+        if self.uncertain.is_some_and(|until| now >= until) {
+            self.uncertain = None;
+            *log.changed = true;
+        }
+        if self.unmatched_pending.is_some_and(|(_, until)| now >= until) {
+            self.unmatched_pending = None;
+            *log.changed = true;
+        }
+    }
+
+    fn interrupt(&mut self, direction: Direction, reason: &'static str, now: Instant, log: &mut Log<'_>) {
+        if let Some(mut transfer) = self.transfers[direction.index()].take() {
+            self.make_uncertain(now, log.history);
+            let payload = transfer.captured_payload();
+            self.record(
+                MessageInput {
+                    direction,
+                    start: transfer.start,
+                    end: now,
+                    sequences: transfer.sequences,
+                    payload,
+                    detail: Some(reason),
+                    incomplete: true,
+                },
+                log,
+            );
+        }
+    }
+
+    fn close(&mut self, now: Instant, reason: &'static str, log: &mut Log<'_>) {
+        self.interrupt(Direction::Request, reason, now, log);
+        self.interrupt(Direction::Response, reason, now, log);
+        self.resolve_pending(log.history, Pairing::Unmatched);
+        self.unmatched_pending = None;
+        self.uncertain = None;
+        self.seen = false;
+        *log.changed = true;
+    }
+
+    fn input(&mut self, direction: Direction, frame: &Input<'_>, packet: &Result<Packet<'_>, isotp::Invalid<'_>>, log: &mut Log<'_>) {
+        self.expire(frame.stamp.at, log);
+        if !self.seen {
+            self.seen = true;
+            *log.changed = true;
+        }
+        let stamp = frame.stamp;
+        let slot = direction.index();
+        let single = |payload: Vec<u8>, detail, incomplete| MessageInput {
+            direction,
+            start: stamp,
+            end: stamp.at,
+            sequences: vec![stamp.sequence],
+            payload,
+            detail,
+            incomplete,
+        };
+        match packet {
+            Ok(Packet::Single(payload)) => {
+                self.interrupt(direction, "ISO-TP transfer interrupted by a Single Frame", stamp.at, log);
+                self.record(single(payload.to_vec(), None, false), log);
+            }
+            Ok(Packet::First { length, data, link_len }) => {
+                let overlaps = self.transfers[slot].is_some();
+                self.interrupt(direction, "ISO-TP transfer interrupted by another First Frame", stamp.at, log);
+                if direction == Direction::Request
+                    && (self.pending.is_some() || self.unmatched_pending.is_some() || self.transfers[1].is_some())
+                {
+                    self.make_uncertain(stamp.at, log.history);
+                }
+                self.transfers[slot] = Some(Transfer {
+                    assembly: Assembly::new(*length, *link_len, data),
+                    start: stamp,
+                    last: stamp.at,
+                    sequences: vec![stamp.sequence],
+                    awaiting_flow: true,
+                    block_remaining: None,
+                    missing_flow: false,
+                    ambiguous_after: overlaps.then_some(data.len()),
+                });
+                *log.changed = true;
+            }
+            Ok(Packet::Consecutive { sequence, data }) => {
+                let Some(transfer) = self.transfers[slot].as_mut() else {
+                    self.make_uncertain(stamp.at, log.history);
+                    self.record(
+                        single(Vec::new(), Some("Consecutive Frame without a captured First Frame"), true),
+                        log,
+                    );
+                    return;
+                };
+                transfer.sequences.push(stamp.sequence);
+                let complete = match transfer.assembly.push(*sequence, data) {
+                    Ok(complete) => complete,
+                    Err(reason) => {
+                        self.interrupt(direction, reason, stamp.at, log);
+                        return;
+                    }
+                };
+                if transfer.awaiting_flow {
+                    transfer.missing_flow = true;
+                    transfer.awaiting_flow = false;
+                }
+                if let Some(remaining) = transfer.block_remaining.as_mut() {
+                    *remaining -= 1;
+                    if *remaining == 0 {
+                        transfer.block_remaining = None;
+                        transfer.awaiting_flow = true;
+                    }
+                }
+                transfer.last = transfer.last.max(stamp.at);
+                if complete {
+                    let mut transfer = self.transfers[slot].take().unwrap();
+                    let ambiguous = transfer.ambiguous_after.is_some();
+                    if transfer.missing_flow || ambiguous {
+                        self.make_uncertain(stamp.at, log.history);
+                    }
+                    let payload = transfer.captured_payload();
+                    let detail = if ambiguous {
+                        Some("Overlapping First Frames make fragment ownership uncertain")
+                    } else {
+                        transfer.missing_flow.then_some("Expected Flow Control was absent from the capture")
+                    };
+                    self.record(
+                        MessageInput {
+                            direction,
+                            start: transfer.start,
+                            end: stamp.at,
+                            sequences: transfer.sequences,
+                            payload,
+                            detail,
+                            incomplete: ambiguous,
+                        },
+                        log,
+                    );
+                } else if transfer.sequences.len() >= MAX_SOURCE_FRAMES {
+                    self.interrupt(direction, "ISO-TP transfer exceeded the capture frame limit", stamp.at, log);
+                }
+            }
+            Ok(Packet::Flow(flow)) => {
+                let sender = direction.opposite();
+                let Some(transfer) = self.transfers[sender.index()].as_mut() else {
+                    if *flow != Flow::Overflow {
+                        self.make_uncertain(stamp.at, log.history);
+                    }
+                    self.record(single(Vec::new(), Some("Flow Control without a captured First Frame"), true), log);
+                    return;
+                };
+                transfer.sequences.push(stamp.sequence);
+                transfer.last = transfer.last.max(stamp.at);
+                match *flow {
+                    Flow::Overflow => self.interrupt(sender, "Receiver reported ISO-TP Flow Control Overflow", stamp.at, log),
+                    Flow::Wait => {
+                        transfer.awaiting_flow = true;
+                        transfer.block_remaining = None;
+                    }
+                    Flow::Continue { block, .. } => {
+                        transfer.awaiting_flow = false;
+                        transfer.block_remaining = (block != 0).then_some(block);
+                    }
+                }
+                if self.transfers[sender.index()]
+                    .as_ref()
+                    .is_some_and(|transfer| transfer.sequences.len() >= MAX_SOURCE_FRAMES)
+                {
+                    self.interrupt(sender, "ISO-TP transfer exceeded the capture frame limit", stamp.at, log);
+                }
+            }
+            Err(error) => {
+                let sender = if frame.data.first().is_some_and(|pci| pci >> 4 == 3) {
+                    direction.opposite()
+                } else {
+                    direction
+                };
+                if let Some(transfer) = self.transfers[sender.index()].as_mut() {
+                    transfer.sequences.push(stamp.sequence);
+                    self.interrupt(sender, error.reason, stamp.at, log);
+                } else {
+                    self.make_uncertain(stamp.at, log.history);
+                    self.record(single(error.prefix.to_vec(), Some(error.reason), true), log);
+                }
+            }
+        }
+    }
+
+    fn record(&mut self, message: MessageInput, log: &mut Log<'_>) {
+        let MessageInput {
+            direction,
+            start,
+            end,
+            sequences,
+            payload,
+            detail,
+            incomplete,
+        } = message;
+        let id = *log.next;
+        *log.next += 1;
+        *log.changed = true;
+        let sid = payload.first().copied();
+        let mut service_sid = match (direction, sid) {
+            (Direction::Request, _) => sid,
+            (_, Some(0x7f)) => payload.get(1).copied(),
+            (_, Some(sid)) => sid.checked_sub(0x40).filter(|sid| decode::service_name(*sid).is_some()),
+            _ => None,
+        };
+        let mut pairing = if self.uncertain.is_some() {
+            Pairing::Uncertain
+        } else {
+            Pairing::Unmatched
+        };
+        let mut request_id = None;
+        let mut latency_ms = None;
+        let mut decoded = None;
+        let malformed = if incomplete {
+            None
+        } else {
+            match (direction, payload.as_slice()) {
+                (Direction::Request, [0x22, dids @ ..]) if dids.is_empty() || dids.len() % 2 != 0 => {
+                    Some("Invalid ReadDataByIdentifier request length")
+                }
+                (Direction::Request, [0x19, sub, data @ ..]) if sub & 0x7f == 0x02 && data.len() != 1 => {
+                    Some("Invalid ReadDTCInformation request length")
+                }
+                (Direction::Response, [0x62, body @ ..]) if body.len() < 3 => Some("Invalid ReadDataByIdentifier response length"),
+                (Direction::Response, [0x59, 0x02, body @ ..]) if body.len() % 4 != 1 => Some("Invalid ReadDTCInformation response length"),
+                (Direction::Response, [0x7f, body @ ..]) if body.len() != 2 => Some("Invalid UDS negative response length"),
+                _ => None,
+            }
+        };
+        let result = if incomplete || malformed.is_some() {
+            ResultKind::Incomplete
+        } else if direction == Direction::Request {
+            decoded = decode::request_fields(&payload);
+            if self.pending.is_some() || self.unmatched_pending.is_some() || self.transfers[Direction::Response.index()].is_some() {
+                self.make_uncertain(end, log.history);
+                pairing = Pairing::Uncertain;
+            }
+            if self.uncertain.is_none() {
+                pairing = Pairing::Awaiting;
+                self.pending = Some(Pending {
+                    id,
+                    payload: payload.clone(),
+                    end,
+                    earliest_reply: start.send_started.unwrap_or(end),
+                    deadline: end + self.config.timing.p2(),
+                });
+            }
+            ResultKind::Request
+        } else {
+            let matched = self.pending.as_ref().filter(|pending| {
+                pending.earliest_reply <= start.at && start.at <= pending.deadline && decode::relates(&pending.payload, &payload)
+            });
+            let result = match payload.as_slice() {
+                [0x7f, _, 0x78] => ResultKind::Pending,
+                [0x7f, _, _] => ResultKind::Negative,
+                [0x7f, ..] => ResultKind::Incomplete,
+                _ if service_sid.is_some() || matched.is_some() => ResultKind::Positive,
+                _ => ResultKind::Unknown,
+            };
+            decoded = decode::response_fields(&payload, matched.map(|pending| pending.payload.as_slice()));
+            if let Some(pending) = matched {
+                pairing = Pairing::Matched;
+                request_id = Some(pending.id);
+                service_sid = pending.payload.first().copied();
+                latency_ms = start
+                    .at
+                    .checked_duration_since(pending.end)
+                    .map(|latency| latency.as_secs_f64() * 1000.0);
+                update_pairing(log.history, pending.id, Pairing::Matched);
+                if result == ResultKind::Pending {
+                    self.pending.as_mut().unwrap().deadline = end + self.config.timing.p2_star();
+                } else {
+                    self.pending = None;
+                }
+            } else if let [0x7f, service, 0x78] = payload.as_slice() {
+                self.unmatched_pending = Some((*service, end + self.config.timing.p2_star()));
+            } else if self
+                .unmatched_pending
+                .is_some_and(|(service, _)| decode::relates(&[service], &payload))
+            {
+                self.unmatched_pending = None;
+            }
+            result
+        };
+        log.history.push_front(Message {
+            id,
+            target: log.target,
+            target_name: self.config.name.clone(),
+            channel: self.config.channel,
+            channel_name: self.channel_name.clone(),
+            timestamp_ms: start.timestamp_ms,
+            direction,
+            local: start.local,
+            sid,
+            service: service_sid.and_then(decode::service_name),
+            service_sid,
+            result,
+            pairing,
+            request_id,
+            latency_ms,
+            detail: detail.or(malformed),
+            decoded,
+            payload,
+            sequences,
+            retained_at: end,
+        });
+        log.history.truncate(HISTORY_LIMIT);
+    }
+}
+
+struct MessageInput {
+    direction: Direction,
+    start: Stamp,
+    end: Instant,
+    sequences: Vec<u64>,
+    payload: Vec<u8>,
+    detail: Option<&'static str>,
+    incomplete: bool,
+}
+
+fn update_pairing(history: &mut VecDeque<Message>, id: u64, pairing: Pairing) {
+    if let Some(message) = history.iter_mut().find(|message| message.id == id) {
+        if !matches!((message.pairing, pairing), (Pairing::Matched, Pairing::Unmatched)) {
+            message.pairing = pairing;
+        }
+    }
+}
+
+struct Log<'a> {
+    history: &'a mut VecDeque<Message>,
+    changed: &'a mut bool,
+    next: &'a mut u64,
+    target: u32,
+}
+
+#[derive(Default)]
+pub(super) struct Monitor {
+    pub targets: BTreeMap<u32, Target>,
+    endpoints: HashMap<(u32, FrameFormat, Endpoint), Vec<(u32, Direction)>>,
+    pub history: VecDeque<Message>,
+    next: u64,
+    pub changed: bool,
+}
+
+impl Monitor {
+    pub fn insert(&mut self, id: u32, target: Target) {
+        let config = &target.config;
+        for (endpoint, direction) in [(config.request, Direction::Request), (config.response, Direction::Response)] {
+            self.endpoints
+                .entry((config.channel, config.format, endpoint))
+                .or_default()
+                .push((id, direction));
+        }
+        self.targets.insert(id, target);
+        self.changed = true;
+    }
+
+    pub fn remove(&mut self, id: u32, now: Instant, reason: &'static str) {
+        if let Some(mut target) = self.targets.remove(&id) {
+            target.close(now, reason, &mut self.log(id));
+            self.endpoints.retain(|_, items| {
+                items.retain(|(target, _)| *target != id);
+                !items.is_empty()
+            });
+        }
+    }
+
+    pub fn close(&mut self, channel: u32, now: Instant, reason: &'static str) {
+        for (&id, target) in self.targets.iter_mut().filter(|(_, target)| target.config.channel == channel) {
+            target.close(
+                now,
+                reason,
+                &mut Log {
+                    history: &mut self.history,
+                    changed: &mut self.changed,
+                    next: &mut self.next,
+                    target: id,
+                },
+            );
+        }
+    }
+
+    pub fn expire(&mut self, now: Instant, channel_time: impl Fn(u32) -> Instant) {
+        for (&id, target) in &mut self.targets {
+            target.expire(
+                channel_time(target.config.channel),
+                &mut Log {
+                    history: &mut self.history,
+                    changed: &mut self.changed,
+                    next: &mut self.next,
+                    target: id,
+                },
+            );
+        }
+        let previous = self.history.len();
+        self.history
+            .retain(|item| now.saturating_duration_since(item.retained_at) < HISTORY_AGE);
+        self.changed |= previous != self.history.len();
+    }
+
+    fn log(&mut self, target: u32) -> Log<'_> {
+        Log {
+            history: &mut self.history,
+            changed: &mut self.changed,
+            next: &mut self.next,
+            target,
+        }
+    }
+
+    pub fn input(&mut self, frame: &Input<'_>) {
+        let Some(targets) = self.endpoints.get(&(frame.channel, frame.format, frame.endpoint)) else {
+            return;
+        };
+        let packet = isotp::parse(frame.format, frame.data);
+        for &(id, direction) in targets {
+            let target = self.targets.get_mut(&id).unwrap();
+            if frame.stamp.at >= target.config.enabled_at {
+                target.input(
+                    direction,
+                    frame,
+                    &packet,
+                    &mut Log {
+                        history: &mut self.history,
+                        changed: &mut self.changed,
+                        next: &mut self.next,
+                        target: id,
+                    },
+                );
+            }
+        }
+    }
+}

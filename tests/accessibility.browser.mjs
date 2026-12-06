@@ -145,6 +145,7 @@ try {
                 }
                 if (command === "finish_capture_start") return window.captureStart = Date.now() - 25_000;
                 if (command === "get_signal_history") return window.capturedSamples ?? [];
+                if (command === "uds_snapshot") return { targets: [], history: [], reads: [] };
                 if (["get_logs", "get_frames", "get_bus_stats"].includes(command)) return [];
                 if (command === "get_version") return "dev";
                 if (command === "update_channel") return "github";
@@ -400,6 +401,9 @@ try {
     await page.keyboard.press("s");
     assert.equal(await page.locator("#view-trace").getAttribute("aria-selected"), "true");
     await tabTo("#view-trace");
+    await page.keyboard.press("ArrowRight");
+    await focused("#view-diagnostics");
+    assert.equal(await page.locator("#view-diagnostics").getAttribute("aria-selected"), "true");
     await page.keyboard.press("ArrowRight");
     await tabTo(".signal-row");
     await page.keyboard.press("Enter");
