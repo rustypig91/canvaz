@@ -6,6 +6,7 @@ mod monitor;
 mod tests;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,7 @@ const TARGET_LIMIT: usize = 32;
 const RESULT_LIMIT: usize = 64;
 const RESULT_AGE: Duration = Duration::from_secs(300);
 const MAX_TIMING_MS: u64 = 120_000;
+const FLOW_CONTROL_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 pub(crate) struct Endpoint {
@@ -173,9 +175,20 @@ pub(crate) struct Uds {
     revision: u64,
     changed: bool,
     suspended: bool,
+    dispatch_wake: Option<SyncSender<()>>,
 }
 
 impl Uds {
+    pub fn set_dispatch_wake(&mut self, wake: SyncSender<()>) {
+        self.dispatch_wake = Some(wake);
+    }
+
+    fn wake_dispatcher(&self) {
+        if let Some(wake) = &self.dispatch_wake {
+            let _ = wake.try_send(());
+        }
+    }
+
     pub fn open(&mut self, channel: u32, live: LiveChannel) {
         if self.suspended {
             return;
@@ -339,6 +352,7 @@ impl Uds {
         self.transactions
             .insert(channel, Transaction::new(id_tx, id, target.config.clone(), live.clone(), read, now));
         self.changed = true;
+        self.wake_dispatcher();
         Ok(id_tx)
     }
 
@@ -426,7 +440,14 @@ impl Uds {
             self.flush_deferred(channel);
         }
         if let Some(tx) = self.transactions.get_mut(&channel) {
-            tx.input(&frame);
+            if boundary.diagnostic == Some(tx.view.id) {
+                tx.sync_send(boundary.at);
+            } else {
+                tx.input(&frame);
+            }
+            if tx.has_dispatch() {
+                self.wake_dispatcher();
+            }
         }
     }
 
@@ -475,14 +496,15 @@ impl Uds {
         });
     }
 
+    pub fn take_dispatches(&mut self) -> Vec<Dispatch> {
+        self.transactions.values_mut().filter_map(Transaction::take_dispatch).collect()
+    }
+
     pub fn tick(&mut self, now: Instant) -> (Vec<Dispatch>, Option<Changed>) {
-        let mut dispatches = Vec::new();
         for transaction in self.transactions.values_mut() {
             transaction.tick(now);
-            if let Some(dispatch) = transaction.take_dispatch() {
-                dispatches.push(dispatch);
-            }
         }
+        let dispatches = self.take_dispatches();
         self.collect_finished();
         let flush: Vec<_> = self
             .deferred

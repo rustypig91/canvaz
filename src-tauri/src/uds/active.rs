@@ -8,7 +8,7 @@ use crate::can_communication::{CanFrame, DiagnosticTx, FrameFormat, LiveChannel}
 
 use super::decode::{Decoded, Read};
 use super::isotp::{self, Assembly, Packet};
-use super::{Input, TargetConfig};
+use super::{Input, TargetConfig, FLOW_CONTROL_TIMEOUT};
 
 // 4095 bytes can take up to 585 Classical CAN consecutive frames.
 const EARLY_RX_LIMIT: usize = 600;
@@ -153,6 +153,10 @@ impl Transaction {
         self.dispatch.take()
     }
 
+    pub fn has_dispatch(&self) -> bool {
+        self.dispatch.is_some()
+    }
+
     pub fn target_id(&self) -> u32 {
         self.view.target
     }
@@ -174,7 +178,7 @@ impl Transaction {
         self.finished_at = Some(now);
     }
 
-    fn sync_send(&mut self, now: Instant) {
+    pub fn sync_send(&mut self, now: Instant) {
         let Some(sending) = self.sending.as_ref() else { return };
         let progress = sending.ticket.state();
         if let Some((completed, result)) = progress.completed {
@@ -297,7 +301,7 @@ impl Transaction {
                 self.view.reply.clear();
                 self.view.decoded = None;
                 self.status(Status::FlowControlQueued);
-                self.send(vec![0x30, 0, 0], true, (at + self.config.timing.n_cr()).min(self.overall));
+                self.send(vec![0x30, 0, 0], true, (at + FLOW_CONTROL_TIMEOUT).min(self.overall));
             }
             Err(error) if self.view.read.identifies(error.prefix) => {
                 self.view.reply = error.prefix.to_vec();

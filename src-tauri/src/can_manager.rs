@@ -8,6 +8,7 @@ pub use recording::RecordingStatus;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{
     atomic::{AtomicU32, Ordering},
+    mpsc::{sync_channel, RecvTimeoutError},
     Arc, Mutex,
 };
 use std::time::{Duration, Instant};
@@ -572,20 +573,33 @@ struct OpeningSocketcand {
 
 impl CanManager {
     pub fn new(app_state: Arc<AppState>) -> Self {
-        let shared = Arc::new(Mutex::new(ManagerShared::new()));
+        let (wake_dispatcher, dispatch_ready) = sync_channel(1);
+        let mut state = ManagerShared::new();
+        state.uds.set_dispatch_wake(wake_dispatcher);
+        let shared = Arc::new(Mutex::new(state));
 
         // Flusher: drain buffered frame events into one batched webview event per
         // tick. Lives for the whole app; the buffer is bounded by one tick of bus
-        // traffic. Emitting happens outside the lock.
+        // traffic. Diagnostic sends can wake the worker between batches.
         let flush_shared = Arc::clone(&shared);
         let app = app_state.app.clone();
+        let interval = Duration::from_millis(FLUSH_INTERVAL_MS);
+        let mut next_flush = Instant::now() + interval;
         std::thread::spawn(move || loop {
-            std::thread::sleep(std::time::Duration::from_millis(FLUSH_INTERVAL_MS));
+            if dispatch_ready.recv_timeout(next_flush.saturating_duration_since(Instant::now())) == Err(RecvTimeoutError::Disconnected) {
+                break;
+            }
             let (batch, sends, uds_changed) = {
-                let Ok(mut lock) = flush_shared.lock() else { continue };
-                let (sends, uds_changed) = lock.uds.tick(Instant::now());
-                let batch = std::mem::take(&mut lock.pending_events);
-                (batch, sends, uds_changed)
+                let Ok(mut lock) = flush_shared.lock() else { break };
+                let now = Instant::now();
+                if now >= next_flush {
+                    next_flush = now + interval;
+                    let (sends, uds_changed) = lock.uds.tick(now);
+                    let batch = std::mem::take(&mut lock.pending_events);
+                    (batch, sends, uds_changed)
+                } else {
+                    (Vec::new(), lock.uds.take_dispatches(), None)
+                }
             };
             for send in sends {
                 send.enqueue();

@@ -7,7 +7,7 @@ use crate::can_communication::FrameFormat;
 
 use super::decode::{self, Decoded};
 use super::isotp::{self, Assembly, Flow, Packet};
-use super::{Endpoint, Input, Stamp, TargetConfig};
+use super::{Endpoint, Input, Stamp, TargetConfig, FLOW_CONTROL_TIMEOUT};
 
 const HISTORY_LIMIT: usize = 256;
 const HISTORY_AGE: Duration = Duration::from_secs(300);
@@ -145,7 +145,8 @@ impl Target {
     }
 
     fn timed_out(&self, transfer: &Transfer, now: Instant) -> bool {
-        now >= transfer.last + self.config.timing.n_cr() || now >= transfer.start.at + self.config.timing.overall()
+        let timeout = if transfer.awaiting_flow { FLOW_CONTROL_TIMEOUT } else { self.config.timing.n_cr() };
+        now >= transfer.last + timeout || now >= transfer.start.at + self.config.timing.overall()
     }
 
     fn expire(&mut self, now: Instant, log: &mut Log<'_>) {
@@ -388,7 +389,9 @@ impl Target {
                 (Direction::Request, [0x19, sub, data @ ..]) if sub & 0x7f == 0x02 && data.len() != 1 => {
                     Some("Invalid ReadDTCInformation request length")
                 }
+                (Direction::Request, [0x19]) => Some("Missing ReadDTCInformation request subfunction"),
                 (Direction::Response, [0x62, body @ ..]) if body.len() < 3 => Some("Invalid ReadDataByIdentifier response length"),
+                (Direction::Response, [0x59]) => Some("Missing ReadDTCInformation response subfunction"),
                 (Direction::Response, [0x59, 0x02, body @ ..]) if body.len() % 4 != 1 => Some("Invalid ReadDTCInformation response length"),
                 (Direction::Response, [0x7f, body @ ..]) if body.len() != 2 => Some("Invalid UDS negative response length"),
                 _ => None,

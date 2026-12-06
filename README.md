@@ -191,8 +191,9 @@ Set overrides between 1 and 120000 ms in **Advanced timing and transmit padding*
 Outgoing Classical CAN frames are unpadded by default. Enter a hex byte to
 pad requests and Flow Control to eight bytes with that value. Incoming ISO-TP
 lengths delimit the UDS payload and exclude link padding. Active Flow Control
-uses Continue To Send with block size 0 and STmin 0. ISO-TP payloads are capped
-at 4095 bytes.
+uses Continue To Send with block size 0 and STmin 0. It has up to one second
+to transmit, subject to the overall deadline. ISO-TP payloads are capped at
+4095 bytes.
 
 P2 and N_Cr use successful backend send boundaries. The Kvaser boundary is
 CANlib `canWriteWait` success, which waits for transmission. SocketCAN uses

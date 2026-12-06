@@ -235,8 +235,11 @@ pub(super) fn relates(request: &[u8], reply: &[u8]) -> bool {
         return false;
     }
     match (request, reply) {
-        ([0x22, high, low], [0x62, echo_high, echo_low, ..]) => high == echo_high && low == echo_low,
+        ([0x22, dids @ ..], [0x62, high, low, ..]) if !dids.is_empty() => {
+            dids.chunks_exact(2).any(|did| did == [*high, *low])
+        }
         ([0x19, sub, ..], [0x59, echo, ..]) => sub & 0x7f == *echo,
+        ([0x19, _, ..], [0x59]) => false,
         _ => true,
     }
 }

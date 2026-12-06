@@ -100,6 +100,27 @@ fn p2_and_p2_star_use_send_and_receive_boundaries_and_accept_fast_segmented_repl
 }
 
 #[test]
+fn short_consecutive_frame_timeout_starts_after_flow_control_transmission() {
+    let clock = Clock::new();
+    let mut target = config(1, FrameFormat::Classical, false);
+    target.timing.n_cr_ms = 5;
+    let live = LiveChannel::new(settings(false));
+    let mut tx = Transaction::new(1, 1, target, live, DID, clock.at(0));
+    let request = tx.take_dispatch().unwrap().ticket;
+    assert!(request.begin(clock.at(1)));
+    request.complete(clock.at(2), Ok(()));
+    receive(&mut tx, &clock, 3, DID_FIRST);
+
+    let flow = tx.take_dispatch().unwrap().ticket;
+    tx.tick(clock.at(30));
+    assert!(tx.view.status == Status::FlowControlQueued);
+    assert!(flow.begin(clock.at(31)));
+    flow.complete(clock.at(32), Ok(()));
+    receive(&mut tx, &clock, 36, DID_LAST);
+    assert!(tx.view.status == Status::Positive);
+}
+
+#[test]
 fn late_and_unrelated_first_frames_cannot_generate_flow_control() {
     let clock = Clock::new();
     let (mut tx, send) = read_transaction(&clock, DID);
@@ -305,6 +326,67 @@ fn monitor_matches_channel_width_frame_format_and_both_transport_directions() {
     assert_eq!(history[3]["pairing"], "matched");
     assert_eq!(history[4]["pairing"], "unmatched");
     assert!(bus.uds.read(3, DID).unwrap_err().contains("listen-only"));
+}
+
+#[test]
+fn passive_pairing_checks_requested_dids_and_requires_the_dtc_subfunction() {
+    let mut bus = Bus::new();
+    let live = LiveChannel::new(settings(false));
+    let target = config(1, FrameFormat::Classical, false);
+    bus.uds.open(1, live.clone());
+    bus.uds.save_target(None, target.clone(), "CAN".into()).unwrap();
+    let history = |bus: &Bus| bus.snapshot()["history"][0].clone();
+
+    bus.input(1, live.instance, 1, &target, false, &[5, 0x22, 0xf1, 0x90, 0xf1, 0x91]);
+    bus.input(1, live.instance, 2, &target, true, &[4, 0x62, 0xf1, 0x92, 0x41]);
+    assert_eq!(history(&bus)["pairing"], "unmatched");
+    bus.input(1, live.instance, 3, &target, true, DID_REPLY);
+    assert_eq!(history(&bus)["pairing"], "matched");
+    assert_eq!(history(&bus)["decoded"]["kind"], "did_header");
+
+    bus.input(1, live.instance, 4, &target, false, &[3, 0x19, 0x02, 0xff]);
+    bus.input(1, live.instance, 5, &target, true, &[1, 0x59]);
+    assert_eq!(history(&bus)["result"], "incomplete");
+    assert_eq!(history(&bus)["pairing"], "unmatched");
+    bus.input(1, live.instance, 6, &target, true, &[3, 0x59, 0x02, 0xff]);
+    assert_eq!(history(&bus)["pairing"], "matched");
+}
+
+#[test]
+fn initial_request_and_flow_control_wake_dispatcher_without_a_batch_tick() {
+    let mut bus = Bus::new();
+    let (wake, ready) = std::sync::mpsc::sync_channel(1);
+    bus.uds.set_dispatch_wake(wake);
+    let live = LiveChannel::new(settings(false));
+    let target = config(1, FrameFormat::Classical, false);
+    bus.uds.open(1, live.clone());
+    let id = bus.uds.save_target(None, target.clone(), "CAN".into()).unwrap();
+    let tx_id = bus.uds.read(id, DID).unwrap();
+    assert!(ready.try_recv().is_ok());
+    let request = bus.uds.take_dispatches().pop().unwrap();
+    assert!(request.ticket.begin(bus.clock.at(1)));
+
+    bus.input(1, live.instance, 2, &target, true, DID_FIRST);
+    assert!(ready.try_recv().is_err());
+    request.ticket.complete(bus.clock.at(3), Ok(()));
+    bus.uds.frame(
+        1,
+        &request.frame,
+        FrameBoundary {
+            instance: live.instance,
+            at: bus.clock.at(3),
+            diagnostic: Some(tx_id),
+            send_started: Some(bus.clock.at(1)),
+        },
+        2,
+        100,
+        true,
+    );
+    assert!(ready.try_recv().is_ok());
+    let flow = bus.uds.take_dispatches().pop().unwrap();
+    assert_eq!(flow.frame.data, [0x30, 0, 0]);
+    assert_eq!(flow.ticket.transaction, tx_id);
+    assert!(bus.uds.take_dispatches().is_empty());
 }
 
 #[test]
