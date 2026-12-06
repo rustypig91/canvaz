@@ -87,10 +87,24 @@ try {
         window.testUds.emit("can-frame-batch", [
             { ...base, sequence: 10, data: [4, 0x62, 0xf1, 0x90, 0x41] },
             { ...base, sequence: 11, data: [4, 0x62, 0xf1, 0x90, 0x42] },
+            { ...base, sequence: 13, can_id: 0x18da10f1, is_extended: true, format: "fd", dlc: 4, data: [3, 0x22, 0xf1, 0x90] },
+            { ...base, sequence: 14, can_id: 0x7e0, dlc: 4, data: [3, 0x22, 0xf1, 0x90] },
         ]);
     });
+    await page.locator("#trace-tbody tr[data-sequence='13']").click({ button: "right" });
+    await page.getByText("Use as UDS request ID", { exact: true }).click();
+    assert.equal(await page.locator("#uds-request-id").inputValue(), "18DA10F1");
+    assert.equal(await page.locator("#uds-format").inputValue(), "fd");
+    await page.getByRole("tab", { name: "Trace" }).click();
     await page.locator("#trace-tbody tr[data-sequence='11']").click({ button: "right" });
     await page.getByText("Use as UDS response ID", { exact: true }).click();
+    assert.equal(await page.locator("#uds-request-id").inputValue(), "");
+    assert.equal(await page.locator("#uds-request-width").inputValue(), "11");
+    assert.equal(await page.locator("#uds-format").inputValue(), "classical");
+    await page.getByRole("tab", { name: "Trace" }).click();
+    await page.locator("#trace-tbody tr[data-sequence='14']").click({ button: "right" });
+    await page.getByText("Use as UDS request ID", { exact: true }).click();
+    assert.equal(await page.locator("#uds-request-id").inputValue(), "7E0");
     assert.equal(await page.locator("#uds-response-id").inputValue(), "7E8");
     const requestId = await page.locator("#uds-request-id").boundingBox();
     const requestWidth = await page.locator("#uds-request-width").boundingBox();

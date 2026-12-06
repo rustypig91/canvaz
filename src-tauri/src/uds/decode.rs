@@ -16,16 +16,12 @@ impl Read {
     }
 
     pub(super) fn identifies(self, prefix: &[u8]) -> bool {
-        if prefix.starts_with(&[0x7f]) {
-            return prefix.get(1) == Some(&self.payload()[0]);
-        }
         let payload = self.payload();
-        let echo = if matches!(self, Self::Did { .. }) {
-            &payload[1..3]
-        } else {
-            &payload[1..2]
-        };
-        prefix.first() == Some(&(payload[0] + 0x40)) && echo.iter().zip(prefix.iter().skip(1)).all(|(expected, actual)| expected == actual)
+        prefix.starts_with(&[0x7f, payload[0]])
+            || match self {
+                Self::Did { .. } => prefix.starts_with(&[0x62, payload[1], payload[2]]),
+                Self::Dtcs { .. } => prefix.starts_with(&[0x59, payload[1]]),
+            }
     }
 
     pub(super) fn reply(self, bytes: &[u8]) -> Result<Decoded, &'static str> {

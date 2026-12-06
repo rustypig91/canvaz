@@ -121,6 +121,29 @@ fn short_consecutive_frame_timeout_starts_after_flow_control_transmission() {
 }
 
 #[test]
+fn early_consecutive_frame_preserves_receive_window_after_flow_control_completion() {
+    let clock = Clock::new();
+    let mut target = config(1, FrameFormat::Classical, false);
+    target.timing.n_cr_ms = 5;
+    let live = LiveChannel::new(settings(false));
+    let mut tx = Transaction::new(1, 1, target, live, DID, clock.at(0));
+    let request = tx.take_dispatch().unwrap().ticket;
+    assert!(request.begin(clock.at(1)));
+    request.complete(clock.at(2), Ok(()));
+    receive(&mut tx, &clock, 3, &[0x10, 14, 0x62, 0xf1, 0x90, 1, 2, 3]);
+
+    let flow = tx.take_dispatch().unwrap().ticket;
+    assert!(flow.begin(clock.at(10)));
+    receive(&mut tx, &clock, 11, &[0x21, 4, 5, 6, 7, 8, 9, 10]);
+    flow.complete(clock.at(30), Ok(()));
+    tx.tick(clock.at(33));
+    assert!(tx.view.status == Status::Receiving);
+    receive(&mut tx, &clock, 34, &[0x22, 11]);
+    assert!(tx.view.status == Status::Positive);
+    assert_eq!(&tx.view.reply[3..], &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+}
+
+#[test]
 fn late_and_unrelated_first_frames_cannot_generate_flow_control() {
     let clock = Clock::new();
     let (mut tx, send) = read_transaction(&clock, DID);
@@ -230,6 +253,25 @@ fn decodes_empty_and_populated_dtcs_and_distinguishes_bad_payload_and_terminal_n
     receive(&mut tx, &clock, 50, &[3, 0x62, 0xf1, 0x90]);
     assert!(tx.view.status == Status::Malformed);
     assert_eq!(tx.view.reply, [0x62, 0xf1, 0x90]);
+}
+
+#[test]
+fn incomplete_echoes_leave_the_active_read_waiting_for_a_matching_reply() {
+    let clock = Clock::new();
+    for (read, short, malformed, matching) in [
+        (DID, &[2, 0x62, 0xf1, 0x90][..], &[4, 0x62, 0xf1][..], DID_REPLY),
+        (Read::Dtcs { mask: 8 }, &[1, 0x59, 2][..], &[3, 0x59][..], &[3, 0x59, 2, 0xff][..]),
+    ] {
+        let (mut tx, send) = read_transaction(&clock, read);
+        assert!(send.begin(clock.at(1)));
+        send.complete(clock.at(2), Ok(()));
+        receive(&mut tx, &clock, 3, short);
+        assert!(tx.view.status == Status::Waiting);
+        receive(&mut tx, &clock, 4, malformed);
+        assert!(tx.view.status == Status::Waiting);
+        receive(&mut tx, &clock, 5, matching);
+        assert!(tx.view.status == Status::Positive);
+    }
 }
 
 struct Bus {

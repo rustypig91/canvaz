@@ -270,7 +270,11 @@ impl Transaction {
                         let reply = self.assembly.take().unwrap().data;
                         self.reply(reply, at);
                     }
-                    Ok(false) => self.timer = Some((at, (at + self.config.timing.n_cr()).min(self.overall))),
+                    Ok(false) => {
+                        // An early fragment can arrive before the driver's Flow Control completion.
+                        let deadline = deadline.max(at + self.config.timing.n_cr()).min(self.overall);
+                        self.timer = Some((at, deadline));
+                    }
                     Err(reason) => self.finish(Status::Malformed, Some(reason.into()), at),
                 },
                 Err(error) if data.first().is_none_or(|pci| pci >> 4 == 2) => self.finish(Status::Malformed, Some(error.reason.into()), at),

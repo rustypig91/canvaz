@@ -124,6 +124,11 @@ export function copyTraceEndpoint(direction: "request" | "response", channel: nu
     el("view-diagnostics").click();
     newTarget();
     refreshChannels();
+    if (value("uds-channel") !== String(channel) || value("uds-format") !== format) {
+        const other = direction === "request" ? "response" : "request";
+        field(`uds-${other}-id`).value = "";
+        field(`uds-${other}-width`).value = "11";
+    }
     field("uds-channel").value = String(channel);
     field("uds-format").value = format;
     field(`uds-${direction}-id`).value = hex(endpoint.id, endpoint.extended ? 8 : 3);
