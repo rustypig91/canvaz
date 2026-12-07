@@ -652,7 +652,7 @@ select.control, .form-row select { cursor: pointer; }
   border-right: 1px solid var(--border);
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+  overflow: hidden auto;
 }
 
 /* Drag handle between sidebar and main content */
@@ -694,6 +694,50 @@ body.resizing {
 }
 .section-header > span { flex: 1; white-space: nowrap; }
 .section-header .toolbar-group { gap: 4px; }
+
+.sidebar-quick-send { min-height: 0; flex-shrink: 0; }
+#btn-quick-send {
+  justify-content: space-between;
+  border: 0;
+  cursor: pointer;
+  text-align: left;
+}
+#btn-quick-send:hover { background: var(--bg3); }
+#btn-quick-send > .quick-send-chevron {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-right: 1px solid currentColor;
+  border-bottom: 1px solid currentColor;
+  transform: rotate(-45deg);
+  margin-right: 3px;
+}
+#btn-quick-send[aria-expanded="true"] > .quick-send-chevron { transform: rotate(45deg); }
+#quick-send-filter { width: calc(100% - 16px); margin: 0 8px 4px; }
+#quick-send-list { max-height: min(230px, 26vh); overflow-y: auto; }
+#quick-send-empty { margin: 0; padding: 6px 8px 10px; }
+.quick-send-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  column-gap: 6px;
+  padding: 2px 8px;
+  border-top: 1px solid var(--border);
+}
+.quick-send-row[hidden] { display: none; }
+.quick-send-label { align-self: center; }
+.quick-send-name, .quick-send-detail {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.quick-send-name { font-size: 12px; font-weight: 600; }
+#quick-send-empty, .quick-send-detail, .quick-send-reason {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+.quick-send-reason { grid-column: 1 / -1; overflow-wrap: anywhere; }
+.quick-send-row .send-once-feedback { font-size: 11px; }
 
 #channel-list {
   padding: 4px 0;
@@ -1051,7 +1095,7 @@ body.resizing {
 
 .hint { font-size: 11px; color: var(--text-muted); font-weight: 400; text-transform: none; }
 
-/* ── Simulate tab ────────────────────────────────────────────────────────── */
+/* ── Transmit tab ────────────────────────────────────────────────────────── */
 #tab-simulate { flex-direction: column; }
 
 #sim-entries {
@@ -1080,6 +1124,24 @@ body.resizing {
   gap: 6px;
   flex-shrink: 0;
 }
+
+.send-once-control { position: relative; display: grid; }
+.send-once-control .btn[aria-disabled="true"] { opacity: 0.55; cursor: default; }
+.send-once-control:has(.send-once-feedback:not(:empty)) button span { opacity: 0; }
+.send-once-feedback {
+  position: absolute;
+  inset-inline: 3px;
+  top: 50%;
+  transform: translateY(-50%);
+  pointer-events: none;
+  font-size: 12px;
+  text-align: center;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.send-once-feedback[data-result="sent"] { color: var(--success); }
+.send-once-feedback[data-result="error"] { color: var(--danger-text); }
 
 .sim-kind-badge {
   font-size: 10px;

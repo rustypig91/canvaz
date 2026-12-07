@@ -104,7 +104,7 @@ try {
     });
     await page.goto(`http://127.0.0.1:${server.address().port}`);
     await page.getByRole("button", { name: "Stop", exact: true }).waitFor();
-    assert.deepEqual(await page.locator("#tab-bar button").allTextContents(), ["Trace", "Diagnostics", "Plot", "Simulate"]);
+    assert.deepEqual(await page.locator("#tab-bar button").allTextContents(), ["Trace", "Diagnostics", "Plot", "Transmit"]);
 
     await page.evaluate(() => {
         const base = { channel_handle: 1, can_id: 0x7e8, is_extended: false, format: "classical", dlc: 5, timestamp_ms: Date.now(),

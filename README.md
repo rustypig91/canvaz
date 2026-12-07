@@ -11,7 +11,7 @@ Store builds use [separate settings and session data](docs/store-data.md).
 - **Trace** — live frame table with frame format and flags, with filtering by channel, CAN ID, message name, byte length, direction, cycle time, and data bytes
 - **Diagnostics → UDS** — monitor live ISO-TP conversations and explicitly read DIDs or DTCs without a DBC
 - **Plot** — real-time signal plots with zoom, multi-signal panes, and drag-and-drop from the DBC browser
-- **Simulate** — send DBC-defined messages or raw frames on a configurable interval
+- **Transmit** — send DBC-defined messages or raw frames once or on a configurable interval
 - **DBC browser** — load a DBC file per channel, browse messages and signals, see live decoded values (including value-table enums) and min/max
 - **J1939** — per-channel protocol mode adding PGN / priority / SA / DA columns to the trace and passive transport-protocol reassembly (BAM and RTS/CTS)
 - **Project files** — save and restore your channel, plot, and simulator configuration (`.canvaz`)
@@ -42,7 +42,7 @@ independently of the current project.
 Use Tab to reach channel selection, Edit, and Add channel buttons. In the DBC
 browser, Up/Down and Home/End navigate visible items; Right expands groups and
 Left collapses them or returns to the parent. Enter or Space toggles a group.
-Enter or Space on a signal adds it to the active Plot or Simulate view.
+Enter or Space on a signal adds it to the active Plot or Transmit view.
 Adding a simulation entry does not start transmission.
 
 Use Left/Right or Home/End on the view tabs. Menu buttons open with Enter or
@@ -102,7 +102,7 @@ selection to return to automatic timing or use your own sample point and SJW.
    daemon that implements RAW mode `fdframe` and `fdsend`. Select **CAN FD
    (ISO)** for that channel in Canvaz. RAW mode provides no capability query
    or transmission acknowledgement. Choose **Classical CAN** for legacy servers.
-3. In **Simulate**, choose the frame format independently of the identifier
+3. In **Transmit**, choose the frame format independently of the identifier
    width. Choose a legal byte length for raw FD frames and enable **BRS** to
    use the data-phase bitrate. DBC entries use their `VFrameFormat` when
    specified. For an ambiguous definition, select the transmit format in the
@@ -451,13 +451,13 @@ Socketcand works over TCP on all platforms and carries standard and extended
 identifiers, plus reported bus errors. **Classical CAN** mode skips received FD
 frames so Classical CAN capture continues on mixed buses. **CAN FD (ISO)**
 mode sends and receives both frame formats with a compatible server and bus.
-Send and Simulate use the same connection as capture. Received timestamps are
+Sending uses the same connection as capture. Received timestamps are
 anchored to the local clock on the first frame, preserving server-relative
 timing even when the server clock is not synchronized with this computer.
 The server configures the bitrate, so the remote channel has no bitrate control
 or bus load estimate. **Listen-only** blocks sending from this client and leaves
 the server's physical listen-only and ACK settings alone. Socketcand channels
-from older projects open in Listen-only mode. To enable Send and Simulate, stop
+from older projects open in Listen-only mode. To enable sending, stop
 capture, clear **Listen-only**, and restart. TX timestamps indicate when the
 client wrote the command to TCP.
 If a reloaded DBC omits a simulated message, its settings and armed state are

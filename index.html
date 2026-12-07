@@ -143,6 +143,17 @@
           </div>
           <div id="dbc-tree" aria-label="DBC messages and signals"></div>
         </section>
+
+        <section class="sidebar-section sidebar-quick-send" aria-labelledby="btn-quick-send">
+          <button id="btn-quick-send" class="section-header toolbar" type="button" aria-expanded="false" aria-controls="quick-send-panel">
+            Quick Send <span class="quick-send-chevron" aria-hidden="true"></span>
+          </button>
+          <div id="quick-send-panel" hidden>
+            <input id="quick-send-filter" class="search-input" type="search" aria-label="Filter Quick Send entries" placeholder="Filter by name, ID, or channel…">
+            <div id="quick-send-list"></div>
+            <p id="quick-send-empty">Add a message or raw frame in Transmit.</p>
+          </div>
+        </section>
       </aside>
 
       <!-- Drag handle to resize the sidebar -->
@@ -155,7 +166,7 @@
           <button class="tab-btn active" data-tab="trace" id="view-trace" role="tab" aria-controls="tab-trace" aria-selected="true" tabindex="0">Trace</button>
           <button class="tab-btn" data-tab="diagnostics" id="view-diagnostics" role="tab" aria-controls="tab-diagnostics" aria-selected="false" tabindex="-1">Diagnostics</button>
           <button class="tab-btn" data-tab="plot" id="view-plot" role="tab" aria-controls="tab-plot" aria-selected="false" tabindex="-1">Plot</button>
-          <button class="tab-btn" data-tab="simulate" id="view-simulate" role="tab" aria-controls="tab-simulate" aria-selected="false" tabindex="-1">Simulate</button>
+          <button class="tab-btn" data-tab="simulate" id="view-simulate" role="tab" aria-controls="tab-simulate" aria-selected="false" tabindex="-1">Transmit</button>
         </nav>
 
         <!-- Plot tab -->
@@ -168,7 +179,7 @@
           </div>
         </div>
 
-        <!-- Simulate tab -->
+        <!-- Transmit tab -->
         <div id="tab-simulate" role="tabpanel" aria-labelledby="view-simulate" class="tab-content">
           <div id="sim-toolbar" class="toolbar">
             <button id="btn-add-raw-frame" class="btn">+ Raw Frame</button>
@@ -440,7 +451,7 @@
                 <label class="checkbox-label" for="input-listen-only">
                   <input type="checkbox" id="input-listen-only" aria-describedby="label-listen-only"> Listen-only
                 </label>
-                <small id="label-listen-only">Silent · no ACKs or error flags, Send and Simulate disabled</small>
+                <small id="label-listen-only">Silent · no ACKs or error flags, sending disabled</small>
               </div>
             </div>
           </section>

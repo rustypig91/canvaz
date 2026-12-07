@@ -96,6 +96,8 @@ pub struct PlotSignalEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SimulateMessage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     #[serde(default)]
     pub format: Option<FrameFormat>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -123,6 +125,8 @@ pub struct SimulateMessageSignal {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SimulateRawFrame {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     #[serde(default)]
     pub format: FrameFormat,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -373,11 +377,13 @@ mod tests {
                 "signal_name": "Counter", "channel": "pcan:CAN FD", "message_id": 291, "message_is_extended": false
             }]}],
             "simulate_messages": [{
+                "name": "Engine request",
                 "channel": "pcan:CAN FD", "message_id": 0x80000123_u32, "message_is_extended": true,
                 "format": "fd", "brs": true, "period_ms": 123,
                 "running": true, "signals": [{"name": "Counter", "value": 10, "generator": {"mode": "counter"}}]
             }],
             "simulate_raw_frames": [{
+                "name": "Wake up",
                 "channel": "pcan:CAN FD", "can_id": 291, "is_extended": true, "format": "fd", "brs": true,
                 "dlc": 64, "data": bytes, "period_ms": 200, "running": true
             }, {
@@ -395,6 +401,9 @@ mod tests {
         assert_eq!(reopened.plot_panes[0].signals[0].message_is_extended, Some(false));
         assert_eq!(reopened.simulate_messages[0].message_is_extended, Some(true));
         assert_eq!(reopened.simulate_raw_frames[0].data.len(), 64);
+        assert_eq!(reopened.simulate_messages[0].name.as_deref(), Some("Engine request"));
+        assert_eq!(reopened.simulate_raw_frames[0].name.as_deref(), Some("Wake up"));
+        assert_eq!(reopened.simulate_raw_frames[1].name, None);
         assert_eq!(serde_json::to_value(&reopened).unwrap(), serde_json::to_value(&project).unwrap());
     }
 

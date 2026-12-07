@@ -9,6 +9,7 @@ import ts from "typescript";
 const source = ts.createSourceFile("main.ts", readFileSync(new URL("../src/main.ts", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
 function harness(names, globals) {
     names = [...new Set([...names, "savedDbcMessage", "dbcMessageId", "simMessageSettings", "defaultSimFormat", "restoreSimMessageTransmission"])];
+    if (names.includes("sendSimOnce")) names.push("simEntryStatus");
     const functions = source.statements.filter(n => ts.isFunctionDeclaration(n) && names.includes(n.name?.text));
     assert.equal(functions.length, names.length);
     const constants = source.statements.filter(n => ts.isVariableStatement(n)
@@ -16,7 +17,7 @@ function harness(names, globals) {
     const code = ts.transpileModule([...constants, ...functions].map(n => n.getText(source)).join("\n"), {
         compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
     }).outputText;
-    const context = vm.createContext({ pendingPaneSignals: [], pendingSimMessages: [], startingCapture: null, startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(), startupFirstFrameSequence: null, startupPreviousChannels: null, firstCaptureFrameSequence: 0, stoppingCapture: null, traceMode: "overwrite", clearTraceSourceFrames() {}, ...globals });
+    const context = vm.createContext({ pendingPaneSignals: [], pendingSimMessages: [], startingCapture: null, startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(), startupFirstFrameSequence: null, startupPreviousChannels: null, firstCaptureFrameSequence: 0, stoppingCapture: null, traceMode: "overwrite", clearTraceSourceFrames() {}, updateQuickSend() {}, ...globals });
     vm.runInContext(code, context);
     return context;
 }
@@ -451,6 +452,9 @@ test("one-shot simulation sends only on an open channel and preserves offline se
         assert.equal(calls[0].command, kind === "message" ? "send_message" : "send_frame");
         assert.equal(calls[0].args.cmd.channel_handle, 7);
         if (kind === "raw") assert.deepEqual(calls[0].args.cmd.data, [1, 2]);
+        ctx.channels.get(7).config.listen_only = true;
+        assert.match(await ctx.sendSimOnce("entry"), /listen-only/);
+        assert.equal(calls.length, 1);
     }
 });
 

@@ -7,6 +7,8 @@ import ts from "typescript";
 const source = ts.createSourceFile("main.ts", readFileSync(new URL("../src/main.ts", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
 function harness(names, globals = {}) {
     names = [...new Set([...names, "defaultSimFormat", "restoreSimMessageTransmission", "simFormatControls", "simFormatError", "canRegisterSim"])];
+    if (names.includes("sendSimOnce")) names.push("simEntryStatus");
+    if (names.includes("createSimEntryEl")) names.push("simNameField", "simSendOnceControl", "bindSimSendOnce");
     if (names.includes("onCanFrameBatch")) names.push("applyTraceEntries", "appendTraceEntries");
     if (names.includes("finishStoppingCapture") && !names.includes("plotWindowEnd")) names.push("plotWindowEnd");
     const constants = source.statements.filter(n => ts.isVariableStatement(n)
@@ -23,7 +25,8 @@ function harness(names, globals = {}) {
         lastTraceSequence: 0, clearedTraceSequence: 0, pendingTraceClear: null, viewPaused: false, signalLastSequences: new Map(),
         appStartTime: 0, stoppedPlotWindowEnd: 0, plotPanes: [], tracePlots: new Map(), tracePlotPause: null,
         traceMode: "overwrite", tipTarget: null, traceEntryVisible: () => true, queueAppendTraceRender() {},
-        setupAppendTraceViewport() {}, resetAppendTraceViewport() {}, setupTraceFrameHover() {}, ...globals,
+        setupAppendTraceViewport() {}, resetAppendTraceViewport() {}, setupTraceFrameHover() {}, updateQuickSend() {},
+        simSendFeedback: new Map(), ...globals,
     });
     vm.runInContext(code, context);
     return context;
@@ -422,7 +425,7 @@ test("restored raw payloads transmit the chosen length and retain bytes beyond i
     }
 });
 
-test("FD raw editor offers legal lengths and delivers byte 64 to Send and Simulate", async () => {
+test("switching a raw FD frame to Classical CAN requires an explicit length while periodic transmission is active or armed", async () => {
     class Element {
         dataset = {};
         handlers = new Map();
@@ -441,7 +444,7 @@ test("FD raw editor offers legal lengths and delivers byte 64 to Send and Simula
         channels: new Map([[1, { open: true, info: { backend: "socketcan", name: "vcan0" }, config: { mode: "fd" } }]]),
         simEntries: new Map(), appRunning: true,
         document: { createElement: () => new Element() }, updateSimEntryStatus() {},
-        updateSimTxStatus() {}, scheduleAutoSave() {},
+        updateSimTxStatus() {}, scheduleAutoSave() {}, log() {},
         invoke: async (command, { cmd }) => { sent.push([command, cmd]); return 42; },
     });
     const data = Array.from({ length: 64 }, (_, i) => i);
@@ -471,11 +474,46 @@ test("FD raw editor offers legal lengths and delivers byte 64 to Send and Simula
     assert.equal(entry.dlc, 64);
     assert.match(element.replacement.innerHTML, /Select length/);
     assert.match(entry.txError, /Select a valid payload length/);
-    assert.equal(sent.length, 3, "changing format must not send a truncated payload");
-    await element.replacement.querySelector(".sim-format-sel").handlers.get("change")({ target: { value: "fd" } });
+    assert.match(await ctx.sendSimOnce("fd"), /Select a valid payload length/);
+    assert.equal(sent.length, 3, "the original 64-byte transmission stays registered until a length is chosen");
+    await element.replacement.querySelector(".sim-dlc-sel").handlers.get("change")({ target: { value: "8" } });
+    assert.equal(entry.dlc, 8);
+    assert.equal(sent.length, 4);
     assert.equal(sent.at(-1)[0], "update_periodic_frame");
-    assert.equal(sent.at(-1)[1].format, "fd");
-    assert.deepEqual(Array.from(sent.at(-1)[1].data), data);
+    assert.equal(sent.at(-1)[1].format, "classical");
+    assert.equal(sent.at(-1)[1].brs, false);
+    assert.deepEqual(Array.from(sent.at(-1)[1].data), data.slice(0, 8));
+    await ctx.sendSimOnce("fd");
+    assert.equal(sent.at(-1)[0], "send_frame");
+    assert.deepEqual(Array.from(sent.at(-1)[1].data), data.slice(0, 8));
+
+    const classicalEditor = element.replacement;
+    await classicalEditor.querySelector(".sim-format-sel").handlers.get("change")({ target: { value: "fd" } });
+    const fdEditor = classicalEditor.replacement;
+    assert.equal(entry.dlc, 8);
+    await fdEditor.querySelector(".sim-dlc-sel").handlers.get("change")({ target: { value: "64" } });
+    assert.deepEqual(Array.from(sent.at(-1)[1].data), data, "selecting 64 bytes restores the staged FD data");
+
+    await fdEditor.querySelector(".sim-dlc-sel").handlers.get("change")({ target: { value: "3" } });
+    await fdEditor.querySelector(".sim-format-sel").handlers.get("change")({ target: { value: "classical" } });
+    assert.equal(entry.dlc, 3, "a length valid in Classical CAN is preserved");
+    assert.match(fdEditor.replacement.innerHTML, /<option value="3" selected>/);
+    assert.deepEqual(Array.from(sent.at(-1)[1].data), data.slice(0, 3));
+
+    for (const running of [true, false]) {
+        Object.assign(entry, { format: "fd", dlc: 64, running, periodicHandle: null });
+        ctx.appRunning = false;
+        const stoppedEditor = ctx.createSimEntryEl("fd", entry);
+        await stoppedEditor.querySelector(".sim-format-sel").handlers.get("change")({ target: { value: "classical" } });
+        assert.equal(entry.dlc, running ? 64 : 8);
+        if (running) {
+            const sentBeforeRestart = sent.length;
+            ctx.appRunning = true;
+            await ctx.startSim("fd");
+            assert.equal(sent.length, sentBeforeRestart, "restarting capture does not register a truncated frame");
+            assert.equal(entry.periodicHandle, null);
+        }
+    }
 });
 
 test("rejected FD simulator edits leave the running registration active", async () => {

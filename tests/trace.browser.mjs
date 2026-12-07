@@ -25,10 +25,11 @@ try {
         const signal = { name: "Speed", start_bit: 0, length: 16, little_endian: true, signed: false,
             factor: 1, offset: 0, min: 0, max: 65535, unit: "km/h", enum_values: [] };
         const dbc = { nodes: ["ECU"], messages: {
-            288: { id: 288, key: 288, name: "Status", transmitter: "ECU", length: 8, signals: [signal] },
+            288: { id: 288, key: 288, name: "Status", transmitter: "ECU", dlc: 8, signals: [signal] },
         } };
         let sequence = 0;
         let history = [];
+        window.transmissions = [];
         const start = Date.now() - 15000;
         window.addFrames = (count, { id: forcedCanId, value: forcedValue } = {}) => {
             const batch = Array.from({ length: count }, () => {
@@ -52,9 +53,24 @@ try {
                     case "get_version": return "dev";
                     case "update_channel": return "github";
                     case "get_app_data_dir": return "/mock";
-                    case "read_text_file": throw new Error("No saved data");
-                    case "load_project": return { channels: [{ name: "vcan0", backend: "socketcan", dbc_path: "mock.dbc" }],
-                        plot_panes: [], trace_filters: { max_rows: 10000 } };
+                    case "read_text_file": {
+                        const content = sessionStorage.getItem(args.path);
+                        if (content !== null) return content;
+                        throw new Error("No saved data");
+                    }
+                    case "write_text_file": sessionStorage.setItem(args.path, args.content); return null;
+                    case "save_project": sessionStorage.setItem(args.path, JSON.stringify(args.project)); return null;
+                    case "load_project": return JSON.parse(sessionStorage.getItem(args.path)) ??
+                        { channels: [{ name: "vcan0", backend: "socketcan", dbc_path: "mock.dbc" }],
+                            plot_panes: [], trace_filters: { max_rows: 10000 } };
+                    case "send_message": case "send_frame": case "add_periodic_message": case "add_periodic_frame":
+                        window.transmissions.push([command, args.cmd]);
+                        if (window.deferSend) {
+                            window.deferSend = false;
+                            await new Promise(resolve => { window.finishSend = resolve; });
+                        }
+                        if (window.failSend) throw new Error("Adapter rejected the frame because the transmit queue is full. Wait for the queue to drain before trying again.");
+                        return command.startsWith("add_periodic") ? 42 : null;
                     case "create_channel": return { handle: 1, backend: "socketcan", available: true };
                     case "reload_backends": return { remapped: [{ old_handle: 1, new_handle: 1, backend: "socketcan", available: true }],
                         first_frame_sequence: args.startCapture ? sequence + 1 : null };
@@ -289,8 +305,209 @@ try {
     await scrollTo(0.8);
     const offscreenMax = page.locator('tr[data-sequence="20408"] + tr[data-expand] .te-max');
     assert.equal(Number(await offscreenMax.textContent()), 1000);
-    assert.deepEqual(errors, []);
     console.log(`All frames mounts ${initialMount} rows for 10,000 captured frames. Trace hover stays stable through live updates.`);
+
+    // Configure entries in Transmit, then send while Trace is still paused.
+    const quickSend = page.getByRole("button", { name: "Quick Send", exact: true });
+    const list = page.locator("#quick-send-list");
+    const filter = page.getByRole("searchbox", { name: "Filter Quick Send entries" });
+    assert.equal(await page.locator("#quick-send-empty").textContent(), "Add a message or raw frame in Transmit.");
+    await page.getByRole("tab", { name: "Transmit" }).click();
+    await page.locator('#dbc-tree [data-message-id="288"] > summary').dblclick();
+    await page.getByRole("button", { name: "+ Raw Frame", exact: true }).click();
+    assert.equal(await quickSend.getAttribute("aria-expanded"), "false");
+    await quickSend.press("Enter");
+    const names = page.locator("#sim-entries").getByRole("textbox", { name: "Name", exact: true });
+    const dbcRow = list.locator(".quick-send-row").filter({ hasText: "0x120" });
+    const rawRow = list.locator(".quick-send-row").filter({ hasText: "0x100" });
+    assert.equal(await dbcRow.locator(".quick-send-name").textContent(), "Status");
+    assert.equal(await rawRow.locator(".quick-send-name").textContent(), "0x100");
+    assert.equal(await page.locator("#sim-entries").getByRole("button", { name: "Send once", exact: true }).count(), 2);
+    await names.nth(0).fill('Request "status"');
+    await names.nth(1).fill("Wake up");
+    await page.getByRole("tab", { name: "Trace" }).click();
+    await filter.fill("STATUS");
+    assert.equal(await dbcRow.isVisible(), true);
+    assert.equal(await rawRow.isVisible(), false);
+    await dbcRow.getByRole("button", { name: /Send once/ }).press("Enter");
+    await dbcRow.getByText("Sent", { exact: true }).waitFor();
+    await filter.fill("0x100");
+    assert.equal(await dbcRow.isVisible(), false);
+    const rawSend = rawRow.getByRole("button", { name: /Send once/ });
+    const sent = rawRow.getByText("Sent", { exact: true });
+    const sendPosition = await rawSend.boundingBox();
+    await rawSend.click();
+    await sent.waitFor();
+    assert.deepEqual(await rawSend.boundingBox(), sendPosition, "the button stays in place when feedback appears");
+    const feedbackPosition = await sent.boundingBox();
+    assert.ok(feedbackPosition.y >= sendPosition.y && feedbackPosition.y + feedbackPosition.height <= sendPosition.y + sendPosition.height,
+        "feedback sits inside the button");
+    assert.ok(feedbackPosition.x >= sendPosition.x && feedbackPosition.x + feedbackPosition.width <= sendPosition.x + sendPosition.width,
+        "feedback stays within the button column");
+    const rowPosition = await rawRow.boundingBox();
+    assert.ok(rowPosition.height <= 42, "feedback fits inside the compact row");
+    await sent.waitFor({ state: "hidden" });
+    assert.deepEqual(await rawSend.boundingBox(), sendPosition, "the button stays in place when feedback clears");
+    assert.equal(await page.getByRole("tab", { name: "Trace" }).getAttribute("aria-selected"), "true");
+    assert.deepEqual(await page.evaluate(() => window.transmissions.map(([command, cmd]) =>
+        [command, cmd.channel_handle, cmd.message_id ?? cmd.can_id])), [["send_message", 1, 0x120], ["send_frame", 1, 0x100]]);
+
+    await page.getByRole("tab", { name: "Plot" }).click();
+    await filter.fill("vcan0");
+    assert.equal(await dbcRow.isVisible(), true);
+    assert.equal(await rawRow.isVisible(), true);
+    await rawSend.click();
+    await sent.waitFor();
+    await rawSend.click();
+    await rawRow.getByText("Sent ×2", { exact: true }).waitFor();
+    await page.getByRole("tab", { name: "Transmit" }).click();
+    const rawTransmitButton = page.locator('.sim-group[data-sim-key^="raw::"] .sim-send-once');
+    await page.evaluate(() => { window.failSend = true; });
+    await rawTransmitButton.click();
+    await rawRow.getByText("Failed", { exact: true }).waitFor({ timeout: 5000 });
+    await page.evaluate(() => { window.failSend = false; });
+    await page.getByRole("tab", { name: "Plot" }).click();
+    await rawSend.click();
+    await sent.waitFor();
+    await page.evaluate(() => { window.failSend = true; });
+    const positionBeforeError = await rawSend.boundingBox();
+    await rawSend.click();
+    await rawRow.getByText("Failed", { exact: true }).waitFor();
+    assert.equal(await rawSend.getAttribute("title"), "Send one frame");
+    assert.equal(await rawSend.getAttribute("data-tip"), null);
+    await rawSend.click();
+    const failedTwice = rawRow.getByText("Failed ×2", { exact: true });
+    await failedTwice.waitFor();
+    assert.ok(await failedTwice.evaluate(el => el.scrollWidth <= el.clientWidth), "the failure count fits inside the button");
+    assert.deepEqual(await rawSend.boundingBox(), positionBeforeError, "a long error keeps the button in place");
+    await page.evaluate(() => { window.failSend = false; });
+    await rawSend.click();
+    await sent.waitFor();
+    assert.equal(await page.getByRole("tab", { name: "Plot" }).getAttribute("aria-selected"), "true");
+    await run.click();
+    await rawRow.getByText("Start capture to send this frame once").waitFor();
+    assert.equal(await rawRow.getByRole("button", { name: /Send once/ }).isDisabled(), true);
+    assert.equal(await rawSend.getAttribute("title"), "Start capture to send this frame once");
+    await page.getByRole("tab", { name: "Transmit" }).click();
+    const stoppedSend = page.locator('.sim-group[data-sim-key^="raw::"] .send-once-control');
+    assert.equal(await stoppedSend.locator("button").getAttribute("title"), "Start capture to send this frame once");
+    await page.waitForFunction(() => {
+        const saved = JSON.parse(sessionStorage.getItem("/mock/last-session.canvaz"));
+        return saved?.simulate_messages[0]?.name === 'Request "status"' && saved?.simulate_raw_frames[0]?.name === "Wake up";
+    });
+    await page.reload();
+    await page.getByRole("button", { name: "Stop", exact: true }).waitFor();
+    assert.equal(await quickSend.getAttribute("aria-expanded"), "true");
+    await dbcRow.getByText('Request "status"', { exact: true }).waitFor();
+    await rawRow.getByText("Wake up", { exact: true }).waitFor();
+    assert.equal(await rawRow.getByRole("button", { name: /Send once/ }).isEnabled(), true);
+    assert.deepEqual(await page.evaluate(() => window.transmissions), []);
+    await quickSend.click();
+    assert.equal(await filter.isVisible(), false);
+    assert.equal(await quickSend.getAttribute("aria-expanded"), "false");
+
+    await page.getByRole("tab", { name: "Transmit" }).click();
+    const rawEditor = page.locator('.sim-group[data-sim-key^="raw::"]');
+    const format = rawEditor.getByRole("combobox", { name: "Transmit frame format" });
+    const length = rawEditor.getByRole("combobox", { name: "Data length" });
+    await format.selectOption("fd");
+    await length.selectOption("64");
+    await format.selectOption("classical");
+    assert.equal(await length.inputValue(), "8");
+    const rawControl = rawEditor.locator(".send-once-control");
+    const transmitButton = rawControl.getByRole("button", { name: "Send once", exact: true });
+    const transmitFeedback = rawControl.getByRole("status");
+    const transmitPosition = await transmitButton.boundingBox();
+    await quickSend.click();
+    await page.evaluate(() => { window.deferSend = true; });
+    await transmitButton.click();
+    await transmitFeedback.getByText("Sending…", { exact: true }).waitFor();
+    await rawRow.getByText("Sending…", { exact: true }).waitFor();
+    assert.equal(await transmitButton.isDisabled(), true);
+    await transmitButton.dispatchEvent("click");
+    await page.getByRole("tab", { name: "Trace" }).click();
+    assert.equal(await rawSend.isDisabled(), true, "Quick Send must wait for the pending Transmit send");
+    await rawSend.dispatchEvent("click");
+    assert.deepEqual(await page.evaluate(() => window.transmissions.map(([command, cmd]) =>
+        [command, cmd.format, cmd.data.length])), [["send_frame", "classical", 8]]);
+    await page.getByRole("tab", { name: "Transmit" }).click();
+    await format.selectOption("fd");
+    await format.selectOption("classical");
+    assert.equal(await transmitFeedback.textContent(), "Sending…", "redrawing the editor preserves pending feedback");
+    await page.evaluate(() => window.finishSend());
+    await transmitFeedback.getByText("Sent", { exact: true }).waitFor();
+    assert.equal(await rawSend.isEnabled(), true);
+    await transmitButton.click();
+    await transmitFeedback.getByText("Sent ×2", { exact: true }).waitFor();
+    assert.deepEqual(await transmitButton.boundingBox(), transmitPosition);
+    await page.evaluate(() => { window.failSend = true; });
+    await transmitButton.click();
+    await transmitFeedback.getByText("Failed", { exact: true }).waitFor();
+    await transmitButton.click();
+    const transmitFailedTwice = transmitFeedback.getByText("Failed ×2", { exact: true });
+    await transmitFailedTwice.waitFor();
+    assert.deepEqual(await transmitButton.boundingBox(), transmitPosition);
+    await transmitFailedTwice.waitFor({ state: "hidden" });
+    assert.equal(await transmitFeedback.textContent(), "");
+    assert.deepEqual(await transmitButton.boundingBox(), transmitPosition);
+    await transmitButton.click();
+    await transmitFeedback.getByText("Failed", { exact: true }).waitFor();
+
+    await page.evaluate(() => { window.failSend = false; });
+    const messageEntries = page.locator('.sim-group[data-sim-key^="msg::"]');
+    const message = messageEntries.first();
+    const speed = { name: "Speed: Physical signal value", exact: true };
+    assert.match(await message.getByRole("button", { name: "Start", exact: true }).getAttribute("title"), /configured interval/);
+    assert.match(await message.getByRole("button", { name: "Duplicate", exact: true }).getAttribute("title"), /copy.*editing/i);
+    await message.getByRole("spinbutton", speed).fill("12");
+    await message.getByRole("button", { name: "Start", exact: true }).click();
+    await message.getByRole("button", { name: "Stop", exact: true }).waitFor();
+    const sendsBeforeDuplicate = await page.evaluate(() => window.transmissions.length);
+    await message.getByRole("button", { name: "Duplicate", exact: true }).click();
+    const messageCopy = messageEntries.last();
+    const copyName = messageCopy.getByRole("textbox", { name: "Name", exact: true });
+    assert.equal(await messageEntries.count(), 2);
+    assert.equal(await copyName.inputValue(), 'Request "status" (copy)');
+    assert.equal(await copyName.evaluate(el => el === document.activeElement), true);
+    assert.equal(await messageCopy.getByRole("spinbutton", speed).inputValue(), "12");
+    await messageCopy.getByRole("button", { name: "Start", exact: true }).waitFor();
+    await messageCopy.getByRole("spinbutton", speed).fill("34");
+    await messageCopy.getByRole("spinbutton", speed).press("Tab");
+    assert.equal(await message.getByRole("spinbutton", speed).inputValue(), "12");
+
+    const raw = rawEditor.first();
+    const byte = { name: "Data byte 1 in hexadecimal", exact: true };
+    await raw.getByRole("textbox", byte).fill("AB");
+    await raw.getByRole("button", { name: "Duplicate", exact: true }).click();
+    const rawCopy = rawEditor.last();
+    assert.equal(await rawEditor.count(), 2);
+    assert.equal(await rawCopy.getByRole("textbox", byte).inputValue(), "AB");
+    await rawCopy.getByRole("textbox", byte).fill("CD");
+    assert.equal(await raw.getByRole("textbox", byte).inputValue(), "AB");
+    assert.equal(await page.evaluate(() => window.transmissions.length), sendsBeforeDuplicate);
+
+    await list.getByText('Request "status" (copy)', { exact: true }).waitFor();
+    await list.getByText("Wake up (copy)", { exact: true }).waitFor();
+    await page.waitForFunction(() => {
+        const saved = JSON.parse(sessionStorage.getItem("/mock/last-session.canvaz"));
+        return saved?.simulate_messages[0]?.running === true &&
+            saved.simulate_messages[1]?.running === false &&
+            saved.simulate_messages[1]?.signals[0]?.value === 34 &&
+            saved.simulate_raw_frames[1]?.data[0] === 0xCD;
+    });
+    // At 200% zoom, a minimum-height window has a 300px CSS viewport.
+    await page.getByRole("tab", { name: "Trace" }).click();
+    await page.setViewportSize({ width: 900, height: 300 });
+    const sidebar = page.locator("#sidebar");
+    const sidebarBounds = await sidebar.boundingBox();
+    await page.mouse.move(sidebarBounds.x + 15, sidebarBounds.y + 15);
+    await page.mouse.wheel(0, 300);
+    await page.waitForFunction(() => document.getElementById("sidebar").scrollTop > 0, null, { timeout: 5000 });
+    const copySend = list.getByRole("button", { name: /Send once: Wake up \(copy\)/ });
+    await copySend.click();
+    await copySend.locator("..").getByText("Sent", { exact: true }).waitFor();
+    assert.deepEqual(errors, []);
+    console.log("Quick Send transmits configured frames from Trace and Plot. Names and the expanded state survive reload.");
 } finally {
     await browser?.close();
     await new Promise(resolve => server.close(resolve));
