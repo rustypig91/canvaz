@@ -409,15 +409,21 @@ try {
     const transmitButton = rawControl.getByRole("button", { name: "Send once", exact: true });
     const transmitFeedback = rawControl.getByRole("status");
     const transmitPosition = await transmitButton.boundingBox();
+    await quickSend.click();
     await page.evaluate(() => { window.deferSend = true; });
     await transmitButton.click();
     await transmitFeedback.getByText("Sending…", { exact: true }).waitFor();
     assert.equal(await transmitButton.isDisabled(), true);
     await transmitButton.dispatchEvent("click");
+    await page.getByRole("tab", { name: "Trace" }).click();
+    assert.equal(await rawSend.isDisabled(), true, "Quick Send must wait for the pending Transmit send");
+    await rawSend.dispatchEvent("click");
     assert.deepEqual(await page.evaluate(() => window.transmissions.map(([command, cmd]) =>
         [command, cmd.format, cmd.data.length])), [["send_frame", "classical", 8]]);
     await page.evaluate(() => window.finishSend());
+    await page.getByRole("tab", { name: "Transmit" }).click();
     await transmitFeedback.getByText("Sent", { exact: true }).waitFor();
+    assert.equal(await rawSend.isEnabled(), true);
     await transmitButton.click();
     await transmitFeedback.getByText("Sent ×2", { exact: true }).waitFor();
     assert.deepEqual(await transmitButton.boundingBox(), transmitPosition);
@@ -467,7 +473,6 @@ try {
     assert.equal(await raw.getByRole("textbox", byte).inputValue(), "AB");
     assert.equal(await page.evaluate(() => window.transmissions.length), sendsBeforeDuplicate);
 
-    await quickSend.click();
     await list.getByText('Request "status" (copy)', { exact: true }).waitFor();
     await list.getByText("Wake up (copy)", { exact: true }).waitFor();
     await page.waitForFunction(() => {
@@ -477,6 +482,17 @@ try {
             saved.simulate_messages[1]?.signals[0]?.value === 34 &&
             saved.simulate_raw_frames[1]?.data[0] === 0xCD;
     });
+    // At 200% zoom, a minimum-height window has a 300px CSS viewport.
+    await page.getByRole("tab", { name: "Trace" }).click();
+    await page.setViewportSize({ width: 900, height: 300 });
+    const sidebar = page.locator("#sidebar");
+    const sidebarBounds = await sidebar.boundingBox();
+    await page.mouse.move(sidebarBounds.x + 15, sidebarBounds.y + 15);
+    await page.mouse.wheel(0, 300);
+    await page.waitForFunction(() => document.getElementById("sidebar").scrollTop > 0, null, { timeout: 5000 });
+    const copySend = list.getByRole("button", { name: /Send once: Wake up \(copy\)/ });
+    await copySend.click();
+    await copySend.locator("..").getByText("Sent", { exact: true }).waitFor();
     assert.deepEqual(errors, []);
     console.log("Quick Send transmits configured frames from Trace and Plot. Names and the expanded state survive reload.");
 } finally {

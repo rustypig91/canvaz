@@ -3392,6 +3392,7 @@ type SimEntry = SimMessageEntry | SimRawEntry;
 
 const simEntries = new Map<string, SimEntry>();
 const quickSendRows = new Map<string, HTMLElement>();
+const pendingSimSends = new Set<string>();
 let rawEntryCounter = 0;
 // Message sim entries are keyed by a unique instance id (not by message id) so the
 // same message can be simulated multiple times concurrently.
@@ -3851,20 +3852,34 @@ function createQuickSendRow(key: string): HTMLElement {
 }
 
 function bindSimSendOnce(key: string, button: HTMLButtonElement, feedback: HTMLElement) {
+    button.dataset.sendOnceKey = key;
+    if (pendingSimSends.has(key)) button.setAttribute("aria-disabled", "true");
+    const updatePending = (pending: boolean) => {
+        document.querySelectorAll<HTMLButtonElement>(`[data-send-once-key="${key}"]`).forEach(control => {
+            if (pending) control.setAttribute("aria-disabled", "true");
+            else control.removeAttribute("aria-disabled");
+        });
+    };
     let feedbackTimer: ReturnType<typeof setTimeout>;
     let lastResult: "sent" | "error" | undefined;
     let streak = 0;
     button.addEventListener("click", async () => {
-        if (button.disabled || button.hasAttribute("aria-disabled")) return;
+        if (button.disabled || pendingSimSends.has(key)) return;
         clearTimeout(feedbackTimer);
-        button.setAttribute("aria-disabled", "true");
+        pendingSimSends.add(key);
+        updatePending(true);
         const progressTimer = setTimeout(() => {
             delete feedback.dataset.result;
             feedback.textContent = "Sending…";
         }, 200);
-        const error = await sendSimOnce(key);
-        clearTimeout(progressTimer);
-        button.removeAttribute("aria-disabled");
+        let error: string;
+        try {
+            error = await sendSimOnce(key);
+        } finally {
+            clearTimeout(progressTimer);
+            pendingSimSends.delete(key);
+            updatePending(false);
+        }
         const result = error ? "error" : "sent";
         const label = error ? "Failed" : "Sent";
         streak = lastResult === result ? streak + 1 : 1;

@@ -652,7 +652,7 @@ select.control, .form-row select { cursor: pointer; }
   border-right: 1px solid var(--border);
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+  overflow: hidden auto;
 }
 
 /* Drag handle between sidebar and main content */
