@@ -2,9 +2,7 @@ use super::ManagerShared;
 use crate::can_communication::{FrameFormat, LiveChannel};
 use crate::uds::{TargetConfig, MAX_SOURCE_FRAMES};
 use serde::Serialize;
-use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 #[derive(Serialize)]
 pub(crate) struct TraceSourceFrame {
@@ -26,31 +24,34 @@ impl ManagerShared {
         self.uds.save_target(id, config, channel.display_name().to_owned())
     }
 
-    pub(crate) fn uds_trace_frames(&self, channel: u32, sequences: Vec<u64>) -> Result<Vec<TraceSourceFrame>, String> {
+    pub(crate) fn uds_trace_frames(&self, channel: u32, mut sequences: Vec<u64>) -> Result<Vec<TraceSourceFrame>, String> {
         if sequences.len() > MAX_SOURCE_FRAMES {
             return Err("Too many UDS source frame references".into());
         }
-        let wanted: HashSet<_> = sequences.into_iter().collect();
-        let now = Instant::now();
-        let window = Duration::from_millis(self.window_ms);
-        let mut frames = Vec::new();
-        if let Some(channel) = self.channels.get(&channel) {
-            for frame in channel.frames.iter().chain(channel.startup_frames.iter().flatten()) {
-                if !frame.reassembled && now.saturating_duration_since(frame.captured_at) <= window && wanted.contains(&frame.sequence) {
-                    frames.push(TraceSourceFrame {
-                        sequence: frame.sequence,
-                        timestamp_ms: frame.timestamp_ms,
-                        direction: frame.direction,
-                        can_id: frame.can_id,
-                        is_extended: frame.is_extended,
-                        format: frame.metadata.format,
-                        data: frame.data.clone(),
-                    });
-                }
-            }
-        }
-        frames.sort_unstable_by_key(|frame| frame.sequence);
-        Ok(frames)
+        let Some(channel) = self.channels.get(&channel) else { return Ok(Vec::new()) };
+        sequences.sort_unstable();
+        sequences.dedup();
+        // Both deques are ordered by capture sequence and already maintained by Trace.
+        Ok(sequences
+            .into_iter()
+            .filter_map(|sequence| {
+                let frame = std::iter::once(&channel.frames)
+                    .chain(channel.startup_frames.as_ref())
+                    .find_map(|frames| {
+                        let index = frames.binary_search_by_key(&sequence, |frame| frame.sequence).ok()?;
+                        frames.get(index)
+                    })?;
+                (!frame.reassembled).then(|| TraceSourceFrame {
+                    sequence: frame.sequence,
+                    timestamp_ms: frame.timestamp_ms,
+                    direction: frame.direction,
+                    can_id: frame.can_id,
+                    is_extended: frame.is_extended,
+                    format: frame.metadata.format,
+                    data: frame.data.clone(),
+                })
+            })
+            .collect())
     }
 }
 
@@ -69,6 +70,7 @@ mod tests {
     use crate::can_communication::{CanFrame, ChannelSettings, FrameBoundary, FrameMetadata};
     use crate::can_manager::{make_frame_callback, ChannelData, ChannelInfo, Protocol};
     use serde_json::{json, Value};
+    use std::time::{Duration, Instant};
 
     fn capture(backend: &str, name: &str, index: u8) -> Arc<Mutex<ManagerShared>> {
         let mut shared = ManagerShared::new();
@@ -162,12 +164,21 @@ mod tests {
             }
             let mut shared = shared.lock().unwrap();
             assert!(shared.uds.tick(Instant::now()).0.is_empty());
-            let exact = shared.uds_trace_frames(1, vec![2, 7, 99999]).unwrap();
-            assert_eq!(exact.len(), 1);
-            assert_eq!(exact[0].sequence, 2);
+            let exact = shared.uds_trace_frames(1, vec![3, 2, 7, 2, 99999]).unwrap();
+            assert_eq!(exact.iter().map(|frame| frame.sequence).collect::<Vec<_>>(), [2, 3]);
             assert_eq!(exact[0].data[4], 0x41);
             assert_eq!(shared.get_frames(None, 5000).len(), 4007);
-            shared.window_ms = 0;
+            // Stopping capture leaves retained frames available for inspection.
+            shared.uds.stop_capture();
+            let captured_at = Instant::now() - Duration::from_secs(2);
+            let channel = shared.channels.get_mut(&1).unwrap();
+            channel.frames[0].captured_at = captured_at;
+            channel.frames[1].captured_at = captured_at;
+            shared.window_ms = 1_000;
+            assert!(shared.get_frames(Some(1), 5000).iter().any(|frame| frame.sequence == 2));
+            assert_eq!(shared.uds_trace_frames(1, vec![2]).unwrap().len(), 1);
+            let channel = shared.channels.get_mut(&1).unwrap();
+            ChannelData::evict_expired(&mut channel.frames, Instant::now(), Duration::from_secs(1));
             assert!(shared.uds_trace_frames(1, vec![2]).unwrap().is_empty());
             let recording = shared.recorder.stop();
             assert_eq!(recording.frames, 4007);
