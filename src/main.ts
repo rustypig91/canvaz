@@ -3395,7 +3395,7 @@ const quickSendRows = new Map<string, HTMLElement>();
 interface SimSendFeedback {
     pending: boolean;
     showProgress: boolean;
-    result?: "sent" | "error";
+    result?: "queued" | "error";
     count: number;
     clearTimer?: ReturnType<typeof setTimeout>;
 }
@@ -3867,7 +3867,7 @@ function renderSimSendFeedback(button: HTMLButtonElement, feedback: HTMLElement,
     const result = state?.showProgress ? undefined : state?.result;
     if (result) feedback.dataset.result = result;
     else delete feedback.dataset.result;
-    let text = state?.showProgress ? "Sending…" : result === "sent" ? "Sent" : result === "error" ? "Failed" : "";
+    let text = state?.showProgress ? "Queueing…" : result === "queued" ? "Queued" : result === "error" ? "Failed" : "";
     if (result && state && state.count > 1) text += ` ×${state.count}`;
     if (feedback.textContent !== text) feedback.textContent = text;
 }
@@ -3894,7 +3894,7 @@ function bindSimSendOnce(key: string, button: HTMLButtonElement, feedback: HTMLE
             updateControls();
         }, 200);
         try {
-            const result = await sendSimOnce(key) ? "error" : "sent";
+            const result = await sendSimOnce(key) ? "error" : "queued";
             state.count = state.result === result ? state.count + 1 : 1;
             state.result = result;
         } finally {

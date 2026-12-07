@@ -1140,7 +1140,7 @@ body.resizing {
   white-space: nowrap;
   text-overflow: ellipsis;
 }
-.send-once-feedback[data-result="sent"] { color: var(--success); }
+.send-once-feedback[data-result="queued"] { color: var(--success); }
 .send-once-feedback[data-result="error"] { color: var(--danger-text); }
 
 .sim-kind-badge {
