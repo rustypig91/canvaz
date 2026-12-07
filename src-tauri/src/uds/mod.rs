@@ -230,7 +230,7 @@ impl Uds {
         }
     }
 
-    pub fn clear_live(&mut self, keep_targets: bool) {
+    pub fn clear_live(&mut self, keep_history: bool) {
         let now = Instant::now();
         for transaction in self.transactions.values_mut() {
             transaction.finish(Status::Disconnected, Some("CAN backend or project reset".into()), now);
@@ -239,11 +239,14 @@ impl Uds {
         for channel in channels {
             self.close(channel, now, "CAN backend or project reset", Status::Disconnected);
         }
-        if !keep_targets {
+        if !keep_history {
             let targets: Vec<_> = self.monitor.targets.keys().copied().collect();
             for id in targets {
                 self.remove_target(id);
             }
+            self.changed |= !self.monitor.history.is_empty() || !self.results.is_empty();
+            self.monitor.history.clear();
+            self.results.clear();
         }
     }
 

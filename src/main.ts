@@ -4,7 +4,7 @@ import { open as dialogOpen, save as dialogSave } from "@tauri-apps/plugin-dialo
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { copyTraceEndpoint, setupDiagnostics } from "./uds";
+import { copyTraceEndpoint, resetDiagnostics, setupDiagnostics } from "./uds";
 import {
     Chart,
     LineController,
@@ -4171,22 +4171,16 @@ async function newProject() {
     try {
         if (appRunning || startingCapture || stoppingCapture) await stopApp();
 
-        for (const h of [...channels.keys()]) {
-            try { await invoke("remove_channel", { channelHandle: h }); } catch { }
-        }
+        await invoke("reset_backend");
         channels.clear();
         ghostChannels = [];
+        resetDiagnostics();
 
         while (plotPanes.length) closePlotPane(plotPanes[0].id);
         pendingPaneSignals = [];
         pendingSimMessages = [];
 
-        for (const [key, entry] of simEntries) {
-            if (entry.running) {
-                try { await invoke("remove_periodic", { cmd: { channel_handle: entry.channel, periodic_handle: entry.periodicHandle } }); } catch { }
-            }
-            simEntries.delete(key);
-        }
+        simEntries.clear();
         document.getElementById("sim-entries")!.innerHTML = "";
 
         stoppedPlotWindowEnd = 0;
@@ -4290,6 +4284,7 @@ async function applyProject(project: Project) {
 
     channels.clear();
     ghostChannels = [];
+    resetDiagnostics();
 
     for (const ch of project.channels) {
         const backend = ch.backend ?? "socketcan";

@@ -175,7 +175,7 @@ test("New Project keeps session saving and dirty tracking active for subsequent 
         autoSaveTimer: null, appRunning: false, channels: new Map(), ghostChannels: [], plotPanes: [], pendingPaneSignals: [], pendingSimMessages: [], simEntries: new Map(),
         signalLastValues: new Map(), signalLastRaw: new Map(), signalMinValues: new Map(), signalMaxValues: new Map(),
         document: { getElementById: () => ({ innerHTML: "" }) },
-        clearTrace() {}, updateWindowTitle() {}, refreshChannelList() {}, rebuildTraceColumns() {}, renderDbcTree() {},
+        resetDiagnostics() {}, clearTrace() {}, updateWindowTitle() {}, refreshChannelList() {}, rebuildTraceColumns() {}, renderDbcTree() {},
         restoreTraceFilters: filters => { formats = filters.formats ?? null; },
         persistLastProjectPath: path => assert.equal(path, ""), buildProject: () => ({ value, trace_filters: { formats } }),
         setTimeout: fn => { timers.set(++nextTimer, fn); return nextTimer; }, clearTimeout: id => timers.delete(id),
@@ -191,8 +191,9 @@ test("New Project keeps session saving and dirty tracking active for subsequent 
     assert.equal(ctx.projectDirty, true);
     assert.equal(timers.size, 1);
     await [...timers.values()][0]();
-    assert.equal(writes[0].path, "session.canvaz");
-    assert.equal(writes[0].project.value, 2);
+    assert.deepEqual(writes.map(write => write.command), ["reset_backend", "save_project"]);
+    assert.equal(writes[1].path, "session.canvaz");
+    assert.equal(writes[1].project.value, 2);
 });
 
 test("standard and extended IDs have separate trace, decoding and plot identities", () => {
@@ -356,6 +357,7 @@ test("opening an older project resets backend registrations, cached traffic, and
             calls.push("reset");
         },
         clearTrace: () => calls.push("clear trace"),
+        resetDiagnostics: () => calls.push("reset diagnostics"),
         registerChannel: async config => {
             assert.equal(oldChannels.size, 0);
             for (const cache of Object.values(caches)) assert.equal(cache.size, 0);
@@ -372,7 +374,7 @@ test("opening an older project resets backend registrations, cached traffic, and
     });
     await ctx.applyProject({ channels: [{ name: "new" }], plot_panes: [] });
     assert.equal(ctx.channelDialogGeneration, 1);
-    assert.deepEqual(calls, ["stop", "reset", "clear trace", "register new", "restore default filters"]);
+    assert.deepEqual(calls, ["stop", "reset", "clear trace", "reset diagnostics", "register new", "restore default filters"]);
 });
 
 test("restored raw payloads transmit the chosen length and retain bytes beyond it", async () => {
@@ -388,7 +390,7 @@ test("restored raw payloads transmit the chosen length and retain bytes beyond i
                 if (command !== "reset_backend") sent.push([command, Array.from(args.cmd.data)]);
                 return 42;
             },
-            clearTrace() {}, idToHandle: () => 1,
+            clearTrace() {}, resetDiagnostics() {}, idToHandle: () => 1,
             document: { getElementById: () => ({ innerHTML: "", appendChild() {} }) }, createSimEntryEl() {},
             refreshChannelList() {}, renderDbcTree() {}, rebuildTraceColumns() {}, setWindowSize() {},
             restoreProjectEntries: async () => {}, restoreTraceFilters() {}, updateSimTxStatus() {}, scheduleAutoSave() {},

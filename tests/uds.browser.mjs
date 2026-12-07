@@ -39,15 +39,28 @@ try {
                     case "get_app_data_dir": return "/mock";
                     case "read_text_file": throw new Error("No saved data");
                     case "load_project": return { channels: [{ name: "vcan0", backend: "socketcan", dbc_path: null }], plot_panes: [] };
+                    case "reset_backend":
+                        network.targets = [];
+                        network.history = [];
+                        network.reads = [];
+                        network.live = false;
+                        return null;
                     case "create_channel": return { handle: 1, backend: "socketcan", available: true };
                     case "reload_backends": return { remapped: [{ old_handle: 1, new_handle: 1, backend: "socketcan", available: true }], first_frame_sequence: 1 };
                     case "open_channel": network.live = true; return null;
                     case "finish_capture_start": return Date.now() - 1000;
                     case "get_logs": case "get_signal_history": case "get_frames": case "get_bus_stats": return [];
-                    case "uds_snapshot": return {
-                        targets: network.targets.map(target => ({ ...target, live: network.live, can_read: network.transmit && network.live })),
-                        history: network.history, reads: network.reads,
-                    };
+                    case "uds_snapshot": {
+                        const snapshot = {
+                            targets: network.targets.map(target => ({ ...target, live: network.live, can_read: network.transmit && network.live })),
+                            history: network.history, reads: network.reads,
+                        };
+                        if (network.holdSnapshot) {
+                            network.holdSnapshot = false;
+                            await new Promise(resolve => { network.releaseSnapshot = resolve; });
+                        }
+                        return snapshot;
+                    }
                     case "uds_save_target": {
                         const id = args.id ?? network.targets.length + 1;
                         network.targets = network.targets.filter(target => target.id !== id);
@@ -195,6 +208,27 @@ try {
     await page.getByRole("button", { name: "Stop", exact: true }).click();
     await page.getByRole("button", { name: "Start", exact: true }).waitFor();
     assert.equal(await page.evaluate(() => window.testUds.calls.filter(([cmd]) => cmd === "uds_read").length), 1);
+    await page.getByText("Cancelled · Request sent", { exact: true }).waitFor();
+    await sourceButton.waitFor();
+
+    // A snapshot requested for the old project can complete after the reset.
+    await editTarget.click();
+    await page.evaluate(() => { window.testUds.holdSnapshot = true; window.testUds.changed(); });
+    await page.waitForFunction(() => window.testUds.releaseSnapshot);
+    await page.locator("#menu-project .menu-trigger").click();
+    await page.locator('[data-action="new-project"]').click();
+    const emptyHistory = page.getByText("Enable a target to start observing new frames.");
+    const discard = page.getByRole("button", { name: "Discard changes" });
+    await emptyHistory.or(discard).waitFor();
+    if (await discard.isVisible()) await discard.click();
+    await emptyHistory.waitFor();
+    await page.evaluate(() => window.testUds.releaseSnapshot());
+    await page.waitForFunction(() => !document.querySelector("#uds-targets li"));
+    assert.equal(await page.locator("#uds-name").inputValue(), "");
+    assert.equal(await page.locator("#uds-read-result").innerText(), "");
+    assert.equal(await page.locator("#uds-history tr").count(), 0);
+    assert.equal(await page.locator("#trace-uds-source").getAttribute("hidden"), "");
+    assert.equal(await page.locator("#trace-uds-rows tr").count(), 0);
     assert.deepEqual(errors, []);
     console.log("UDS monitoring, Trace references, and active controls passed with mocked Tauri IPC");
 } finally {

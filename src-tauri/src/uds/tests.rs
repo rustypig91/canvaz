@@ -953,6 +953,31 @@ fn passive_flow_control_blocks_and_wait_keep_the_exact_capture_sequences() {
 }
 
 #[test]
+fn a_full_reset_discards_uds_history_and_reads_but_a_backend_reload_retains_them() {
+    let mut bus = Bus::new();
+    let live = LiveChannel::new(settings(false));
+    let target = config(1, FrameFormat::Classical, false);
+    bus.uds.open(1, live.clone());
+    let id = bus.uds.save_target(None, target.clone(), "CAN".into()).unwrap();
+    let read = bus.uds.read(id, DID).unwrap();
+    let queued = bus.uds.take_dispatches().pop().unwrap();
+    bus.input(1, live.instance, 1, &target, true, DID_REPLY);
+
+    bus.uds.clear_live(true);
+    assert!(!queued.ticket.begin(bus.clock.at(2)));
+    let view = bus.snapshot();
+    assert_eq!(view["targets"][0]["id"], id);
+    assert_eq!(view["targets"][0]["live"], false);
+    assert_eq!(view["history"][0]["result"], "positive");
+    assert_eq!(view["reads"][0]["id"], read);
+    assert_eq!(view["reads"][0]["status"], "disconnected");
+
+    bus.uds.clear_live(false);
+    bus.input(1, live.instance, 3, &target, true, DID_REPLY);
+    assert_eq!(bus.snapshot(), json!({"targets": [], "history": [], "reads": []}));
+}
+
+#[test]
 fn stopping_and_reopening_cancel_reads_and_ignore_stale_results_or_fragments() {
     let mut bus = Bus::new();
     let original = LiveChannel::new(settings(false));

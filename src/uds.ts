@@ -119,6 +119,7 @@ function options(id: string, items: Iterable<[string, string]>, placeholder: str
 
 let refreshChannels = () => {};
 let newTarget = () => {};
+export let resetDiagnostics = () => {};
 
 export function copyTraceEndpoint(direction: "request" | "response", channel: number, endpoint: Endpoint, format: LinkFormat) {
     el("view-diagnostics").click();
@@ -147,6 +148,7 @@ export async function setupDiagnostics(channels: () => [number, string][], captu
     let saving = false;
     let sending = false;
     let traceSelection = 0;
+    let projectGeneration = 0;
     const panel = el("tab-diagnostics");
     const table = el<HTMLTableSectionElement>("uds-history");
     const targetList = el("uds-targets");
@@ -161,6 +163,22 @@ export async function setupDiagnostics(channels: () => [number, string][], captu
         el("uds-cancel-edit").hidden = true;
     };
     newTarget = () => { if (editing !== null) resetDraft(); };
+    const closeSourceFrames = () => {
+        ++traceSelection;
+        el("trace-uds-source").hidden = true;
+        el("trace-uds-status").textContent = "";
+        el("trace-uds-rows").replaceChildren();
+    };
+
+    resetDiagnostics = () => {
+        ++projectGeneration;
+        snapshot = { targets: [], history: [], reads: [] };
+        lastRead = null;
+        selectReadTarget = null;
+        resetDraft();
+        closeSourceFrames();
+        render();
+    };
 
     function draftEndpoint(direction: "request" | "response"): Endpoint {
         const extended = value(`uds-${direction}-width`) === "29";
@@ -380,7 +398,10 @@ export async function setupDiagnostics(channels: () => [number, string][], captu
         try {
             while (refreshRequested && panel.classList.contains("active")) {
                 refreshRequested = false;
-                snapshot = await invoke<Snapshot>("uds_snapshot");
+                const generation = projectGeneration;
+                const next = await invoke<Snapshot>("uds_snapshot");
+                if (generation !== projectGeneration) continue;
+                snapshot = next;
                 render();
             }
         } catch (error) {
@@ -413,8 +434,7 @@ export async function setupDiagnostics(channels: () => [number, string][], captu
         void refresh();
     });
     el("trace-uds-close").addEventListener("click", () => {
-        ++traceSelection;
-        el("trace-uds-source").hidden = true;
+        closeSourceFrames();
         el("view-trace").focus();
     });
     el("uds-target-form").addEventListener("submit", event => {
