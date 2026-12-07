@@ -266,7 +266,8 @@ struct SocketcandRx {
     stream: TcpStream,
     mode: FrameFormat,
     pending: Vec<u8>,
-    early_frames: VecDeque<CanFrame>,
+    pending_received_at: Instant,
+    early_frames: VecDeque<(CanFrame, Instant)>,
     clock_anchor: Option<(u64, u64)>,
     heartbeat: Option<Heartbeat>,
     fd_tx_rejected: Arc<AtomicBool>,
@@ -300,6 +301,7 @@ impl SocketcandRx {
             stream,
             mode: FrameFormat::Classical,
             pending: Vec::new(),
+            pending_received_at: Instant::now(),
             early_frames: VecDeque::new(),
             clock_anchor: None,
             heartbeat: None,
@@ -334,7 +336,12 @@ impl SocketcandRx {
             let mut buffer = [0; 1024];
             match self.stream.read(&mut buffer) {
                 Ok(0) => return Err("Socketcand disconnected".into()),
-                Ok(n) => self.pending.extend_from_slice(&buffer[..n]),
+                Ok(n) => {
+                    // Complete messages are drained before another read, so this
+                    // is when their closing delimiter became available.
+                    self.pending_received_at = Instant::now();
+                    self.pending.extend_from_slice(&buffer[..n]);
+                }
                 Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => return Ok(None),
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e.to_string()),
@@ -370,7 +377,7 @@ impl SocketcandRx {
                     // round trip. Keep recent traffic and finish opening.
                     self.early_frames.pop_front();
                 }
-                self.early_frames.push_back(frame);
+                self.early_frames.push_back((frame, self.pending_received_at));
             }
         }
         Err("Socketcand RAW mode confirmation timed out".into())
@@ -389,6 +396,10 @@ impl SocketcandRx {
 }
 impl RxHandle for SocketcandRx {
     fn receive(&mut self, timeout_ms: u64) -> Result<Option<CanFrame>, String> {
+        Ok(self.receive_timed(timeout_ms)?.map(|(frame, _)| frame))
+    }
+
+    fn receive_timed(&mut self, timeout_ms: u64) -> Result<Option<(CanFrame, Instant)>, String> {
         if let Some(frame) = self.early_frames.pop_front() { return Ok(Some(frame)); }
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         loop {
@@ -408,7 +419,7 @@ impl RxHandle for SocketcandRx {
                     log::warn!("{FD_TX_REJECTED}");
                 }
             } else if let Some(frame) = self.decode_message(&message)? {
-                return Ok(Some(frame));
+                return Ok(Some((frame, self.pending_received_at)));
             }
             // Ignored messages must not keep the RX worker from stopping.
             if Instant::now() >= deadline { return Ok(None); }
@@ -610,8 +621,13 @@ mod tests {
         backend.register_channel(&format!("can://{address}/vcan0")).unwrap();
         let (mut tx, mut rx) = backend.open_channel(0, ChannelSettings { mode: FrameFormat::Classical, bitrate: 0, data_bitrate: None, timing: Default::default(), listen_only: true }, None).unwrap();
         assert!(tx.send(&mut frame(0x123, false, vec![1])).unwrap_err().contains("receive-only"));
-        assert_eq!(rx.receive(100).unwrap().unwrap().data, [0xAA]);
-        assert!(rx.receive(100).unwrap().unwrap().is_extended);
+        // A send after opening must not accept either frame as its reply.
+        let opened_at = Instant::now();
+        let (first, first_at) = rx.receive_timed(100).unwrap().unwrap();
+        let (second, second_at) = rx.receive_timed(100).unwrap().unwrap();
+        assert_eq!(first.data, [0xAA]);
+        assert!(second.is_extended);
+        assert!(first_at <= second_at && second_at < opened_at);
         server.join().unwrap();
         // Joining the server closes its socket, but TCP can deliver EOF later.
         let deadline = Instant::now() + OPEN_TIMEOUT;
@@ -729,8 +745,8 @@ mod tests {
         let mut rx = SocketcandRx::new(stream);
         rx.wait_for_raw_echo(Instant::now() + OPEN_TIMEOUT, &SocketcandConnect::default()).unwrap();
         assert_eq!(rx.early_frames.len(), MAX_EARLY_FRAMES);
-        assert_eq!(rx.early_frames.front().unwrap().can_id, 1);
-        assert_eq!(rx.early_frames.back().unwrap().can_id, MAX_EARLY_FRAMES as u32);
+        assert_eq!(rx.early_frames.front().unwrap().0.can_id, 1);
+        assert_eq!(rx.early_frames.back().unwrap().0.can_id, MAX_EARLY_FRAMES as u32);
         server.join().unwrap();
     }
 

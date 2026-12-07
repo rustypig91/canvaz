@@ -411,6 +411,10 @@ pub trait TxHandle: Send + 'static {
 pub trait RxHandle: Send + 'static {
     /// Block for at most `timeout_ms` milliseconds. Return `None` on timeout.
     fn receive(&mut self, timeout_ms: u64) -> Result<Option<CanFrame>, String>;
+    /// Return the local monotonic receive time, preserving it across backend buffering.
+    fn receive_timed(&mut self, timeout_ms: u64) -> Result<Option<(CanFrame, Instant)>, String> {
+        Ok(self.receive(timeout_ms)?.map(|frame| (frame, Instant::now())))
+    }
     /// Controller status (error counters, bus state), polled ~1/s by the RX
     /// loop. Default: not supported by this backend.
     fn poll_status(&mut self) -> Option<BusStatus> {
@@ -932,9 +936,8 @@ fn rx_loop(
 ) {
     let mut last_status_poll = Instant::now();
     while !live.stop.load(Ordering::Acquire) {
-        match rx.receive(50) {
-            Ok(Some(frame)) => {
-                let at = Instant::now();
+        match rx.receive_timed(50) {
+            Ok(Some((frame, at))) => {
                 *live.pending_rx.lock().unwrap() = Some(at);
                 on_rx(channel, frame, FrameBoundary { instance: live.instance, at, diagnostic: None, send_started: None });
                 *live.pending_rx.lock().unwrap() = None;
