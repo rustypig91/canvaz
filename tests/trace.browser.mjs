@@ -244,6 +244,29 @@ try {
     assert.equal(await frames.count(), 0);
     assert.equal(await page.locator(".app-tooltip").isVisible(), false);
     assert.ok(await viewport.evaluate(el => el.scrollHeight < 1000));
+
+    // Scrolling an already-open expansion out of view must preserve its details.
+    await run.click();
+    await page.getByRole("button", { name: "Stop", exact: true }).waitFor();
+    await page.evaluate(() => window.addFrames(100, { value: 100 }));
+    await waitForFrame(20500);
+    await frame(20500).click();
+    const retainedMax = page.locator('tr[data-sequence="20500"] + tr[data-expand] .te-max');
+    assert.equal(Number(await retainedMax.textContent()), 100);
+    await page.evaluate(() => window.addFrames(2, { value: 500 }));
+    await waitForFrame(20502);
+    await page.locator("#btn-pause-view").click();
+    assert.equal(Number(await retainedMax.textContent()), 100);
+    await scrollTo(1);
+    await waitForFrame(20403);
+    assert.equal(await retainedMax.count(), 0);
+    await scrollTo(0);
+    await waitForFrame(20500);
+    assert.equal(Number(await retainedMax.textContent()), 100);
+    await page.evaluate(() => window.addFrames(2, { value: 1000 }));
+    await frame(20500).click();
+    await frame(20500).click();
+    assert.equal(Number(await retainedMax.textContent()), 500);
     assert.deepEqual(errors, []);
     console.log(`All frames mounts ${initialMount} rows for 10,000 captured frames. Trace hover stays stable through live updates.`);
 } finally {

@@ -5823,7 +5823,8 @@ let traceLocalBuffer: TraceEntry[] = [];
 let tracePendingAppend: TraceEntry[] = [];
 let traceAppendVisible: TraceEntry[] = [];
 let traceAppendOffsets = [0];
-const traceAppendExpanded = new Set<TraceEntry>();
+type TraceSignalRange = [min: number | undefined, max: number | undefined];
+const traceAppendExpanded = new Map<TraceEntry, TraceSignalRange[] | null>();
 const traceAppendRows = new Map<TraceEntry, HTMLTableRowElement>();
 let traceAppendRaf: number | null = null;
 
@@ -6571,7 +6572,7 @@ function renderAppendTrace(preserveScroll = false) {
     }
     if (traceAppendExpanded.size > 0) {
         const visible = new Set(entries);
-        for (const entry of traceAppendExpanded) {
+        for (const entry of traceAppendExpanded.keys()) {
             if (!visible.has(entry)) traceAppendExpanded.delete(entry);
         }
     }
@@ -6622,7 +6623,7 @@ function renderAppendTraceViewport(requestedScrollTop?: number) {
             tbody.insertBefore(row, next);
             if (details) tbody.insertBefore(details, next);
         }
-        if (traceAppendExpanded.has(entry)) expandTraceRow(row);
+        if (traceAppendExpanded.has(entry)) expandTraceRow(row, entry);
         else if (details) collapseTraceRow(row, details);
         next = row.nextElementSibling;
         if ((next as HTMLTableRowElement | null)?.dataset.expand) next = next!.nextElementSibling;
@@ -7614,7 +7615,7 @@ async function toggleTracePlot(sigRow: HTMLTableRowElement, handle: number, msgI
 
 // Build and insert the signal-detail expansion under a trace row. No-op when
 // the row has no DBC match or is already expanded.
-function expandTraceRow(tr: HTMLTableRowElement) {
+function expandTraceRow(tr: HTMLTableRowElement, appendEntry?: TraceEntry) {
     if (!tr.classList.contains("dbc-match") || tr.classList.contains("trace-row-expanded")) return;
 
     const decoded = traceRowDecoded.get(tr);
@@ -7638,15 +7639,22 @@ function expandTraceRow(tr: HTMLTableRowElement) {
         + '<th class="te-fill"></th>'
         + '</tr></thead><tbody>';
     const snapshot = viewPaused ? sidebarSnapshot : null;
+    // Keep an open historical expansion's ranges when its DOM rows are recycled.
+    const savedRanges = appendEntry ? traceAppendExpanded.get(appendEntry) : null;
+    const newRanges: TraceSignalRange[] | null = appendEntry && !savedRanges ? [] : null;
     for (let i = 0; i < msg.signals.length; i++) {
         const sig = msg.signals[i];
         // Null pairs mark signals of a multiplexer group not active in this frame.
         const hasVal = 2 * i + 1 < vals.length && vals[2 * i] != null;
         // DBC message id, not the wire id — matches the keys written by
         // onCanFrameBatch (J1939 wire ids embed the sender's address).
-        const key = plotKey(trHandle, msg.key ?? msg.id, sig.name, decoded.dbcRevision);
-        const mn = (snapshot?.min ?? signalMinValues).get(key);
-        const mx = (snapshot?.max ?? signalMaxValues).get(key);
+        let range = savedRanges?.[i];
+        if (!range) {
+            const key = plotKey(trHandle, msg.key ?? msg.id, sig.name, decoded.dbcRevision);
+            range = [(snapshot?.min ?? signalMinValues).get(key), (snapshot?.max ?? signalMaxValues).get(key)];
+            newRanges?.push(range);
+        }
+        const [mn, mx] = range;
         const fmt = (v: number | undefined) => v !== undefined ? formatSigValue(v, "") : "—";
         const rawTip = (v: number | undefined) => v !== undefined ? ` data-tip="Raw: ${physToRaw(sig, v)}"` : "";
         const name = escapeHtml(sig.name);
@@ -7660,6 +7668,7 @@ function expandTraceRow(tr: HTMLTableRowElement) {
             + '<td class="te-fill"></td>'
             + `</tr>`;
     }
+    if (appendEntry && newRanges) traceAppendExpanded.set(appendEntry, newRanges);
     html += '</tbody></table>';
     td.innerHTML = html;
     expandTr.appendChild(td);
@@ -7743,15 +7752,16 @@ function setupTraceFrameHover(tbody: HTMLElement) {
 }
 
 function setAllAppendDetails(expanded: boolean) {
-    if (traceAppendRenderPending) renderAppendTrace();
+    if (traceAppendRenderPending) renderAppendTrace(true);
     const scrollTop = document.getElementById("trace-container")!.scrollTop;
     const anchor = traceAppendIndexAt(scrollTop);
     const offsetInFrame = scrollTop - traceAppendOffsets[anchor];
-    traceAppendExpanded.clear();
     if (expanded) {
         for (const entry of traceAppendVisible) {
-            if (entry.dbcMessage && entry.messageName) traceAppendExpanded.add(entry);
+            if (entry.dbcMessage && entry.messageName && !traceAppendExpanded.has(entry)) traceAppendExpanded.set(entry, null);
         }
+    } else {
+        traceAppendExpanded.clear();
     }
     updateTraceAppendOffsets();
     const anchorHeight = (traceAppendOffsets[anchor + 1] ?? Infinity) - traceAppendOffsets[anchor];
@@ -7854,7 +7864,7 @@ function setupTrace() {
         if (traceMode === "append") {
             const entry = traceAppendVisible[Number(tr.dataset.traceIndex)];
             if (!entry?.dbcMessage) return;
-            if (!traceAppendExpanded.delete(entry)) traceAppendExpanded.add(entry);
+            if (!traceAppendExpanded.delete(entry)) traceAppendExpanded.set(entry, null);
             updateTraceAppendOffsets();
             renderAppendTraceViewport();
             return;

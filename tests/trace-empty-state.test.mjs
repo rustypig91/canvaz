@@ -202,7 +202,7 @@ for (const mode of ["overwrite", "append"]) {
         Object.assign(h.context, {
             appRunning: true, traceMode: mode, traceTabActive: true, filtered: true,
             traceMaxRows: 2, traceSortCol: null, traceRowEls: new Map(), traceLastFrame: new Map(),
-            traceAppendVisible: [], traceAppendOffsets: [0], traceAppendExpanded: new Set(),
+            traceAppendVisible: [], traceAppendOffsets: [0], traceAppendExpanded: new Map(),
             updateTraceAppendOffsets() {},
             renderAppendTraceViewport() { tbody.rows = Array.from(h.context.traceAppendVisible, h.context.buildTraceRow); },
             traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),

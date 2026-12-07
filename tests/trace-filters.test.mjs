@@ -154,7 +154,7 @@ for (const mode of ["append", "overwrite"]) {
         const tbody = { rows: mode === "overwrite" ? rows : [], contains: () => false };
         Object.assign(h, {
             traceMode: mode, traceLocalBuffer: entries, traceAppendRenderPending: false, traceTabActive: true, traceSortCol: null,
-            traceAppendVisible: [], traceAppendOffsets: [0], traceAppendExpanded: new Set(),
+            traceAppendVisible: [], traceAppendOffsets: [0], traceAppendExpanded: new Map(),
             updateTraceAppendOffsets() {},
             renderAppendTraceViewport() { tbody.rows = Array.from(h.traceAppendVisible, entry => rows[entries.indexOf(entry)]); },
             document: { getElementById: id => id === "trace-container" ? { scrollTop: 0 } : tbody },
@@ -196,7 +196,7 @@ for (const mode of ["append", "overwrite"]) {
         let emptyStateUpdated = 0;
         Object.assign(h, {
             traceMode: mode, traceLocalBuffer: [], traceAppendRenderPending: false, traceTabActive: true, traceSortCol: null,
-            traceAppendVisible: [], traceAppendOffsets: [0], traceAppendExpanded: new Set(),
+            traceAppendVisible: [], traceAppendOffsets: [0], traceAppendExpanded: new Map(),
             document: { getElementById: id => id === "trace-container" ? { scrollTop: 0 } : tbody },
             updateTraceAppendOffsets() {}, renderAppendTraceViewport() {},
             updateClearFiltersBtn() { controlsUpdated++; },

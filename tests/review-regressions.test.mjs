@@ -1181,7 +1181,7 @@ test("Append Trace retains paused frames after backend history expires", async (
 function appendTraceHarness(globals = {}) {
     return harness(["appendTraceEntries", "trimTraceRows", "renderAppendTrace", "traceEntrySortKey", "compareSortKeys", "traceFormatLabel"], {
         traceLocalBuffer: [], traceMaxRows: 3, traceTabActive: true, traceSortCol: null,
-        traceAppendVisible: [], traceAppendOffsets: [0], traceAppendExpanded: new Set(),
+        traceAppendVisible: [], traceAppendOffsets: [0], traceAppendExpanded: new Map(),
         document: { getElementById: () => ({ scrollTop: 0 }) },
         updateTraceAppendOffsets() {}, renderAppendTraceViewport() {}, updateTraceEmptyState() {},
         ...globals,
@@ -1193,7 +1193,7 @@ test("Append Trace retains expanded frames across delayed batches and refreshes"
     const append = (...sequences) => ctx.appendTraceEntries(sequences.map(sequence => ({ sequence, canId: sequence })));
     append(3, 4);
     const expanded = ctx.traceLocalBuffer[0];
-    ctx.traceAppendExpanded.add(expanded);
+    ctx.traceAppendExpanded.set(expanded, null);
     append(1, 2);
     assert.deepEqual(Array.from(ctx.traceLocalBuffer, e => e.sequence), [4, 3, 2]);
 
@@ -1204,7 +1204,7 @@ test("Append Trace retains expanded frames across delayed batches and refreshes"
     ctx.renderAppendTrace();
     assert.deepEqual(Array.from(ctx.traceAppendVisible, e => e.sequence), [5, 4, 3]);
     assert.equal(ctx.traceAppendVisible[1], expanded);
-    assert.deepEqual([...ctx.traceAppendExpanded], [expanded]);
+    assert.deepEqual([...ctx.traceAppendExpanded.keys()], [expanded]);
     assert.equal(ctx.traceAppendRenderPending, false);
 
     ctx.traceEntryVisible = entry => entry.canId !== 4;
