@@ -17,7 +17,7 @@ function harness(names, globals = {}) {
         compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
     }).outputText;
     const context = vm.createContext({
-        log() {}, firstCaptureFrameSequence: 0, startupFirstFrameSequence: null, startupPreviousChannels: null,
+        log() {}, clearTraceSourceFrames() {}, firstCaptureFrameSequence: 0, startupFirstFrameSequence: null, startupPreviousChannels: null,
         channelDialogGeneration: 0,
         nextChannelOpenAttempt: 0, traceAppendRenderPending: false, tracePendingAppend: [], traceSeenNoMsg: false,
         lastTraceSequence: 0, clearedTraceSequence: 0, pendingTraceClear: null, viewPaused: false, signalLastSequences: new Map(),
@@ -175,7 +175,7 @@ test("New Project keeps session saving and dirty tracking active for subsequent 
         autoSaveTimer: null, appRunning: false, channels: new Map(), ghostChannels: [], plotPanes: [], pendingPaneSignals: [], pendingSimMessages: [], simEntries: new Map(),
         signalLastValues: new Map(), signalLastRaw: new Map(), signalMinValues: new Map(), signalMaxValues: new Map(),
         document: { getElementById: () => ({ innerHTML: "" }) },
-        clearTrace() {}, updateWindowTitle() {}, refreshChannelList() {}, rebuildTraceColumns() {}, renderDbcTree() {},
+        resetDiagnostics() {}, clearTrace() {}, updateWindowTitle() {}, refreshChannelList() {}, rebuildTraceColumns() {}, renderDbcTree() {},
         restoreTraceFilters: filters => { formats = filters.formats ?? null; },
         persistLastProjectPath: path => assert.equal(path, ""), buildProject: () => ({ value, trace_filters: { formats } }),
         setTimeout: fn => { timers.set(++nextTimer, fn); return nextTimer; }, clearTimeout: id => timers.delete(id),
@@ -191,8 +191,9 @@ test("New Project keeps session saving and dirty tracking active for subsequent 
     assert.equal(ctx.projectDirty, true);
     assert.equal(timers.size, 1);
     await [...timers.values()][0]();
-    assert.equal(writes[0].path, "session.canvaz");
-    assert.equal(writes[0].project.value, 2);
+    assert.deepEqual(writes.map(write => write.command), ["reset_backend", "save_project"]);
+    assert.equal(writes[1].path, "session.canvaz");
+    assert.equal(writes[1].project.value, 2);
 });
 
 test("standard and extended IDs have separate trace, decoding and plot identities", () => {
@@ -356,6 +357,7 @@ test("opening an older project resets backend registrations, cached traffic, and
             calls.push("reset");
         },
         clearTrace: () => calls.push("clear trace"),
+        resetDiagnostics: () => calls.push("reset diagnostics"),
         registerChannel: async config => {
             assert.equal(oldChannels.size, 0);
             for (const cache of Object.values(caches)) assert.equal(cache.size, 0);
@@ -372,7 +374,7 @@ test("opening an older project resets backend registrations, cached traffic, and
     });
     await ctx.applyProject({ channels: [{ name: "new" }], plot_panes: [] });
     assert.equal(ctx.channelDialogGeneration, 1);
-    assert.deepEqual(calls, ["stop", "reset", "clear trace", "register new", "restore default filters"]);
+    assert.deepEqual(calls, ["stop", "reset", "clear trace", "reset diagnostics", "register new", "restore default filters"]);
 });
 
 test("restored raw payloads transmit the chosen length and retain bytes beyond it", async () => {
@@ -388,7 +390,7 @@ test("restored raw payloads transmit the chosen length and retain bytes beyond i
                 if (command !== "reset_backend") sent.push([command, Array.from(args.cmd.data)]);
                 return 42;
             },
-            clearTrace() {}, idToHandle: () => 1,
+            clearTrace() {}, resetDiagnostics() {}, idToHandle: () => 1,
             document: { getElementById: () => ({ innerHTML: "", appendChild() {} }) }, createSimEntryEl() {},
             refreshChannelList() {}, renderDbcTree() {}, rebuildTraceColumns() {}, setWindowSize() {},
             restoreProjectEntries: async () => {}, restoreTraceFilters() {}, updateSimTxStatus() {}, scheduleAutoSave() {},
@@ -1625,7 +1627,7 @@ test("stopping capture fills in the final frames before freezing Append Trace", 
     });
 
     await ctx.finishStoppingCapture();
-    assert.deepEqual(calls, ["close_channel", "get_frames", "render"]);
+    assert.deepEqual(calls, ["uds_stop_capture", "close_channel", "get_frames", "render"]);
     assert.deepEqual(Array.from(ctx.traceLocalBuffer, entry => entry.sequence), [2, 1]);
 });
 
@@ -1646,6 +1648,7 @@ for (const connected of [true, false]) test(connected
         rebindChannelPlots() {}, updateSimTxStatus() {}, updatePauseViewBtn() {}, stopBusStatsPoll() {}, renderChannelList() {},
         invoke(command, args) {
             if (command === "open_channel") return openReply.promise;
+            if (command === "uds_stop_capture") return Promise.resolve();
             assert.equal(command, "close_channel");
             assert.equal(args.socketcandAttempt, 1);
             return closeReply.promise;

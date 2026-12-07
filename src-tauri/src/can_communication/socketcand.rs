@@ -266,7 +266,8 @@ struct SocketcandRx {
     stream: TcpStream,
     mode: FrameFormat,
     pending: Vec<u8>,
-    early_frames: VecDeque<CanFrame>,
+    pending_received_at: Instant,
+    early_frames: VecDeque<(CanFrame, Instant)>,
     clock_anchor: Option<(u64, u64)>,
     heartbeat: Option<Heartbeat>,
     fd_tx_rejected: Arc<AtomicBool>,
@@ -300,6 +301,7 @@ impl SocketcandRx {
             stream,
             mode: FrameFormat::Classical,
             pending: Vec::new(),
+            pending_received_at: Instant::now(),
             early_frames: VecDeque::new(),
             clock_anchor: None,
             heartbeat: None,
@@ -316,12 +318,14 @@ impl SocketcandRx {
             local_base.saturating_sub(server_base - server_ms)
         }
     }
+    fn buffered_message_end(&self) -> Option<usize> {
+        // Bound the complete message as well as an unfinished one.
+        self.pending.iter().take(MAX_MESSAGE_BYTES).position(|&byte| byte == b'>')
+    }
+
     fn message(&mut self, deadline: Instant) -> Result<Option<String>, String> {
         loop {
-            // Bound the complete message as well as an unfinished one.
-            // Bytes after the first terminator belong to later messages.
-            let message_window = &self.pending[..self.pending.len().min(MAX_MESSAGE_BYTES)];
-            if let Some(end) = message_window.iter().position(|&b| b == b'>') {
+            if let Some(end) = self.buffered_message_end() {
                 let bytes: Vec<_> = self.pending.drain(..=end).collect();
                 let text = std::str::from_utf8(&bytes).map_err(|_| "Non-ASCII socketcand response")?.trim();
                 let text = text.strip_prefix('<').and_then(|s| s.strip_suffix('>')).ok_or("Malformed socketcand response")?;
@@ -334,7 +338,12 @@ impl SocketcandRx {
             let mut buffer = [0; 1024];
             match self.stream.read(&mut buffer) {
                 Ok(0) => return Err("Socketcand disconnected".into()),
-                Ok(n) => self.pending.extend_from_slice(&buffer[..n]),
+                Ok(n) => {
+                    // Complete messages are drained before another read, so this
+                    // is when their closing delimiter became available.
+                    self.pending_received_at = Instant::now();
+                    self.pending.extend_from_slice(&buffer[..n]);
+                }
                 Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => return Ok(None),
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e.to_string()),
@@ -370,7 +379,7 @@ impl SocketcandRx {
                     // round trip. Keep recent traffic and finish opening.
                     self.early_frames.pop_front();
                 }
-                self.early_frames.push_back(frame);
+                self.early_frames.push_back((frame, self.pending_received_at));
             }
         }
         Err("Socketcand RAW mode confirmation timed out".into())
@@ -389,6 +398,10 @@ impl SocketcandRx {
 }
 impl RxHandle for SocketcandRx {
     fn receive(&mut self, timeout_ms: u64) -> Result<Option<CanFrame>, String> {
+        Ok(self.receive_timed(timeout_ms)?.map(|(frame, _)| frame))
+    }
+
+    fn receive_timed(&mut self, timeout_ms: u64) -> Result<Option<(CanFrame, Instant)>, String> {
         if let Some(frame) = self.early_frames.pop_front() { return Ok(Some(frame)); }
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         loop {
@@ -408,12 +421,19 @@ impl RxHandle for SocketcandRx {
                     log::warn!("{FD_TX_REJECTED}");
                 }
             } else if let Some(frame) = self.decode_message(&message)? {
-                return Ok(Some(frame));
+                return Ok(Some((frame, self.pending_received_at)));
             }
             // Ignored messages must not keep the RX worker from stopping.
             if Instant::now() >= deadline { return Ok(None); }
         }
     }
+
+    fn buffered_receive_at(&self) -> Option<Instant> {
+        self.early_frames.front().map(|(_, at)| *at).or_else(|| {
+            self.buffered_message_end().map(|_| self.pending_received_at)
+        })
+    }
+
     fn close(&mut self) { let _ = self.stream.shutdown(Shutdown::Both); }
 }
 fn now_ms() -> u64 {
@@ -591,6 +611,63 @@ mod tests {
         assert!(parse_frame("error 004 1.000000").unwrap().error.is_some());
     }
     #[test]
+    fn coalesced_frames_remain_pending_between_receive_callbacks() {
+        use super::super::{rx_loop, LiveChannel};
+
+        struct CheckedRx {
+            rx: SocketcandRx,
+            live: LiveChannel,
+            received: usize,
+        }
+
+        impl RxHandle for CheckedRx {
+            fn receive(&mut self, timeout_ms: u64) -> Result<Option<CanFrame>, String> {
+                Ok(self.receive_timed(timeout_ms)?.map(|(frame, _)| frame))
+            }
+
+            fn receive_timed(&mut self, timeout_ms: u64) -> Result<Option<(CanFrame, Instant)>, String> {
+                if self.received == 2 {
+                    // The remaining partial message has no receive timestamp yet.
+                    assert_eq!(self.live.pending_rx(), None);
+                    self.live.stop.store(true, Ordering::Release);
+                    return Ok(None);
+                }
+                if self.received == 1 {
+                    assert_eq!(self.live.pending_rx(), Some(self.rx.pending_received_at));
+                }
+                self.received += 1;
+                self.rx.receive_timed(timeout_ms)
+            }
+
+            fn buffered_receive_at(&self) -> Option<Instant> { self.rx.buffered_receive_at() }
+
+            fn close(&mut self) { self.rx.close(); }
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let _sender = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        let mut rx = SocketcandRx::new(stream);
+        rx.pending = b"< frame 123 1.000000 AA >< frame 7E8 1.000001 0462F19042 >< frame 123".to_vec();
+        let live = LiveChannel::new(ChannelSettings {
+            mode: FrameFormat::Classical,
+            bitrate: 500_000,
+            data_bitrate: None,
+            timing: Default::default(),
+            listen_only: false,
+        });
+        let callback_live = live.clone();
+        rx_loop(
+            Box::new(CheckedRx { rx, live: live.clone(), received: 0 }),
+            live,
+            0,
+            Arc::new(move |_, _, boundary| assert_eq!(callback_live.pending_rx(), Some(boundary.at))),
+            Arc::new(|_, error, _, _| panic!("Unexpected receive error: {error}")),
+            Arc::new(|_, _| {}),
+        );
+    }
+
+    #[test]
     fn tcp_handshake_coalesced_frames_and_disconnect() {
         use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -610,8 +687,13 @@ mod tests {
         backend.register_channel(&format!("can://{address}/vcan0")).unwrap();
         let (mut tx, mut rx) = backend.open_channel(0, ChannelSettings { mode: FrameFormat::Classical, bitrate: 0, data_bitrate: None, timing: Default::default(), listen_only: true }, None).unwrap();
         assert!(tx.send(&mut frame(0x123, false, vec![1])).unwrap_err().contains("receive-only"));
-        assert_eq!(rx.receive(100).unwrap().unwrap().data, [0xAA]);
-        assert!(rx.receive(100).unwrap().unwrap().is_extended);
+        // A send after opening must not accept either frame as its reply.
+        let opened_at = Instant::now();
+        let (first, first_at) = rx.receive_timed(100).unwrap().unwrap();
+        let (second, second_at) = rx.receive_timed(100).unwrap().unwrap();
+        assert_eq!(first.data, [0xAA]);
+        assert!(second.is_extended);
+        assert!(first_at <= second_at && second_at < opened_at);
         server.join().unwrap();
         // Joining the server closes its socket, but TCP can deliver EOF later.
         let deadline = Instant::now() + OPEN_TIMEOUT;
@@ -729,8 +811,8 @@ mod tests {
         let mut rx = SocketcandRx::new(stream);
         rx.wait_for_raw_echo(Instant::now() + OPEN_TIMEOUT, &SocketcandConnect::default()).unwrap();
         assert_eq!(rx.early_frames.len(), MAX_EARLY_FRAMES);
-        assert_eq!(rx.early_frames.front().unwrap().can_id, 1);
-        assert_eq!(rx.early_frames.back().unwrap().can_id, MAX_EARLY_FRAMES as u32);
+        assert_eq!(rx.early_frames.front().unwrap().0.can_id, 1);
+        assert_eq!(rx.early_frames.back().unwrap().0.can_id, MAX_EARLY_FRAMES as u32);
         server.join().unwrap();
     }
 
@@ -892,8 +974,8 @@ mod tests {
     }
 
     #[test]
-    fn queued_classical_and_fd_transmissions_share_the_mixed_capture_connection() {
-        use super::super::Can;
+    fn queued_diagnostic_and_fd_transmissions_share_the_mixed_capture_connection() {
+        use super::super::{Can, DiagnosticTx, LiveChannel};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let (sent, transmitted) = std::sync::mpsc::channel();
@@ -915,7 +997,7 @@ mod tests {
             let mut periodic = 0;
             while classic_once < 1 || fd_once < 1 || periodic < 2 {
                 match peer.message(Instant::now() + Duration::from_secs(3)).unwrap().as_deref() {
-                    Some("send 123 1 1") => classic_once += 1,
+                    Some("send 7E0 4 3 22 f1 90") => classic_once += 1,
                     Some("fdsend 123 00 0") => fd_once += 1,
                     Some(command) if command == fd_command => periodic += 1,
                     other => panic!("unexpected command: {other:?}"),
@@ -927,10 +1009,25 @@ mod tests {
         });
         let (received, events) = std::sync::mpsc::channel();
         let (failed, errors) = std::sync::mpsc::channel();
-        let mut can = Can::new(SocketcandBackend::default(), move |_, f| { received.send(f).unwrap(); }, |_, _| {}, move |_, error, fatal| { failed.send((error, fatal)).unwrap(); }, |_, _| {});
+        let (opened, connection) = std::sync::mpsc::channel::<LiveChannel>();
+        let (sent, local_tx) = std::sync::mpsc::channel();
+        let mut can = Can::new(
+            SocketcandBackend::default(),
+            move |_, frame, _| { received.send(frame).unwrap(); },
+            move |_, frame, boundary| {
+                if boundary.diagnostic.is_some() {
+                    sent.send((frame, boundary)).unwrap();
+                }
+            },
+            move |_, error, fatal, _| { failed.send((error, fatal)).unwrap(); },
+            |_, _| {},
+            move |_, live| { opened.send(live).unwrap(); },
+        );
         can.register_channel(&format!("can://{address}/vcan0")).unwrap();
         can.open(0, ChannelSettings { mode: FrameFormat::Fd, bitrate: 0, data_bitrate: None, timing: Default::default(), listen_only: false }, None).unwrap();
-        can.send_once(0, frame(0x123, false, vec![1])).unwrap();
+        let live = connection.recv_timeout(Duration::from_secs(3)).unwrap();
+        let diagnostic = Arc::new(DiagnosticTx::new(1, live.instance, Instant::now() + Duration::from_secs(3)));
+        live.enqueue_diagnostic(frame(0x7e0, false, vec![3, 0x22, 0xf1, 0x90]), diagnostic.clone()).unwrap();
         let mut empty_fd = frame(0x123, false, vec![]);
         empty_fd.metadata = FrameMetadata::fd(false, false);
         can.send_once(0, empty_fd).unwrap();
@@ -953,6 +1050,11 @@ mod tests {
         assert_eq!(long.data, [0xAB; 64]);
         // Wait for observed commands rather than relying on a scheduling delay.
         transmitted.recv_timeout(Duration::from_secs(3)).unwrap();
+        let (sent, boundary) = local_tx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(sent.data, [3, 0x22, 0xf1, 0x90]);
+        assert_eq!(boundary.diagnostic, Some(1));
+        assert_eq!(boundary.instance, live.instance);
+        assert!(matches!(diagnostic.state().completed, Some((at, Ok(()))) if at == boundary.at));
         can.remove_periodic(0, periodic).unwrap();
         can.close(0).unwrap();
         server.join().unwrap();

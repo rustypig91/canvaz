@@ -14,6 +14,7 @@ mod logger;
 mod project;
 mod sim_generator;
 mod updater;
+mod uds;
 #[cfg(windows)]
 mod windows_runtime;
 
@@ -402,6 +403,47 @@ fn finish_capture_start(state: State<'_, TauriState>) -> Result<u64, String> {
 }
 
 #[tauri::command]
+fn uds_snapshot(state: State<'_, TauriState>) -> Result<uds::Snapshot, String> {
+    Ok(state.capture_state.lock().map_err(|error| error.to_string())?.uds.snapshot())
+}
+
+#[tauri::command]
+fn uds_save_target(id: Option<u32>, config: uds::TargetConfig, state: State<'_, TauriState>) -> Result<u32, String> {
+    state.capture_state.lock().map_err(|error| error.to_string())?.save_uds_target(id, config)
+}
+
+#[tauri::command]
+fn uds_remove_target(id: u32, state: State<'_, TauriState>) -> Result<(), String> {
+    state.capture_state.lock().map_err(|error| error.to_string())?.uds.remove_target(id);
+    Ok(())
+}
+
+#[tauri::command]
+fn uds_read(id: u32, read: uds::Read, state: State<'_, TauriState>) -> Result<u64, String> {
+    state.capture_state.lock().map_err(|error| error.to_string())?.uds.read(id, read)
+}
+
+#[tauri::command]
+fn uds_cancel(id: u64, state: State<'_, TauriState>) -> Result<(), String> {
+    state.capture_state.lock().map_err(|error| error.to_string())?.uds.cancel(id);
+    Ok(())
+}
+
+#[tauri::command]
+fn uds_stop_capture(state: State<'_, TauriState>) -> Result<(), String> {
+    state.capture_state.lock().map_err(|error| error.to_string())?.uds.stop_capture();
+    Ok(())
+}
+
+#[tauri::command]
+async fn uds_trace_frames(channel: u32, sequences: Vec<u64>, state: State<'_, TauriState>) -> Result<Vec<can_manager::TraceSourceFrame>, String> {
+    let capture = Arc::clone(&state.capture_state);
+    tauri::async_runtime::spawn_blocking(move || {
+        capture.lock().map_err(|error| error.to_string())?.uds_trace_frames(channel, sequences)
+    }).await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 async fn get_last_frame_sequence(state: State<'_, TauriState>) -> Result<u64, String> {
     let capture = Arc::clone(&state.capture_state);
     tauri::async_runtime::spawn_blocking(move || {
@@ -730,6 +772,13 @@ pub fn run() {
             update_periodic_frame,
             remove_periodic,
             finish_capture_start,
+            uds_snapshot,
+            uds_save_target,
+            uds_remove_target,
+            uds_read,
+            uds_cancel,
+            uds_stop_capture,
+            uds_trace_frames,
             get_last_frame_sequence,
             get_frames,
             get_signal_history,

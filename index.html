@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Rusty's Canvaz - CAN Analyzer</title>
     <link rel="stylesheet" href="/src/styles.css" />
+    <link rel="stylesheet" href="/src/uds.css" />
     <script type="module" src="/src/main.ts" defer></script>
   </head>
   <body>
@@ -152,6 +153,7 @@
         <!-- Tab bar -->
         <nav id="tab-bar" role="tablist" aria-label="Views">
           <button class="tab-btn active" data-tab="trace" id="view-trace" role="tab" aria-controls="tab-trace" aria-selected="true" tabindex="0">Trace</button>
+          <button class="tab-btn" data-tab="diagnostics" id="view-diagnostics" role="tab" aria-controls="tab-diagnostics" aria-selected="false" tabindex="-1">Diagnostics</button>
           <button class="tab-btn" data-tab="plot" id="view-plot" role="tab" aria-controls="tab-plot" aria-selected="false" tabindex="-1">Plot</button>
           <button class="tab-btn" data-tab="simulate" id="view-simulate" role="tab" aria-controls="tab-simulate" aria-selected="false" tabindex="-1">Simulate</button>
         </nav>
@@ -198,6 +200,19 @@
             <div id="trace-filter-criteria"></div>
             <button id="btn-clear-filters" class="btn btn-sm" title="Clear all column filters">Clear filters</button>
           </div>
+          <section id="trace-uds-source" aria-labelledby="trace-uds-heading" hidden>
+            <header class="toolbar">
+              <strong id="trace-uds-heading" tabindex="-1">UDS source frames</strong>
+              <span id="trace-uds-status" role="status"></span>
+              <button id="trace-uds-close" class="btn btn-sm" type="button">Close source frames</button>
+            </header>
+            <div class="uds-table-scroll">
+              <table class="uds-table">
+                <thead><tr><th>Sequence</th><th>Time</th><th>Direction</th><th>CAN ID</th><th>Format</th><th>Data</th></tr></thead>
+                <tbody id="trace-uds-rows"></tbody>
+              </table>
+            </div>
+          </section>
           <div id="trace-container">
             <table id="trace-table">
               <colgroup></colgroup>
@@ -213,6 +228,102 @@
               <button id="trace-empty-action" class="btn btn-sm" hidden></button>
             </div>
           </div>
+        </div>
+        <div id="tab-diagnostics" role="tabpanel" aria-labelledby="view-diagnostics" class="tab-content">
+          <div class="toolbar" aria-label="Diagnostic views">
+            <button type="button" class="btn active" aria-pressed="true" aria-controls="diagnostics-uds">UDS</button>
+          </div>
+          <section id="diagnostics-uds" aria-label="Unified Diagnostic Services">
+            <div class="uds-controls">
+              <section class="uds-card" aria-labelledby="uds-monitor-heading">
+                <h2 id="uds-monitor-heading">Monitor UDS traffic</h2>
+                <p>Use the tester request ID and ECU response ID from your network configuration or existing tester. Right-click a raw frame in Trace to copy its ID and format into a target.</p>
+                <p>Monitoring sends no requests or Flow Control. Bus silence, including ACK behavior, depends on the adapter and the channel’s listen-only configuration.</p>
+                <form id="uds-target-form">
+                  <div class="uds-fields">
+                    <label>Target name<input id="uds-name" type="text" required maxlength="100" placeholder="e.g. Powertrain ECU"></label>
+                    <label>CAN channel<select id="uds-channel" required></select></label>
+                  </div>
+                  <div class="uds-fields uds-id-pair">
+                    <label>Tester request ID (hex)<input id="uds-request-id" type="text" required placeholder="e.g. 7E0" spellcheck="false"></label>
+                    <label>Request ID width<select id="uds-request-width"><option value="11">11-bit</option><option value="29">29-bit</option></select></label>
+                  </div>
+                  <div class="uds-fields uds-id-pair">
+                    <label>ECU response ID (hex)<input id="uds-response-id" type="text" required placeholder="e.g. 7E8" spellcheck="false"></label>
+                    <label>Response ID width<select id="uds-response-width"><option value="11">11-bit</option><option value="29">29-bit</option></select></label>
+                  </div>
+                  <div class="uds-fields">
+                    <label>Link format<select id="uds-format"><option value="classical">Classical CAN</option><option value="fd">CAN FD</option></select></label>
+                  </div>
+                  <details id="uds-timing">
+                    <summary>Advanced timing and transmit padding</summary>
+                    <p>Timeouts in milliseconds (1–120000). Defaults are P2 1000, P2* 5000, N_Cr 1000, and overall 15000. Flow Control uses block size 0 and STmin 0.</p>
+                    <div class="uds-fields">
+                      <label>P2<input id="uds-p2" type="number" min="1" max="120000" value="1000" required></label>
+                      <label>P2*<input id="uds-p2-star" type="number" min="1" max="120000" value="5000" required></label>
+                      <label>N_Cr<input id="uds-n-cr" type="number" min="1" max="120000" value="1000" required></label>
+                      <label>Overall<input id="uds-overall" type="number" min="1" max="120000" value="15000" required></label>
+                      <label>TX padding byte (hex)<input id="uds-padding" type="text" placeholder="Off" spellcheck="false"></label>
+                    </div>
+                    <p>Enter a byte to pad each request and Flow Control frame to eight bytes.</p>
+                  </details>
+                  <div class="uds-actions">
+                    <button class="btn" type="submit" id="uds-save-target">Enable target</button>
+                    <button class="btn" type="button" id="uds-cancel-edit" hidden>Cancel edit</button>
+                  </div>
+                </form>
+                <p id="uds-target-error" role="status"></p>
+                <ul id="uds-targets" aria-label="Enabled UDS targets"></ul>
+              </section>
+              <section class="uds-card" aria-labelledby="uds-read-heading">
+                <h2 id="uds-read-heading">Read from an ECU</h2>
+                <p>Use the ID pair exclusively during a read. UDS has no transaction ID, so another tester or a late identical reply can be mistaken for this reply. Canvaz sends each read once.</p>
+                <form id="uds-read-form">
+                  <div class="uds-fields">
+                    <label>Target<select id="uds-read-target" required></select></label>
+                    <label>Service<select id="uds-read-service">
+                      <option value="did">Read data identifier (0x22)</option>
+                      <option value="dtcs">Read DTCs by status mask (0x19 0x02)</option>
+                    </select></label>
+                    <label id="uds-did-field">DID (hex)<input id="uds-did" type="text" placeholder="e.g. F190" spellcheck="false"></label>
+                    <label id="uds-mask-field" hidden>Status mask (hex)<input id="uds-mask" type="text" value="FF" spellcheck="false"></label>
+                  </div>
+                  <details id="uds-mask-bits" hidden>
+                    <summary>DTC status bits</summary>
+                    <div id="uds-mask-options" class="uds-fields"></div>
+                  </details>
+                  <div class="uds-actions">
+                    <button class="btn" type="submit" id="uds-send" disabled>Send read</button>
+                    <button class="btn" type="button" id="uds-cancel-read" hidden>Cancel read</button>
+                  </div>
+                </form>
+                <p id="uds-read-eligibility"></p>
+                <p id="uds-read-error" role="status"></p>
+                <div id="uds-read-result" role="status"></div>
+              </section>
+            </div>
+            <section class="uds-card" aria-labelledby="uds-history-heading">
+              <h2 id="uds-history-heading">UDS history</h2>
+              <div class="uds-fields uds-filters">
+                <label>Channel<select id="uds-filter-channel"><option value="">All channels</option></select></label>
+                <label>Target<select id="uds-filter-target"><option value="">All targets</option></select></label>
+                <label>Service<select id="uds-filter-service"><option value="">All services</option></select></label>
+                <label>Result<select id="uds-filter-result">
+                  <option value="">All results</option><option value="request">Request</option>
+                  <option value="positive">Positive response</option><option value="negative">Negative response</option>
+                  <option value="pending">Response pending</option><option value="incomplete">Incomplete or malformed</option>
+                  <option value="unknown">Unknown response</option><option value="unmatched">Unmatched</option><option value="uncertain">Uncertain pairing</option>
+                </select></label>
+              </div>
+              <p id="uds-history-empty">Enable a target to start observing new frames.</p>
+              <div class="uds-table-scroll">
+                <table class="uds-table" aria-label="Captured UDS messages">
+                  <thead><tr><th>Time</th><th>Channel / target</th><th>Direction / source</th><th>Service</th><th>Result / pairing</th><th>UDS payload</th><th>Raw frames</th></tr></thead>
+                  <tbody id="uds-history"></tbody>
+                </table>
+              </div>
+            </section>
+          </section>
         </div>
       </main>
 

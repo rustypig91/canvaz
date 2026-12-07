@@ -4,6 +4,7 @@ import { open as dialogOpen, save as dialogSave } from "@tauri-apps/plugin-dialo
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { clearTraceSourceFrames, copyTraceEndpoint, resetDiagnostics, setupDiagnostics } from "./uds";
 import {
     Chart,
     LineController,
@@ -4170,22 +4171,16 @@ async function newProject() {
     try {
         if (appRunning || startingCapture || stoppingCapture) await stopApp();
 
-        for (const h of [...channels.keys()]) {
-            try { await invoke("remove_channel", { channelHandle: h }); } catch { }
-        }
+        await invoke("reset_backend");
         channels.clear();
         ghostChannels = [];
+        resetDiagnostics();
 
         while (plotPanes.length) closePlotPane(plotPanes[0].id);
         pendingPaneSignals = [];
         pendingSimMessages = [];
 
-        for (const [key, entry] of simEntries) {
-            if (entry.running) {
-                try { await invoke("remove_periodic", { cmd: { channel_handle: entry.channel, periodic_handle: entry.periodicHandle } }); } catch { }
-            }
-            simEntries.delete(key);
-        }
+        simEntries.clear();
         document.getElementById("sim-entries")!.innerHTML = "";
 
         stoppedPlotWindowEnd = 0;
@@ -4289,6 +4284,7 @@ async function applyProject(project: Project) {
 
     channels.clear();
     ghostChannels = [];
+    resetDiagnostics();
 
     for (const ch of project.channels) {
         const backend = ch.backend ?? "socketcan";
@@ -4726,6 +4722,7 @@ async function finishStartingCapture(reportMissing: boolean) {
         log("debug", `Could not finalize capture startup: ${error}`);
         return requestedStartMs;
     });
+    clearTraceSourceFrames();
     firstCaptureFrameSequence = startupFirstFrameSequence ?? firstCaptureFrameSequence;
     startupFirstFrameSequence = null;
     appRunning = true;
@@ -4837,6 +4834,7 @@ async function finishStoppingCapture() {
     stopBusStatsPoll();
     for (const timer of channelRecoveryTimers.values()) clearTimeout(timer);
     channelRecoveryTimers.clear();
+    await invoke("uds_stop_capture").catch(error => log("debug", `Could not stop UDS capture: ${error}`));
     const cancelledOpens = [];
     for (const [handle, ch] of channels) {
         const opening = ch.opening;
@@ -7654,16 +7652,28 @@ function setupTrace() {
         expandTraceRow(tr);
     });
 
-    // Right-click a signal row inside an expansion: offer to plot it.
+    // Trace rows can supply the on-wire identifier and format for a UDS target.
     document.getElementById("trace-tbody")!.addEventListener("contextmenu", (e) => {
         const target = e.target as HTMLElement;
         const sigRow = target.closest<HTMLTableRowElement>(".trace-expand-table tbody tr");
-        if (!sigRow) return;
-        const signal = traceSignalForRow(sigRow);
-        if (!signal) return;
+        if (sigRow) {
+            const signal = traceSignalForRow(sigRow);
+            if (!signal) return;
+            e.preventDefault();
+            showContextMenu(e.clientX, e.clientY, [
+                { label: "Add to Plot", action: () => addSignalToNewPlotFromTrace(signal.handle, signal.sig, signal.dbcRevision) },
+            ]);
+            return;
+        }
+        const row = target.closest<HTMLTableRowElement>("tr[data-canid]");
+        if (!row || row.dataset.err || row.dataset.reassembled) return;
+        const channel = Number(row.dataset.channelHandle);
+        const endpoint = { id: Number(row.dataset.canid), extended: row.dataset.ext === "1" };
+        const format = row.dataset.format === "fd" ? "fd" : "classical";
         e.preventDefault();
         showContextMenu(e.clientX, e.clientY, [
-            { label: "Add to Plot", action: () => addSignalToNewPlotFromTrace(signal.handle, signal.sig, signal.dbcRevision) },
+            { label: "Use as UDS request ID", action: () => copyTraceEndpoint("request", channel, endpoint, format) },
+            { label: "Use as UDS response ID", action: () => copyTraceEndpoint("response", channel, endpoint, format) },
         ]);
     });
 
@@ -8391,6 +8401,10 @@ window.addEventListener("DOMContentLoaded", async () => {
 
     // Trace
     setupTrace();
+    await setupDiagnostics(
+        () => [...channels].filter(([, channel]) => channel.info.backend !== "none").map(([handle]) => [handle, channelName(handle)]),
+        () => appRunning && !stoppingCapture,
+    );
 
     // Events — the backend batches frames and emits one event per ~33 ms tick.
     await listen<CanFrameEvent[]>("can-frame-batch", (event) => onCanFrameBatch(event.payload));
