@@ -213,11 +213,13 @@
               </table>
             </div>
           </section>
-          <div id="trace-container">
+          <div id="trace-container" tabindex="0" role="region" aria-label="Trace frames">
             <table id="trace-table">
               <colgroup></colgroup>
               <thead><tr></tr></thead>
+              <tbody class="trace-spacer" aria-hidden="true"><tr><td id="trace-spacer-before"></td></tr></tbody>
               <tbody id="trace-tbody"></tbody>
+              <tbody class="trace-spacer" aria-hidden="true"><tr><td id="trace-spacer-after"></td></tr></tbody>
             </table>
             <div id="trace-empty" hidden>
               <div role="status" aria-live="polite">

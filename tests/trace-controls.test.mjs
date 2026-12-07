@@ -29,7 +29,7 @@ function harness() {
         }) },
         traceMode: "overwrite", viewPaused: false, appRunning: true, pendingTraceClear: null, traceMaxRows: 100,
         clearTrace() { context.clears = (context.clears ?? 0) + 1; }, updateTraceEmptyState() {},
-        rebuildTraceColumns() {}, trimTraceRows() {}, scheduleAutoSave() {},
+        rebuildTraceColumns() {}, trimTraceRows() {}, scheduleAutoSave() {}, setupAppendTraceViewport() {}, setupTraceFrameHover() {},
         traceAppendRenderPending: false, traceTabActive: true,
         async loadTraceFrames() { context.historyLoads = (context.historyLoads ?? 0) + 1; return true; },
         renderAppendTrace() { context.renders = (context.renders ?? 0) + 1; },
@@ -87,4 +87,5 @@ test("raising the All frames limit reloads retained history while capture is sto
     changeLimit({ target: input });
     assert.equal(context.traceMaxRows, 50);
     assert.equal(context.historyLoads, 1);
+    assert.equal(context.renders, 2);
 });

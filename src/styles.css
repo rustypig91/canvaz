@@ -1351,10 +1351,7 @@ body.col-resizing { cursor: col-resize !important; user-select: none; }
 .range-filter-inp:focus { outline: none; border-color: var(--accent); }
 #trace-table tbody tr { border-bottom: 1px solid rgba(var(--overlay-rgb), 0.04); }
 #trace-table tbody tr:nth-child(even) td { background: rgba(var(--overlay-rgb), 0.018); }
-/* Expanded rows and their expansion cell are excluded: once a message is
-   opened, hovering it (or the signal table / plot area) should not repaint the
-   whole block. The signal rows inside the expansion keep their own hover. */
-#trace-table tbody tr:not(.trace-row-expanded):not([data-expand]):not([data-sigplot]):hover td { background: var(--bg3); }
+#trace-table #trace-tbody > tr.trace-row-hovered:hover > td { background: var(--bg3); }
 #trace-table tbody tr.dbc-match td[data-col="msg"] { color: var(--accent-text); }
 #trace-table tbody tr.dbc-match { cursor: pointer; }
 #trace-table tbody tr.trace-row-expanded td { background: var(--bg3); }
@@ -1871,3 +1868,24 @@ input:focus-visible, select:focus-visible, textarea:focus-visible {
 }
 #recording-status::first-letter { color: var(--danger); }
 #recording-status[hidden] { display: none; }
+
+/* All frames uses spacer rows for history outside the viewport. Keep these
+   row heights in sync with the trace viewport calculations in main.ts. */
+.trace-spacer { display: none; }
+.trace-windowed { overflow-anchor: none; }
+.trace-windowed .trace-spacer { display: table-row-group; }
+.trace-windowed #trace-table,
+.trace-windowed .trace-expand-table { border-collapse: separate; border-spacing: 0; }
+.trace-windowed #trace-table .trace-spacer td { height: 0; padding: 0; border: 0; }
+.trace-windowed #trace-tbody > tr[data-trace-index] { height: 24px; }
+.trace-windowed #trace-tbody > tr[data-trace-index] > td { line-height: 16px; }
+.trace-windowed #trace-tbody .dir-badge { line-height: 12px; }
+.trace-windowed #trace-tbody > tr[data-trace-index]:not(.trace-row-expanded) > td {
+  background: transparent;
+  border-bottom: 1px solid rgba(var(--overlay-rgb), 0.04);
+}
+.trace-windowed #trace-tbody > tr.trace-even:not(.trace-row-expanded) > td {
+  background: rgba(var(--overlay-rgb), 0.018);
+}
+.trace-windowed .trace-expand-table th { height: 20px; line-height: 14px; }
+.trace-windowed .trace-expand-table td { height: 21px; line-height: 14px; }
