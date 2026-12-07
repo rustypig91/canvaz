@@ -217,6 +217,22 @@ try {
     await page.getByText("Cancelled · Request sent", { exact: true }).waitFor();
     await sourceButton.waitFor();
 
+    // Completing a target save must leave a newer draft in the same project alone.
+    await editTarget.click();
+    await page.locator("#uds-name").fill("Renamed ECU");
+    await page.evaluate(() => { window.testUds.holdSave = true; });
+    await page.getByRole("button", { name: "Save target" }).click();
+    await page.waitForFunction(() => window.testUds.releaseSave);
+    await page.getByRole("button", { name: "Cancel edit" }).click();
+    await page.locator("#uds-name").fill("Another ECU");
+    await page.evaluate(() => {
+        window.testUds.holdSave = false;
+        window.testUds.releaseSave();
+        delete window.testUds.releaseSave;
+    });
+    await page.locator("#uds-targets").getByText("Renamed ECU · vcan0", { exact: true }).waitFor();
+    assert.equal(await page.locator("#uds-name").inputValue(), "Another ECU");
+
     // Requests for the old project can complete after the reset.
     await page.locator("#uds-filter-result").selectOption("positive");
     await editTarget.click();

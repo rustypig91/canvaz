@@ -149,8 +149,10 @@ export async function setupDiagnostics(channels: () => [number, string][], captu
     let sending = false;
     let traceSelection = 0;
     let projectGeneration = 0;
+    let draftRevision = 0;
     const panel = el("tab-diagnostics");
     const table = el<HTMLTableSectionElement>("uds-history");
+    const targetForm = el<HTMLFormElement>("uds-target-form");
     const targetList = el("uds-targets");
     const targetRows = new Map<number, ReturnType<typeof createTargetRow>>();
     const statusBits: HTMLInputElement[] = [];
@@ -158,12 +160,16 @@ export async function setupDiagnostics(channels: () => [number, string][], captu
 
     refreshChannels = () => options("uds-channel", channels().map(([id, name]) => [String(id), name]), "Choose a channel");
     const resetDraft = () => {
+        ++draftRevision;
         editing = null;
-        el<HTMLFormElement>("uds-target-form").reset();
+        targetForm.reset();
         el("uds-save-target").textContent = "Enable target";
         el("uds-cancel-edit").hidden = true;
     };
-    newTarget = () => { if (editing !== null) resetDraft(); };
+    newTarget = () => {
+        if (editing !== null) resetDraft();
+        else ++draftRevision;
+    };
     const closeSourceFrames = () => {
         ++traceSelection;
         el("trace-uds-source").hidden = true;
@@ -194,6 +200,7 @@ export async function setupDiagnostics(channels: () => [number, string][], captu
     }
 
     function edit(target: Target) {
+        ++draftRevision;
         editing = target.id;
         const config = target.config;
         refreshChannels();
@@ -448,10 +455,12 @@ export async function setupDiagnostics(channels: () => [number, string][], captu
         closeSourceFrames();
         el("view-trace").focus();
     });
-    el("uds-target-form").addEventListener("submit", event => {
+    targetForm.addEventListener("input", () => { ++draftRevision; });
+    targetForm.addEventListener("submit", event => {
         event.preventDefault();
         if (saving) return;
         const generation = projectGeneration;
+        const revision = draftRevision;
         saving = true;
         void runAction("uds-target-error", async () => {
             const padding = value("uds-padding").trim();
@@ -465,7 +474,7 @@ export async function setupDiagnostics(channels: () => [number, string][], captu
                 },
             };
             const id = await invoke<number>("uds_save_target", { id: editing, config });
-            if (generation !== projectGeneration) return;
+            if (generation !== projectGeneration || revision !== draftRevision) return;
             resetDraft();
             if (config.format === "classical") selectReadTarget = id;
         }).finally(() => {
