@@ -3438,7 +3438,7 @@ function simFormatControls(entry: SimEntry): string {
     ${bytes !== undefined ? `<span class="label-muted">${bytes} bytes</span>` : ""}`;
 }
 
-function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
+function createSimEntryEl(key: string, entry: SimEntry, previous?: HTMLElement): HTMLElement {
     const el = document.createElement("div");
     el.className = "sim-group";
     el.dataset.simKey = key;
@@ -3759,8 +3759,15 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
         scheduleAutoSave("sim name changed");
     });
     nameInput.addEventListener("blur", () => { nameInput.value = entry.name ?? ""; });
-    bindSimSendOnce(key, el.querySelector<HTMLButtonElement>(".sim-send-once")!,
-        el.querySelector<HTMLElement>(".send-once-feedback")!);
+    const sendControl = el.querySelector<HTMLElement>(".send-once-control")!;
+    const previousSendControl = previous?.querySelector<HTMLElement>(".send-once-control");
+    if (previousSendControl) {
+        // A pending send and its result timer still reference this control.
+        sendControl.replaceWith(previousSendControl);
+    } else {
+        bindSimSendOnce(key, el.querySelector<HTMLButtonElement>(".sim-send-once")!,
+            el.querySelector<HTMLElement>(".send-once-feedback")!);
+    }
     el.querySelector<HTMLSelectElement>(".sim-format-sel")!.addEventListener("change", async e => {
         entry.format = (e.target as HTMLSelectElement).value === "fd" ? "fd" : "classical";
         if (entry.format === "classical") {
@@ -3771,7 +3778,7 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
         } else if (entry.kind === "raw" && entry.data.length < 64) {
             entry.data = Array.from({ length: 64 }, (_, i) => entry.data[i] ?? 0);
         }
-        const replacement = createSimEntryEl(key, entry);
+        const replacement = createSimEntryEl(key, entry, el);
         el.replaceWith(replacement);
         replacement.querySelector<HTMLSelectElement>(".sim-format-sel")!.focus();
         updateSimTxStatus();
@@ -3812,10 +3819,13 @@ function simSendOnceControl(buttonClass = "sim-send-once"): string {
 
 function renderSimEntries() {
     const container = document.getElementById("sim-entries")!;
-    container.innerHTML = "";
+    const previousRows = new Map(Array.from(container.querySelectorAll<HTMLElement>("[data-sim-key]"),
+        row => [row.dataset.simKey, row]));
+    const rows = document.createDocumentFragment();
     for (const [key, entry] of simEntries) {
-        container.appendChild(createSimEntryEl(key, entry));
+        rows.appendChild(createSimEntryEl(key, entry, previousRows.get(key)));
     }
+    container.replaceChildren(rows);
     updateQuickSend();
 }
 
@@ -4916,7 +4926,8 @@ function reconcileSimMessages(handle: number) {
             Object.assign(entry, restoreSimMessageTransmission(msg, entry.format, entry.brs, entry.running));
         }
         entry.signals = msg.signals.map(s => ({ def: s, value: prevValues.get(s.name) ?? simDefaultValue(s), gen: prevGens.get(s.name) ?? null }));
-        simContainer.querySelector(`[data-sim-key="${key}"]`)?.replaceWith(createSimEntryEl(key, entry));
+        const row = simContainer.querySelector<HTMLElement>(`[data-sim-key="${key}"]`);
+        row?.replaceWith(createSimEntryEl(key, entry, row));
     }
     updateQuickSend();
 }

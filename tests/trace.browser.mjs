@@ -420,8 +420,11 @@ try {
     await rawSend.dispatchEvent("click");
     assert.deepEqual(await page.evaluate(() => window.transmissions.map(([command, cmd]) =>
         [command, cmd.format, cmd.data.length])), [["send_frame", "classical", 8]]);
-    await page.evaluate(() => window.finishSend());
     await page.getByRole("tab", { name: "Transmit" }).click();
+    await format.selectOption("fd");
+    await format.selectOption("classical");
+    assert.equal(await transmitFeedback.textContent(), "Sending…", "redrawing the editor preserves pending feedback");
+    await page.evaluate(() => window.finishSend());
     await transmitFeedback.getByText("Sent", { exact: true }).waitFor();
     assert.equal(await rawSend.isEnabled(), true);
     await transmitButton.click();
