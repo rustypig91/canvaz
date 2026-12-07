@@ -178,17 +178,23 @@ impl Transaction {
         self.finished_at = Some(now);
     }
 
+    fn send_timeout(&mut self, deadline: Instant, now: Instant) {
+        if deadline < self.overall {
+            self.finish(Status::TxFailure, Some("Flow Control transmit deadline expired".into()), now);
+        } else {
+            self.finish(Status::OverallExpired, None, now);
+        }
+    }
+
     pub fn sync_send(&mut self, now: Instant) {
         let Some(sending) = self.sending.as_ref() else { return };
         let progress = sending.ticket.state();
         if let Some((completed, result)) = progress.completed {
             let sending = self.sending.take().unwrap();
-            if completed >= self.overall {
-                self.finish(Status::OverallExpired, None, now);
+            if completed >= sending.ticket.deadline {
+                self.send_timeout(sending.ticket.deadline, now);
             } else if let Err(error) = result {
                 self.finish(Status::TxFailure, Some(error), now);
-            } else if completed >= sending.ticket.deadline {
-                self.finish(Status::TxFailure, Some("Flow Control transmit deadline expired".into()), now);
             } else if let Some(started) = progress.started {
                 self.view.sent = true;
                 let timeout = if sending.flow_control {
@@ -219,25 +225,30 @@ impl Transaction {
         if self.view.done {
             return;
         }
-        let pending_rx = self.live.pending_rx();
-        if now >= self.overall {
-            if !pending_rx.is_some_and(|at| at < self.overall) {
-                self.finish(Status::OverallExpired, None, now);
+        if let Some(sending) = &self.sending {
+            let deadline = sending.ticket.deadline;
+            if now >= deadline && (deadline < self.overall || !self.has_pending_rx_before(deadline)) {
+                self.send_timeout(deadline, now);
             }
-        } else if let Some(sending) = &self.sending {
-            if now >= sending.ticket.deadline {
-                self.finish(Status::TxFailure, Some("Flow Control transmit deadline expired".into()), now);
-            }
-        } else if let Some((_, deadline)) = self.timer {
-            if now >= deadline && !pending_rx.is_some_and(|at| at < deadline) {
-                let status = if self.assembly.is_some() {
-                    Status::Stalled
-                } else {
-                    Status::ResponseTimeout
-                };
-                self.finish(status, None, now);
-            }
+            return;
         }
+
+        let deadline = self.timer.map_or(self.overall, |(_, deadline)| deadline);
+        if now < deadline || self.has_pending_rx_before(deadline) {
+            return;
+        }
+        let status = if deadline == self.overall {
+            Status::OverallExpired
+        } else if self.assembly.is_some() {
+            Status::Stalled
+        } else {
+            Status::ResponseTimeout
+        };
+        self.finish(status, None, now);
+    }
+
+    fn has_pending_rx_before(&self, deadline: Instant) -> bool {
+        self.live.pending_rx().is_some_and(|at| at < deadline)
     }
 
     pub fn input(&mut self, input: &Input<'_>) {

@@ -252,6 +252,34 @@ fn early_rx_cannot_hide_a_tx_failure_and_queued_sends_expire() {
 }
 
 #[test]
+fn delayed_ticks_report_the_first_expired_read_deadline() {
+    let clock = Clock::new();
+    for (reply, flow_result, expected) in [
+        (None, None, "response_timeout"),
+        (Some(&[3, 0x7f, 0x22, 0x78][..]), None, "response_timeout"),
+        (Some(DID_FIRST), None, "tx_failure"),
+        (Some(DID_FIRST), Some(5), "stalled"),
+        (Some(DID_FIRST), Some(15_001), "tx_failure"),
+    ] {
+        let (mut tx, send) = read_transaction(&clock, DID);
+        assert!(send.begin(clock.at(1)));
+        send.complete(clock.at(2), Ok(()));
+        if let Some(reply) = reply {
+            receive(&mut tx, &clock, 3, reply);
+        }
+        if let Some(completed) = flow_result {
+            let flow = tx.take_dispatch().unwrap().ticket;
+            assert!(flow.begin(clock.at(4)));
+            flow.complete(clock.at(completed), Ok(()));
+        }
+
+        tx.tick(clock.at(15_002));
+        let view = serde_json::to_value(&tx.view).unwrap();
+        assert_eq!(view["status"], expected, "reply={reply:?}, flow completion={flow_result:?}");
+    }
+}
+
+#[test]
 fn repeated_pending_and_ongoing_transfers_share_the_original_overall_deadline() {
     let clock = Clock::new();
     for finish_with_ff in [false, true] {
