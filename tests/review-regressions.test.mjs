@@ -17,7 +17,7 @@ function harness(names, globals = {}) {
         compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
     }).outputText;
     const context = vm.createContext({
-        log() {}, firstCaptureFrameSequence: 0, startupFirstFrameSequence: null, startupPreviousChannels: null,
+        log() {}, clearTraceSourceFrames() {}, firstCaptureFrameSequence: 0, startupFirstFrameSequence: null, startupPreviousChannels: null,
         channelDialogGeneration: 0,
         nextChannelOpenAttempt: 0, traceAppendRenderPending: false, tracePendingAppend: [], traceSeenNoMsg: false,
         lastTraceSequence: 0, clearedTraceSequence: 0, pendingTraceClear: null, viewPaused: false, signalLastSequences: new Map(),

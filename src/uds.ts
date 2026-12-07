@@ -120,6 +120,7 @@ function options(id: string, items: Iterable<[string, string]>, placeholder: str
 let refreshChannels = () => {};
 let newTarget = () => {};
 export let resetDiagnostics = () => {};
+export let clearTraceSourceFrames = () => {};
 
 export function copyTraceEndpoint(direction: "request" | "response", channel: number, endpoint: Endpoint, format: LinkFormat) {
     el("view-diagnostics").click();
@@ -174,7 +175,7 @@ export async function setupDiagnostics(channels: () => [number, string][], captu
         if (editing !== null) resetDraft();
         else ++draftRevision;
     };
-    const closeSourceFrames = () => {
+    clearTraceSourceFrames = () => {
         ++traceSelection;
         el("trace-uds-source").hidden = true;
         el("trace-uds-status").textContent = "";
@@ -194,7 +195,7 @@ export async function setupDiagnostics(channels: () => [number, string][], captu
         el("uds-target-error").textContent = "";
         el("uds-read-error").textContent = "";
         for (const filter of filters) field(`uds-filter-${filter}`).value = "";
-        closeSourceFrames();
+        clearTraceSourceFrames();
         render();
     };
 
@@ -458,7 +459,7 @@ export async function setupDiagnostics(channels: () => [number, string][], captu
         void refresh();
     });
     el("trace-uds-close").addEventListener("click", () => {
-        closeSourceFrames();
+        clearTraceSourceFrames();
         el("view-trace").focus();
     });
     targetForm.addEventListener("input", () => { ++draftRevision; });

@@ -4,7 +4,7 @@ import { open as dialogOpen, save as dialogSave } from "@tauri-apps/plugin-dialo
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { copyTraceEndpoint, resetDiagnostics, setupDiagnostics } from "./uds";
+import { clearTraceSourceFrames, copyTraceEndpoint, resetDiagnostics, setupDiagnostics } from "./uds";
 import {
     Chart,
     LineController,
@@ -4722,6 +4722,7 @@ async function finishStartingCapture(reportMissing: boolean) {
         log("debug", `Could not finalize capture startup: ${error}`);
         return requestedStartMs;
     });
+    clearTraceSourceFrames();
     firstCaptureFrameSequence = startupFirstFrameSequence ?? firstCaptureFrameSequence;
     startupFirstFrameSequence = null;
     appRunning = true;

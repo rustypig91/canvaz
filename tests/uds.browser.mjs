@@ -21,7 +21,7 @@ try {
     page.on("pageerror", error => errors.push(error.message));
     await page.addInitScript(() => {
         const callbacks = new Map(), listeners = new Map();
-        const network = window.testUds = { targets: [], history: [], reads: [], live: false, transmit: true, calls: [], nextTarget: 1 };
+        const network = window.testUds = { targets: [], history: [], reads: [], live: false, transmit: true, calls: [], nextTarget: 1, captureCount: 0 };
         network.emit = (event, payload) => callbacks.get(listeners.get(event))?.({ event, payload });
         network.changed = () => network.emit("uds-changed", { revision: network.calls.length });
         window.__TAURI_INTERNALS__ = {
@@ -48,7 +48,9 @@ try {
                     case "create_channel": return { handle: 1, backend: "socketcan", available: true };
                     case "reload_backends": return { remapped: [{ old_handle: 1, new_handle: 1, backend: "socketcan", available: true }], first_frame_sequence: 1 };
                     case "open_channel": network.live = true; return null;
-                    case "finish_capture_start": return Date.now() - 1000;
+                    case "finish_capture_start":
+                        network.captureCount++;
+                        return Date.now() - 1000;
                     case "get_logs": case "get_signal_history": case "get_frames": case "get_bus_stats": return [];
                     case "uds_snapshot": {
                         const snapshot = {
@@ -92,6 +94,7 @@ try {
                         return null;
                     case "uds_stop_capture": network.live = false; network.changed(); return null;
                     case "uds_trace_frames":
+                        if (network.captureCount > 1) return [];
                         return [{ sequence: args.sequences[0], timestamp_ms: 100, direction: "rx",
                             can_id: 0x7e8, is_extended: false, format: "classical", data: [4, 0x62, 0xf1, 0x90, 0x42] }];
                     default: return null;
@@ -245,7 +248,19 @@ try {
     await page.getByRole("button", { name: "Start", exact: true }).waitFor();
     assert.equal(await page.evaluate(() => window.testUds.calls.filter(([cmd]) => cmd === "uds_read").length), 1);
     await page.getByText("Cancelled · Request sent", { exact: true }).waitFor();
-    await sourceButton.waitFor();
+    await page.getByRole("tab", { name: "Trace" }).click();
+    const sourcePanel = page.locator("#trace-uds-source");
+    assert.equal(await sourcePanel.isVisible(), true, "Stopping preserves the retained source frames");
+    await page.getByRole("button", { name: "Start", exact: true }).click();
+    await page.getByRole("button", { name: "Stop", exact: true }).waitFor();
+    await sourcePanel.waitFor({ state: "hidden", timeout: 2000 });
+    await page.getByRole("tab", { name: "Diagnostics" }).click();
+    await sourceButton.click();
+    await page.getByText("2 expired from Trace", { exact: false }).waitFor();
+    assert.equal(await page.locator("#trace-uds-rows tr").count(), 0);
+    await page.getByRole("tab", { name: "Diagnostics" }).click();
+    await page.getByRole("button", { name: "Stop", exact: true }).click();
+    await page.getByRole("button", { name: "Start", exact: true }).waitFor();
 
     // Completing a target save must leave a newer draft in the same project alone.
     await editTarget.click();
