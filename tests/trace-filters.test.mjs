@@ -141,7 +141,7 @@ for (const mode of ["append", "overwrite"]) {
     test(`Format changes refilter existing rows in ${mode} mode while the column is hidden`, () => {
         const h = harness();
         const functions = source.statements.filter(n => ts.isFunctionDeclaration(n)
-            && ["applyTraceFilter", "renderAppendTrace"].includes(n.name?.text));
+            && ["applyTraceFilter", "renderAppendTrace", "traceEntryVisible"].includes(n.name?.text));
         vm.runInContext(ts.transpileModule(functions.map(n => n.getText(source)).join("\n"), {
             compilerOptions: { target: ts.ScriptTarget.ES2022 },
         }).outputText, h);
@@ -151,12 +151,14 @@ for (const mode of ["append", "overwrite"]) {
             format: frame.format, brs: frame.brs ? "1" : "0", esi: frame.esi ? "1" : "0",
             reassembled: frame.reassembled ? "1" : "0",
         } }));
-        const tbody = { rows: mode === "overwrite" ? rows : [], contains: () => false, replaceChildren(fragment) { this.rows = fragment.rows; } };
+        const tbody = { rows: mode === "overwrite" ? rows : [], contains: () => false };
         Object.assign(h, {
-            traceMode: mode, traceLocalBuffer: entries, traceEntryRows: new WeakMap(), tipTarget: null, traceAppendRenderPending: false,
-            buildTraceRow: entry => rows[entries.indexOf(entry)],
-            document: { getElementById: () => tbody, createDocumentFragment: () => ({ rows: [], appendChild(row) { this.rows.push(row); } }) },
-            updateClearFiltersBtn() {}, scheduleAutoSave() {}, applyTraceSort() {}, updateTraceEmptyState() {},
+            traceMode: mode, traceLocalBuffer: entries, traceAppendRenderPending: false, traceTabActive: true, traceSortCol: null,
+            traceAppendVisible: [], traceAppendOffsets: [0], traceAppendExpanded: new Set(),
+            updateTraceAppendOffsets() {},
+            renderAppendTraceViewport() { tbody.rows = Array.from(h.traceAppendVisible, entry => rows[entries.indexOf(entry)]); },
+            document: { getElementById: id => id === "trace-container" ? { scrollTop: 0 } : tbody },
+            updateClearFiltersBtn() {}, scheduleAutoSave() {}, updateTraceEmptyState() {},
             traceFilterFormats: new Set(["FD · BRS", "J1939 TP"]),
         });
         h.applyTraceFilter();
@@ -186,21 +188,21 @@ for (const focusedInSummary of [true, false]) {
 for (const mode of ["append", "overwrite"]) {
     test(`applying a filter refreshes controls and saves changes in ${mode} mode`, () => {
         const h = harness();
-        const traceFunctions = source.statements.filter(n => ts.isFunctionDeclaration(n) && ["applyTraceFilter", "renderAppendTrace"].includes(n.name?.text));
+        const traceFunctions = source.statements.filter(n => ts.isFunctionDeclaration(n) && ["applyTraceFilter", "renderAppendTrace", "traceEntryVisible"].includes(n.name?.text));
         const applyCode = ts.transpileModule(traceFunctions.map(n => n.getText(source)).join("\n"), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
         const tbody = { rows: [], innerHTML: "" };
         let controlsUpdated = 0;
         let saves = 0;
         let emptyStateUpdated = 0;
         Object.assign(h, {
-            traceMode: mode, traceLocalBuffer: [], traceAppendRenderPending: false,
-            document: { getElementById: () => tbody, createDocumentFragment: () => ({}) },
-            destroyAllTracePlots() {}, applyTraceSort() {},
+            traceMode: mode, traceLocalBuffer: [], traceAppendRenderPending: false, traceTabActive: true, traceSortCol: null,
+            traceAppendVisible: [], traceAppendOffsets: [0], traceAppendExpanded: new Set(),
+            document: { getElementById: id => id === "trace-container" ? { scrollTop: 0 } : tbody },
+            updateTraceAppendOffsets() {}, renderAppendTraceViewport() {},
             updateClearFiltersBtn() { controlsUpdated++; },
             scheduleAutoSave() { saves++; },
             updateTraceEmptyState() { emptyStateUpdated++; },
         });
-        tbody.replaceChildren = () => {};
         vm.runInContext(applyCode, h);
         h.traceFilterDir = new Set(["rx"]);
         const criterion = h.traceFilterCriteria()[0];

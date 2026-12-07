@@ -5,7 +5,7 @@ import vm from "node:vm";
 import ts from "typescript";
 
 const source = ts.createSourceFile("main.ts", readFileSync(new URL("../src/main.ts", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
-const functions = source.statements.filter(n => ts.isFunctionDeclaration(n) && ["updateTraceEmptyState", "onCanFrameBatch", "applyTraceEntries", "appendTraceEntries", "renderAppendTrace", "applyTraceFilter", "openChannelByHandle", "rebindChannelPlots", "interleaveFrameSignals", "trimTraceRows"].includes(n.name?.text));
+const functions = source.statements.filter(n => ts.isFunctionDeclaration(n) && ["updateTraceEmptyState", "onCanFrameBatch", "applyTraceEntries", "appendTraceEntries", "renderAppendTrace", "traceEntryVisible", "applyTraceFilter", "openChannelByHandle", "rebindChannelPlots", "interleaveFrameSignals", "trimTraceRows"].includes(n.name?.text));
 const code = ts.transpileModule(functions.map(fn => fn.getText(source)).join("\n"), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
 
 function harness() {
@@ -15,10 +15,11 @@ function harness() {
         "btn-add-channel", "btn-app-run", "btn-reload-backends", "btn-clear-filters"]) {
         elements.set(id, { rows: [], hidden: false, textContent: "", click: () => clicks.push(id) });
     }
-    const context = vm.createContext({ document: { getElementById: id => elements.get(id) },
+    const context = vm.createContext({ document: { getElementById: id => elements.get(id) === undefined ? { scrollTop: 0 } : elements.get(id) },
         channels: new Map(), ghostChannels: [], plotPanes: [], traceLocalBuffer: [], traceMaxRows: 1000, traceAppendRenderPending: false,
         firstCaptureFrameSequence: 0, startupFirstFrameSequence: null, nextChannelOpenAttempt: 0, lastTraceSequence: 0, clearedTraceSequence: 0, pendingTraceClear: null, appRunning: false, viewPaused: false, tipTarget: null,
-        anyFilterActive: () => context.filtered, filtered: false });
+        anyFilterActive: () => context.filtered, filtered: false,
+        queueAppendTraceRender() { if (context.traceTabActive) context.renderAppendTrace(); } });
     vm.runInContext(code, context);
     return { context, elements, clicks, title: () => elements.get("trace-empty-title").textContent,
         update: () => context.updateTraceEmptyState(), action: () => elements.get("trace-empty-action").onclick() };
@@ -198,24 +199,21 @@ for (const mode of ["overwrite", "append"]) {
         const h = harness();
         const tbody = h.elements.get("trace-tbody");
         tbody.appendChild = row => tbody.rows.push(row);
-        tbody.insertBefore = fragment => tbody.rows.unshift(...fragment.rows);
-        tbody.replaceChildren = fragment => { tbody.rows = [...fragment.rows]; };
-        h.context.document.createDocumentFragment = () => ({ rows: [], appendChild(row) { this.rows.push(row); } });
         Object.assign(h.context, {
             appRunning: true, traceMode: mode, traceTabActive: true, filtered: true,
-            traceEntryRows: new WeakMap(), traceMaxRows: 2, traceSortCol: null, traceRowEls: new Map(), traceLastFrame: new Map(),
+            traceMaxRows: 2, traceSortCol: null, traceRowEls: new Map(), traceLastFrame: new Map(),
+            traceAppendVisible: [], traceAppendOffsets: [0], traceAppendExpanded: new Set(),
+            updateTraceAppendOffsets() {},
+            renderAppendTraceViewport() { tbody.rows = Array.from(h.context.traceAppendVisible, h.context.buildTraceRow); },
             traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),
             traceSeenNoMsg: false, traceSeenNoJ1939: false,
             signalValueEls: new Map(), signalRangeEls: new Map(),
             dbcMessageFor: () => null, traceKey: (handle, id) => `${handle}:${id}`,
             traceRowVisible: () => !h.context.filtered,
-            buildTraceRow: entry => {
-                const row = { dataset: { handle: String(entry.channelHandle), canid: String(entry.canId), bytes: "[]" },
-                    style: { display: h.context.filtered ? "none" : "" },
-                    remove() { tbody.rows = tbody.rows.filter(r => r !== row); } };
-                h.context.traceEntryRows.set(entry, row);
-                return row;
-            },
+            buildTraceRow: entry => ({
+                dataset: { handle: String(entry.channelHandle), canid: String(entry.canId), bytes: "[]" },
+                style: { display: h.context.filtered ? "none" : "" },
+            }),
             applyTraceSort() {}, destroyAllTracePlots() {}, updateClearFiltersBtn() {}, scheduleAutoSave() {},
         });
         h.context.channels.set(1, channel({ open: true }));

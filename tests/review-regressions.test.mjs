@@ -21,7 +21,9 @@ function harness(names, globals = {}) {
         channelDialogGeneration: 0,
         nextChannelOpenAttempt: 0, traceAppendRenderPending: false, tracePendingAppend: [], traceSeenNoMsg: false,
         lastTraceSequence: 0, clearedTraceSequence: 0, pendingTraceClear: null, viewPaused: false, signalLastSequences: new Map(),
-        appStartTime: 0, stoppedPlotWindowEnd: 0, plotPanes: [], tracePlots: new Map(), tracePlotPause: null, ...globals,
+        appStartTime: 0, stoppedPlotWindowEnd: 0, plotPanes: [], tracePlots: new Map(), tracePlotPause: null,
+        traceMode: "overwrite", traceEntryVisible: () => true, queueAppendTraceRender() {},
+        setupAppendTraceViewport() {}, resetAppendTraceViewport() {}, setupTraceFrameHover() {}, ...globals,
     });
     vm.runInContext(code, context);
     return context;
@@ -1176,125 +1178,55 @@ test("Append Trace retains paused frames after backend history expires", async (
     assert.equal(historyRequests, 0);
 });
 
-test("Append Trace retains expanded rows across delayed frames and refreshes", () => {
-    const tbody = {
-        rows: [],
-        get firstChild() { return this.rows[0] ?? null; },
-        insertBefore(node, before) {
-            const rows = node.rows ?? [node];
-            for (const row of rows) row.parentElement = this;
-            this.rows.splice(before ? this.rows.indexOf(before) : this.rows.length, 0, ...rows);
-            return node;
-        },
-        replaceChildren(fragment) {
-            for (const row of this.rows) row.parentElement = null;
-            this.rows = [];
-            this.insertBefore(fragment, null);
-        },
-    };
-    const collapsed = [];
-    let dataFormat = "hex";
-    const ctx = harness(["appendTraceEntries", "trimTraceRows", "renderAppendTrace"], {
-        traceLocalBuffer: [], traceMaxRows: 3, traceTabActive: true, traceEntryRows: new WeakMap(), tipTarget: null,
-        document: {
-            getElementById: () => tbody,
-            createDocumentFragment: () => ({ rows: [], appendChild(row) { row.remove(); this.rows.push(row); } }),
-        },
-        traceRowVisible: () => true,
-        buildTraceRow: entry => {
-            const row = {
-                dataset: {}, sequence: entry.sequence, dataFormat,
-                get nextElementSibling() {
-                    const index = tbody.rows.indexOf(this);
-                    return index >= 0 ? tbody.rows[index + 1] : null;
-                },
-                remove() {
-                    const index = tbody.rows.indexOf(this);
-                    if (index >= 0) tbody.rows.splice(index, 1);
-                    this.parentElement = null;
-                },
-            };
-            ctx.traceEntryRows.set(entry, row);
-            return row;
-        },
-        collapseTraceRow(row, details) { collapsed.push(row.sequence); details.remove(); },
-        destroyAllTracePlots() {}, applyTraceSort() {}, updateTraceEmptyState() {},
+function appendTraceHarness(globals = {}) {
+    return harness(["appendTraceEntries", "trimTraceRows", "renderAppendTrace", "traceEntrySortKey", "compareSortKeys", "traceFormatLabel"], {
+        traceLocalBuffer: [], traceMaxRows: 3, traceTabActive: true, traceSortCol: null,
+        traceAppendVisible: [], traceAppendOffsets: [0], traceAppendExpanded: new Set(),
+        document: { getElementById: () => ({ scrollTop: 0 }) },
+        updateTraceAppendOffsets() {}, renderAppendTraceViewport() {}, updateTraceEmptyState() {},
+        ...globals,
     });
+}
+
+test("Append Trace retains expanded frames across delayed batches and refreshes", () => {
+    const ctx = appendTraceHarness();
     const append = (...sequences) => ctx.appendTraceEntries(sequences.map(sequence => ({ sequence, canId: sequence })));
     append(3, 4);
-    const expandedRow = tbody.rows[0];
-    const expansion = {
-        dataset: { expand: "1" }, sequence: "expanded",
-        remove() { tbody.rows.splice(tbody.rows.indexOf(this), 1); },
-    };
-    tbody.rows.splice(1, 0, expansion);
+    const expanded = ctx.traceLocalBuffer[0];
+    ctx.traceAppendExpanded.add(expanded);
     append(1, 2);
     assert.deepEqual(Array.from(ctx.traceLocalBuffer, e => e.sequence), [4, 3, 2]);
-    assert.deepEqual(tbody.rows.map(row => row.sequence), [4, "expanded", 3, 2]);
 
     ctx.traceTabActive = false;
     append(5);
     assert.equal(ctx.traceAppendRenderPending, true);
     ctx.traceTabActive = true;
     ctx.renderAppendTrace();
-    assert.deepEqual(tbody.rows.map(row => row.sequence), [5, 4, "expanded", 3]);
-    assert.equal(tbody.rows[1], expandedRow);
-    assert.equal(tbody.rows[2], expansion);
+    assert.deepEqual(Array.from(ctx.traceAppendVisible, e => e.sequence), [5, 4, 3]);
+    assert.equal(ctx.traceAppendVisible[1], expanded);
+    assert.deepEqual([...ctx.traceAppendExpanded], [expanded]);
     assert.equal(ctx.traceAppendRenderPending, false);
 
-    ctx.traceRowVisible = (_channel, canId) => canId !== 4;
+    ctx.traceEntryVisible = entry => entry.canId !== 4;
     ctx.renderAppendTrace();
-    assert.deepEqual(tbody.rows.map(row => row.sequence), [5, 3]);
-    assert.deepEqual(collapsed, [4]);
+    assert.deepEqual(Array.from(ctx.traceAppendVisible, e => e.sequence), [5, 3]);
+    assert.equal(ctx.traceAppendExpanded.size, 0);
 
-    // Format changes only visit attached rows. A row hidden by the filter
-    // must use the current display settings when it reappears.
-    dataFormat = "ascii";
-    ctx.traceRowVisible = () => true;
-    ctx.renderAppendTrace();
-    assert.deepEqual(tbody.rows.map(row => row.sequence), [5, 4, 3]);
-    assert.equal(tbody.rows[1].dataFormat, "ascii");
-
-    const retainedRow = tbody.rows[0];
+    ctx.traceEntryVisible = () => true;
+    const retained = ctx.traceAppendVisible[0];
     append(7, 5, 6, 6);
-    assert.deepEqual(Array.from(ctx.traceLocalBuffer, entry => entry.sequence), [7, 6, 5]);
-    assert.deepEqual(tbody.rows.map(row => row.sequence), [7, 6, 5]);
-    assert.equal(tbody.rows[2], retainedRow);
+    ctx.renderAppendTrace();
+    assert.deepEqual(Array.from(ctx.traceAppendVisible, entry => entry.sequence), [7, 6, 5]);
+    assert.equal(ctx.traceAppendVisible[2], retained);
 });
 
 test("Append Trace sorts equal-format frames newest first after a delayed reconnect batch", () => {
-    const tbody = {
-        rows: [],
-        get firstChild() { return this.rows[0] ?? null; },
-        insertBefore(node, before) {
-            const rows = node.rows ?? [node];
-            for (const row of rows) row.parentElement = this;
-            this.rows.splice(before ? this.rows.indexOf(before) : this.rows.length, 0, ...rows);
-            return node;
-        },
-        appendChild(fragment) { this.rows = fragment.rows; },
-        querySelectorAll: () => [],
-    };
-    const ctx = harness(["appendTraceEntries", "applyTraceSort", "traceRowSortKey", "compareSortKeys", "traceFormatLabel"], {
-        traceMode: "append", traceSortCol: "format", traceSortDir: "asc",
-        traceLocalBuffer: [], traceMaxRows: 3, traceTabActive: true, traceEntryRows: new WeakMap(),
-        document: {
-            getElementById: () => tbody,
-            createDocumentFragment: () => ({ rows: [], appendChild(row) { this.rows.push(row); } }),
-        },
-        traceRowVisible: () => true,
-        buildTraceRow: entry => {
-            const row = { dataset: { format: entry.format, sequence: String(entry.sequence) } };
-            ctx.traceEntryRows.set(entry, row);
-            return row;
-        },
-        trimTraceRows() {},
-    });
+    const ctx = appendTraceHarness({ traceSortCol: "format", traceSortDir: "asc" });
     ctx.appendTraceEntries([{ format: "classical", sequence: 2 }, { format: "fd", sequence: 4 }]);
-    ctx.applyTraceSort();
+    ctx.renderAppendTrace();
     ctx.appendTraceEntries([{ format: "fd", sequence: 3 }]);
-    ctx.applyTraceSort();
-    assert.deepEqual(tbody.rows.map(row => row.dataset.sequence), ["2", "4", "3"]);
+    ctx.renderAppendTrace();
+    assert.deepEqual(Array.from(ctx.traceAppendVisible, entry => entry.sequence), [2, 4, 3]);
 });
 
 for (const traceMode of ["append", "overwrite"]) test(`Trace keeps startup CAN FD frames in ${traceMode} mode`, async () => {
@@ -2013,33 +1945,26 @@ test("an older trace response cannot overwrite a newer load", async () => {
     assert.deepEqual(Array.from(ctx.traceLocalBuffer, frame => frame.sequence), [2]);
 });
 
-test("lowering Max rows evicts displayed frames and any expanded details immediately", () => {
+test("lowering Max rows trims the history before refreshing the Append Trace viewport", () => {
     const entries = Array.from({ length: 101 }, () => ({}));
     const oldEntry = entries.at(-1);
-    const expansion = { dataset: { expand: "1" } };
-    const removed = [];
-    const hovered = {};
-    const row = { nextElementSibling: expansion, contains: el => el === hovered, remove: () => removed.push("frame") };
     const handlers = new Map();
+    let updated = false;
     const ctx = harness(["setupTrace", "trimTraceRows"], {
-        traceMaxRows: entries.length, traceLocalBuffer: entries,
-        traceEntryRows: new WeakMap([[oldEntry, row]]),
-        tipTarget: hovered, hideTooltip: () => removed.push("tooltip"),
+        traceMaxRows: entries.length, traceLocalBuffer: entries, traceMode: "append",
         document: { getElementById: id => ({
             addEventListener: (event, callback) => handlers.set(`${id}:${event}`, callback),
         }) },
-        collapseTraceRow: (parent, details) => {
-            assert.equal(parent, row);
-            assert.equal(details, expansion);
-            removed.push("details");
+        renderAppendTrace() {
+            assert.equal(ctx.traceLocalBuffer.length, 100);
+            assert.ok(!ctx.traceLocalBuffer.includes(oldEntry));
+            updated = true;
         },
         rebuildTraceColumns() {}, updateTraceModeControls() {}, updateTraceEmptyState() {}, scheduleAutoSave() {}, clearTrace() {},
     });
     ctx.setupTrace();
     handlers.get("input-trace-max:change")({ target: { valueAsNumber: 100, min: "100", max: "10000" } });
-    assert.equal(ctx.traceLocalBuffer.length, 100);
-    assert.ok(!ctx.traceLocalBuffer.includes(oldEntry));
-    assert.deepEqual(removed, ["details", "tooltip", "frame"]);
+    assert.equal(updated, true);
 });
 
 test("a superseded resume fetch leaves the current trace view intact", async () => {

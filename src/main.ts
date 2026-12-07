@@ -2939,6 +2939,7 @@ document.addEventListener("mouseup", (e) => {
 // instantly for any element carrying a `data-tip` attribute and follows the cursor.
 let tooltipEl: HTMLElement | null = null;
 let tipTarget: HTMLElement | null = null;
+const TRACE_FRAME_ROW_SELECTOR = "#trace-tbody > tr[data-sequence]";
 function positionTooltip(x: number, y: number) {
     if (!tooltipEl) return;
     tooltipEl.style.left = `${x + 12}px`;
@@ -2947,17 +2948,20 @@ function positionTooltip(x: number, y: number) {
     if (r.right > window.innerWidth) tooltipEl.style.left = `${x - r.width - 4}px`;
     if (r.bottom > window.innerHeight) tooltipEl.style.top = `${y - r.height - 4}px`;
 }
-document.addEventListener("mouseover", (e) => {
-    const t = (e.target as HTMLElement).closest<HTMLElement>("[data-tip]");
-    if (!t) return;
-    tipTarget = t;
+function showTooltip(target: HTMLElement) {
+    tipTarget = target;
     if (!tooltipEl) {
         tooltipEl = document.createElement("div");
         tooltipEl.className = "app-tooltip";
         document.body.appendChild(tooltipEl);
     }
-    tooltipEl.textContent = t.dataset.tip ?? "";
+    tooltipEl.textContent = target.dataset.tip ?? "";
     tooltipEl.style.display = "block";
+}
+document.addEventListener("mouseover", (e) => {
+    const target = (e.target as HTMLElement).closest<HTMLElement>("[data-tip]");
+    if (!target || target.closest(TRACE_FRAME_ROW_SELECTOR)) return;
+    showTooltip(target);
     positionTooltip(e.clientX, e.clientY);
 });
 document.addEventListener("mousemove", (e) => {
@@ -5817,7 +5821,17 @@ let traceSortCol: TraceSortCol = null;
 let traceSortDir: "asc" | "desc" = "asc";
 let traceLocalBuffer: TraceEntry[] = [];
 let tracePendingAppend: TraceEntry[] = [];
-const traceEntryRows = new WeakMap<TraceEntry, HTMLTableRowElement>();
+let traceAppendVisible: TraceEntry[] = [];
+let traceAppendOffsets = [0];
+const traceAppendExpanded = new Set<TraceEntry>();
+const traceAppendRows = new Map<TraceEntry, HTMLTableRowElement>();
+let traceAppendRaf: number | null = null;
+
+// Row heights in CSS pixels, matching the All frames table styles.
+const TRACE_FRAME_HEIGHT = 24;
+const TRACE_DETAILS_BASE_HEIGHT = 36;
+const TRACE_SIGNAL_HEIGHT = 21;
+const TRACE_OVERSCAN = 8 * TRACE_FRAME_HEIGHT;
 
 function traceKey(handle: number, canId: number, direction: "rx" | "tx" | "err", isExtended: boolean, format: FrameFormat = "classical", reassembled = false) {
     return `${handle}::${canId}::${direction}::${isExtended ? "ext" : "std"}::${reassembled ? "j1939_tp" : format}`;
@@ -6035,11 +6049,8 @@ function applyTraceSort() {
 
     const rows = Array.from(tbody.rows).filter(r => !(r as HTMLTableRowElement).dataset.expand) as HTMLTableRowElement[];
     const dir = traceSortDir === "asc" ? 1 : -1;
-    const newestFirst = traceMode === "append";
-    const keyed = rows.map(r => ({ r, k: traceRowSortKey(r, col), sequence: Number(r.dataset.sequence) }));
-    // Delayed frames can enter between rows from different sort groups.
-    // Keep equal keys in capture order (newest first) in Append mode.
-    keyed.sort((a, b) => dir * compareSortKeys(a.k, b.k) || (newestFirst ? b.sequence - a.sequence : 0));
+    const keyed = rows.map(r => ({ r, k: traceRowSortKey(r, col) }));
+    keyed.sort((a, b) => dir * compareSortKeys(a.k, b.k));
 
     if (keyed.every((e, i) => e.r === rows[i])) return; // already sorted
 
@@ -6137,7 +6148,6 @@ function entryFromRow(tr: HTMLTableRowElement): Omit<TraceEntry, "sequence"> {
 
 function buildTraceRow(entry: TraceEntry): HTMLTableRowElement {
     const tr = document.createElement("tr");
-    traceEntryRows.set(entry, tr);
     traceRowDecoded.set(tr, { dbcMessage: entry.dbcMessage, dbcRevision: entry.dbcRevision, signals: entry.signals });
     tr.dataset.sequence = String(entry.sequence);
     tr.dataset.bytes = JSON.stringify(entry.data);
@@ -6161,7 +6171,7 @@ function buildTraceRow(entry: TraceEntry): HTMLTableRowElement {
         tr.dataset.da = String(entry.j1939.da);
     }
     if (entry.messageName) tr.classList.add("dbc-match");
-    if (!traceRowVisible(entry.channelHandle, entry.canId, entry.data, entry.direction, entry.cycleTimeMs, entry.dlc, entry.messageName, entry.j1939, entry)) tr.style.display = "none";
+    if (traceMode === "overwrite" && !traceEntryVisible(entry)) tr.style.display = "none";
     tr.innerHTML = visibleTraceCols().map(k => buildTraceCellHtml(k, entry)).join("");
     return tr;
 }
@@ -6462,36 +6472,173 @@ function applyTraceEntries(entries: TraceEntry[]) {
 
     // Keep the user's column sort applied as rows arrive and update in place
     // (no-op when no sort is active or the order is already correct).
-    if (latestOverwrite.size > 0 || (!viewPaused && traceTabActive && appendEntries.length > 0)) applyTraceSort();
-    updateTraceEmptyState();
+    if (latestOverwrite.size > 0) applyTraceSort();
+    if (appendEntries.length === 0) updateTraceEmptyState();
 }
 
 let traceAppendRenderPending = false;
 
-function renderAppendTrace() {
+function traceEntryVisible(entry: TraceEntry): boolean {
+    return traceRowVisible(entry.channelHandle, entry.canId, entry.data, entry.direction, entry.cycleTimeMs, entry.dlc, entry.messageName, entry.j1939, entry);
+}
+
+function traceEntrySortKey(entry: TraceEntry, col: Exclude<TraceSortCol, null>): TraceSortKey {
+    switch (col) {
+        case "ts": return entry.timestampMs;
+        case "dir": return entry.direction;
+        case "channel": return channelName(entry.channelHandle);
+        case "canId": return entry.canId;
+        case "pgn": return entry.j1939?.pgn ?? -1;
+        case "prio": return entry.j1939?.priority ?? -1;
+        case "sa": return entry.j1939?.sa ?? -1;
+        case "da": return entry.j1939?.da ?? -1;
+        case "msg": return entry.messageName ?? "";
+        case "format": return traceFormatLabel(entry)[0];
+        case "dlc": return entry.dlc;
+        case "data": return entry.data;
+        case "cycle": return entry.cycleTimeMs ?? Infinity;
+    }
+}
+
+// Find the frame or expanded details at a scroll offset, without walking
+// the history on each scroll event.
+function traceAppendIndexAt(offset: number): number {
+    let low = 0;
+    let high = traceAppendVisible.length;
+    while (low < high) {
+        const mid = Math.floor((low + high) / 2);
+        if (traceAppendOffsets[mid + 1] <= offset) low = mid + 1;
+        else high = mid;
+    }
+    return low;
+}
+
+function updateTraceAppendOffsets() {
+    let offset = 0;
+    traceAppendOffsets = [0];
+    for (const entry of traceAppendVisible) {
+        offset += TRACE_FRAME_HEIGHT;
+        if (traceAppendExpanded.has(entry)) {
+            offset += TRACE_DETAILS_BASE_HEIGHT + TRACE_SIGNAL_HEIGHT * entry.dbcMessage!.signals.length;
+        }
+        traceAppendOffsets.push(offset);
+    }
+}
+
+function queueAppendTraceRender() {
+    if (!traceTabActive || traceAppendRaf !== null) return;
+    traceAppendRaf = requestAnimationFrame(() => {
+        traceAppendRaf = null;
+        if (traceMode !== "append" || !traceTabActive) return;
+        if (traceAppendRenderPending) renderAppendTrace(true);
+        else renderAppendTraceViewport();
+    });
+}
+
+function renderAppendTrace(preserveScroll = false) {
+    if (!traceTabActive) {
+        traceAppendRenderPending = true;
+        return;
+    }
     traceAppendRenderPending = false;
-    const tbody = document.getElementById("trace-tbody") as HTMLTableSectionElement;
-    const frag = document.createDocumentFragment();
-    for (const entry of traceLocalBuffer) {
-        if (!traceRowVisible(entry.channelHandle, entry.canId, entry.data, entry.direction, entry.cycleTimeMs, entry.dlc, entry.messageName, entry.j1939, entry)) continue;
-        // Detached rows missed any column or data format changes.
-        const cached = traceEntryRows.get(entry);
-        const row = cached?.parentElement === tbody ? cached : buildTraceRow(entry);
-        const expansion = row.nextElementSibling as HTMLTableRowElement | null;
-        frag.appendChild(row);
-        if (expansion?.dataset.expand) frag.appendChild(expansion);
+    const container = document.getElementById("trace-container")!;
+    const scrollTop = container.scrollTop;
+    const anchorIndex = preserveScroll && scrollTop > 0 ? traceAppendIndexAt(scrollTop) : -1;
+    const anchor = traceAppendVisible[anchorIndex];
+    const anchorOffset = scrollTop - (traceAppendOffsets[anchorIndex] ?? 0);
+
+    let entries = traceLocalBuffer.filter(traceEntryVisible);
+    const col = traceSortCol;
+    if (col) {
+        const direction = traceSortDir === "asc" ? 1 : -1;
+        // Stable sort preserves capture order (newest first) for equal keys.
+        entries = entries.map(entry => ({ entry, key: traceEntrySortKey(entry, col) }))
+            .sort((a, b) => direction * compareSortKeys(a.key, b.key))
+            .map(({ entry }) => entry);
     }
-    // Only filtered or evicted rows remain in the table. Release their plots
-    // and tooltips while keeping the details attached to retained rows.
-    for (const row of Array.from(tbody.rows)) {
-        if (row.dataset.expand) continue;
-        const expansion = row.nextElementSibling as HTMLTableRowElement | null;
-        if (expansion?.dataset.expand) collapseTraceRow(row, expansion);
-        if (tipTarget && row.contains(tipTarget)) hideTooltip();
+    if (traceAppendExpanded.size > 0) {
+        const visible = new Set(entries);
+        for (const entry of traceAppendExpanded) {
+            if (!visible.has(entry)) traceAppendExpanded.delete(entry);
+        }
     }
-    tbody.replaceChildren(frag);
-    applyTraceSort();
+    traceAppendVisible = entries;
+    updateTraceAppendOffsets();
+    const index = anchor ? entries.indexOf(anchor) : -1;
+    renderAppendTraceViewport(index >= 0 ? traceAppendOffsets[index] + anchorOffset : scrollTop);
     updateTraceEmptyState();
+}
+
+function renderAppendTraceViewport(requestedScrollTop?: number) {
+    const container = document.getElementById("trace-container")!;
+    const tbody = document.getElementById("trace-tbody") as HTMLTableSectionElement;
+    const table = tbody.parentElement as HTMLTableElement;
+    const viewportHeight = container.clientHeight;
+    if (!viewportHeight) return;
+    const bodyHeight = Math.max(0, viewportHeight - (table.tHead?.offsetHeight ?? 0));
+    const total = traceAppendOffsets[traceAppendVisible.length];
+    const currentScrollTop = container.scrollTop;
+    const scrollTop = Math.max(0, Math.min(requestedScrollTop ?? currentScrollTop, total - bodyHeight));
+    const start = traceAppendIndexAt(scrollTop - TRACE_OVERSCAN);
+    const end = Math.min(traceAppendVisible.length, traceAppendIndexAt(scrollTop + bodyHeight + TRACE_OVERSCAN) + 1);
+    // Keep overlapping rows mounted while scrolling and while new frames
+    // arrive. Only rows crossing a viewport boundary need to be created again.
+    const entries = traceAppendVisible.slice(start, end);
+    const mounted = new Set(entries);
+    container.classList.add("trace-windowed");
+    for (const [entry, row] of traceAppendRows) {
+        if (mounted.has(entry)) continue;
+        const details = row.nextElementSibling as HTMLTableRowElement | null;
+        if (details?.dataset.expand) collapseTraceRow(row, details);
+        if (tipTarget && row.contains(tipTarget)) hideTooltip();
+        row.remove();
+        traceAppendRows.delete(entry);
+    }
+
+    let next = tbody.firstElementChild;
+    for (const [i, entry] of entries.entries()) {
+        const row = traceAppendRows.get(entry) ?? buildTraceRow(entry);
+        traceAppendRows.set(entry, row);
+        const index = String(start + i);
+        if (row.dataset.traceIndex !== index) {
+            row.dataset.traceIndex = index;
+            row.classList.toggle("trace-even", (start + i) % 2 !== 0);
+        }
+        const sibling = row.nextElementSibling as HTMLTableRowElement | null;
+        const details = sibling?.dataset.expand ? sibling : null;
+        if (row !== next) {
+            tbody.insertBefore(row, next);
+            if (details) tbody.insertBefore(details, next);
+        }
+        if (traceAppendExpanded.has(entry)) expandTraceRow(row);
+        else if (details) collapseTraceRow(row, details);
+        next = row.nextElementSibling;
+        if ((next as HTMLTableRowElement | null)?.dataset.expand) next = next!.nextElementSibling;
+    }
+
+    updateTraceSpacer("trace-spacer-before", traceAppendOffsets[start]);
+    updateTraceSpacer("trace-spacer-after", total - traceAppendOffsets[end]);
+    if (currentScrollTop !== scrollTop) container.scrollTop = scrollTop;
+}
+
+function updateTraceSpacer(id: string, height: number) {
+    const cell = document.getElementById(id) as HTMLTableCellElement;
+    const value = height + "px";
+    if (cell.style.height !== value) cell.style.height = value;
+}
+
+function resetAppendTraceViewport() {
+    traceAppendVisible = [];
+    traceAppendOffsets = [0];
+    traceAppendExpanded.clear();
+    traceAppendRows.clear();
+    const container = document.getElementById("trace-container")!;
+    if (container.classList.contains("trace-windowed")) {
+        container.classList.remove("trace-windowed");
+        updateTraceSpacer("trace-spacer-before", 0);
+        updateTraceSpacer("trace-spacer-after", 0);
+        container.scrollTop = 0;
+    }
 }
 
 function appendTraceEntries(entries: TraceEntry[]) {
@@ -6518,34 +6665,8 @@ function appendTraceEntries(entries: TraceEntry[]) {
     }
     traceLocalBuffer = merged;
     trimTraceRows();
-    if (!traceTabActive) {
-        traceAppendRenderPending = true;
-        return;
-    }
-
-    const tbody = document.getElementById("trace-tbody") as HTMLTableSectionElement;
-    const isVisible = (e: TraceEntry) => traceRowVisible(e.channelHandle, e.canId, e.data, e.direction, e.cycleTimeMs, e.dlc, e.messageName, e.j1939, e);
-    if (delayed) {
-        // A channel can release buffered frames after other channels have
-        // displayed newer traffic. Insert them in place to preserve expansions.
-        const incoming = new Set(entries);
-        let nextRow: HTMLTableRowElement | null = null;
-        for (let i = traceLocalBuffer.length - 1; i >= 0; i--) {
-            const entry = traceLocalBuffer[i];
-            const row = traceEntryRows.get(entry);
-            if (row?.parentElement === tbody) {
-                nextRow = row;
-            } else if (incoming.has(entry) && isVisible(entry)) {
-                nextRow = tbody.insertBefore(buildTraceRow(entry), nextRow);
-            }
-        }
-    } else {
-        const frag = document.createDocumentFragment();
-        for (const entry of newestFirst.slice(0, traceMaxRows)) {
-            if (isVisible(entry)) frag.appendChild(buildTraceRow(entry));
-        }
-        tbody.insertBefore(frag, tbody.firstChild);
-    }
+    traceAppendRenderPending = true;
+    queueAppendTraceRender();
 }
 
 // Rebuild the interleaved [value, raw] layout from get_frames' named signals.
@@ -6565,16 +6686,7 @@ function interleaveFrameSignals(f: FrameInfo, msg = dbcMessageFor(f.channel_hand
 }
 
 function trimTraceRows() {
-    // Evict by entry identity so filters, sorting and equal timestamps do
-    // not affect which visible rows are removed.
-    for (const entry of traceLocalBuffer.splice(traceMaxRows)) {
-        const row = traceEntryRows.get(entry);
-        if (!row) continue;
-        const next = row.nextElementSibling as HTMLTableRowElement | null;
-        if (next?.dataset.expand) collapseTraceRow(row, next);
-        if (tipTarget && row.contains(tipTarget)) hideTooltip();
-        row.remove();
-    }
+    traceLocalBuffer.splice(traceMaxRows);
 }
 
 let traceLoadGeneration = 0;
@@ -6682,13 +6794,13 @@ async function loadTraceFrames() {
 
 async function refreshAppendTrace() {
     // The local buffer also holds the frozen rows while paused.
-    if (traceAppendRenderPending && traceTabActive) renderAppendTrace();
+    if (traceAppendRenderPending && traceTabActive) renderAppendTrace(true);
     if (viewPaused) return;
     const loaded = await loadTraceFrames().catch(e => {
         log("debug", `Could not refresh Trace history: ${e}`);
         return false;
     });
-    if (loaded || (traceAppendRenderPending && !viewPaused)) renderAppendTrace();
+    if (loaded || (traceAppendRenderPending && !viewPaused)) renderAppendTrace(true);
 }
 
 function clearTrace() {
@@ -6697,6 +6809,7 @@ function clearTrace() {
     traceAppendRenderPending = false;
     destroyAllTracePlots();
     (document.getElementById("trace-tbody") as HTMLTableSectionElement).innerHTML = "";
+    resetAppendTraceViewport();
     traceRowEls.clear();
     tracePendingOverwrite.clear();
     traceSeenChannels.clear();
@@ -6922,6 +7035,9 @@ function rebuildTraceColumns() {
         return `<th data-col="${k}">${def.label}</th>`;
     }).join("");
     traceHeaderEls = Array.from(headerRow.children) as HTMLTableCellElement[];
+    for (const id of ["trace-spacer-before", "trace-spacer-after"]) {
+        (document.getElementById(id) as HTMLTableCellElement).colSpan = visible.length;
+    }
 
     const tbody = document.getElementById("trace-tbody") as HTMLTableSectionElement;
     for (const tr of Array.from(tbody.rows)) {
@@ -6988,7 +7104,8 @@ function setupTraceHeaders() {
             if (traceSortCol === key) traceSortDir = traceSortDir === "asc" ? "desc" : "asc";
             else { traceSortCol = key as TraceSortCol; traceSortDir = "asc"; }
             updateSortIndicators();
-            applyTraceSort();
+            if (traceMode === "append") renderAppendTrace();
+            else applyTraceSort();
         });
 
         // Drag to reorder
@@ -7555,14 +7672,88 @@ function traceSignalForRow(sigRow: HTMLTableRowElement) {
     return { handle: Number(frame.dataset.channelHandle), messageId: msg.key ?? msg.id, sig, dbcRevision: decoded.dbcRevision };
 }
 
+function setupAppendTraceViewport() {
+    const container = document.getElementById("trace-container")!;
+    const updateViewport = () => {
+        if (traceMode === "append") queueAppendTraceRender();
+    };
+    container.addEventListener("scroll", updateViewport, { passive: true });
+    new ResizeObserver(updateViewport).observe(container);
+}
+
+function setupTraceFrameHover(tbody: HTMLElement) {
+    let hoveredRow: HTMLTableRowElement | null = null;
+    let hoveredCell: HTMLTableCellElement | null = null;
+    let lastX: number | undefined;
+    let lastY: number | undefined;
+    const setHoveredRow = (row: HTMLTableRowElement | null) => {
+        if (row === hoveredRow) return;
+        if (tipTarget && hoveredRow?.contains(tipTarget)) hideTooltip();
+        hoveredRow?.classList.remove("trace-row-hovered");
+        hoveredRow = row;
+        hoveredCell = null;
+        row?.classList.add("trace-row-hovered");
+    };
+
+    // Layout can dispatch mouse events as rows pass a stationary pointer.
+    // Only let a change in pointer position start a new frame hover.
+    document.addEventListener("mousemove", e => {
+        if (e.clientX === lastX && e.clientY === lastY) return;
+        lastX = e.clientX;
+        lastY = e.clientY;
+        const target = e.target as HTMLElement;
+        const row = tbody.contains(target) ? target.closest<HTMLTableRowElement>(TRACE_FRAME_ROW_SELECTOR) : null;
+        setHoveredRow(row);
+        if (!row) return;
+
+        const cell = target.closest<HTMLTableCellElement>("td[data-col]");
+        if (cell && cell !== hoveredCell && (cell.dataset.tip === undefined || cell.dataset.clipTip !== undefined)) {
+            // Show clipped data in full. Keep static tips for things like CAN format.
+            if (cell.scrollWidth > cell.clientWidth) {
+                cell.dataset.tip = cell.textContent ?? "";
+                cell.dataset.clipTip = "1";
+            } else {
+                delete cell.dataset.tip;
+                delete cell.dataset.clipTip;
+            }
+        }
+        hoveredCell = cell;
+        const tip = target.closest<HTMLElement>("[data-tip]");
+        if (tip && tip !== tipTarget) showTooltip(tip);
+        if (!tip && tipTarget && row.contains(tipTarget)) hideTooltip();
+    }, true);
+    tbody.addEventListener("mouseout", e => {
+        if (!hoveredRow?.contains(e.relatedTarget as Node | null)) setHoveredRow(null);
+    });
+}
+
+function setAllAppendDetails(expanded: boolean) {
+    if (traceAppendRenderPending) renderAppendTrace();
+    const scrollTop = document.getElementById("trace-container")!.scrollTop;
+    const anchor = traceAppendIndexAt(scrollTop);
+    const offsetInFrame = scrollTop - traceAppendOffsets[anchor];
+    traceAppendExpanded.clear();
+    if (expanded) {
+        for (const entry of traceAppendVisible) {
+            if (entry.dbcMessage && entry.messageName) traceAppendExpanded.add(entry);
+        }
+    }
+    updateTraceAppendOffsets();
+    const anchorHeight = (traceAppendOffsets[anchor + 1] ?? Infinity) - traceAppendOffsets[anchor];
+    renderAppendTraceViewport(traceAppendOffsets[anchor] + Math.min(offsetInFrame, anchorHeight - 1));
+}
+
 function setupTrace() {
     rebuildTraceColumns();
     updateTraceEmptyState();
+    setupAppendTraceViewport();
+    setupTraceFrameHover(document.getElementById("trace-tbody")!);
 
     document.getElementById("btn-clear-trace")!.addEventListener("click", () => clearCapturedTrace());
 
-    // Expand/collapse every decoded (DBC-matched) row currently in the table.
+    // Expand/collapse every decoded frame in the filtered trace.
     document.getElementById("btn-trace-expand-all")!.addEventListener("click", () => {
+        if (traceMode === "append") { setAllAppendDetails(true); return; }
         const tbody = document.getElementById("trace-tbody") as HTMLTableSectionElement;
         for (const tr of Array.from(tbody.rows) as HTMLTableRowElement[]) {
             if (tr.dataset.expand || tr.style.display === "none") continue;
@@ -7570,6 +7761,7 @@ function setupTrace() {
         }
     });
     document.getElementById("btn-trace-collapse-all")!.addEventListener("click", () => {
+        if (traceMode === "append") { setAllAppendDetails(false); return; }
         const tbody = document.getElementById("trace-tbody") as HTMLTableSectionElement;
         for (const tr of Array.from(tbody.querySelectorAll<HTMLTableRowElement>("tr[data-expand]"))) {
             const parent = tr.previousElementSibling as HTMLTableRowElement | null;
@@ -7644,6 +7836,15 @@ function setupTrace() {
         const tr = target.closest("tr") as HTMLTableRowElement | null;
         if (!tr || tr.dataset.expand || !tr.classList.contains("dbc-match")) return;
 
+        if (traceMode === "append") {
+            const entry = traceAppendVisible[Number(tr.dataset.traceIndex)];
+            if (!entry?.dbcMessage) return;
+            if (!traceAppendExpanded.delete(entry)) traceAppendExpanded.add(entry);
+            updateTraceAppendOffsets();
+            renderAppendTraceViewport();
+            return;
+        }
+
         const next = tr.nextElementSibling as HTMLTableRowElement | null;
         if (next?.dataset.expand) {
             collapseTraceRow(tr, next);
@@ -7689,29 +7890,12 @@ function setupTrace() {
         traceMaxRows = Math.max(min, Math.min(max, Math.trunc(input.valueAsNumber) || min));
         input.value = String(traceMaxRows);
         trimTraceRows();
-        updateTraceEmptyState();
-        if (traceMaxRows > previousLimit && traceMode === "append") void refreshAppendTrace();
+        if (traceMode === "append") {
+            if (traceMaxRows < previousLimit) renderAppendTrace(true);
+            if (traceMaxRows > previousLimit) void refreshAppendTrace();
+        }
         scheduleAutoSave("trace max rows changed");
     });
-
-    // Cell content clipped by the fixed column layout (long payloads, message
-    // names, …) is shown in full as a tooltip, on any trace cell. Capture phase
-    // so data-tip is set before the document-level tooltip handler (bubble
-    // phase) looks for it. Cells carrying a static data-tip of their own (the
-    // PGN decimal value) are left alone; dynamically added clip-tips are marked
-    // with data-clip-tip so they can be distinguished and removed again.
-    document.getElementById("trace-container")!.addEventListener("mouseover", (e) => {
-        const td = (e.target as HTMLElement).closest<HTMLTableCellElement>("td[data-col]");
-        if (!td) return;
-        if (td.dataset.tip !== undefined && td.dataset.clipTip === undefined) return;
-        if (td.scrollWidth > td.clientWidth) {
-            td.dataset.tip = td.textContent ?? "";
-            td.dataset.clipTip = "1";
-        } else {
-            delete td.dataset.tip;
-            delete td.dataset.clipTip;
-        }
-    }, true);
 }
 
 // ── Global pause ─────────────────────────────────────────────────────────────
@@ -7800,8 +7984,6 @@ function resumeFromPause() {
             const pending = tracePendingAppend.reverse();
             tracePendingAppend = [];
             appendTraceEntries(pending);
-            if (traceTabActive) applyTraceSort();
-            updateTraceEmptyState();
         }
         void refreshAppendTrace();
     }
