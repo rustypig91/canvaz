@@ -151,7 +151,17 @@ try {
     assert.equal(await page.locator("#trace-tbody tr[data-sequence='11']").isVisible(), false);
     await page.getByRole("tab", { name: "Diagnostics" }).click();
     await page.getByRole("button", { name: "Pause view" }).click();
-    await page.getByRole("button", { name: "Show in Trace" }).click();
+    const sourceButton = page.getByRole("button", { name: "Show in Trace" });
+    await sourceButton.evaluate(button => { button.dataset.retained = "true"; });
+    await sourceButton.hover();
+    await page.mouse.down();
+    await page.evaluate(() => {
+        window.testUds.history[0].pairing = "uncertain";
+        window.testUds.changed();
+    });
+    await page.locator("#uds-history").getByText("Pairing uncertain", { exact: false }).waitFor();
+    assert.equal(await sourceButton.getAttribute("data-retained"), "true");
+    await page.mouse.up();
     await page.getByText("1 expired from Trace", { exact: false }).waitFor();
     assert.deepEqual(await page.locator("#trace-uds-rows tr").evaluateAll(rows => rows.map(row => row.dataset.sequence)), ["11"]);
     assert.match(await page.locator("#trace-uds-rows").innerText(), /04 62 F1 90 42/);

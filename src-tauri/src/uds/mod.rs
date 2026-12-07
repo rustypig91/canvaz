@@ -298,25 +298,25 @@ impl Uds {
         {
             return Err("This endpoint pair already has a target on the channel".into());
         }
-        let id = if let Some(id) = id {
-            let previous = &self.monitor.targets.get(&id).ok_or("UDS target no longer exists")?.config;
+        if let Some(id) = id {
+            let target = self.monitor.targets.get_mut(&id).ok_or("UDS target no longer exists")?;
             if self.transactions.values().any(|tx| tx.target_id() == id && !tx.view.done) {
                 return Err("Cancel the active read before editing its target".into());
             }
-            // History and read results still refer to the original endpoints.
-            let same_route = previous.same_pair(&config) && previous.request == config.request;
-            self.monitor.remove(id, now, "UDS target changed");
-            same_route.then_some(id)
-        } else {
-            if self.monitor.targets.len() >= TARGET_LIMIT {
-                return Err("Up to 32 UDS targets can be enabled".into());
+            if target.config.same_pair(&config) && target.config.request == config.request {
+                config.enabled_at = target.config.enabled_at;
+                target.config = config;
+                target.channel_name = channel_name;
+                self.changed = true;
+                return Ok(id);
             }
-            None
-        };
-        let id = id.unwrap_or_else(|| {
-            self.next_target += 1;
-            self.next_target
-        });
+            // History and read results still refer to the original endpoints.
+            self.monitor.remove(id, now, "UDS target changed");
+        } else if self.monitor.targets.len() >= TARGET_LIMIT {
+            return Err("Up to 32 UDS targets can be enabled".into());
+        }
+        self.next_target += 1;
+        let id = self.next_target;
         config.enabled_at = now;
         self.monitor.insert(id, Target::new(config, channel_name));
         Ok(id)
@@ -427,7 +427,7 @@ impl Uds {
                 });
             } else {
                 self.flush_deferred(channel);
-                self.monitor.input(&frame);
+                self.monitor.input(&frame, None);
             }
         } else {
             if !local
@@ -439,7 +439,13 @@ impl Uds {
             {
                 self.flush_deferred(channel);
             }
-            self.monitor.input(&frame);
+            if local && boundary.diagnostic.is_some() {
+                if let Some(tx) = self.transactions.get(&channel).filter(|tx| boundary.diagnostic == Some(tx.view.id)) {
+                    self.monitor.input(&frame, Some(tx.target_id()));
+                }
+            } else {
+                self.monitor.input(&frame, None);
+            }
         }
         if let Some(ticket) = in_driver.filter(|_| local) {
             // The TX worker still holds this ticket until the callback returns.
@@ -462,13 +468,16 @@ impl Uds {
     fn flush_deferred(&mut self, channel: u32) {
         if let Some(buffer) = self.deferred.remove(&channel) {
             for frame in buffer.frames {
-                self.monitor.input(&Input {
-                    channel,
-                    endpoint: frame.endpoint,
-                    format: frame.format,
-                    stamp: frame.stamp,
-                    data: &frame.data,
-                });
+                self.monitor.input(
+                    &Input {
+                        channel,
+                        endpoint: frame.endpoint,
+                        format: frame.format,
+                        stamp: frame.stamp,
+                        data: &frame.data,
+                    },
+                    None,
+                );
             }
         }
     }

@@ -577,12 +577,15 @@ impl Monitor {
         }
     }
 
-    pub fn input(&mut self, frame: &Input<'_>) {
+    pub fn input(&mut self, frame: &Input<'_>, local_target: Option<u32>) {
         let Some(targets) = self.endpoints.get(&(frame.channel, frame.format, frame.endpoint)) else {
             return;
         };
         let packet = isotp::parse(frame.format, frame.data);
         for &(id, direction) in targets {
+            if local_target.is_some_and(|target| target != id) {
+                continue;
+            }
             let target = self.targets.get_mut(&id).unwrap();
             if frame.stamp.at >= target.config.enabled_at {
                 target.input(

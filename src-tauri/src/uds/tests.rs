@@ -688,6 +688,63 @@ fn orphaned_pending_replies_for_different_services_remain_busy_independently() {
 }
 
 #[test]
+fn editing_target_settings_keeps_an_observed_exchange_in_progress() {
+    let mut bus = Bus::new();
+    let live = LiveChannel::new(settings(false));
+    let mut target = config(1, FrameFormat::Classical, false);
+    bus.uds.open(1, live.clone());
+    let id = bus.uds.save_target(None, target.clone(), "CAN".into()).unwrap();
+    bus.input(1, live.instance, 1, &target, false, &[3, 0x22, 0xf1, 0x90]);
+
+    target.name = "Renamed ECU".into();
+    assert_eq!(bus.uds.save_target(Some(id), target.clone(), "CAN".into()).unwrap(), id);
+    assert!(bus.uds.read(id, DID).unwrap_err().contains("exchange in progress"));
+    bus.input(1, live.instance, 2, &target, true, DID_REPLY);
+
+    let snapshot = bus.snapshot();
+    assert_eq!(snapshot["history"][0]["pairing"], "matched");
+    assert_eq!(snapshot["targets"][0]["seen"], true);
+    assert_eq!(snapshot["targets"][0]["config"]["name"], "Renamed ECU");
+    assert!(bus.uds.read(id, DID).is_ok());
+}
+
+#[test]
+fn local_diagnostic_sends_belong_to_the_selected_target() {
+    let mut bus = Bus::new();
+    let live = LiveChannel::new(settings(false));
+    let target = config(1, FrameFormat::Classical, false);
+    let mut sibling = target.clone();
+    sibling.response.id += 1;
+    bus.uds.open(1, live.clone());
+    let id = bus.uds.save_target(None, target.clone(), "CAN".into()).unwrap();
+    let sibling_id = bus.uds.save_target(None, sibling, "CAN".into()).unwrap();
+
+    bus.uds.read(id, DID).unwrap();
+    let request = bus.uds.take_dispatches().pop().unwrap();
+    let started = live.begin_diagnostic(&request.ticket).unwrap();
+    bus.clock = Clock(started);
+    bus.sent(&request, started, 1);
+    live.end_diagnostic();
+    bus.input(1, live.instance, 2, &target, true, DID_FIRST);
+    let flow = bus.uds.take_dispatches().pop().unwrap();
+    let flow_started = live.begin_diagnostic(&flow.ticket).unwrap();
+    let flow_ms = (flow_started.duration_since(started).as_millis() as u64 + 1).max(3);
+    bus.sent(&flow, flow_started, flow_ms);
+    live.end_diagnostic();
+    bus.input(1, live.instance, flow_ms + 1, &target, true, DID_LAST);
+    bus.uds.tick(bus.clock.at(flow_ms + 2));
+
+    let snapshot = bus.snapshot();
+    let history = snapshot["history"].as_array().unwrap();
+    assert_eq!(history.len(), 2);
+    assert!(history.iter().all(|message| message["target"] == id));
+    assert_eq!(history[0]["pairing"], "matched");
+    assert_eq!(history[0]["sequences"], json!([2, 3, 4]));
+    assert_eq!(snapshot["targets"][1]["seen"], false);
+    assert!(bus.uds.read(sibling_id, DID).is_ok());
+}
+
+#[test]
 fn changing_target_endpoints_keeps_previous_reads_bound_to_the_original_target() {
     let mut bus = Bus::new();
     let live = LiveChannel::new(settings(false));

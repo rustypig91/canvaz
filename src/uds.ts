@@ -228,32 +228,45 @@ export async function setupDiagnostics(channels: () => [number, string][], captu
         empty.hidden = visible.length > 0;
         empty.textContent = snapshot.history.length ? "No messages match these filters."
             : snapshot.targets.length ? "No UDS messages captured yet." : "Enable a target to start observing new frames.";
-        const focusId = table.contains(document.activeElement)
-            ? (document.activeElement as HTMLElement).closest("tr")?.dataset.messageId : null;
-        const fragment = document.createDocumentFragment();
-        for (const entry of visible) {
-            const row = document.createElement("tr");
-            row.dataset.messageId = String(entry.id);
-            cell(row, dateLabel(entry.timestamp_ms));
-            cell(row, `${entry.channel_name} / ${entry.target_name}`);
-            cell(row, `${entry.direction === "request" ? "Request" : "Response"} · ${entry.local ? "Sent by Canvaz" : "Observed"}`);
-            cell(row, [entry.service ?? "Unknown service", entry.sid === null ? "" : `0x${hex(entry.sid)}`].filter(Boolean).join(" · "));
-            const pairing = entry.pairing === "matched" ? (entry.request_id === null ? "Matched" : `Matched to request #${entry.request_id}`)
-                : entry.pairing === "uncertain" ? "Pairing uncertain" : entry.pairing === "awaiting" ? "Awaiting response" : "Unmatched";
-            const summary = cell(row, [
-                labels[entry.result], entry.direction === "request" ? `#${entry.id}` : "",
-                pairing, entry.latency_ms === null ? "" : `${entry.latency_ms.toFixed(2)} ms`,
-            ].filter(Boolean).join(" · "));
-            if (entry.detail) summary.append(paragraph(entry.detail));
-            const payload = cell(row, bytes(entry.payload) || "—", "uds-bytes");
-            const decoded = describe(entry.decoded);
-            if (decoded) payload.append(paragraph(decoded, "uds-decoded"));
-            const source = row.insertCell();
-            source.append(button("Show in Trace", () => void showInTrace(entry)));
-            fragment.append(row);
+        const visibleIds = new Set(visible.map(entry => String(entry.id)));
+        const rows = new Map<string, HTMLTableRowElement>();
+        for (const row of Array.from(table.rows)) {
+            const id = row.dataset.messageId!;
+            if (visibleIds.has(id)) rows.set(id, row);
+            else row.remove();
         }
-        table.replaceChildren(fragment);
-        if (focusId) table.querySelector<HTMLButtonElement>(`[data-message-id="${focusId}"] button`)?.focus({ preventScroll: true });
+        let next = table.firstElementChild;
+        for (const entry of visible) {
+            const id = String(entry.id);
+            let row = rows.get(id);
+            if (!row) {
+                row = document.createElement("tr");
+                row.dataset.messageId = id;
+                cell(row, dateLabel(entry.timestamp_ms));
+                cell(row, `${entry.channel_name} / ${entry.target_name}`);
+                cell(row, `${entry.direction === "request" ? "Request" : "Response"} · ${entry.local ? "Sent by Canvaz" : "Observed"}`);
+                cell(row, [entry.service ?? "Unknown service", entry.sid === null ? "" : `0x${hex(entry.sid)}`].filter(Boolean).join(" · "));
+                row.insertCell();
+                const payload = cell(row, bytes(entry.payload) || "—", "uds-bytes");
+                const decoded = describe(entry.decoded);
+                if (decoded) payload.append(paragraph(decoded, "uds-decoded"));
+                row.insertCell().append(button("Show in Trace", () => void showInTrace(entry)));
+            }
+            // The backend can revise a recorded request's pairing as replies arrive.
+            if (row.dataset.pairing !== entry.pairing) {
+                row.dataset.pairing = entry.pairing;
+                const pairing = entry.pairing === "matched" ? (entry.request_id === null ? "Matched" : `Matched to request #${entry.request_id}`)
+                    : entry.pairing === "uncertain" ? "Pairing uncertain" : entry.pairing === "awaiting" ? "Awaiting response" : "Unmatched";
+                const summary = row.cells[4];
+                summary.textContent = [
+                    labels[entry.result], entry.direction === "request" ? `#${entry.id}` : "",
+                    pairing, entry.latency_ms === null ? "" : `${entry.latency_ms.toFixed(2)} ms`,
+                ].filter(Boolean).join(" · ");
+                if (entry.detail) summary.append(paragraph(entry.detail));
+            }
+            if (row === next) next = row.nextElementSibling;
+            else table.insertBefore(row, next);
+        }
     }
 
     function renderRead() {
