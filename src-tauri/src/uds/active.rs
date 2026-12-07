@@ -253,6 +253,7 @@ impl Transaction {
         if self.view.done || at >= self.overall {
             return;
         }
+        let is_first_frame = data.first().is_some_and(|pci| pci >> 4 == 1);
         if let Some(sending) = self.sending.as_mut() {
             if sending.ticket.state().started.is_some_and(|started| started <= at) {
                 if sending.early.len() == EARLY_RX_LIMIT {
@@ -260,7 +261,16 @@ impl Transaction {
                 } else {
                     sending.early.push(Received { at, data: data.to_vec() });
                 }
+                return;
             }
+            if !sending.flow_control || !is_first_frame || at >= sending.ticket.deadline {
+                return;
+            }
+        }
+        // Consecutive Frames carry no service or DID. A second First Frame on
+        // this endpoint makes them ambiguous, even before Flow Control is sent.
+        if is_first_frame && self.assembly.is_some() && self.timer.is_none_or(|(_, deadline)| at < deadline) {
+            self.finish(Status::Malformed, Some("A second First Frame interrupted the ISO-TP reply".into()), at);
             return;
         }
         let Some((earliest, deadline)) = self.timer else { return };
@@ -284,7 +294,7 @@ impl Transaction {
                     Err(reason) => self.finish(Status::Malformed, Some(reason.into()), at),
                 },
                 Err(error) if data.first().is_none_or(|pci| pci >> 4 == 2) => self.finish(Status::Malformed, Some(error.reason.into()), at),
-                Ok(Packet::Single(prefix) | Packet::First { data: prefix, .. }) if self.view.read.identifies(prefix) => self.finish(
+                Ok(Packet::Single(prefix)) if self.view.read.identifies(prefix) => self.finish(
                     Status::Malformed,
                     Some("A matching reply interrupted the ISO-TP transfer".into()),
                     at,

@@ -169,6 +169,40 @@ fn late_and_unrelated_first_frames_cannot_generate_flow_control() {
 }
 
 #[test]
+fn overlapping_first_frames_cannot_supply_fragments_to_an_active_read() {
+    let clock = Clock::new();
+    for (flow_started, flow_completed) in [(true, true), (true, false), (false, false)] {
+        let (mut tx, send) = read_transaction(&clock, DID);
+        assert!(send.begin(clock.at(1)));
+        send.complete(clock.at(2), Ok(()));
+        receive(&mut tx, &clock, 3, DID_FIRST);
+        let flow = tx.take_dispatch().unwrap().ticket;
+        if flow_started {
+            assert!(flow.begin(clock.at(4)));
+        }
+        if flow_completed {
+            flow.complete(clock.at(5), Ok(()));
+        }
+
+        receive(&mut tx, &clock, 6, &[0x10, 10, 0x62, 0xf1, 0x91, 1, 2, 3]);
+        receive(&mut tx, &clock, 7, &[0x21, 4, 5, 6, 7]);
+        if flow_started && !flow_completed {
+            flow.complete(clock.at(8), Ok(()));
+            tx.tick(clock.at(8));
+        }
+
+        let view = serde_json::to_value(&tx.view).unwrap();
+        assert_eq!(view["status"], "malformed", "Flow Control started={flow_started}, completed={flow_completed}");
+        assert_eq!(view["reply"], json!(&DID_FIRST[2..]));
+        assert_eq!(view["decoded"], Value::Null);
+        assert!(tx.take_dispatch().is_none());
+        if !flow_started {
+            assert!(!flow.begin(clock.at(8)));
+        }
+    }
+}
+
+#[test]
 fn early_rx_cannot_hide_a_tx_failure_and_queued_sends_expire() {
     let clock = Clock::new();
     let (mut tx, send) = read_transaction(&clock, DID);
