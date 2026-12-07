@@ -222,20 +222,30 @@ pub(super) fn nrc_name(code: u8) -> &'static str {
     }
 }
 
-pub(super) fn relates(request: &[u8], reply: &[u8]) -> bool {
-    let Some(&sid) = request.first() else { return false };
-    if reply.first() == Some(&0x7f) {
-        return reply.get(1) == Some(&sid);
+pub(super) fn matches_service(sid: u8, reply: &[u8]) -> bool {
+    match reply {
+        [0x7f, service, _] => *service == sid,
+        [] | [0x7f, ..] => false,
+        [positive, ..] => Some(*positive) == sid.checked_add(0x40),
     }
-    if reply.first() != sid.checked_add(0x40).as_ref() || reply.is_empty() {
+}
+
+pub(super) fn relates(request: &[u8], reply: &[u8]) -> bool {
+    let Some((&sid, parameters)) = request.split_first() else { return false };
+    if !matches_service(sid, reply) {
         return false;
     }
-    match (request, reply) {
-        ([0x22, dids @ ..], [0x62, high, low, ..]) if !dids.is_empty() => {
-            dids.chunks_exact(2).any(|did| did == [*high, *low])
+    if reply[0] == 0x7f {
+        return true;
+    }
+    let echo = &reply[1..];
+    match sid {
+        0x22 => echo.get(..2).is_some_and(|did| parameters.chunks_exact(2).any(|requested| requested == did)),
+        0x31 => matches!((parameters, echo), ([sub, high, low, ..], [echo_sub, echo_high, echo_low, ..])
+            if sub & 0x7f == *echo_sub && high == echo_high && low == echo_low),
+        0x10 | 0x11 | 0x19 | 0x27 | 0x28 | 0x3e => {
+            matches!((parameters.first(), echo.first()), (Some(sub), Some(echo_sub)) if sub & 0x7f == *echo_sub)
         }
-        ([0x19, sub, ..], [0x59, echo, ..]) => sub & 0x7f == *echo,
-        ([0x19, _, ..], [0x59]) => false,
         _ => true,
     }
 }

@@ -448,7 +448,7 @@ impl Target {
             } else if let [0x7f, service, 0x78] = payload.as_slice() {
                 self.unmatched_pending.insert(*service, end + self.config.timing.p2_star());
             } else {
-                self.unmatched_pending.retain(|service, _| !decode::relates(&[*service], &payload));
+                self.unmatched_pending.retain(|service, _| !decode::matches_service(*service, &payload));
             }
             result
         };

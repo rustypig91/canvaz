@@ -436,6 +436,35 @@ fn passive_pairing_checks_requested_dids_and_requires_the_dtc_subfunction() {
 }
 
 #[test]
+fn passive_pairing_keeps_waiting_when_positive_reply_echo_does_not_match() {
+    let mut bus = Bus::new();
+    let live = LiveChannel::new(settings(false));
+    let target = config(1, FrameFormat::Classical, false);
+    bus.uds.open(1, live.clone());
+    bus.uds.save_target(None, target.clone(), "CAN".into()).unwrap();
+
+    bus.input(1, live.instance, 1, &target, false, &[2, 0x10, 0x03]);
+    bus.input(1, live.instance, 2, &target, true, &[6, 0x50, 0x01, 0, 50, 0x01, 0xf4]);
+    assert_eq!(bus.snapshot()["history"][0]["pairing"], "unmatched");
+    bus.input(1, live.instance, 3, &target, true, &[6, 0x50, 0x03, 0, 50, 0x01, 0xf4]);
+    let snapshot = bus.snapshot();
+    assert_eq!(snapshot["history"][0]["request_id"], snapshot["history"][2]["id"]);
+    assert_eq!(snapshot["history"][0]["latency_ms"], 2.0);
+
+    bus.input(1, live.instance, 4, &target, false, &[4, 0x31, 0x81, 0x01, 0x23]);
+    bus.input(1, live.instance, 5, &target, true, &[3, 0x7f, 0x31, 0x78]);
+    assert_eq!(bus.snapshot()["history"][0]["pairing"], "matched");
+    bus.input(1, live.instance, 6, &target, true, &[4, 0x71, 0x01, 0x01, 0x24]);
+    assert_eq!(bus.snapshot()["history"][0]["pairing"], "unmatched");
+    bus.input(1, live.instance, 7, &target, true, &[4, 0x71, 0x02, 0x01, 0x23]);
+    assert_eq!(bus.snapshot()["history"][0]["pairing"], "unmatched");
+    bus.input(1, live.instance, 8, &target, true, &[4, 0x71, 0x01, 0x01, 0x23]);
+    let snapshot = bus.snapshot();
+    assert_eq!(snapshot["history"][0]["request_id"], snapshot["history"][4]["id"]);
+    assert_eq!(snapshot["history"][0]["latency_ms"], 4.0);
+}
+
+#[test]
 fn initial_request_and_flow_control_wake_dispatcher_without_a_batch_tick() {
     let mut bus = Bus::new();
     let (wake, ready) = std::sync::mpsc::sync_channel(1);
