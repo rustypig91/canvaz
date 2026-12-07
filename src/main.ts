@@ -3902,6 +3902,8 @@ function updateQuickSend() {
         const button = row.querySelector<HTMLButtonElement>(".quick-send-action")!;
         button.setAttribute("aria-label", `Send once: ${title}, ${detail}`);
         button.disabled = !!reason;
+        if (reason) button.parentElement!.dataset.tip = reason;
+        else delete button.parentElement!.dataset.tip;
         const reasonEl = row.querySelector<HTMLElement>(".quick-send-reason")!;
         reasonEl.textContent = reason;
         if (reason) button.setAttribute("aria-describedby", reasonEl.id);
@@ -3996,7 +3998,7 @@ function simEntryStatus(entry: SimEntry) {
     const action: "Start" | "Stop" | "Arm" | "Disarm" | "Retry" =
         stopping ? (active ? "Stop" : "Disarm") : entry.txError ? "Retry" : appRunning && ch?.open ? "Start" : "Arm";
     const reason = unavailable || formatError || (busy ? detail || "Transmission update in progress" :
-        !appRunning || !ch?.open ? "Start capture before sending" : "");
+        !appRunning || !ch?.open ? "Start capture to send this frame once" : "");
     return {
         label, detail, active,
         action,
@@ -4027,6 +4029,10 @@ function updateSimEntryStatus(el: HTMLElement, entry: SimEntry) {
     const send = el.querySelector<HTMLButtonElement>(".sim-send-once")!;
     send.disabled = state.sendDisabled;
     send.title = state.reason || "Send one frame";
+    if (send.parentElement) {
+        if (state.reason) send.parentElement.dataset.tip = state.reason;
+        else delete send.parentElement.dataset.tip;
+    }
     el.querySelector<HTMLButtonElement>(".sim-remove")!.disabled = !!(entry.pendingStarts || entry.pendingStops);
 }
 
