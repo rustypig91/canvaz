@@ -364,7 +364,8 @@ try {
     const positionBeforeError = await rawSend.boundingBox();
     await rawSend.click();
     await rawRow.getByText("Failed", { exact: true }).waitFor();
-    assert.match(await rawSend.getAttribute("data-tip"), /Adapter rejected the frame/);
+    assert.equal(await rawSend.getAttribute("title"), "Send one frame");
+    assert.equal(await rawSend.getAttribute("data-tip"), null);
     await rawSend.click();
     const failedTwice = rawRow.getByText("Failed ×2", { exact: true });
     await failedTwice.waitFor();

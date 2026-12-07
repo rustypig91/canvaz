@@ -3859,7 +3859,6 @@ function bindSimSendOnce(key: string, button: HTMLButtonElement, feedback: HTMLE
         clearTimeout(feedbackTimer);
         button.setAttribute("aria-disabled", "true");
         delete feedback.dataset.result;
-        delete button.dataset.tip;
         feedback.textContent = "Sending…";
         const error = await sendSimOnce(key);
         button.removeAttribute("aria-disabled");
@@ -3869,14 +3868,11 @@ function bindSimSendOnce(key: string, button: HTMLButtonElement, feedback: HTMLE
         lastResult = result;
         feedback.textContent = streak > 1 ? `${label} ×${streak}` : label;
         feedback.dataset.result = result;
-        if (error) button.dataset.tip = `${feedback.textContent} · ${error}`;
-        else if (streak > 1) button.dataset.tip = feedback.textContent;
         feedbackTimer = setTimeout(() => {
             lastResult = undefined;
             streak = 0;
             feedback.textContent = "";
             delete feedback.dataset.result;
-            delete button.dataset.tip;
         }, 2500);
     });
 }
