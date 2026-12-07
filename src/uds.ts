@@ -224,12 +224,13 @@ export async function setupDiagnostics(channels: () => [number, string][], captu
         const endpoints = paragraph("");
         const status = paragraph("");
         const actions = document.createElement("div");
-        const entry = { row, target, name, endpoints, status };
-        actions.className = "uds-actions";
-        actions.append(button("Edit", () => edit(entry.target)), button("Disable", () => void runAction("uds-target-error", async generation => {
+        const disable = button("Disable", () => void runAction("uds-target-error", async generation => {
             await invoke("uds_remove_target", { id: target.id });
             if (generation === projectGeneration && editing === target.id) resetDraft();
-        })));
+        }));
+        const entry = { row, target, name, endpoints, status, disable };
+        actions.className = "uds-actions";
+        actions.append(button("Edit", () => edit(entry.target)), disable);
         row.append(name, endpoints, status, actions);
         targetList.append(row);
         return entry;
@@ -254,6 +255,7 @@ export async function setupDiagnostics(channels: () => [number, string][], captu
             entry.endpoints.textContent = `${idLabel(target.config.request)} → ${idLabel(target.config.response)} · ${formatLabel(target.config.format)}`;
             entry.status.textContent = !target.live ? "Waiting for a compatible live channel"
                 : target.seen ? "Observing traffic" : "Waiting for traffic on these IDs";
+            entry.disable.disabled = saving;
         }
     }
 
@@ -468,6 +470,7 @@ export async function setupDiagnostics(channels: () => [number, string][], captu
         const revision = draftRevision;
         const targetId = editing;
         saving = true;
+        renderTargets();
         void runAction("uds-target-error", async () => {
             const padding = value("uds-padding").trim();
             const config: TargetConfig = {
@@ -488,7 +491,9 @@ export async function setupDiagnostics(channels: () => [number, string][], captu
             resetDraft();
             if (config.format === "classical") selectReadTarget = id;
         }).finally(() => {
-            if (generation === projectGeneration) saving = false;
+            if (generation !== projectGeneration) return;
+            saving = false;
+            renderTargets();
         });
     });
     el("uds-cancel-edit").addEventListener("click", resetDraft);

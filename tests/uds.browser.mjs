@@ -269,6 +269,8 @@ try {
     await page.evaluate(() => { window.testUds.holdSave = true; });
     await page.getByRole("button", { name: "Save target" }).click();
     await page.waitForFunction(() => window.testUds.releaseSave);
+    const disableTarget = page.locator("#uds-targets").getByRole("button", { name: "Disable" });
+    assert.equal(await disableTarget.isDisabled(), true, "Disable waits for a save that can replace the target ID");
     await page.locator("#uds-name").fill("Updated ECU");
     const replacementId = await page.evaluate(() => {
         window.testUds.holdSave = false;
@@ -278,6 +280,7 @@ try {
     });
     assert.notEqual(replacementId, 1);
     await page.locator("#uds-targets").getByText("0x7E0 · 11-bit → 0x7E9 · 11-bit · Classical CAN", { exact: true }).waitFor();
+    await page.waitForFunction(() => !document.querySelector("#uds-targets .uds-actions button:last-child").disabled);
     assert.equal(await page.locator("#uds-name").inputValue(), "Updated ECU");
     await page.getByRole("button", { name: "Save target" }).click();
     assert.equal(await page.evaluate(() => window.testUds.calls.findLast(([command]) => command === "uds_save_target")[1].id), replacementId);
