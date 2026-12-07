@@ -21,7 +21,7 @@ try {
     page.on("pageerror", error => errors.push(error.message));
     await page.addInitScript(() => {
         const callbacks = new Map(), listeners = new Map();
-        const network = window.testUds = { targets: [], history: [], reads: [], live: false, transmit: true, calls: [] };
+        const network = window.testUds = { targets: [], history: [], reads: [], live: false, transmit: true, calls: [], nextTarget: 1 };
         network.emit = (event, payload) => callbacks.get(listeners.get(event))?.({ event, payload });
         network.changed = () => network.emit("uds-changed", { revision: network.calls.length });
         window.__TAURI_INTERNALS__ = {
@@ -62,8 +62,14 @@ try {
                         return snapshot;
                     }
                     case "uds_save_target": {
-                        const id = args.id ?? network.targets.length + 1;
-                        network.targets = network.targets.filter(target => target.id !== id);
+                        const previous = network.targets.find(target => target.id === args.id)?.config;
+                        if (args.id !== null && !previous) throw new Error("UDS target no longer exists");
+                        const { config } = args;
+                        const sameEndpoints = previous && previous.channel === config.channel && previous.format === config.format
+                            && ["request", "response"].every(side => previous[side].id === config[side].id
+                                && previous[side].extended === config[side].extended);
+                        const id = sameEndpoints ? args.id : network.nextTarget++;
+                        network.targets = network.targets.filter(target => target.id !== args.id);
                         network.targets.push({ id, config: args.config, channel_name: "vcan0", busy: false, seen: false });
                         if (network.holdSave) {
                             await new Promise(resolve => { network.releaseSave = resolve; });
@@ -232,6 +238,26 @@ try {
     });
     await page.locator("#uds-targets").getByText("Renamed ECU · vcan0", { exact: true }).waitFor();
     assert.equal(await page.locator("#uds-name").inputValue(), "Another ECU");
+
+    // Saving changed endpoints replaces the target ID while the draft is still open.
+    await editTarget.click();
+    await page.locator("#uds-response-id").fill("7E9");
+    await page.evaluate(() => { window.testUds.holdSave = true; });
+    await page.getByRole("button", { name: "Save target" }).click();
+    await page.waitForFunction(() => window.testUds.releaseSave);
+    await page.locator("#uds-name").fill("Updated ECU");
+    const replacementId = await page.evaluate(() => {
+        window.testUds.holdSave = false;
+        window.testUds.releaseSave();
+        delete window.testUds.releaseSave;
+        return window.testUds.targets[0].id;
+    });
+    assert.notEqual(replacementId, 1);
+    await page.locator("#uds-targets").getByText("0x7E0 · 11-bit → 0x7E9 · 11-bit · Classical CAN", { exact: true }).waitFor();
+    assert.equal(await page.locator("#uds-name").inputValue(), "Updated ECU");
+    await page.getByRole("button", { name: "Save target" }).click();
+    assert.equal(await page.evaluate(() => window.testUds.calls.findLast(([command]) => command === "uds_save_target")[1].id), replacementId);
+    await page.locator("#uds-targets").getByText("Updated ECU · vcan0", { exact: true }).waitFor();
 
     // Requests for the old project can complete after the reset.
     await page.locator("#uds-filter-result").selectOption("positive");

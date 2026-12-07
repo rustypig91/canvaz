@@ -461,6 +461,7 @@ export async function setupDiagnostics(channels: () => [number, string][], captu
         if (saving) return;
         const generation = projectGeneration;
         const revision = draftRevision;
+        const targetId = editing;
         saving = true;
         void runAction("uds-target-error", async () => {
             const padding = value("uds-padding").trim();
@@ -473,8 +474,13 @@ export async function setupDiagnostics(channels: () => [number, string][], captu
                     padding: padding ? parseHex(padding, 255, "Padding byte") : null,
                 },
             };
-            const id = await invoke<number>("uds_save_target", { id: editing, config });
-            if (generation !== projectGeneration || revision !== draftRevision) return;
+            const id = await invoke<number>("uds_save_target", { id: targetId, config });
+            if (generation !== projectGeneration) return;
+            if (revision !== draftRevision) {
+                // An endpoint change replaces the target and its history identity.
+                if (targetId !== null && editing === targetId) editing = id;
+                return;
+            }
             resetDraft();
             if (config.format === "classical") selectReadTarget = id;
         }).finally(() => {
