@@ -6545,7 +6545,7 @@ function renderAppendTrace(preserveScroll = false) {
     const scrollTop = container.scrollTop;
     const anchorIndex = preserveScroll && scrollTop > 0 ? traceAppendIndexAt(scrollTop) : -1;
     const anchor = traceAppendVisible[anchorIndex];
-    const anchorOffset = scrollTop - (traceAppendOffsets[anchorIndex] ?? 0);
+    let anchorOffset = scrollTop - (traceAppendOffsets[anchorIndex] ?? 0);
 
     let entries = traceLocalBuffer.filter(traceEntryVisible);
     const col = traceSortCol;
@@ -6556,6 +6556,19 @@ function renderAppendTrace(preserveScroll = false) {
             .sort((a, b) => direction * compareSortKeys(a.key, b.key))
             .map(({ entry }) => entry);
     }
+    let index = anchor ? entries.indexOf(anchor) : -1;
+    if (anchor && index === -1) {
+        // The frame at the top can age out while its neighbors in the sorted
+        // view are retained. Continue from the next retained frame if possible.
+        const indices = new Map(entries.map((entry, i) => [entry, i]));
+        for (let i = anchorIndex + 1; i < traceAppendVisible.length && index === -1; i++) {
+            index = indices.get(traceAppendVisible[i]) ?? -1;
+        }
+        for (let i = anchorIndex - 1; i >= 0 && index === -1; i--) {
+            index = indices.get(traceAppendVisible[i]) ?? -1;
+        }
+        anchorOffset = 0;
+    }
     if (traceAppendExpanded.size > 0) {
         const visible = new Set(entries);
         for (const entry of traceAppendExpanded) {
@@ -6564,7 +6577,6 @@ function renderAppendTrace(preserveScroll = false) {
     }
     traceAppendVisible = entries;
     updateTraceAppendOffsets();
-    const index = anchor ? entries.indexOf(anchor) : -1;
     renderAppendTraceViewport(index >= 0 ? traceAppendOffsets[index] + anchorOffset : scrollTop);
     updateTraceEmptyState();
 }
@@ -6807,8 +6819,10 @@ function clearTrace() {
     pendingTraceClear = null;
     ++traceLoadGeneration;
     traceAppendRenderPending = false;
+    const tbody = document.getElementById("trace-tbody") as HTMLTableSectionElement;
+    if (tipTarget && tbody.contains(tipTarget)) hideTooltip();
     destroyAllTracePlots();
-    (document.getElementById("trace-tbody") as HTMLTableSectionElement).innerHTML = "";
+    tbody.innerHTML = "";
     resetAppendTraceViewport();
     traceRowEls.clear();
     tracePendingOverwrite.clear();
@@ -7623,6 +7637,7 @@ function expandTraceRow(tr: HTMLTableRowElement) {
         + (hasEnums ? '<th>Name</th>' : '')
         + '<th class="te-fill"></th>'
         + '</tr></thead><tbody>';
+    const snapshot = viewPaused ? sidebarSnapshot : null;
     for (let i = 0; i < msg.signals.length; i++) {
         const sig = msg.signals[i];
         // Null pairs mark signals of a multiplexer group not active in this frame.
@@ -7630,8 +7645,8 @@ function expandTraceRow(tr: HTMLTableRowElement) {
         // DBC message id, not the wire id — matches the keys written by
         // onCanFrameBatch (J1939 wire ids embed the sender's address).
         const key = plotKey(trHandle, msg.key ?? msg.id, sig.name, decoded.dbcRevision);
-        const mn = signalMinValues.get(key);
-        const mx = signalMaxValues.get(key);
+        const mn = (snapshot?.min ?? signalMinValues).get(key);
+        const mx = (snapshot?.max ?? signalMaxValues).get(key);
         const fmt = (v: number | undefined) => v !== undefined ? formatSigValue(v, "") : "—";
         const rawTip = (v: number | undefined) => v !== undefined ? ` data-tip="Raw: ${physToRaw(sig, v)}"` : "";
         const name = escapeHtml(sig.name);

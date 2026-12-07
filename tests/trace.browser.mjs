@@ -22,21 +22,23 @@ try {
     await page.addInitScript(() => {
         const callbacks = new Map(), listeners = new Map();
         const canId = sequence => 0x120 + sequence % 2;
-        const signal = { name: "Speed", start_bit: 0, length: 8, little_endian: true, signed: false,
-            factor: 1, offset: 0, min: 0, max: 255, unit: "km/h", enum_values: [] };
+        const signal = { name: "Speed", start_bit: 0, length: 16, little_endian: true, signed: false,
+            factor: 1, offset: 0, min: 0, max: 65535, unit: "km/h", enum_values: [] };
         const dbc = { nodes: ["ECU"], messages: {
             288: { id: 288, key: 288, name: "Status", transmitter: "ECU", length: 8, signals: [signal] },
         } };
         let sequence = 0;
         let history = [];
         const start = Date.now() - 15000;
-        window.addFrames = count => {
+        window.addFrames = (count, { id: forcedCanId, value: forcedValue } = {}) => {
             const batch = Array.from({ length: count }, () => {
-                const id = canId(++sequence);
+                sequence++;
+                const id = forcedCanId ?? canId(sequence);
+                const value = forcedValue ?? sequence % 256;
                 return { sequence, channel_handle: 1, can_id: id, dbc_message_id: id === 288 ? id : null,
                     message_name: id === 288 ? "Status" : null, is_extended: false, format: "classical", dlc: 8,
-                    timestamp_ms: start + sequence, data: [sequence % 256, 1, 2, 3, 4, 5, 6, 7],
-                    cycle_time_ms: 2, direction: "rx", signals: id === 288 ? [sequence % 256, sequence % 256] : [] };
+                    timestamp_ms: start + sequence, data: [value & 0xff, value >> 8, 2, 3, 4, 5, 6, 7],
+                    cycle_time_ms: 2, direction: "rx", signals: id === 288 ? [value, value] : [] };
             });
             history = history.concat(batch).slice(-10000);
             callbacks.get(listeners.get("can-frame-batch"))?.({ event: "can-frame-batch", payload: batch });
@@ -173,10 +175,20 @@ try {
     assert.equal(await page.locator(".app-tooltip").isVisible(), true);
     assert.ok(await frames.count() < 100);
 
-    await page.locator("#btn-pause-view").click();
-    await page.evaluate(() => window.addFrames(2));
     await scrollTo(0);
     await waitForFrame(20200);
+    await frame(20200).click();
+    const pausedDetails = page.locator('tr[data-sequence="20200"] + tr[data-expand]');
+    assert.equal(Number(await pausedDetails.locator(".te-max").textContent()), 254);
+    await page.locator("#btn-pause-view").click();
+    await page.evaluate(() => window.addFrames(2, { value: 500 }));
+    await scrollTo(1);
+    await waitForFrame(10201);
+    assert.equal(await pausedDetails.count(), 0);
+    await scrollTo(0);
+    await waitForFrame(20200);
+    assert.equal(Number(await pausedDetails.locator(".te-max").textContent()), 254);
+    await frame(20200).click();
     assert.equal(await frame(20202).count(), 0);
     const livePointer = await pointerOnFormat(20198);
     const liveHover = await rowAtPointer(livePointer);
@@ -198,16 +210,39 @@ try {
     await waitForFrame(20300);
     await settle();
     assert.equal(await page.locator(".app-tooltip").isVisible(), false);
+
+    // The oldest frame of the first sort group is directly above the next
+    // group. Evicting it must keep the surviving frames in view.
+    await viewport.evaluate(el => {
+        el.scrollTop = (el.scrollHeight - el.querySelector("thead").offsetHeight) / 2 - 12;
+    });
+    await settle();
+    assert.equal(await topFrame(), "10302");
+    await page.evaluate(() => window.addFrames(100, { id: 288 }));
+    await settle();
+    assert.equal(await topFrame(), "20299");
+
     await run.click();
     await page.getByRole("button", { name: "Start", exact: true }).waitFor();
     const maxRows = page.locator("#input-trace-max");
     await maxRows.fill("100");
     await maxRows.press("Tab");
     await scrollTo(1);
-    await waitForFrame(20201);
-    assert.equal(await frames.last().getAttribute("data-sequence"), "20201");
-    await page.locator("#btn-clear-trace").click();
+    await waitForFrame(20301);
+    assert.equal(await frames.last().getAttribute("data-sequence"), "20301");
+    await page.locator('.tab-btn[data-tab="plot"]').click();
+    await page.locator('.tab-btn[data-tab="trace"]').click();
+    assert.equal(await frames.last().getAttribute("data-sequence"), "20301");
+    const clearTrace = page.locator("#btn-clear-trace");
+    await clearTrace.focus();
+    await scrollTo(0);
+    await waitForFrame(20400);
+    await pointerOnFormat(20400);
+    await page.locator(".app-tooltip").waitFor();
+    await page.keyboard.press("Enter");
+    await settle();
     assert.equal(await frames.count(), 0);
+    assert.equal(await page.locator(".app-tooltip").isVisible(), false);
     assert.ok(await viewport.evaluate(el => el.scrollHeight < 1000));
     assert.deepEqual(errors, []);
     console.log(`All frames mounts ${initialMount} rows for 10,000 captured frames. Trace hover stays stable through live updates.`);

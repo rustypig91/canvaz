@@ -22,7 +22,7 @@ function harness(names, globals = {}) {
         nextChannelOpenAttempt: 0, traceAppendRenderPending: false, tracePendingAppend: [], traceSeenNoMsg: false,
         lastTraceSequence: 0, clearedTraceSequence: 0, pendingTraceClear: null, viewPaused: false, signalLastSequences: new Map(),
         appStartTime: 0, stoppedPlotWindowEnd: 0, plotPanes: [], tracePlots: new Map(), tracePlotPause: null,
-        traceMode: "overwrite", traceEntryVisible: () => true, queueAppendTraceRender() {},
+        traceMode: "overwrite", tipTarget: null, traceEntryVisible: () => true, queueAppendTraceRender() {},
         setupAppendTraceViewport() {}, resetAppendTraceViewport() {}, setupTraceFrameHover() {}, ...globals,
     });
     vm.runInContext(code, context);
