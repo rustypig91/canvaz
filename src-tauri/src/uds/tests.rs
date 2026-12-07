@@ -203,6 +203,29 @@ fn overlapping_first_frames_cannot_supply_fragments_to_an_active_read() {
 }
 
 #[test]
+fn matching_single_frames_interrupt_a_reply_before_flow_control_starts() {
+    let clock = Clock::new();
+    let negative_reply: &[u8] = &[3, 0x7f, 0x22, 0x31];
+    let malformed_reply: &[u8] = &[7, 0x62, 0xf1, 0x90];
+    for interruption in [DID_REPLY, negative_reply, malformed_reply] {
+        let (mut tx, send) = read_transaction(&clock, DID);
+        assert!(send.begin(clock.at(1)));
+        send.complete(clock.at(2), Ok(()));
+        receive(&mut tx, &clock, 3, DID_FIRST);
+        let flow = tx.take_dispatch().unwrap().ticket;
+
+        receive(&mut tx, &clock, 4, &[4, 0x62, 0xf1, 0x91, 0x41]);
+        assert!(tx.view.status == Status::FlowControlQueued);
+        receive(&mut tx, &clock, 5, interruption);
+
+        let view = serde_json::to_value(&tx.view).unwrap();
+        assert_eq!(view["status"], "malformed", "interrupting frame: {interruption:02x?}");
+        assert_eq!(view["reply"], json!(&DID_FIRST[2..]));
+        assert!(!flow.begin(clock.at(6)));
+    }
+}
+
+#[test]
 fn early_rx_cannot_hide_a_tx_failure_and_queued_sends_expire() {
     let clock = Clock::new();
     let (mut tx, send) = read_transaction(&clock, DID);
