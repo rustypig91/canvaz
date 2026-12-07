@@ -121,6 +121,8 @@ try {
     await page.getByRole("button", { name: "Enable target" }).click();
     await page.getByText("Waiting for traffic on these IDs").waitFor();
     assert.equal(await page.evaluate(() => window.testUds.calls.filter(([cmd]) => cmd === "uds_read").length), 0);
+    const editTarget = page.locator("#uds-targets").getByRole("button", { name: "Edit" });
+    await editTarget.focus();
 
     await page.evaluate(() => {
         const bus = window.testUds;
@@ -132,10 +134,15 @@ try {
                 decoded: { kind: "did_header", did: 0xf190 }, payload: [0x62, 0xf1, 0x90, 0x42], sequences: [11, 12] },
             { ...base, id: 7, sid: 0xaa, service: null, service_sid: null, result: "unknown", pairing: "uncertain",
                 decoded: null, payload: [0xaa, 0x53], sequences: [10] },
+            { ...base, id: 6, sid: 0x3e, service: "TesterPresent", service_sid: 0x3e, direction: "request", result: "request",
+                pairing: "suppressed", decoded: null, payload: [0x3e, 0x80], sequences: [9] },
         ];
         bus.changed();
     });
     await page.locator("#uds-history tr").nth(1).waitFor();
+    await page.getByText("Observing traffic", { exact: true }).waitFor();
+    assert.equal(await editTarget.evaluate(button => button === document.activeElement), true);
+    await page.getByText("Positive response suppression requested", { exact: false }).waitFor();
     await page.locator("#uds-filter-channel").selectOption("1");
     await page.locator("#uds-filter-target").selectOption("1");
     await page.locator("#uds-filter-result").selectOption("uncertain");

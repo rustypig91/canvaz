@@ -49,6 +49,7 @@ enum ResultKind {
 enum Pairing {
     Awaiting,
     Matched,
+    Suppressed,
     Unmatched,
     Uncertain,
 }
@@ -104,6 +105,7 @@ struct Pending {
     end: Instant,
     earliest_reply: Instant,
     deadline: Instant,
+    suppress_positive: bool,
 }
 
 pub(super) struct Target {
@@ -140,7 +142,24 @@ impl Target {
 
     fn resolve_pending(&mut self, history: &mut VecDeque<Message>, pairing: Pairing) {
         if let Some(pending) = self.pending.take() {
+            let pairing = if pending.suppress_positive && matches!(pairing, Pairing::Unmatched) {
+                Pairing::Suppressed
+            } else {
+                pairing
+            };
             update_pairing(history, pending.id, pairing);
+        }
+    }
+
+    fn observe_request_start(&mut self, sid: u8, now: Instant, log: &mut Log<'_>) {
+        let response_in_progress = self.transfers[Direction::Response.index()].is_some();
+        // A silent request can precede a different service before our P2
+        // deadline. Keep overlap handling for the same SID: an NRC only echoes it.
+        if !response_in_progress && self.pending.as_ref().is_some_and(|pending| pending.suppress_positive && pending.payload[0] != sid) {
+            self.resolve_pending(log.history, Pairing::Suppressed);
+        }
+        if self.pending.is_some() || !self.unmatched_pending.is_empty() || response_in_progress {
+            self.make_uncertain(now, log.history);
         }
     }
 
@@ -230,10 +249,8 @@ impl Target {
             Ok(Packet::First { length, data, link_len }) => {
                 let overlaps = self.transfers[slot].is_some();
                 self.interrupt(direction, "ISO-TP transfer interrupted by another First Frame", stamp.at, log);
-                if direction == Direction::Request
-                    && (self.pending.is_some() || !self.unmatched_pending.is_empty() || self.transfers[1].is_some())
-                {
-                    self.make_uncertain(stamp.at, log.history);
+                if direction == Direction::Request {
+                    self.observe_request_start(data[0], stamp.at, log);
                 }
                 self.transfers[slot] = Some(Transfer {
                     assembly: Assembly::new(*length, *link_len, data),
@@ -404,19 +421,19 @@ impl Target {
             ResultKind::Incomplete
         } else if direction == Direction::Request {
             decoded = decode::request_fields(&payload);
-            if self.pending.is_some() || !self.unmatched_pending.is_empty() || self.transfers[Direction::Response.index()].is_some() {
-                self.make_uncertain(end, log.history);
-                pairing = Pairing::Uncertain;
-            }
+            self.observe_request_start(payload[0], end, log);
             if self.uncertain.is_none() {
                 pairing = Pairing::Awaiting;
                 self.pending = Some(Pending {
                     id,
+                    suppress_positive: decode::suppresses_positive_response(&payload),
                     payload: payload.clone(),
                     end,
                     earliest_reply: start.send_started.unwrap_or(end),
                     deadline: end + self.config.timing.p2(),
                 });
+            } else {
+                pairing = Pairing::Uncertain;
             }
             ResultKind::Request
         } else {
@@ -441,7 +458,9 @@ impl Target {
                     .map(|latency| latency.as_secs_f64() * 1000.0);
                 update_pairing(log.history, pending.id, Pairing::Matched);
                 if result == ResultKind::Pending {
-                    self.pending.as_mut().unwrap().deadline = end + self.config.timing.p2_star();
+                    let pending = self.pending.as_mut().unwrap();
+                    pending.deadline = end + self.config.timing.p2_star();
+                    pending.suppress_positive = false;
                 } else {
                     self.pending = None;
                 }

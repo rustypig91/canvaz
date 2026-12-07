@@ -149,6 +149,8 @@ export async function setupDiagnostics(channels: () => [number, string][], captu
     let traceSelection = 0;
     const panel = el("tab-diagnostics");
     const table = el<HTMLTableSectionElement>("uds-history");
+    const targetList = el("uds-targets");
+    const targetRows = new Map<number, ReturnType<typeof createTargetRow>>();
     const statusBits: HTMLInputElement[] = [];
 
     refreshChannels = () => options("uds-channel", channels().map(([id, name]) => [String(id), name]), "Choose a channel");
@@ -179,6 +181,45 @@ export async function setupDiagnostics(channels: () => [number, string][], captu
         el("uds-save-target").textContent = "Save target";
         el("uds-cancel-edit").hidden = false;
         el("uds-name").focus();
+    }
+
+    function createTargetRow(target: Target) {
+        const row = document.createElement("li");
+        const name = document.createElement("strong");
+        const endpoints = paragraph("");
+        const status = paragraph("");
+        const actions = document.createElement("div");
+        const entry = { row, target, name, endpoints, status };
+        actions.className = "uds-actions";
+        actions.append(button("Edit", () => edit(entry.target)), button("Disable", () => void runAction("uds-target-error", async () => {
+            await invoke("uds_remove_target", { id: target.id });
+            if (editing === target.id) resetDraft();
+        })));
+        row.append(name, endpoints, status, actions);
+        targetList.append(row);
+        return entry;
+    }
+
+    function renderTargets() {
+        const ids = new Set(snapshot.targets.map(target => target.id));
+        for (const [id, entry] of targetRows) {
+            if (!ids.has(id)) {
+                entry.row.remove();
+                targetRows.delete(id);
+            }
+        }
+        for (const target of snapshot.targets) {
+            let entry = targetRows.get(target.id);
+            if (!entry) {
+                entry = createTargetRow(target);
+                targetRows.set(target.id, entry);
+            }
+            entry.target = target;
+            entry.name.textContent = `${target.config.name} · ${target.channel_name}`;
+            entry.endpoints.textContent = `${idLabel(target.config.request)} → ${idLabel(target.config.response)} · ${formatLabel(target.config.format)}`;
+            entry.status.textContent = !target.live ? "Waiting for a compatible live channel"
+                : target.seen ? "Observing traffic" : "Waiting for traffic on these IDs";
+        }
     }
 
     async function showInTrace(message: Message) {
@@ -256,7 +297,9 @@ export async function setupDiagnostics(channels: () => [number, string][], captu
             if (row.dataset.pairing !== entry.pairing) {
                 row.dataset.pairing = entry.pairing;
                 const pairing = entry.pairing === "matched" ? (entry.request_id === null ? "Matched" : `Matched to request #${entry.request_id}`)
-                    : entry.pairing === "uncertain" ? "Pairing uncertain" : entry.pairing === "awaiting" ? "Awaiting response" : "Unmatched";
+                    : entry.pairing === "uncertain" ? "Pairing uncertain"
+                    : entry.pairing === "suppressed" ? "Positive response suppression requested"
+                    : entry.pairing === "awaiting" ? "Awaiting response" : "Unmatched";
                 const summary = row.cells[4];
                 summary.textContent = [
                     labels[entry.result], entry.direction === "request" ? `#${entry.id}` : "",
@@ -300,27 +343,7 @@ export async function setupDiagnostics(channels: () => [number, string][], captu
 
     function render() {
         refreshChannels();
-        const targets = el("uds-targets");
-        const targetState = JSON.stringify(snapshot.targets);
-        if (targets.dataset.targets !== targetState) {
-            targets.dataset.targets = targetState;
-            targets.replaceChildren(...snapshot.targets.map(target => {
-                const row = document.createElement("li");
-                const name = document.createElement("strong");
-                name.textContent = `${target.config.name} · ${target.channel_name}`;
-                row.append(name, paragraph(`${idLabel(target.config.request)} → ${idLabel(target.config.response)} · ${formatLabel(target.config.format)}`));
-                row.append(paragraph(!target.live ? "Waiting for a compatible live channel"
-                    : target.seen ? "Observing traffic" : "Waiting for traffic on these IDs"));
-                const actions = document.createElement("div");
-                actions.className = "uds-actions";
-                actions.append(button("Edit", () => edit(target)), button("Disable", () => void runAction("uds-target-error", async () => {
-                    await invoke("uds_remove_target", { id: target.id });
-                    if (editing === target.id) resetDraft();
-                })));
-                row.append(actions);
-                return row;
-            }));
-        }
+        renderTargets();
         const readTargets: [string, string][] = snapshot.targets.filter(item => item.config.format === "classical")
             .map(item => [String(item.id), `${item.config.name} · ${item.channel_name}`]);
         options("uds-read-target", readTargets, "Choose a target");

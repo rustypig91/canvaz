@@ -230,6 +230,10 @@ pub(super) fn matches_service(sid: u8, reply: &[u8]) -> bool {
     }
 }
 
+pub(super) fn suppresses_positive_response(request: &[u8]) -> bool {
+    matches!(request, [0x10 | 0x11 | 0x19 | 0x27 | 0x28 | 0x31 | 0x3e, sub, ..] if sub & 0x80 != 0)
+}
+
 pub(super) fn relates(request: &[u8], reply: &[u8]) -> bool {
     let Some((&sid, parameters)) = request.split_first() else { return false };
     if !matches_service(sid, reply) {
@@ -241,8 +245,10 @@ pub(super) fn relates(request: &[u8], reply: &[u8]) -> bool {
     let echo = &reply[1..];
     match sid {
         0x22 => echo.get(..2).is_some_and(|did| parameters.chunks_exact(2).any(|requested| requested == did)),
+        0x24 | 0x2e | 0x2f => parameters.get(..2).is_some_and(|did| echo.starts_with(did)),
         0x31 => matches!((parameters, echo), ([sub, high, low, ..], [echo_sub, echo_high, echo_low, ..])
             if sub & 0x7f == *echo_sub && high == echo_high && low == echo_low),
+        0x36 => parameters.first().is_some_and(|counter| echo.first() == Some(counter)),
         0x10 | 0x11 | 0x19 | 0x27 | 0x28 | 0x3e => {
             matches!((parameters.first(), echo.first()), (Some(sub), Some(echo_sub)) if sub & 0x7f == *echo_sub)
         }
