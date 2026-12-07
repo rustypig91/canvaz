@@ -318,12 +318,14 @@ impl SocketcandRx {
             local_base.saturating_sub(server_base - server_ms)
         }
     }
+    fn buffered_message_end(&self) -> Option<usize> {
+        // Bound the complete message as well as an unfinished one.
+        self.pending.iter().take(MAX_MESSAGE_BYTES).position(|&byte| byte == b'>')
+    }
+
     fn message(&mut self, deadline: Instant) -> Result<Option<String>, String> {
         loop {
-            // Bound the complete message as well as an unfinished one.
-            // Bytes after the first terminator belong to later messages.
-            let message_window = &self.pending[..self.pending.len().min(MAX_MESSAGE_BYTES)];
-            if let Some(end) = message_window.iter().position(|&b| b == b'>') {
+            if let Some(end) = self.buffered_message_end() {
                 let bytes: Vec<_> = self.pending.drain(..=end).collect();
                 let text = std::str::from_utf8(&bytes).map_err(|_| "Non-ASCII socketcand response")?.trim();
                 let text = text.strip_prefix('<').and_then(|s| s.strip_suffix('>')).ok_or("Malformed socketcand response")?;
@@ -425,6 +427,13 @@ impl RxHandle for SocketcandRx {
             if Instant::now() >= deadline { return Ok(None); }
         }
     }
+
+    fn buffered_receive_at(&self) -> Option<Instant> {
+        self.early_frames.front().map(|(_, at)| *at).or_else(|| {
+            self.buffered_message_end().map(|_| self.pending_received_at)
+        })
+    }
+
     fn close(&mut self) { let _ = self.stream.shutdown(Shutdown::Both); }
 }
 fn now_ms() -> u64 {
@@ -601,6 +610,63 @@ mod tests {
         assert_eq!(rx.receive(100).unwrap().unwrap().data, [0xAA]);
         assert!(parse_frame("error 004 1.000000").unwrap().error.is_some());
     }
+    #[test]
+    fn coalesced_frames_remain_pending_between_receive_callbacks() {
+        use super::super::{rx_loop, LiveChannel};
+
+        struct CheckedRx {
+            rx: SocketcandRx,
+            live: LiveChannel,
+            received: usize,
+        }
+
+        impl RxHandle for CheckedRx {
+            fn receive(&mut self, timeout_ms: u64) -> Result<Option<CanFrame>, String> {
+                Ok(self.receive_timed(timeout_ms)?.map(|(frame, _)| frame))
+            }
+
+            fn receive_timed(&mut self, timeout_ms: u64) -> Result<Option<(CanFrame, Instant)>, String> {
+                if self.received == 2 {
+                    // The remaining partial message has no receive timestamp yet.
+                    assert_eq!(self.live.pending_rx(), None);
+                    self.live.stop.store(true, Ordering::Release);
+                    return Ok(None);
+                }
+                if self.received == 1 {
+                    assert_eq!(self.live.pending_rx(), Some(self.rx.pending_received_at));
+                }
+                self.received += 1;
+                self.rx.receive_timed(timeout_ms)
+            }
+
+            fn buffered_receive_at(&self) -> Option<Instant> { self.rx.buffered_receive_at() }
+
+            fn close(&mut self) { self.rx.close(); }
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let _sender = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        let mut rx = SocketcandRx::new(stream);
+        rx.pending = b"< frame 123 1.000000 AA >< frame 7E8 1.000001 0462F19042 >< frame 123".to_vec();
+        let live = LiveChannel::new(ChannelSettings {
+            mode: FrameFormat::Classical,
+            bitrate: 500_000,
+            data_bitrate: None,
+            timing: Default::default(),
+            listen_only: false,
+        });
+        let callback_live = live.clone();
+        rx_loop(
+            Box::new(CheckedRx { rx, live: live.clone(), received: 0 }),
+            live,
+            0,
+            Arc::new(move |_, _, boundary| assert_eq!(callback_live.pending_rx(), Some(boundary.at))),
+            Arc::new(|_, error, _, _| panic!("Unexpected receive error: {error}")),
+            Arc::new(|_, _| {}),
+        );
+    }
+
     #[test]
     fn tcp_handshake_coalesced_frames_and_disconnect() {
         use std::net::TcpListener;

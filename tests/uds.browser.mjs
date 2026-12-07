@@ -140,8 +140,22 @@ try {
     await page.getByRole("button", { name: "Enable target" }).click();
     await page.getByText("Request ID must be a hexadecimal value", { exact: false }).waitFor();
     await page.locator("#uds-request-id").fill("7E0");
+    await page.locator("#uds-name").fill("Initial ECU");
+    await page.evaluate(() => { window.testUds.holdSave = true; });
     await page.getByRole("button", { name: "Enable target" }).click();
+    await page.waitForFunction(() => window.testUds.releaseSave);
+    await page.locator("#uds-name").fill("Example ECU");
+    await page.evaluate(() => {
+        window.testUds.holdSave = false;
+        window.testUds.releaseSave();
+        delete window.testUds.releaseSave;
+    });
     await page.getByText("Waiting for traffic on these IDs").waitFor();
+    assert.equal(await page.locator("#uds-name").inputValue(), "Example ECU");
+    assert.equal(await page.locator("#uds-save-target").innerText(), "Save target");
+    await page.getByRole("button", { name: "Save target" }).click();
+    assert.equal(await page.evaluate(() => window.testUds.calls.findLast(([command]) => command === "uds_save_target")[1].id), 1);
+    await page.locator("#uds-targets").getByText("Example ECU · vcan0", { exact: true }).waitFor();
     assert.equal(await page.evaluate(() => window.testUds.calls.filter(([cmd]) => cmd === "uds_read").length), 0);
     const editTarget = page.locator("#uds-targets").getByRole("button", { name: "Edit" });
     await editTarget.focus();

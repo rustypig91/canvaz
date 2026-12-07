@@ -149,6 +149,7 @@ export async function setupDiagnostics(channels: () => [number, string][], captu
     let sending = false;
     let traceSelection = 0;
     let projectGeneration = 0;
+    let draftGeneration = 0;
     let draftRevision = 0;
     const panel = el("tab-diagnostics");
     const table = el<HTMLTableSectionElement>("uds-history");
@@ -159,12 +160,15 @@ export async function setupDiagnostics(channels: () => [number, string][], captu
     const filters = ["channel", "target", "service", "result"];
 
     refreshChannels = () => options("uds-channel", channels().map(([id, name]) => [String(id), name]), "Choose a channel");
+    const setEditing = (id: number | null) => {
+        editing = id;
+        el("uds-save-target").textContent = id === null ? "Enable target" : "Save target";
+        el("uds-cancel-edit").hidden = id === null;
+    };
     const resetDraft = () => {
-        ++draftRevision;
-        editing = null;
+        ++draftGeneration;
+        setEditing(null);
         targetForm.reset();
-        el("uds-save-target").textContent = "Enable target";
-        el("uds-cancel-edit").hidden = true;
     };
     newTarget = () => {
         if (editing !== null) resetDraft();
@@ -200,8 +204,8 @@ export async function setupDiagnostics(channels: () => [number, string][], captu
     }
 
     function edit(target: Target) {
-        ++draftRevision;
-        editing = target.id;
+        ++draftGeneration;
+        setEditing(target.id);
         const config = target.config;
         refreshChannels();
         for (const [id, input] of Object.entries({
@@ -211,8 +215,6 @@ export async function setupDiagnostics(channels: () => [number, string][], captu
             "uds-p2": config.timing.p2_ms, "uds-p2-star": config.timing.p2_star_ms, "uds-n-cr": config.timing.n_cr_ms,
             "uds-overall": config.timing.overall_ms, "uds-padding": config.timing.padding === null ? "" : hex(config.timing.padding),
         })) field(id).value = String(input);
-        el("uds-save-target").textContent = "Save target";
-        el("uds-cancel-edit").hidden = false;
         el("uds-name").focus();
     }
 
@@ -460,6 +462,7 @@ export async function setupDiagnostics(channels: () => [number, string][], captu
         event.preventDefault();
         if (saving) return;
         const generation = projectGeneration;
+        const draft = draftGeneration;
         const revision = draftRevision;
         const targetId = editing;
         saving = true;
@@ -476,9 +479,8 @@ export async function setupDiagnostics(channels: () => [number, string][], captu
             };
             const id = await invoke<number>("uds_save_target", { id: targetId, config });
             if (generation !== projectGeneration) return;
-            if (revision !== draftRevision) {
-                // An endpoint change replaces the target and its history identity.
-                if (targetId !== null && editing === targetId) editing = id;
+            if (draft !== draftGeneration || revision !== draftRevision) {
+                if (draft === draftGeneration || (targetId !== null && editing === targetId)) setEditing(id);
                 return;
             }
             resetDraft();

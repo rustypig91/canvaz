@@ -415,6 +415,10 @@ pub trait RxHandle: Send + 'static {
     fn receive_timed(&mut self, timeout_ms: u64) -> Result<Option<(CanFrame, Instant)>, String> {
         Ok(self.receive(timeout_ms)?.map(|frame| (frame, Instant::now())))
     }
+    /// Oldest receive time among complete messages already buffered by the backend.
+    fn buffered_receive_at(&self) -> Option<Instant> {
+        None
+    }
     /// Controller status (error counters, bus state), polled ~1/s by the RX
     /// loop. Default: not supported by this backend.
     fn poll_status(&mut self) -> Option<BusStatus> {
@@ -935,12 +939,12 @@ fn rx_loop(
     on_status: Arc<dyn Fn(u8, BusStatus) + Send + Sync>,
 ) {
     let mut last_status_poll = Instant::now();
+    *live.pending_rx.lock().unwrap() = rx.buffered_receive_at();
     while !live.stop.load(Ordering::Acquire) {
         match rx.receive_timed(50) {
             Ok(Some((frame, at))) => {
                 *live.pending_rx.lock().unwrap() = Some(at);
                 on_rx(channel, frame, FrameBoundary { instance: live.instance, at, diagnostic: None, send_started: None });
-                *live.pending_rx.lock().unwrap() = None;
             }
             Ok(None) => {}
             Err(e) => {
@@ -952,6 +956,8 @@ fn rx_loop(
                 break;
             }
         }
+        // A later frame from the same socket read may already be available.
+        *live.pending_rx.lock().unwrap() = rx.buffered_receive_at();
         // receive() returns at least every 50 ms, so this fires close to the
         // intended cadence even on a quiet bus.
         if last_status_poll.elapsed() >= STATUS_POLL_INTERVAL {
@@ -961,6 +967,7 @@ fn rx_loop(
             }
         }
     }
+    *live.pending_rx.lock().unwrap() = None;
     rx.close();
 }
 
