@@ -360,6 +360,15 @@ try {
     await sent.waitFor();
     await rawSend.click();
     await rawRow.getByText("Sent ×2", { exact: true }).waitFor();
+    await page.getByRole("tab", { name: "Transmit" }).click();
+    const rawTransmitButton = page.locator('.sim-group[data-sim-key^="raw::"] .sim-send-once');
+    await page.evaluate(() => { window.failSend = true; });
+    await rawTransmitButton.click();
+    await rawRow.getByText("Failed", { exact: true }).waitFor({ timeout: 5000 });
+    await page.evaluate(() => { window.failSend = false; });
+    await page.getByRole("tab", { name: "Plot" }).click();
+    await rawSend.click();
+    await sent.waitFor();
     await page.evaluate(() => { window.failSend = true; });
     const positionBeforeError = await rawSend.boundingBox();
     await rawSend.click();
@@ -413,6 +422,7 @@ try {
     await page.evaluate(() => { window.deferSend = true; });
     await transmitButton.click();
     await transmitFeedback.getByText("Sending…", { exact: true }).waitFor();
+    await rawRow.getByText("Sending…", { exact: true }).waitFor();
     assert.equal(await transmitButton.isDisabled(), true);
     await transmitButton.dispatchEvent("click");
     await page.getByRole("tab", { name: "Trace" }).click();

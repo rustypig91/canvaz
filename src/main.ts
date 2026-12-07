@@ -3392,7 +3392,14 @@ type SimEntry = SimMessageEntry | SimRawEntry;
 
 const simEntries = new Map<string, SimEntry>();
 const quickSendRows = new Map<string, HTMLElement>();
-const pendingSimSends = new Set<string>();
+interface SimSendFeedback {
+    pending: boolean;
+    showProgress: boolean;
+    result?: "sent" | "error";
+    count: number;
+    clearTimer?: ReturnType<typeof setTimeout>;
+}
+const simSendFeedback = new Map<string, SimSendFeedback>();
 let rawEntryCounter = 0;
 // Message sim entries are keyed by a unique instance id (not by message id) so the
 // same message can be simulated multiple times concurrently.
@@ -3438,7 +3445,7 @@ function simFormatControls(entry: SimEntry): string {
     ${bytes !== undefined ? `<span class="label-muted">${bytes} bytes</span>` : ""}`;
 }
 
-function createSimEntryEl(key: string, entry: SimEntry, previous?: HTMLElement): HTMLElement {
+function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
     const el = document.createElement("div");
     el.className = "sim-group";
     el.dataset.simKey = key;
@@ -3759,26 +3766,21 @@ function createSimEntryEl(key: string, entry: SimEntry, previous?: HTMLElement):
         scheduleAutoSave("sim name changed");
     });
     nameInput.addEventListener("blur", () => { nameInput.value = entry.name ?? ""; });
-    const sendControl = el.querySelector<HTMLElement>(".send-once-control")!;
-    const previousSendControl = previous?.querySelector<HTMLElement>(".send-once-control");
-    if (previousSendControl) {
-        // A pending send and its result timer still reference this control.
-        sendControl.replaceWith(previousSendControl);
-    } else {
-        bindSimSendOnce(key, el.querySelector<HTMLButtonElement>(".sim-send-once")!,
-            el.querySelector<HTMLElement>(".send-once-feedback")!);
-    }
+    bindSimSendOnce(key, el.querySelector<HTMLButtonElement>(".sim-send-once")!,
+        el.querySelector<HTMLElement>(".send-once-feedback")!);
     el.querySelector<HTMLSelectElement>(".sim-format-sel")!.addEventListener("change", async e => {
         entry.format = (e.target as HTMLSelectElement).value === "fd" ? "fd" : "classical";
         if (entry.format === "classical") {
             entry.brs = false;
-            if (entry.kind === "raw" && (entry.dlc > 8 || !FD_LENGTHS.includes(entry.dlc))) {
+            // Require an explicit length before replacing an active or armed payload.
+            if (entry.kind === "raw" && !entry.running && entry.periodicHandle === null &&
+                (entry.dlc > 8 || !FD_LENGTHS.includes(entry.dlc))) {
                 entry.dlc = 8;
             }
         } else if (entry.kind === "raw" && entry.data.length < 64) {
             entry.data = Array.from({ length: 64 }, (_, i) => entry.data[i] ?? 0);
         }
-        const replacement = createSimEntryEl(key, entry, el);
+        const replacement = createSimEntryEl(key, entry);
         el.replaceWith(replacement);
         replacement.querySelector<HTMLSelectElement>(".sim-format-sel")!.focus();
         updateSimTxStatus();
@@ -3819,11 +3821,9 @@ function simSendOnceControl(buttonClass = "sim-send-once"): string {
 
 function renderSimEntries() {
     const container = document.getElementById("sim-entries")!;
-    const previousRows = new Map(Array.from(container.querySelectorAll<HTMLElement>("[data-sim-key]"),
-        row => [row.dataset.simKey, row]));
     const rows = document.createDocumentFragment();
     for (const [key, entry] of simEntries) {
-        rows.appendChild(createSimEntryEl(key, entry, previousRows.get(key)));
+        rows.appendChild(createSimEntryEl(key, entry));
     }
     container.replaceChildren(rows);
     updateQuickSend();
@@ -3861,47 +3861,52 @@ function createQuickSendRow(key: string): HTMLElement {
     return row;
 }
 
+function renderSimSendFeedback(button: HTMLButtonElement, feedback: HTMLElement, state?: SimSendFeedback) {
+    if (state?.pending) button.setAttribute("aria-disabled", "true");
+    else button.removeAttribute("aria-disabled");
+    const result = state?.showProgress ? undefined : state?.result;
+    if (result) feedback.dataset.result = result;
+    else delete feedback.dataset.result;
+    let text = state?.showProgress ? "Sending…" : result === "sent" ? "Sent" : result === "error" ? "Failed" : "";
+    if (result && state && state.count > 1) text += ` ×${state.count}`;
+    if (feedback.textContent !== text) feedback.textContent = text;
+}
+
 function bindSimSendOnce(key: string, button: HTMLButtonElement, feedback: HTMLElement) {
     button.dataset.sendOnceKey = key;
-    if (pendingSimSends.has(key)) button.setAttribute("aria-disabled", "true");
-    const updatePending = (pending: boolean) => {
+    const initialState = simSendFeedback.get(key);
+    if (initialState) renderSimSendFeedback(button, feedback, initialState);
+    const updateControls = () => {
+        const state = simSendFeedback.get(key);
         document.querySelectorAll<HTMLButtonElement>(`[data-send-once-key="${key}"]`).forEach(control => {
-            if (pending) control.setAttribute("aria-disabled", "true");
-            else control.removeAttribute("aria-disabled");
+            renderSimSendFeedback(control, control.nextElementSibling as HTMLElement, state);
         });
     };
-    let feedbackTimer: ReturnType<typeof setTimeout>;
-    let lastResult: "sent" | "error" | undefined;
-    let streak = 0;
     button.addEventListener("click", async () => {
-        if (button.disabled || pendingSimSends.has(key)) return;
-        clearTimeout(feedbackTimer);
-        pendingSimSends.add(key);
-        updatePending(true);
+        const state = simSendFeedback.get(key) ?? { pending: false, showProgress: false, count: 0 };
+        if (button.disabled || state.pending) return;
+        clearTimeout(state.clearTimer);
+        state.pending = true;
+        simSendFeedback.set(key, state);
+        updateControls();
         const progressTimer = setTimeout(() => {
-            delete feedback.dataset.result;
-            feedback.textContent = "Sending…";
+            state.showProgress = true;
+            updateControls();
         }, 200);
-        let error: string;
         try {
-            error = await sendSimOnce(key);
+            const result = await sendSimOnce(key) ? "error" : "sent";
+            state.count = state.result === result ? state.count + 1 : 1;
+            state.result = result;
         } finally {
             clearTimeout(progressTimer);
-            pendingSimSends.delete(key);
-            updatePending(false);
+            state.pending = false;
+            state.showProgress = false;
+            state.clearTimer = setTimeout(() => {
+                simSendFeedback.delete(key);
+                updateControls();
+            }, 2500);
+            updateControls();
         }
-        const result = error ? "error" : "sent";
-        const label = error ? "Failed" : "Sent";
-        streak = lastResult === result ? streak + 1 : 1;
-        lastResult = result;
-        feedback.textContent = streak > 1 ? `${label} ×${streak}` : label;
-        feedback.dataset.result = result;
-        feedbackTimer = setTimeout(() => {
-            lastResult = undefined;
-            streak = 0;
-            feedback.textContent = "";
-            delete feedback.dataset.result;
-        }, 2500);
     });
 }
 
@@ -4927,7 +4932,7 @@ function reconcileSimMessages(handle: number) {
         }
         entry.signals = msg.signals.map(s => ({ def: s, value: prevValues.get(s.name) ?? simDefaultValue(s), gen: prevGens.get(s.name) ?? null }));
         const row = simContainer.querySelector<HTMLElement>(`[data-sim-key="${key}"]`);
-        row?.replaceWith(createSimEntryEl(key, entry, row));
+        row?.replaceWith(createSimEntryEl(key, entry));
     }
     updateQuickSend();
 }
