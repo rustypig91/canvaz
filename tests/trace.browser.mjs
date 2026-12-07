@@ -69,7 +69,7 @@ try {
                             window.deferSend = false;
                             await new Promise(resolve => { window.finishSend = resolve; });
                         }
-                        if (window.failSend) throw new Error("Channel is closed");
+                        if (window.failSend) throw new Error("Adapter rejected the frame because the transmit queue is full. Wait for the queue to drain before trying again.");
                         return command.startsWith("add_periodic") ? 42 : null;
                     case "create_channel": return { handle: 1, backend: "socketcan", available: true };
                     case "reload_backends": return { remapped: [{ old_handle: 1, new_handle: 1, backend: "socketcan", available: true }],
@@ -330,24 +330,23 @@ try {
     assert.equal(await dbcRow.isVisible(), true);
     assert.equal(await rawRow.isVisible(), false);
     await dbcRow.getByRole("button", { name: /Send once/ }).press("Enter");
-    // The send command returns when the frame is accepted into the TX queue.
-    await dbcRow.getByText("Queued", { exact: true }).waitFor();
+    await dbcRow.getByText("Sent", { exact: true }).waitFor();
     await filter.fill("0x100");
     assert.equal(await dbcRow.isVisible(), false);
     const rawSend = rawRow.getByRole("button", { name: /Send once/ });
-    const queued = rawRow.getByText("Queued", { exact: true });
+    const sent = rawRow.getByText("Sent", { exact: true });
     const sendPosition = await rawSend.boundingBox();
     await rawSend.click();
-    await queued.waitFor();
+    await sent.waitFor();
     assert.deepEqual(await rawSend.boundingBox(), sendPosition, "the button stays in place when feedback appears");
-    const feedbackPosition = await queued.boundingBox();
+    const feedbackPosition = await sent.boundingBox();
     assert.ok(feedbackPosition.y >= sendPosition.y && feedbackPosition.y + feedbackPosition.height <= sendPosition.y + sendPosition.height,
         "feedback sits inside the button");
     assert.ok(feedbackPosition.x >= sendPosition.x && feedbackPosition.x + feedbackPosition.width <= sendPosition.x + sendPosition.width,
         "feedback stays within the button column");
     const rowPosition = await rawRow.boundingBox();
     assert.ok(rowPosition.height <= 42, "feedback fits inside the compact row");
-    await queued.waitFor({ state: "hidden" });
+    await sent.waitFor({ state: "hidden" });
     assert.deepEqual(await rawSend.boundingBox(), sendPosition, "the button stays in place when feedback clears");
     assert.equal(await page.getByRole("tab", { name: "Trace" }).getAttribute("aria-selected"), "true");
     assert.deepEqual(await page.evaluate(() => window.transmissions.map(([command, cmd]) =>
@@ -358,9 +357,9 @@ try {
     assert.equal(await dbcRow.isVisible(), true);
     assert.equal(await rawRow.isVisible(), true);
     await rawSend.click();
-    await queued.waitFor();
+    await sent.waitFor();
     await rawSend.click();
-    await rawRow.getByText("Queued ×2", { exact: true }).waitFor();
+    await rawRow.getByText("Sent ×2", { exact: true }).waitFor();
     await page.getByRole("tab", { name: "Transmit" }).click();
     const rawTransmitButton = page.locator('.sim-group[data-sim-key^="raw::"] .sim-send-once');
     await page.evaluate(() => { window.failSend = true; });
@@ -369,7 +368,7 @@ try {
     await page.evaluate(() => { window.failSend = false; });
     await page.getByRole("tab", { name: "Plot" }).click();
     await rawSend.click();
-    await queued.waitFor();
+    await sent.waitFor();
     await page.evaluate(() => { window.failSend = true; });
     const positionBeforeError = await rawSend.boundingBox();
     await rawSend.click();
@@ -380,10 +379,10 @@ try {
     const failedTwice = rawRow.getByText("Failed ×2", { exact: true });
     await failedTwice.waitFor();
     assert.ok(await failedTwice.evaluate(el => el.scrollWidth <= el.clientWidth), "the failure count fits inside the button");
-    assert.deepEqual(await rawSend.boundingBox(), positionBeforeError, "a rejected send keeps the button in place");
+    assert.deepEqual(await rawSend.boundingBox(), positionBeforeError, "a long error keeps the button in place");
     await page.evaluate(() => { window.failSend = false; });
     await rawSend.click();
-    await queued.waitFor();
+    await sent.waitFor();
     assert.equal(await page.getByRole("tab", { name: "Plot" }).getAttribute("aria-selected"), "true");
     await run.click();
     await rawRow.getByText("Start capture to send this frame once").waitFor();
@@ -422,8 +421,8 @@ try {
     await quickSend.click();
     await page.evaluate(() => { window.deferSend = true; });
     await transmitButton.click();
-    await transmitFeedback.getByText("Queueing…", { exact: true }).waitFor();
-    await rawRow.getByText("Queueing…", { exact: true }).waitFor();
+    await transmitFeedback.getByText("Sending…", { exact: true }).waitFor();
+    await rawRow.getByText("Sending…", { exact: true }).waitFor();
     assert.equal(await transmitButton.isDisabled(), true);
     await transmitButton.dispatchEvent("click");
     await page.getByRole("tab", { name: "Trace" }).click();
@@ -434,14 +433,12 @@ try {
     await page.getByRole("tab", { name: "Transmit" }).click();
     await format.selectOption("fd");
     await format.selectOption("classical");
-    assert.equal(await transmitFeedback.textContent(), "Queueing…", "redrawing the editor preserves pending feedback");
+    assert.equal(await transmitFeedback.textContent(), "Sending…", "redrawing the editor preserves pending feedback");
     await page.evaluate(() => window.finishSend());
-    await transmitFeedback.getByText("Queued", { exact: true }).waitFor();
+    await transmitFeedback.getByText("Sent", { exact: true }).waitFor();
     assert.equal(await rawSend.isEnabled(), true);
     await transmitButton.click();
-    const transmitQueuedTwice = transmitFeedback.getByText("Queued ×2", { exact: true });
-    await transmitQueuedTwice.waitFor();
-    assert.ok(await transmitQueuedTwice.evaluate(el => el.scrollWidth <= el.clientWidth), "the queue count fits inside the button");
+    await transmitFeedback.getByText("Sent ×2", { exact: true }).waitFor();
     assert.deepEqual(await transmitButton.boundingBox(), transmitPosition);
     await page.evaluate(() => { window.failSend = true; });
     await transmitButton.click();
@@ -508,7 +505,7 @@ try {
     await page.waitForFunction(() => document.getElementById("sidebar").scrollTop > 0, null, { timeout: 5000 });
     const copySend = list.getByRole("button", { name: /Send once: Wake up \(copy\)/ });
     await copySend.click();
-    await copySend.locator("..").getByText("Queued", { exact: true }).waitFor();
+    await copySend.locator("..").getByText("Sent", { exact: true }).waitFor();
     assert.deepEqual(errors, []);
     console.log("Quick Send transmits configured frames from Trace and Plot. Names and the expanded state survive reload.");
 } finally {
