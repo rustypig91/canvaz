@@ -267,6 +267,17 @@ try {
     await frame(20500).click();
     await frame(20500).click();
     assert.equal(Number(await retainedMax.textContent()), 500);
+
+    // Expand all snapshots ranges for offscreen frames at the time of the click.
+    await page.locator("#btn-pause-view").click();
+    await waitForFrame(20504);
+    assert.equal(await frame(20408).count(), 0);
+    await page.locator("#btn-trace-expand-all").click();
+    await page.evaluate(() => window.addFrames(2, { value: 1500 }));
+    await waitForFrame(20506);
+    await scrollTo(0.8);
+    const offscreenMax = page.locator('tr[data-sequence="20408"] + tr[data-expand] .te-max');
+    assert.equal(Number(await offscreenMax.textContent()), 1000);
     assert.deepEqual(errors, []);
     console.log(`All frames mounts ${initialMount} rows for 10,000 captured frames. Trace hover stays stable through live updates.`);
 } finally {

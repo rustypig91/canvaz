@@ -623,8 +623,9 @@ test("Trace closes expanded details when the latest FD frame is filtered out or 
             querySelector: () => null,
             after(expansion) { this.nextElementSibling = expansion; },
         };
-        const ctx = harness(["expandTraceRow", "updateTraceRowEl"], {
+        const ctx = harness(["expandTraceRow", "traceSignalRanges", "updateTraceRowEl"], {
             traceRowDecoded: new WeakMap(),
+            signalMinValues: new Map(), signalMaxValues: new Map(),
             traceRowVisible: (_handle, _id, bytes) => bytes[63] === 0xAB,
             visibleTraceCols: () => [],
             document: { createElement: () => ({ dataset: {}, appendChild() {}, querySelectorAll: () => [] }) },
@@ -692,7 +693,7 @@ test("Trace expansion uses the definition that decoded the row's signals", () =>
     ] };
     const replacement = { id: 0, signals: [{ name: "ReplacementSignal" }] };
     const channel = { dbc: { messages: { 0: message } }, config: {} };
-    const ctx = harness(["buildTraceRow", "entryFromRow", "expandTraceRow", "dbcMessageFor", "escapeHtml", "enumLabelForRaw"], {
+    const ctx = harness(["buildTraceRow", "entryFromRow", "expandTraceRow", "traceSignalRanges", "dbcMessageFor", "escapeHtml", "enumLabelForRaw"], {
         channels: new Map([[1, channel]]), traceEntryRows: new WeakMap(), traceRowDecoded: new WeakMap(),
         traceRowVisible: () => true, visibleTraceCols: () => [],
         plotKey: () => "signal", signalMinValues: new Map(), signalMaxValues: new Map(),
@@ -1193,7 +1194,7 @@ test("Append Trace retains expanded frames across delayed batches and refreshes"
     const append = (...sequences) => ctx.appendTraceEntries(sequences.map(sequence => ({ sequence, canId: sequence })));
     append(3, 4);
     const expanded = ctx.traceLocalBuffer[0];
-    ctx.traceAppendExpanded.set(expanded, null);
+    ctx.traceAppendExpanded.set(expanded, []);
     append(1, 2);
     assert.deepEqual(Array.from(ctx.traceLocalBuffer, e => e.sequence), [4, 3, 2]);
 

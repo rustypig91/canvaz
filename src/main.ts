@@ -5824,7 +5824,7 @@ let tracePendingAppend: TraceEntry[] = [];
 let traceAppendVisible: TraceEntry[] = [];
 let traceAppendOffsets = [0];
 type TraceSignalRange = [min: number | undefined, max: number | undefined];
-const traceAppendExpanded = new Map<TraceEntry, TraceSignalRange[] | null>();
+const traceAppendExpanded = new Map<TraceEntry, TraceSignalRange[]>();
 const traceAppendRows = new Map<TraceEntry, HTMLTableRowElement>();
 let traceAppendRaf: number | null = null;
 
@@ -6623,7 +6623,8 @@ function renderAppendTraceViewport(requestedScrollTop?: number) {
             tbody.insertBefore(row, next);
             if (details) tbody.insertBefore(details, next);
         }
-        if (traceAppendExpanded.has(entry)) expandTraceRow(row, entry);
+        const ranges = traceAppendExpanded.get(entry);
+        if (ranges) expandTraceRow(row, ranges);
         else if (details) collapseTraceRow(row, details);
         next = row.nextElementSibling;
         if ((next as HTMLTableRowElement | null)?.dataset.expand) next = next!.nextElementSibling;
@@ -7613,9 +7614,20 @@ async function toggleTracePlot(sigRow: HTMLTableRowElement, handle: number, msgI
     }
 }
 
+function traceSignalRanges(handle: number, msg: DbcMessage, dbcRevision?: number): TraceSignalRange[] {
+    const snapshot = viewPaused ? sidebarSnapshot : null;
+    const min = snapshot?.min ?? signalMinValues;
+    const max = snapshot?.max ?? signalMaxValues;
+    return msg.signals.map(sig => {
+        // J1939 senders share the range for the decoded DBC message.
+        const key = plotKey(handle, msg.key ?? msg.id, sig.name, dbcRevision);
+        return [min.get(key), max.get(key)];
+    });
+}
+
 // Build and insert the signal-detail expansion under a trace row. No-op when
 // the row has no DBC match or is already expanded.
-function expandTraceRow(tr: HTMLTableRowElement, appendEntry?: TraceEntry) {
+function expandTraceRow(tr: HTMLTableRowElement, savedRanges?: TraceSignalRange[]) {
     if (!tr.classList.contains("dbc-match") || tr.classList.contains("trace-row-expanded")) return;
 
     const decoded = traceRowDecoded.get(tr);
@@ -7638,23 +7650,12 @@ function expandTraceRow(tr: HTMLTableRowElement, appendEntry?: TraceEntry) {
         + (hasEnums ? '<th>Name</th>' : '')
         + '<th class="te-fill"></th>'
         + '</tr></thead><tbody>';
-    const snapshot = viewPaused ? sidebarSnapshot : null;
-    // Keep an open historical expansion's ranges when its DOM rows are recycled.
-    const savedRanges = appendEntry ? traceAppendExpanded.get(appendEntry) : null;
-    const newRanges: TraceSignalRange[] | null = appendEntry && !savedRanges ? [] : null;
+    const ranges = savedRanges ?? traceSignalRanges(trHandle, msg, decoded.dbcRevision);
     for (let i = 0; i < msg.signals.length; i++) {
         const sig = msg.signals[i];
         // Null pairs mark signals of a multiplexer group not active in this frame.
         const hasVal = 2 * i + 1 < vals.length && vals[2 * i] != null;
-        // DBC message id, not the wire id — matches the keys written by
-        // onCanFrameBatch (J1939 wire ids embed the sender's address).
-        let range = savedRanges?.[i];
-        if (!range) {
-            const key = plotKey(trHandle, msg.key ?? msg.id, sig.name, decoded.dbcRevision);
-            range = [(snapshot?.min ?? signalMinValues).get(key), (snapshot?.max ?? signalMaxValues).get(key)];
-            newRanges?.push(range);
-        }
-        const [mn, mx] = range;
+        const [mn, mx] = ranges[i];
         const fmt = (v: number | undefined) => v !== undefined ? formatSigValue(v, "") : "—";
         const rawTip = (v: number | undefined) => v !== undefined ? ` data-tip="Raw: ${physToRaw(sig, v)}"` : "";
         const name = escapeHtml(sig.name);
@@ -7668,7 +7669,6 @@ function expandTraceRow(tr: HTMLTableRowElement, appendEntry?: TraceEntry) {
             + '<td class="te-fill"></td>'
             + `</tr>`;
     }
-    if (appendEntry && newRanges) traceAppendExpanded.set(appendEntry, newRanges);
     html += '</tbody></table>';
     td.innerHTML = html;
     expandTr.appendChild(td);
@@ -7757,8 +7757,24 @@ function setAllAppendDetails(expanded: boolean) {
     const anchor = traceAppendIndexAt(scrollTop);
     const offsetInFrame = scrollTop - traceAppendOffsets[anchor];
     if (expanded) {
+        // Snapshot offscreen and visible frames together. Frames sharing a
+        // decoded message and capture context can reuse the same ranges.
+        const rangesByMessage = new Map<DbcMessage, Map<string, TraceSignalRange[]>>();
         for (const entry of traceAppendVisible) {
-            if (entry.dbcMessage && entry.messageName && !traceAppendExpanded.has(entry)) traceAppendExpanded.set(entry, null);
+            const { dbcMessage, dbcRevision, channelHandle } = entry;
+            if (!dbcMessage || !entry.messageName || traceAppendExpanded.has(entry)) continue;
+            let byContext = rangesByMessage.get(dbcMessage);
+            if (!byContext) {
+                byContext = new Map();
+                rangesByMessage.set(dbcMessage, byContext);
+            }
+            const context = `${channelHandle}:${dbcRevision ?? ""}`;
+            let ranges = byContext.get(context);
+            if (!ranges) {
+                ranges = traceSignalRanges(channelHandle, dbcMessage, dbcRevision);
+                byContext.set(context, ranges);
+            }
+            traceAppendExpanded.set(entry, ranges);
         }
     } else {
         traceAppendExpanded.clear();
@@ -7864,7 +7880,9 @@ function setupTrace() {
         if (traceMode === "append") {
             const entry = traceAppendVisible[Number(tr.dataset.traceIndex)];
             if (!entry?.dbcMessage) return;
-            if (!traceAppendExpanded.delete(entry)) traceAppendExpanded.set(entry, null);
+            if (!traceAppendExpanded.delete(entry)) {
+                traceAppendExpanded.set(entry, traceSignalRanges(entry.channelHandle, entry.dbcMessage, entry.dbcRevision));
+            }
             updateTraceAppendOffsets();
             renderAppendTraceViewport();
             return;
