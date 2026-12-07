@@ -529,11 +529,12 @@ fn passive_pairing_checks_echoed_identifiers_and_block_counters() {
     bus.uds.open(1, live.clone());
     bus.uds.save_target(None, target.clone(), "CAN".into()).unwrap();
 
-    let cases: [(&[u8], &[u8], &[u8]); 4] = [
+    let cases: [(&[u8], &[u8], &[u8]); 5] = [
         (&[3, 0x24, 0xf1, 0x90], &[4, 0x64, 0xf1, 0x91, 0x01], &[4, 0x64, 0xf1, 0x90, 0x01]),
         (&[4, 0x2e, 0xf1, 0x90, 0x41], &[3, 0x6e, 0xf1, 0x91], &[3, 0x6e, 0xf1, 0x90]),
         (&[4, 0x2f, 0xf1, 0x90, 0x00], &[4, 0x6f, 0xf1, 0x91, 0x00], &[4, 0x6f, 0xf1, 0x90, 0x00]),
         (&[3, 0x36, 0x02, 0x41], &[2, 0x76, 0x01], &[2, 0x76, 0x02]),
+        (&[2, 0x85, 0x01], &[2, 0xc5, 0x02], &[2, 0xc5, 0x01]),
     ];
     for (index, (request, wrong_reply, reply)) in cases.into_iter().enumerate() {
         let at = 1 + index as u64 * 3;
@@ -573,6 +574,13 @@ fn a_suppressed_positive_response_leaves_a_later_service_pairable() {
     let snapshot = bus.snapshot();
     assert_eq!(snapshot["history"][0]["request_id"], snapshot["history"][1]["id"]);
     assert_eq!(snapshot["history"][1]["pairing"], "matched");
+
+    bus.input(1, live.instance, 1300, &target, false, &[2, 0x85, 0x81]);
+    bus.input(1, live.instance, 1310, &target, false, &[3, 0x22, 0xf1, 0x90]);
+    bus.input(1, live.instance, 1320, &target, true, DID_REPLY);
+    let snapshot = bus.snapshot();
+    assert_eq!(snapshot["history"][0]["request_id"], snapshot["history"][1]["id"]);
+    assert_eq!(snapshot["history"][2]["pairing"], "suppressed");
 }
 
 #[test]

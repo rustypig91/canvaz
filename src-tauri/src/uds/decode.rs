@@ -230,8 +230,12 @@ pub(super) fn matches_service(sid: u8, reply: &[u8]) -> bool {
     }
 }
 
+fn has_echoed_subfunction(sid: u8) -> bool {
+    matches!(sid, 0x10 | 0x11 | 0x19 | 0x27 | 0x28 | 0x31 | 0x3e | 0x85)
+}
+
 pub(super) fn suppresses_positive_response(request: &[u8]) -> bool {
-    matches!(request, [0x10 | 0x11 | 0x19 | 0x27 | 0x28 | 0x31 | 0x3e, sub, ..] if sub & 0x80 != 0)
+    matches!(request, [sid, sub, ..] if has_echoed_subfunction(*sid) && sub & 0x80 != 0)
 }
 
 pub(super) fn relates(request: &[u8], reply: &[u8]) -> bool {
@@ -249,7 +253,7 @@ pub(super) fn relates(request: &[u8], reply: &[u8]) -> bool {
         0x31 => matches!((parameters, echo), ([sub, high, low, ..], [echo_sub, echo_high, echo_low, ..])
             if sub & 0x7f == *echo_sub && high == echo_high && low == echo_low),
         0x36 => parameters.first().is_some_and(|counter| echo.first() == Some(counter)),
-        0x10 | 0x11 | 0x19 | 0x27 | 0x28 | 0x3e => {
+        sid if has_echoed_subfunction(sid) => {
             matches!((parameters.first(), echo.first()), (Some(sub), Some(echo_sub)) if sub & 0x7f == *echo_sub)
         }
         _ => true,
