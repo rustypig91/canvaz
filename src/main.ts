@@ -193,6 +193,7 @@ interface Channel {
 interface ChannelErrorEvent { channel_handle: number; open_attempt?: number; error: string; fatal: boolean; }
 // One simulated message instance; the same message can appear multiple times.
 interface SimMessageConfig {
+    name?: string;
     format?: FrameFormat | null;
     brs?: boolean;
     channel: string; message_id: number; message_is_extended?: boolean; period_ms: number; running?: boolean;
@@ -201,6 +202,7 @@ interface SimMessageConfig {
 }
 
 interface SimRawFrameConfig {
+    name?: string;
     format?: FrameFormat | null;
     brs?: boolean;
     channel: string; can_id: number; is_extended: boolean;
@@ -2123,9 +2125,9 @@ function updateChannelInterfaceInDialog(backend: string, name: string, capabilit
         ?? (remote ? "Timing is configured by the server. CAN FD requires a Socketcand server and bus with FD support."
             : virtual ? "Virtual interface. Timing is managed by the operating system." : "");
     document.getElementById("label-listen-only")!.textContent = remote
-        ? "Receive only · Send and Simulate disabled, server ACK settings unchanged"
-        : virtual ? "Receive only · Send and Simulate disabled"
-            : "Silent · no ACKs or error flags, Send and Simulate disabled";
+        ? "Receive only · sending disabled, server ACK settings unchanged"
+        : virtual ? "Receive only · sending disabled"
+            : "Silent · no ACKs or error flags, sending disabled";
     updateChannelTimingInDialog();
 }
 
@@ -3329,7 +3331,7 @@ function isWaveformGen(g: SimGen | null | undefined): boolean {
     return !!g && (g.mode === "ramp" || g.mode === "sine" || g.mode === "toggle");
 }
 
-// ── Simulate tab ──────────────────────────────────────────────────────────────
+// ── Transmit tab ──────────────────────────────────────────────────────────────
 
 // Per-signal value generator, mirroring the backend's serde wire format
 // (internally tagged on "mode"). Waveforms carry min/max/period_ms; checksum
@@ -3349,6 +3351,7 @@ interface SimMessageEntry {
     channel: number;
     messageId: number;
     messageName: string;
+    name?: string;
     dbcFormat?: DbcFrameFormat;
     dlc: number;
     signals: { def: DbcSignal; value: number; gen: SimGen | null }[];
@@ -3367,6 +3370,7 @@ interface SimRawEntry {
     format: FrameFormat;
     brs: boolean;
     kind: "raw";
+    name?: string;
     channel: number;
     // Stable persisted id retained while a duplicate/offline channel has no
     // frontend handle yet. Cleared once hardware refresh registers it.
@@ -3387,6 +3391,7 @@ interface SimRawEntry {
 type SimEntry = SimMessageEntry | SimRawEntry;
 
 const simEntries = new Map<string, SimEntry>();
+const quickSendRows = new Map<string, HTMLElement>();
 let rawEntryCounter = 0;
 // Message sim entries are keyed by a unique instance id (not by message id) so the
 // same message can be simulated multiple times concurrently.
@@ -3464,12 +3469,14 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
         </div>
         <span class="sim-state" role="status" aria-live="polite"></span>
         <div class="sim-actions">
-          <button class="btn sim-send-once">Send</button>
+          ${simSendOnceControl()}
           <button class="btn sim-toggle">Start</button>
+          <button type="button" class="btn sim-duplicate" title="Copy this entry and open the copy for editing">Duplicate</button>
           <button class="btn btn-icon btn-danger sim-remove" aria-label="Remove simulation entry">✕</button>
         </div>
       </div>
       <div class="sim-group-body${hasEnums ? " has-enums" : ""}">
+        ${simNameField(entry)}
         <div class="sim-raw-data-row">${simFormatControls(entry)}</div>
         ${entry.signals.map((s, i) => {
             const { phys, raw } = normalizeSignalValue(s.def, s.value);
@@ -3624,10 +3631,6 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
                 });
             });
         });
-        el.querySelector(".sim-send-once")!.addEventListener("click", async () => {
-            await sendSimOnce(key);
-        });
-
     } else {
         const idHex = entry.canId.toString(16).toUpperCase().padStart(3, "0");
         const lengths = entry.format === "fd" ? FD_LENGTHS : FD_LENGTHS.slice(0, 9);
@@ -3648,12 +3651,14 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
         </div>
         <span class="sim-state" role="status" aria-live="polite"></span>
         <div class="sim-actions">
-          <button class="btn sim-send-once">Send</button>
+          ${simSendOnceControl()}
           <button class="btn sim-toggle">Start</button>
+          <button type="button" class="btn sim-duplicate" title="Copy this entry and open the copy for editing">Duplicate</button>
           <button class="btn btn-icon btn-danger sim-remove" aria-label="Remove simulation entry">✕</button>
         </div>
       </div>
       <div class="sim-group-body">
+        ${simNameField(entry)}
         <div class="sim-raw-data-row">
           <span class="label-muted">ID</span>
           <input type="text" class="sim-canid-input small-input" aria-label="CAN ID in hexadecimal" value="${idHex}" maxlength="10" placeholder="hex">
@@ -3701,6 +3706,7 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
                 el.querySelector<HTMLInputElement>(".sim-ext-cb")!.checked = true;
             }
             scheduleAutoSave("sim CAN ID changed");
+            updateQuickSend();
             await updateRunningSim(key);
         });
         el.querySelector<HTMLInputElement>(".sim-ext-cb")!.addEventListener("change", async (e) => {
@@ -3712,6 +3718,7 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
             }
             entry.isExtended = cb.checked;
             scheduleAutoSave("sim frame format changed");
+            updateQuickSend();
             await updateRunningSim(key);
         });
         el.querySelector<HTMLSelectElement>(".sim-dlc-sel")!.addEventListener("change", async (e) => {
@@ -3720,8 +3727,8 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
             el.querySelectorAll<HTMLInputElement>(".sim-byte").forEach((inp, i) => {
                 inp.disabled = i >= entry.dlc;
             });
-            await updateRunningSim(key);
             updateSimTxStatus();
+            await updateRunningSim(key);
         });
         el.querySelector<HTMLInputElement>(".sim-period")!.addEventListener("input", async (e) => {
             entry.periodMs = parseInt((e.target as HTMLInputElement).value) || 100;
@@ -3740,22 +3747,34 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
                 inp.value = entry.data[i].toString(16).toUpperCase().padStart(2, "0");
             });
         });
-        el.querySelector(".sim-send-once")!.addEventListener("click", async () => {
-            await sendSimOnce(key);
-        });
     }
 
+    const nameInput = el.querySelector<HTMLInputElement>(".sim-name")!;
+    nameInput.addEventListener("input", () => {
+        const name = nameInput.value.trim() || undefined;
+        if (entry.name === name) return;
+        entry.name = name;
+        updateQuickSend();
+        scheduleAutoSave("sim name changed");
+    });
+    nameInput.addEventListener("blur", () => { nameInput.value = entry.name ?? ""; });
+    bindSimSendOnce(key, el.querySelector<HTMLButtonElement>(".sim-send-once")!,
+        el.querySelector<HTMLElement>(".send-once-feedback")!);
     el.querySelector<HTMLSelectElement>(".sim-format-sel")!.addEventListener("change", async e => {
         entry.format = (e.target as HTMLSelectElement).value === "fd" ? "fd" : "classical";
-        if (entry.format === "classical") entry.brs = false;
-        if (entry.kind === "raw" && entry.format === "fd" && entry.data.length < 64) {
+        if (entry.format === "classical") {
+            entry.brs = false;
+            if (entry.kind === "raw" && (entry.dlc > 8 || !FD_LENGTHS.includes(entry.dlc))) {
+                entry.dlc = 8;
+            }
+        } else if (entry.kind === "raw" && entry.data.length < 64) {
             entry.data = Array.from({ length: 64 }, (_, i) => entry.data[i] ?? 0);
         }
         const replacement = createSimEntryEl(key, entry);
         el.replaceWith(replacement);
         replacement.querySelector<HTMLSelectElement>(".sim-format-sel")!.focus();
-        await updateRunningSim(key);
         updateSimTxStatus();
+        await updateRunningSim(key);
         scheduleAutoSave("sim transmit format changed");
     });
     el.querySelector<HTMLInputElement>(".sim-brs-cb")!.addEventListener("change", async e => {
@@ -3768,6 +3787,7 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
             entry.running || entry.periodicHandle !== null ? await stopSim(key) : await startSim(key);
         } catch { /* stopSim retains the handle and displays the error for retry. */ }
     });
+    el.querySelector(".sim-duplicate")!.addEventListener("click", () => { duplicateSimEntry(entry); });
     el.querySelector(".sim-remove")!.addEventListener("click", async () => {
         try { await removeSimEntry(key); }
         catch { /* Keep the entry visible when backend removal fails. */ }
@@ -3776,12 +3796,148 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
     return el;
 }
 
+function simNameField(entry: SimEntry): string {
+    return `<label class="sim-raw-data-row label-muted">Name
+        <input type="text" class="control sim-name" value="${escapeHtml(entry.name ?? "")}" placeholder="Optional">
+    </label>`;
+}
+
+function simSendOnceControl(buttonClass = "sim-send-once"): string {
+    return `<div class="send-once-control">
+        <button type="button" class="btn ${buttonClass}"><span>Send once</span></button>
+        <span class="send-once-feedback" role="status"></span>
+    </div>`;
+}
+
 function renderSimEntries() {
     const container = document.getElementById("sim-entries")!;
     container.innerHTML = "";
     for (const [key, entry] of simEntries) {
         container.appendChild(createSimEntryEl(key, entry));
     }
+    updateQuickSend();
+}
+
+function setupQuickSend() {
+    const toggle = document.getElementById("btn-quick-send")!;
+    const panel = document.getElementById("quick-send-panel")!;
+    const setExpanded = (expanded: boolean) => {
+        toggle.setAttribute("aria-expanded", String(expanded));
+        panel.hidden = !expanded;
+    };
+    setExpanded(preferences.quickSendExpanded === true);
+    toggle.addEventListener("click", () => {
+        const expanded = panel.hidden === true;
+        setExpanded(expanded);
+        preferences.quickSendExpanded = expanded;
+        savePreferences();
+    });
+    document.getElementById("quick-send-filter")!.addEventListener("input", updateQuickSend);
+}
+
+function createQuickSendRow(key: string): HTMLElement {
+    const row = document.createElement("div");
+    row.className = "quick-send-row";
+    row.innerHTML = `
+        <div class="quick-send-label">
+            <div class="quick-send-name"></div>
+            <div class="quick-send-detail"></div>
+        </div>
+        ${simSendOnceControl("btn-sm quick-send-action")}
+        <div class="quick-send-reason" id="quick-send-reason-${key}"></div>`;
+    bindSimSendOnce(key, row.querySelector<HTMLButtonElement>(".quick-send-action")!,
+        row.querySelector<HTMLElement>(".send-once-feedback")!);
+    return row;
+}
+
+function bindSimSendOnce(key: string, button: HTMLButtonElement, feedback: HTMLElement) {
+    let feedbackTimer: ReturnType<typeof setTimeout>;
+    let lastResult: "sent" | "error" | undefined;
+    let streak = 0;
+    button.addEventListener("click", async () => {
+        if (button.disabled || button.hasAttribute("aria-disabled")) return;
+        clearTimeout(feedbackTimer);
+        button.setAttribute("aria-disabled", "true");
+        delete feedback.dataset.result;
+        delete button.dataset.tip;
+        feedback.textContent = "Sending…";
+        const error = await sendSimOnce(key);
+        button.removeAttribute("aria-disabled");
+        const result = error ? "error" : "sent";
+        const label = error ? "Failed" : "Sent";
+        streak = lastResult === result ? streak + 1 : 1;
+        lastResult = result;
+        feedback.textContent = streak > 1 ? `${label} ×${streak}` : label;
+        feedback.dataset.result = result;
+        if (error) button.dataset.tip = `${feedback.textContent} · ${error}`;
+        else if (streak > 1) button.dataset.tip = feedback.textContent;
+        feedbackTimer = setTimeout(() => {
+            lastResult = undefined;
+            streak = 0;
+            feedback.textContent = "";
+            delete feedback.dataset.result;
+            delete button.dataset.tip;
+        }, 2500);
+    });
+}
+
+function updateQuickSend() {
+    const filter = (document.getElementById("quick-send-filter") as HTMLInputElement).value.trim().toLowerCase();
+    const list = document.getElementById("quick-send-list")!;
+    const empty = document.getElementById("quick-send-empty")!;
+    const stale = new Set(quickSendRows.keys());
+    let anyVisible = false;
+    const updateRow = (key: string, title: string, detail: string, search: string, reason: string) => {
+        stale.delete(key);
+        let row = quickSendRows.get(key);
+        if (!row) {
+            row = createQuickSendRow(key);
+            quickSendRows.set(key, row);
+            list.appendChild(row);
+        }
+        const name = row.querySelector<HTMLElement>(".quick-send-name")!;
+        name.textContent = name.title = title;
+        const meta = row.querySelector<HTMLElement>(".quick-send-detail")!;
+        meta.textContent = meta.title = detail;
+        const button = row.querySelector<HTMLButtonElement>(".quick-send-action")!;
+        button.setAttribute("aria-label", `Send once: ${title}, ${detail}`);
+        button.disabled = !!reason;
+        const reasonEl = row.querySelector<HTMLElement>(".quick-send-reason")!;
+        reasonEl.textContent = reason;
+        if (reason) button.setAttribute("aria-describedby", reasonEl.id);
+        else button.removeAttribute("aria-describedby");
+        row.hidden = !`${title} ${detail} ${search}`.toLowerCase().includes(filter);
+        anyVisible ||= !row.hidden;
+    };
+
+    for (const [key, entry] of simEntries) {
+        const message = entry.kind === "message";
+        const canId = message ? entry.messageId & 0x1FFFFFFF : entry.canId;
+        const id = `0x${canId.toString(16).toUpperCase().padStart(3, "0")}`;
+        const extended = message ? entry.messageId > 0x7FF : entry.isExtended;
+        const channel = !message && entry.pendingChannelId ? entry.pendingChannelId
+            : entry.channel ? channelName(entry.channel) : "Unassigned";
+        const title = entry.name || (message ? entry.messageName : id);
+        const detail = [title === id ? "" : id, extended ? "Ext" : "", channel].filter(Boolean).join(" · ");
+        const state = simEntryStatus(entry);
+        updateRow(key, title, detail, message ? entry.messageName : "", state.reason);
+    }
+
+    for (const [index, entry] of pendingSimMessages.entries()) {
+        const id = `0x${(entry.message_id & 0x1FFFFFFF).toString(16).toUpperCase().padStart(3, "0")}`;
+        const handle = idToHandle(entry.channel);
+        const channel = handle === undefined ? entry.channel : channelName(handle);
+        const title = entry.name?.trim() || id;
+        const detail = title === id ? channel : `${id} · ${channel}`;
+        updateRow(`pending::${index}`, title, detail, "", "DBC message unavailable");
+    }
+
+    for (const key of stale) {
+        quickSendRows.get(key)!.remove();
+        quickSendRows.delete(key);
+    }
+    empty.hidden = anyVisible;
+    empty.textContent = quickSendRows.size ? "No matching entries." : "Add a message or raw frame in Transmit.";
 }
 
 // ── Sim actions ───────────────────────────────────────────────────────────────
@@ -3837,12 +3993,16 @@ function simEntryStatus(entry: SimEntry) {
         detail = "Waiting for capture to start";
     }
     const stopping = entry.running || active;
+    const action: "Start" | "Stop" | "Arm" | "Disarm" | "Retry" =
+        stopping ? (active ? "Stop" : "Disarm") : entry.txError ? "Retry" : appRunning && ch?.open ? "Start" : "Arm";
+    const reason = unavailable || formatError || (busy ? detail || "Transmission update in progress" :
+        !appRunning || !ch?.open ? "Start capture before sending" : "");
     return {
         label, detail, active,
-        action: stopping ? (active ? "Stop" : "Disarm") : entry.txError ? "Retry" : appRunning && ch?.open ? "Start" : "Arm",
+        action,
         toggleDisabled: busy || (!stopping && !!(unavailable || formatError)),
-        sendDisabled: busy || !!(unavailable || formatError) || !appRunning || !ch?.open,
-        reason: unavailable || formatError || (!appRunning || !ch?.open ? "Start capture before sending" : ""),
+        sendDisabled: !!reason,
+        reason,
     };
 }
 
@@ -3854,12 +4014,19 @@ function updateSimEntryStatus(el: HTMLElement, entry: SimEntry) {
     const toggle = el.querySelector<HTMLButtonElement>(".sim-toggle")!;
     toggle.textContent = state.action;
     toggle.disabled = state.toggleDisabled;
-    toggle.title = state.toggleDisabled ? state.reason || state.detail : "";
+    const actionHelp = {
+        Start: "Send this frame repeatedly at the configured interval",
+        Stop: "Stop sending this frame periodically",
+        Arm: "Start periodic transmission when capture starts",
+        Disarm: "Cancel the scheduled start of periodic transmission",
+        Retry: "Retry starting periodic transmission",
+    };
+    toggle.title = state.toggleDisabled ? state.reason || state.detail : actionHelp[state.action];
     toggle.classList.toggle("btn-primary", state.action === "Start");
     toggle.classList.toggle("running", state.active);
     const send = el.querySelector<HTMLButtonElement>(".sim-send-once")!;
     send.disabled = state.sendDisabled;
-    send.title = state.sendDisabled ? state.reason || state.detail : "Send one frame";
+    send.title = state.reason || "Send one frame";
     el.querySelector<HTMLButtonElement>(".sim-remove")!.disabled = !!(entry.pendingStarts || entry.pendingStops);
 }
 
@@ -3873,6 +4040,7 @@ function updateSimTxStatus() {
         const row = document.querySelector<HTMLElement>(`[data-sim-key="${key}"]`);
         if (row) updateSimEntryStatus(row, entry);
     }
+    updateQuickSend();
     const el = document.getElementById("sim-tx-status")!;
     const active = [...simEntries.values()].filter(e => e.periodicHandle !== null);
     if (active.length === 0) {
@@ -3920,6 +4088,7 @@ function addSimMessage(handle: number, msg: DbcMessage) {
     };
     simEntries.set(key, entry);
     document.getElementById("sim-entries")!.appendChild(createSimEntryEl(key, entry));
+    updateQuickSend();
     updateSignalHighlights();
     scheduleAutoSave("sim message added");
 }
@@ -3935,7 +4104,34 @@ function addRawFrame() {
     };
     simEntries.set(key, entry);
     document.getElementById("sim-entries")!.appendChild(createSimEntryEl(key, entry));
+    updateQuickSend();
     scheduleAutoSave("sim raw entry added");
+}
+
+function duplicateSimEntry(entry: SimEntry) {
+    const { running, periodicHandle, operation, pendingStarts, pendingStops, txError, ...config } = entry;
+    const key = config.kind === "message" ? `msg::${++msgEntryCounter}` : `raw::${++rawEntryCounter}`;
+    const fallbackName = config.kind === "message" ? config.messageName
+        : `0x${config.canId.toString(16).toUpperCase().padStart(3, "0")}`;
+    const initialState = { name: `${config.name || fallbackName} (copy)`, running: false, periodicHandle: null };
+    const copy: SimEntry = config.kind === "message" ? {
+        ...config,
+        ...initialState,
+        signals: config.signals.map(signal => ({ ...signal, gen: signal.gen && { ...signal.gen } })),
+        unresolvedSignals: config.unresolvedSignals?.map(signal => ({
+            ...signal, generator: signal.generator && { ...signal.generator },
+        })),
+    } : { ...config, ...initialState, data: [...config.data] };
+
+    simEntries.set(key, copy);
+    const row = createSimEntryEl(key, copy);
+    document.getElementById("sim-entries")!.appendChild(row);
+    updateQuickSend();
+    updateSignalHighlights();
+    scheduleAutoSave("sim entry duplicated");
+    const nameInput = row.querySelector<HTMLInputElement>(".sim-name")!;
+    nameInput.focus();
+    nameInput.select();
 }
 
 async function removeSimEntry(key: string) {
@@ -3943,22 +4139,18 @@ async function removeSimEntry(key: string) {
     if (entry) await stopSim(key);
     simEntries.delete(key);
     document.querySelector(`[data-sim-key="${key}"]`)?.remove();
+    updateQuickSend();
     updateSignalHighlights();
     scheduleAutoSave("sim entry removed");
 }
 
-async function sendSimOnce(key: string) {
+async function sendSimOnce(key: string): Promise<string> {
     const entry = simEntries.get(key);
-    if (!entry) return;
-    const channel = channels.get(entry.channel);
-    if (!appRunning || !channel?.open) {
-        log("warn", "Cannot send: start capture with this channel connected first");
-        return;
-    }
-    const formatError = simFormatError(entry, channel.config.mode);
-    if (formatError) {
-        log("warn", formatError);
-        return;
+    if (!entry) return "This simulation entry is no longer available";
+    const { reason } = simEntryStatus(entry);
+    if (reason) {
+        log("warn", `Cannot send: ${reason}`);
+        return reason;
     }
     try {
         if (entry.kind === "message") {
@@ -3966,7 +4158,12 @@ async function sendSimOnce(key: string) {
         } else {
             await invoke("send_frame", { cmd: { format: entry.format, brs: entry.brs, channel_handle: entry.channel, can_id: entry.canId, data: entry.data.slice(0, entry.dlc), is_extended: entry.isExtended } });
         }
-    } catch (e) { log("error", `Send error: ${e}`); }
+        return "";
+    } catch (e) {
+        const error = `Send error: ${e}`;
+        log("error", error);
+        return error;
+    }
 }
 
 // Serialize registration/removal per entry: a Stop must wait for an in-flight
@@ -4126,6 +4323,7 @@ function buildProject(): Project {
         simulate_messages: [...pendingSimMessages, ...[...simEntries.values()]
             .filter((e): e is SimMessageEntry => e.kind === "message")
             .map(e => ({
+                name: e.name,
                 channel: handleToId(e.channel),
                 message_id: e.messageId,
                 message_is_extended: e.messageId > 0x7FF,
@@ -4136,7 +4334,7 @@ function buildProject(): Project {
             }))],
         simulate_raw_frames: [...simEntries.values()]
             .filter((e): e is SimRawEntry => e.kind === "raw")
-            .map(e => ({ channel: e.pendingChannelId ?? handleToId(e.channel), can_id: e.canId, is_extended: e.isExtended, format: e.format, brs: e.brs, dlc: e.dlc, data: e.data, period_ms: e.periodMs, running: e.running })),
+            .map(e => ({ name: e.name, channel: e.pendingChannelId ?? handleToId(e.channel), can_id: e.canId, is_extended: e.isExtended, format: e.format, brs: e.brs, dlc: e.dlc, data: e.data, period_ms: e.periodMs, running: e.running })),
         trace_filters: {
             channels: traceFilterChannels ? [...traceFilterChannels].map(handleToId) : null,
             can_ids: traceFilterCanIds ? [...traceFilterCanIds] : null,
@@ -4350,6 +4548,7 @@ async function applyProject(project: Project) {
         const capacity = format === "fd" ? 64 : Math.min(64, Math.max(8, raw.data.length));
         const entry: SimRawEntry = {
             kind: "raw", channel: rawHandle ?? 0,
+            name: raw.name?.trim() || undefined,
             pendingChannelId: rawHandle === undefined ? raw.channel : undefined,
             canId: raw.can_id, isExtended: raw.is_extended, format, brs: raw.brs ?? false,
             // Keep editable slots and any FD bytes staged before switching to Classical CAN.
@@ -4361,6 +4560,7 @@ async function applyProject(project: Project) {
     }
 
     await restoreProjectEntries();
+    updateQuickSend();
 
     // Restore trace column layout
     if (project.trace_columns) {
@@ -4511,6 +4711,7 @@ async function restoreProjectEntries() {
             }
             const simEntry: SimMessageEntry = {
                 kind: "message", channel: handle,
+                name: m.name?.trim() || undefined,
                 messageId: msg.key ?? msg.id, messageName: msg.name, dlc: msg.dlc, dbcFormat: msg.frame_format,
                 ...transmission,
                 signals: msg.signals.map(s => ({ def: s, value: valueByName.get(s.name) ?? simDefaultValue(s), gen: genByName.get(s.name) ?? null })),
@@ -4678,6 +4879,7 @@ function reconcileSimMessages(handle: number) {
             // Keep values, generators and armed state with the unresolved
             // project entries until the DBC contains this message again.
             pendingSimMessages.push({
+                name: entry.name,
                 channel: handleToId(handle), message_id: entry.messageId,
                 message_is_extended: entry.messageId > 0x7FF, format: entry.format, brs: entry.brs,
                 period_ms: entry.periodMs, running: entry.running,
@@ -4701,6 +4903,7 @@ function reconcileSimMessages(handle: number) {
         entry.signals = msg.signals.map(s => ({ def: s, value: prevValues.get(s.name) ?? simDefaultValue(s), gen: prevGens.get(s.name) ?? null }));
         simContainer.querySelector(`[data-sim-key="${key}"]`)?.replaceWith(createSimEntryEl(key, entry));
     }
+    updateQuickSend();
 }
 
 async function finishStartingCapture(reportMissing: boolean) {
@@ -5040,6 +5243,7 @@ type Theme = "light" | "dark" | "system";
 interface Preferences {
     theme?: Theme;
     sidebarWidth?: number;
+    quickSendExpanded?: boolean;
     interfaceZoomPercent?: number;
     // Latest release version the user chose to skip. While this matches the
     // newest release we won't prompt at startup; a newer release clears it.
@@ -8560,6 +8764,7 @@ window.addEventListener("DOMContentLoaded", async () => {
     setupMenuBar();
     setupInterfaceZoomShortcuts();
     await zoomRestored;
+    setupQuickSend();
 
     // Log panel
     const logPanel = document.getElementById("log-panel")!;

@@ -7,6 +7,8 @@ import ts from "typescript";
 const source = ts.createSourceFile("main.ts", readFileSync(new URL("../src/main.ts", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
 function harness(names, globals = {}) {
     names = [...new Set([...names, "defaultSimFormat", "restoreSimMessageTransmission", "simFormatControls", "simFormatError", "canRegisterSim"])];
+    if (names.includes("sendSimOnce")) names.push("simEntryStatus");
+    if (names.includes("createSimEntryEl")) names.push("simNameField", "simSendOnceControl", "bindSimSendOnce");
     if (names.includes("onCanFrameBatch")) names.push("applyTraceEntries", "appendTraceEntries");
     if (names.includes("finishStoppingCapture") && !names.includes("plotWindowEnd")) names.push("plotWindowEnd");
     const constants = source.statements.filter(n => ts.isVariableStatement(n)
@@ -23,7 +25,7 @@ function harness(names, globals = {}) {
         lastTraceSequence: 0, clearedTraceSequence: 0, pendingTraceClear: null, viewPaused: false, signalLastSequences: new Map(),
         appStartTime: 0, stoppedPlotWindowEnd: 0, plotPanes: [], tracePlots: new Map(), tracePlotPause: null,
         traceMode: "overwrite", tipTarget: null, traceEntryVisible: () => true, queueAppendTraceRender() {},
-        setupAppendTraceViewport() {}, resetAppendTraceViewport() {}, setupTraceFrameHover() {}, ...globals,
+        setupAppendTraceViewport() {}, resetAppendTraceViewport() {}, setupTraceFrameHover() {}, updateQuickSend() {}, ...globals,
     });
     vm.runInContext(code, context);
     return context;
@@ -422,7 +424,7 @@ test("restored raw payloads transmit the chosen length and retain bytes beyond i
     }
 });
 
-test("FD raw editor offers legal lengths and delivers byte 64 to Send and Simulate", async () => {
+test("switching a raw FD frame to Classical CAN selects eight bytes and retains the FD payload", async () => {
     class Element {
         dataset = {};
         handlers = new Map();
@@ -468,14 +470,29 @@ test("FD raw editor offers legal lengths and delivers byte 64 to Send and Simula
 
     const select = element.querySelector(".sim-format-sel");
     await select.handlers.get("change")({ target: { value: "classical" } });
-    assert.equal(entry.dlc, 64);
-    assert.match(element.replacement.innerHTML, /Select length/);
-    assert.match(entry.txError, /Select a valid payload length/);
-    assert.equal(sent.length, 3, "changing format must not send a truncated payload");
-    await element.replacement.querySelector(".sim-format-sel").handlers.get("change")({ target: { value: "fd" } });
+    assert.equal(entry.dlc, 8);
+    assert.match(element.replacement.innerHTML, /<option value="8" selected>/);
+    assert.equal(sent.length, 4);
     assert.equal(sent.at(-1)[0], "update_periodic_frame");
-    assert.equal(sent.at(-1)[1].format, "fd");
-    assert.deepEqual(Array.from(sent.at(-1)[1].data), data);
+    assert.equal(sent.at(-1)[1].format, "classical");
+    assert.equal(sent.at(-1)[1].brs, false);
+    assert.deepEqual(Array.from(sent.at(-1)[1].data), data.slice(0, 8));
+    await ctx.sendSimOnce("fd");
+    assert.equal(sent.at(-1)[0], "send_frame");
+    assert.deepEqual(Array.from(sent.at(-1)[1].data), data.slice(0, 8));
+
+    const classicalEditor = element.replacement;
+    await classicalEditor.querySelector(".sim-format-sel").handlers.get("change")({ target: { value: "fd" } });
+    const fdEditor = classicalEditor.replacement;
+    assert.equal(entry.dlc, 8);
+    await fdEditor.querySelector(".sim-dlc-sel").handlers.get("change")({ target: { value: "64" } });
+    assert.deepEqual(Array.from(sent.at(-1)[1].data), data, "selecting 64 bytes restores the staged FD data");
+
+    await fdEditor.querySelector(".sim-dlc-sel").handlers.get("change")({ target: { value: "3" } });
+    await fdEditor.querySelector(".sim-format-sel").handlers.get("change")({ target: { value: "classical" } });
+    assert.equal(entry.dlc, 3, "a length valid in Classical CAN is preserved");
+    assert.match(fdEditor.replacement.innerHTML, /<option value="3" selected>/);
+    assert.deepEqual(Array.from(sent.at(-1)[1].data), data.slice(0, 3));
 });
 
 test("rejected FD simulator edits leave the running registration active", async () => {
