@@ -1,4 +1,4 @@
-use crate::can_communication::{fd_len_to_dlc, FrameFormat};
+use crate::can_communication::{fd_len_to_dlc, FrameFormat, FD_LENGTHS};
 
 pub(super) const MAX_PAYLOAD: usize = 4095;
 
@@ -48,14 +48,19 @@ pub(super) fn parse(format: FrameFormat, bytes: &[u8]) -> Result<Packet<'_>, Inv
     };
     let prefix = bytes.get(offset..).unwrap_or_default();
     let invalid = |reason| Invalid { reason, prefix };
-    if bytes.is_empty() || fd_len_to_dlc(bytes.len()).is_none() || (format == FrameFormat::Classical && bytes.len() > 8) {
+    let Some(dlc) = fd_len_to_dlc(bytes.len()) else {
+        return Err(invalid("Invalid ISO-TP link-layer length"));
+    };
+    if bytes.is_empty() || (format == FrameFormat::Classical && bytes.len() > 8) {
         return Err(invalid("Invalid ISO-TP link-layer length"));
     }
 
     match pci >> 4 {
         0 => {
             let length = if has_escape { usize::from(bytes[1]) } else { nibble };
-            if length == 0 || (bytes.len() > 8 && !has_escape) || length > prefix.len() {
+            // Normal addressing uses the smallest CAN FD length that fits the payload and PCI.
+            let minimum = if has_escape { (FD_LENGTHS[usize::from(dlc) - 1] - 1).max(8) } else { 1 };
+            if length < minimum || (bytes.len() > 8 && !has_escape) || length > prefix.len() {
                 return Err(invalid("Invalid ISO-TP Single Frame length"));
             }
             Ok(Packet::Single(&prefix[..length]))
@@ -154,6 +159,17 @@ mod tests {
             parse(FrameFormat::Classical, &[2, 0x10, 1, 0xcc]).unwrap(),
             Packet::Single(&[0x10, 1])
         );
+    }
+
+    #[test]
+    fn fd_single_frame_escape_requires_the_payload_range_for_its_dlc() {
+        for (link_len, minimum, maximum) in [(12, 8, 10), (16, 11, 14), (20, 15, 18), (24, 19, 22), (32, 23, 30), (48, 31, 46), (64, 47, 62)] {
+            let mut frame = vec![0; link_len];
+            for length in [minimum - 1, minimum, maximum, maximum + 1] {
+                frame[1] = length as u8;
+                assert_eq!(parse(FrameFormat::Fd, &frame).is_ok(), (minimum..=maximum).contains(&length), "CAN_DL {link_len}, SF_DL {length}");
+            }
+        }
     }
 
     #[test]

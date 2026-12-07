@@ -529,14 +529,22 @@ fn passive_pairing_checks_echoed_identifiers_and_block_counters() {
     bus.uds.open(1, live.clone());
     bus.uds.save_target(None, target.clone(), "CAN".into()).unwrap();
 
-    let cases: [(&[u8], &[u8], &[u8]); 5] = [
+    let cases: &[(&[u8], &[u8], &[u8])] = &[
         (&[3, 0x24, 0xf1, 0x90], &[4, 0x64, 0xf1, 0x91, 0x01], &[4, 0x64, 0xf1, 0x90, 0x01]),
         (&[4, 0x2e, 0xf1, 0x90, 0x41], &[3, 0x6e, 0xf1, 0x91], &[3, 0x6e, 0xf1, 0x90]),
         (&[4, 0x2f, 0xf1, 0x90, 0x00], &[4, 0x6f, 0xf1, 0x91, 0x00], &[4, 0x6f, 0xf1, 0x90, 0x00]),
         (&[3, 0x36, 0x02, 0x41], &[2, 0x76, 0x01], &[2, 0x76, 0x02]),
+        (&[5, 0x38, 0x02, 0x00, 0x01, b'a'], &[2, 0x78, 0x05], &[2, 0x78, 0x02]),
+        (&[5, 0x3d, 0x11, 0x80, 0x01, 0x41], &[4, 0x7d, 0x11, 0x81, 0x01], &[4, 0x7d, 0x11, 0x80, 0x01]),
+        (&[2, 0x29, 0x00], &[3, 0x69, 0x08, 0x02], &[3, 0x69, 0x00, 0x10]),
+        (&[4, 0x2c, 0x03, 0xf2, 0x01], &[4, 0x6c, 0x03, 0xf2, 0x02], &[4, 0x6c, 0x03, 0xf2, 0x01]),
+        (&[2, 0x2c, 0x03], &[4, 0x6c, 0x03, 0xf2, 0x01], &[2, 0x6c, 0x03]),
+        (&[2, 0x83, 0x02], &[2, 0xc3, 0x03], &[2, 0xc3, 0x02]),
         (&[2, 0x85, 0x01], &[2, 0xc5, 0x02], &[2, 0xc5, 0x01]),
+        (&[3, 0x86, 0x45, 0x02], &[4, 0xc6, 0x05, 0, 0x02], &[4, 0xc6, 0x45, 0, 0x02]),
+        (&[2, 0x87, 0x03], &[2, 0xc7, 0x01], &[2, 0xc7, 0x03]),
     ];
-    for (index, (request, wrong_reply, reply)) in cases.into_iter().enumerate() {
+    for (index, &(request, wrong_reply, reply)) in cases.iter().enumerate() {
         let at = 1 + index as u64 * 3;
         bus.input(1, live.instance, at, &target, false, request);
         bus.input(1, live.instance, at + 1, &target, true, wrong_reply);
@@ -578,6 +586,13 @@ fn a_suppressed_positive_response_leaves_a_later_service_pairable() {
     bus.input(1, live.instance, 1300, &target, false, &[2, 0x85, 0x81]);
     bus.input(1, live.instance, 1310, &target, false, &[3, 0x22, 0xf1, 0x90]);
     bus.input(1, live.instance, 1320, &target, true, DID_REPLY);
+    let snapshot = bus.snapshot();
+    assert_eq!(snapshot["history"][0]["request_id"], snapshot["history"][1]["id"]);
+    assert_eq!(snapshot["history"][2]["pairing"], "suppressed");
+
+    bus.input(1, live.instance, 1400, &target, false, &[2, 0x87, 0x83]);
+    bus.input(1, live.instance, 1410, &target, false, &[3, 0x22, 0xf1, 0x90]);
+    bus.input(1, live.instance, 1420, &target, true, DID_REPLY);
     let snapshot = bus.snapshot();
     assert_eq!(snapshot["history"][0]["request_id"], snapshot["history"][1]["id"]);
     assert_eq!(snapshot["history"][2]["pairing"], "suppressed");

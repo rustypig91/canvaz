@@ -231,7 +231,7 @@ pub(super) fn matches_service(sid: u8, reply: &[u8]) -> bool {
 }
 
 fn has_echoed_subfunction(sid: u8) -> bool {
-    matches!(sid, 0x10 | 0x11 | 0x19 | 0x27 | 0x28 | 0x31 | 0x3e | 0x85)
+    matches!(sid, 0x10 | 0x11 | 0x19 | 0x27 | 0x28 | 0x29 | 0x2c | 0x31 | 0x3e | 0x83 | 0x85 | 0x86 | 0x87)
 }
 
 pub(super) fn suppresses_positive_response(request: &[u8]) -> bool {
@@ -250,9 +250,20 @@ pub(super) fn relates(request: &[u8], reply: &[u8]) -> bool {
     match sid {
         0x22 => echo.get(..2).is_some_and(|did| parameters.chunks_exact(2).any(|requested| requested == did)),
         0x24 | 0x2e | 0x2f => parameters.get(..2).is_some_and(|did| echo.starts_with(did)),
+        0x2c => match (parameters, echo) {
+            ([sub], [0x03]) => sub & 0x7f == 0x03,
+            ([sub, high, low, ..], [echo_sub, echo_high, echo_low]) => sub & 0x7f == *echo_sub && high == echo_high && low == echo_low,
+            _ => false,
+        },
         0x31 => matches!((parameters, echo), ([sub, high, low, ..], [echo_sub, echo_high, echo_low, ..])
             if sub & 0x7f == *echo_sub && high == echo_high && low == echo_low),
-        0x36 => parameters.first().is_some_and(|counter| echo.first() == Some(counter)),
+        0x36 | 0x38 => parameters.first().is_some_and(|value| echo.first() == Some(value)),
+        0x3d => {
+            let Some(&format) = parameters.first() else { return false };
+            let address_bytes = usize::from(format & 0x0f);
+            let size_bytes = usize::from(format >> 4);
+            address_bytes > 0 && size_bytes > 0 && parameters.get(..1 + address_bytes + size_bytes) == Some(echo)
+        }
         sid if has_echoed_subfunction(sid) => {
             matches!((parameters.first(), echo.first()), (Some(sub), Some(echo_sub)) if sub & 0x7f == *echo_sub)
         }
