@@ -6514,13 +6514,17 @@ function traceAppendIndexAt(offset: number): number {
     return low;
 }
 
+function traceAppendDetailsHeight(message: DbcMessage): number {
+    return TRACE_DETAILS_BASE_HEIGHT + TRACE_SIGNAL_HEIGHT * message.signals.length;
+}
+
 function updateTraceAppendOffsets() {
     let offset = 0;
     traceAppendOffsets = [0];
     for (const entry of traceAppendVisible) {
         offset += TRACE_FRAME_HEIGHT;
         if (traceAppendExpanded.has(entry)) {
-            offset += TRACE_DETAILS_BASE_HEIGHT + TRACE_SIGNAL_HEIGHT * entry.dbcMessage!.signals.length;
+            offset += traceAppendDetailsHeight(entry.dbcMessage!);
         }
         traceAppendOffsets.push(offset);
     }
@@ -7638,6 +7642,8 @@ function expandTraceRow(tr: HTMLTableRowElement, savedRanges?: TraceSignalRange[
 
     const expandTr = document.createElement("tr");
     expandTr.dataset.expand = "1";
+    // Keep the mounted row as tall as its reserved space when zoom rounds borders.
+    if (savedRanges) expandTr.style.height = `${traceAppendDetailsHeight(msg)}px`;
     const td = document.createElement("td");
     td.colSpan = visibleTraceCols().length;
     td.className = "trace-expand-cell";

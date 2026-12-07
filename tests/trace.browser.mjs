@@ -125,6 +125,17 @@ try {
     const expandedHeight = await viewport.evaluate(el => el.scrollHeight);
     const detailsHeight = await details.evaluate(el => el.offsetHeight);
     assert.equal(expandedHeight, collapsedHeight + detailsHeight);
+    // Fractional zoom can round borders down. A mounted expansion must still
+    // have the same height as the space reserved for it outside the viewport.
+    const zoomedDetailsHeight = await details.evaluate(el => {
+        const root = document.documentElement;
+        const previousZoom = root.style.zoom;
+        root.style.zoom = "0.9";
+        const height = el.offsetHeight;
+        root.style.zoom = previousZoom;
+        return height;
+    });
+    assert.equal(zoomedDetailsHeight, detailsHeight);
     await scrollTo(1);
     await waitForFrame(1);
     await scrollTo(0);
