@@ -3902,8 +3902,7 @@ function updateQuickSend() {
         const button = row.querySelector<HTMLButtonElement>(".quick-send-action")!;
         button.setAttribute("aria-label", `Send once: ${title}, ${detail}`);
         button.disabled = !!reason;
-        if (reason) button.parentElement!.dataset.tip = reason;
-        else delete button.parentElement!.dataset.tip;
+        button.title = reason || "Send one frame";
         const reasonEl = row.querySelector<HTMLElement>(".quick-send-reason")!;
         reasonEl.textContent = reason;
         if (reason) button.setAttribute("aria-describedby", reasonEl.id);
@@ -4029,10 +4028,6 @@ function updateSimEntryStatus(el: HTMLElement, entry: SimEntry) {
     const send = el.querySelector<HTMLButtonElement>(".sim-send-once")!;
     send.disabled = state.sendDisabled;
     send.title = state.reason || "Send one frame";
-    if (send.parentElement) {
-        if (state.reason) send.parentElement.dataset.tip = state.reason;
-        else delete send.parentElement.dataset.tip;
-    }
     el.querySelector<HTMLButtonElement>(".sim-remove")!.disabled = !!(entry.pendingStarts || entry.pendingStops);
 }
 

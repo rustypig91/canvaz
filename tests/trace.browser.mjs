@@ -377,12 +377,10 @@ try {
     await run.click();
     await rawRow.getByText("Start capture to send this frame once").waitFor();
     assert.equal(await rawRow.getByRole("button", { name: /Send once/ }).isDisabled(), true);
-    await rawRow.locator(".send-once-control").hover();
-    await page.locator(".app-tooltip").getByText("Start capture to send this frame once", { exact: true }).waitFor();
+    assert.equal(await rawSend.getAttribute("title"), "Start capture to send this frame once");
     await page.getByRole("tab", { name: "Transmit" }).click();
     const stoppedSend = page.locator('.sim-group[data-sim-key^="raw::"] .send-once-control');
-    await stoppedSend.hover();
-    await page.locator(".app-tooltip").getByText("Start capture to send this frame once", { exact: true }).waitFor();
+    assert.equal(await stoppedSend.locator("button").getAttribute("title"), "Start capture to send this frame once");
     await page.waitForFunction(() => {
         const saved = JSON.parse(sessionStorage.getItem("/mock/last-session.canvaz"));
         return saved?.simulate_messages[0]?.name === 'Request "status"' && saved?.simulate_raw_frames[0]?.name === "Wake up";
