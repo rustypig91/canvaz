@@ -154,6 +154,7 @@ export async function setupDiagnostics(channels: () => [number, string][], captu
     const targetList = el("uds-targets");
     const targetRows = new Map<number, ReturnType<typeof createTargetRow>>();
     const statusBits: HTMLInputElement[] = [];
+    const filters = ["channel", "target", "service", "result"];
 
     refreshChannels = () => options("uds-channel", channels().map(([id, name]) => [String(id), name]), "Choose a channel");
     const resetDraft = () => {
@@ -175,7 +176,14 @@ export async function setupDiagnostics(channels: () => [number, string][], captu
         snapshot = { targets: [], history: [], reads: [] };
         lastRead = null;
         selectReadTarget = null;
+        saving = false;
+        sending = false;
         resetDraft();
+        el<HTMLFormElement>("uds-read-form").reset();
+        renderReadService();
+        el("uds-target-error").textContent = "";
+        el("uds-read-error").textContent = "";
+        for (const filter of filters) field(`uds-filter-${filter}`).value = "";
         closeSourceFrames();
         render();
     };
@@ -209,9 +217,9 @@ export async function setupDiagnostics(channels: () => [number, string][], captu
         const actions = document.createElement("div");
         const entry = { row, target, name, endpoints, status };
         actions.className = "uds-actions";
-        actions.append(button("Edit", () => edit(entry.target)), button("Disable", () => void runAction("uds-target-error", async () => {
+        actions.append(button("Edit", () => edit(entry.target)), button("Disable", () => void runAction("uds-target-error", async generation => {
             await invoke("uds_remove_target", { id: target.id });
-            if (editing === target.id) resetDraft();
+            if (generation === projectGeneration && editing === target.id) resetDraft();
         })));
         row.append(name, endpoints, status, actions);
         targetList.append(row);
@@ -399,13 +407,15 @@ export async function setupDiagnostics(channels: () => [number, string][], captu
             while (refreshRequested && panel.classList.contains("active")) {
                 refreshRequested = false;
                 const generation = projectGeneration;
-                const next = await invoke<Snapshot>("uds_snapshot");
-                if (generation !== projectGeneration) continue;
-                snapshot = next;
-                render();
+                try {
+                    const next = await invoke<Snapshot>("uds_snapshot");
+                    if (generation !== projectGeneration) continue;
+                    snapshot = next;
+                    render();
+                } catch (error) {
+                    if (generation === projectGeneration) el("uds-target-error").textContent = String(error);
+                }
             }
-        } catch (error) {
-            el("uds-target-error").textContent = String(error);
         } finally {
             running = false;
         }
@@ -419,13 +429,14 @@ export async function setupDiagnostics(channels: () => [number, string][], captu
         }, 120);
     }
 
-    async function runAction(statusId: string, action: () => Promise<void>) {
+    async function runAction(statusId: string, action: (generation: number) => Promise<void>) {
+        const generation = projectGeneration;
         el(statusId).textContent = "";
         try {
-            await action();
-            await refresh();
+            await action(generation);
+            if (generation === projectGeneration) await refresh();
         } catch (error) {
-            el(statusId).textContent = String(error);
+            if (generation === projectGeneration) el(statusId).textContent = String(error);
         }
     }
 
@@ -440,6 +451,7 @@ export async function setupDiagnostics(channels: () => [number, string][], captu
     el("uds-target-form").addEventListener("submit", event => {
         event.preventDefault();
         if (saving) return;
+        const generation = projectGeneration;
         saving = true;
         void runAction("uds-target-error", async () => {
             const padding = value("uds-padding").trim();
@@ -453,24 +465,28 @@ export async function setupDiagnostics(channels: () => [number, string][], captu
                 },
             };
             const id = await invoke<number>("uds_save_target", { id: editing, config });
+            if (generation !== projectGeneration) return;
             resetDraft();
             if (config.format === "classical") selectReadTarget = id;
-        }).finally(() => { saving = false; });
+        }).finally(() => {
+            if (generation === projectGeneration) saving = false;
+        });
     });
     el("uds-cancel-edit").addEventListener("click", resetDraft);
     el("uds-read-target").addEventListener("change", renderRead);
-    el("uds-read-service").addEventListener("change", () => {
+    function renderReadService() {
         const dtcs = value("uds-read-service") === "dtcs";
         el("uds-mask-bits").hidden = !dtcs;
         el("uds-mask-field").hidden = !dtcs;
         el("uds-did-field").hidden = dtcs;
-    });
+    }
+    el("uds-read-service").addEventListener("change", renderReadService);
     for (const [bit, label] of dtcBits.entries()) {
         const item = document.createElement("label");
         item.className = "uds-bit";
         const input = document.createElement("input");
         input.type = "checkbox";
-        input.checked = true;
+        input.defaultChecked = true;
         statusBits.push(input);
         input.addEventListener("change", () => {
             field("uds-mask").value = hex(statusBits.reduce((mask, input, bit) => mask | (input.checked ? 1 << bit : 0), 0));
@@ -486,20 +502,26 @@ export async function setupDiagnostics(channels: () => [number, string][], captu
     el("uds-read-form").addEventListener("submit", event => {
         event.preventDefault();
         if (el<HTMLButtonElement>("uds-send").disabled || !captureRunning()) return;
+        const generation = projectGeneration;
         sending = true;
         renderRead();
         void runAction("uds-read-error", async () => {
             const read: Read = value("uds-read-service") === "dtcs"
                 ? { service: "dtcs", mask: parseHex(value("uds-mask"), 255, "DTC status mask") }
                 : { service: "did", did: parseHex(value("uds-did"), 0xFFFF, "DID") };
-            lastRead = await invoke<number>("uds_read", { id: Number(value("uds-read-target")), read });
-        }).finally(() => { sending = false; renderRead(); });
+            const id = await invoke<number>("uds_read", { id: Number(value("uds-read-target")), read });
+            if (generation === projectGeneration) lastRead = id;
+        }).finally(() => {
+            if (generation !== projectGeneration) return;
+            sending = false;
+            renderRead();
+        });
     });
     el("uds-cancel-read").addEventListener("click", () => void runAction("uds-read-error", async () => {
         const id = Number(el("uds-cancel-read").dataset.transactionId);
         if (id) await invoke("uds_cancel", { id });
     }));
-    for (const filter of ["channel", "target", "service", "result"]) {
+    for (const filter of filters) {
         el(`uds-filter-${filter}`).addEventListener("change", renderHistory);
     }
     const channelChanges = new MutationObserver(scheduleRefresh);

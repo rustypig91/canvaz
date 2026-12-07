@@ -65,6 +65,9 @@ try {
                         const id = args.id ?? network.targets.length + 1;
                         network.targets = network.targets.filter(target => target.id !== id);
                         network.targets.push({ id, config: args.config, channel_name: "vcan0", busy: false, seen: false });
+                        if (network.holdSave) {
+                            await new Promise(resolve => { network.releaseSave = resolve; });
+                        }
                         return id;
                     }
                     case "uds_read": {
@@ -205,16 +208,21 @@ try {
         { id: 1, read: { service: "dtcs", mask: 8 } });
     await page.getByRole("button", { name: "Cancel read" }).click();
     await page.getByText("Cancelled · Request sent", { exact: true }).waitFor();
+    await page.locator("#uds-mask").fill("invalid");
+    await page.getByRole("button", { name: "Send read" }).click();
+    await page.getByText("DTC status mask must be a hexadecimal value", { exact: false }).waitFor();
     await page.getByRole("button", { name: "Stop", exact: true }).click();
     await page.getByRole("button", { name: "Start", exact: true }).waitFor();
     assert.equal(await page.evaluate(() => window.testUds.calls.filter(([cmd]) => cmd === "uds_read").length), 1);
     await page.getByText("Cancelled · Request sent", { exact: true }).waitFor();
     await sourceButton.waitFor();
 
-    // A snapshot requested for the old project can complete after the reset.
+    // Requests for the old project can complete after the reset.
+    await page.locator("#uds-filter-result").selectOption("positive");
     await editTarget.click();
-    await page.evaluate(() => { window.testUds.holdSnapshot = true; window.testUds.changed(); });
-    await page.waitForFunction(() => window.testUds.releaseSnapshot);
+    await page.evaluate(() => { window.testUds.holdSave = true; window.testUds.holdSnapshot = true; window.testUds.changed(); });
+    await page.getByRole("button", { name: "Save target" }).click();
+    await page.waitForFunction(() => window.testUds.releaseSave && window.testUds.releaseSnapshot);
     await page.locator("#menu-project .menu-trigger").click();
     await page.locator('[data-action="new-project"]').click();
     const emptyHistory = page.getByText("Enable a target to start observing new frames.");
@@ -222,9 +230,19 @@ try {
     await emptyHistory.or(discard).waitFor();
     if (await discard.isVisible()) await discard.click();
     await emptyHistory.waitFor();
-    await page.evaluate(() => window.testUds.releaseSnapshot());
-    await page.waitForFunction(() => !document.querySelector("#uds-targets li"));
     assert.equal(await page.locator("#uds-name").inputValue(), "");
+    await page.locator("#uds-name").fill("New project draft");
+    await page.evaluate(async () => {
+        window.testUds.releaseSave();
+        window.testUds.releaseSnapshot();
+        await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    assert.equal(await page.locator("#uds-name").inputValue(), "New project draft");
+    assert.equal(await page.locator("#uds-filter-result").inputValue(), "");
+    assert.equal(await page.locator("#uds-read-service").inputValue(), "did");
+    assert.equal(await page.locator("#uds-mask").inputValue(), "FF");
+    assert.equal(await page.locator("#uds-read-error").innerText(), "");
+    assert.equal(await page.locator("#uds-targets li").count(), 0);
     assert.equal(await page.locator("#uds-read-result").innerText(), "");
     assert.equal(await page.locator("#uds-history tr").count(), 0);
     assert.equal(await page.locator("#trace-uds-source").getAttribute("hidden"), "");
