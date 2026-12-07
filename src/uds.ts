@@ -142,8 +142,8 @@ export async function setupDiagnostics(channels: () => [number, string][], captu
     let editing: number | null = null;
     let lastRead: number | null = null;
     let selectReadTarget: number | null = null;
-    let running = false;
-    let refreshRequested = false;
+    let refreshInFlight: Promise<void> | null = null;
+    let queuedRefresh: Promise<void> | null = null;
     let timer: ReturnType<typeof setTimeout> | null = null;
     let saving = false;
     let sending = false;
@@ -407,26 +407,28 @@ export async function setupDiagnostics(channels: () => [number, string][], captu
         renderHistory();
     }
 
-    async function refresh() {
-        if (!panel.classList.contains("active")) return;
-        refreshRequested = true;
-        if (running) return;
-        running = true;
+    function refresh(): Promise<void> {
+        if (queuedRefresh) return queuedRefresh;
+        if (refreshInFlight) {
+            queuedRefresh = refreshInFlight.then(() => {
+                queuedRefresh = null;
+                return refresh();
+            });
+            return queuedRefresh;
+        }
+        refreshInFlight = refreshSnapshot().finally(() => { refreshInFlight = null; });
+        return refreshInFlight;
+    }
+
+    async function refreshSnapshot() {
+        const generation = projectGeneration;
         try {
-            while (refreshRequested && panel.classList.contains("active")) {
-                refreshRequested = false;
-                const generation = projectGeneration;
-                try {
-                    const next = await invoke<Snapshot>("uds_snapshot");
-                    if (generation !== projectGeneration) continue;
-                    snapshot = next;
-                    render();
-                } catch (error) {
-                    if (generation === projectGeneration) el("uds-target-error").textContent = String(error);
-                }
-            }
-        } finally {
-            running = false;
+            const next = await invoke<Snapshot>("uds_snapshot");
+            if (generation !== projectGeneration) return;
+            snapshot = next;
+            render();
+        } catch (error) {
+            if (generation === projectGeneration) el("uds-target-error").textContent = String(error);
         }
     }
 
@@ -434,7 +436,7 @@ export async function setupDiagnostics(channels: () => [number, string][], captu
         if (!panel.classList.contains("active") || timer !== null) return;
         timer = setTimeout(() => {
             timer = null;
-            void refresh();
+            if (panel.classList.contains("active")) void refresh();
         }, 120);
     }
 

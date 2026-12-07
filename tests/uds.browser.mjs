@@ -222,7 +222,17 @@ try {
     await page.getByText("DTC status bits").click();
     assert.equal(await page.getByLabel("Bit 3 · Confirmed DTC").isChecked(), true);
     assert.equal(await page.getByLabel("Bit 0 · Test failed", { exact: true }).isChecked(), false);
-    await page.getByRole("button", { name: "Send read" }).click();
+    await page.waitForFunction(() => !document.getElementById("uds-send").disabled);
+    await page.evaluate(() => { window.testUds.holdSnapshot = true; window.testUds.changed(); });
+    await page.waitForFunction(() => window.testUds.releaseSnapshot);
+    const sendRead = page.getByRole("button", { name: "Send read" });
+    await sendRead.click();
+    await page.waitForFunction(() => window.testUds.calls.some(([cmd]) => cmd === "uds_read"));
+    assert.equal(await sendRead.isDisabled(), true, "Send read stays disabled while an older snapshot is in flight");
+    await page.evaluate(() => {
+        window.testUds.releaseSnapshot();
+        delete window.testUds.releaseSnapshot;
+    });
     await page.getByText("Response pending · Request sent", { exact: true }).waitFor();
     assert.deepEqual(await page.evaluate(() => window.testUds.calls.find(([cmd]) => cmd === "uds_read")[1]),
         { id: 1, read: { service: "dtcs", mask: 8 } });
