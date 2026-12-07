@@ -3858,9 +3858,12 @@ function bindSimSendOnce(key: string, button: HTMLButtonElement, feedback: HTMLE
         if (button.disabled || button.hasAttribute("aria-disabled")) return;
         clearTimeout(feedbackTimer);
         button.setAttribute("aria-disabled", "true");
-        delete feedback.dataset.result;
-        feedback.textContent = "Sending…";
+        const progressTimer = setTimeout(() => {
+            delete feedback.dataset.result;
+            feedback.textContent = "Sending…";
+        }, 200);
         const error = await sendSimOnce(key);
+        clearTimeout(progressTimer);
         button.removeAttribute("aria-disabled");
         const result = error ? "error" : "sent";
         const label = error ? "Failed" : "Sent";
