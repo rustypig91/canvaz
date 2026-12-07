@@ -11,6 +11,12 @@ mod pcan;
 #[cfg(any(feature = "linux-can", target_os = "linux"))]
 mod socketcan;
 
+#[cfg(all(test, any(feature = "linux-can", target_os = "linux")))]
+pub(crate) fn lock_vcan_test_bus() -> std::sync::MutexGuard<'static, ()> {
+    static BUS: Mutex<()> = Mutex::new(());
+    BUS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 use log::{debug, error, info};
 use serde::{Deserialize, Serialize};
 

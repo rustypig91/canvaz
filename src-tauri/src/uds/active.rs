@@ -299,12 +299,7 @@ impl Transaction {
             Ok(Packet::Single(payload)) if self.view.read.identifies(payload) => self.reply(payload.to_vec(), at),
             Ok(Packet::First { length, data, link_len }) if self.view.read.identifies(data) => {
                 if data.first() == Some(&0x7f) || (data.starts_with(&[0x59]) && (length - 3) % 4 != 0) {
-                    self.view.reply = data.to_vec();
-                    self.finish(
-                        Status::Malformed,
-                        Some("Invalid length announced by the matching First Frame".into()),
-                        at,
-                    );
+                    self.malformed_reply(data, "Invalid length announced by the matching First Frame", at);
                     return;
                 }
                 self.assembly = Some(Assembly::new(length, link_len, data));
@@ -314,11 +309,16 @@ impl Transaction {
                 self.send(vec![0x30, 0, 0], true, (at + FLOW_CONTROL_TIMEOUT).min(self.overall));
             }
             Err(error) if self.view.read.identifies(error.prefix) => {
-                self.view.reply = error.prefix.to_vec();
-                self.finish(Status::Malformed, Some(error.reason.into()), at);
+                self.malformed_reply(error.prefix, error.reason, at);
             }
             _ => {}
         }
+    }
+
+    fn malformed_reply(&mut self, prefix: &[u8], reason: &str, at: Instant) {
+        self.view.reply = prefix.to_vec();
+        self.view.decoded = None;
+        self.finish(Status::Malformed, Some(reason.into()), at);
     }
 
     fn reply(&mut self, reply: Vec<u8>, at: Instant) {

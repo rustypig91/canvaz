@@ -183,7 +183,7 @@ mod tests {
     #[test]
     #[ignore = "requires a configured vcan interface with MTU of at least 72"]
     fn uds_vcan_passive_and_active_round_trip() {
-        use crate::can_communication::{Can, SocketCanBackend};
+        use crate::can_communication::{lock_vcan_test_bus, Can, SocketCanBackend};
         use crate::uds::Read;
         use socketcan::embedded_can::{ExtendedId, Id, StandardId};
         use socketcan::{CanDataFrame, CanFdFrame, CanFdSocket, CanRemoteFrame, CanSocket, EmbeddedFrame, Frame, Socket};
@@ -212,6 +212,7 @@ mod tests {
             }
         }
 
+        let _bus = lock_vcan_test_bus();
         let name = std::env::var("CANVAZ_TEST_VCAN").expect("set CANVAZ_TEST_VCAN to the virtual interface name");
         let backend_name = "socketcan";
         let mut backend = SocketCanBackend::default();

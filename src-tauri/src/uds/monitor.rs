@@ -112,7 +112,7 @@ pub(super) struct Target {
     pub seen: bool,
     transfers: [Option<Transfer>; 2],
     pending: Option<Pending>,
-    unmatched_pending: Option<(u8, Instant)>,
+    unmatched_pending: HashMap<u8, Instant>,
     uncertain: Option<Instant>,
 }
 
@@ -124,13 +124,13 @@ impl Target {
             seen: false,
             transfers: [None, None],
             pending: None,
-            unmatched_pending: None,
+            unmatched_pending: HashMap::new(),
             uncertain: None,
         }
     }
 
     pub fn busy(&self) -> bool {
-        self.pending.is_some() || self.unmatched_pending.is_some() || self.uncertain.is_some() || self.transfers.iter().any(Option::is_some)
+        self.pending.is_some() || !self.unmatched_pending.is_empty() || self.uncertain.is_some() || self.transfers.iter().any(Option::is_some)
     }
 
     fn make_uncertain(&mut self, now: Instant, history: &mut VecDeque<Message>) {
@@ -171,10 +171,9 @@ impl Target {
             self.uncertain = None;
             *log.changed = true;
         }
-        if self.unmatched_pending.is_some_and(|(_, until)| now >= until) {
-            self.unmatched_pending = None;
-            *log.changed = true;
-        }
+        let previous = self.unmatched_pending.len();
+        self.unmatched_pending.retain(|_, until| now < *until);
+        *log.changed |= self.unmatched_pending.len() != previous;
     }
 
     fn interrupt(&mut self, direction: Direction, reason: &'static str, now: Instant, log: &mut Log<'_>) {
@@ -200,7 +199,7 @@ impl Target {
         self.interrupt(Direction::Request, reason, now, log);
         self.interrupt(Direction::Response, reason, now, log);
         self.resolve_pending(log.history, Pairing::Unmatched);
-        self.unmatched_pending = None;
+        self.unmatched_pending.clear();
         self.uncertain = None;
         self.seen = false;
         *log.changed = true;
@@ -232,7 +231,7 @@ impl Target {
                 let overlaps = self.transfers[slot].is_some();
                 self.interrupt(direction, "ISO-TP transfer interrupted by another First Frame", stamp.at, log);
                 if direction == Direction::Request
-                    && (self.pending.is_some() || self.unmatched_pending.is_some() || self.transfers[1].is_some())
+                    && (self.pending.is_some() || !self.unmatched_pending.is_empty() || self.transfers[1].is_some())
                 {
                     self.make_uncertain(stamp.at, log.history);
                 }
@@ -405,7 +404,7 @@ impl Target {
             ResultKind::Incomplete
         } else if direction == Direction::Request {
             decoded = decode::request_fields(&payload);
-            if self.pending.is_some() || self.unmatched_pending.is_some() || self.transfers[Direction::Response.index()].is_some() {
+            if self.pending.is_some() || !self.unmatched_pending.is_empty() || self.transfers[Direction::Response.index()].is_some() {
                 self.make_uncertain(end, log.history);
                 pairing = Pairing::Uncertain;
             }
@@ -447,12 +446,9 @@ impl Target {
                     self.pending = None;
                 }
             } else if let [0x7f, service, 0x78] = payload.as_slice() {
-                self.unmatched_pending = Some((*service, end + self.config.timing.p2_star()));
-            } else if self
-                .unmatched_pending
-                .is_some_and(|(service, _)| decode::relates(&[service], &payload))
-            {
-                self.unmatched_pending = None;
+                self.unmatched_pending.insert(*service, end + self.config.timing.p2_star());
+            } else {
+                self.unmatched_pending.retain(|service, _| !decode::relates(&[*service], &payload));
             }
             result
         };

@@ -914,6 +914,7 @@ mod tests {
     #[test]
     #[ignore = "requires a configured vcan interface with MTU of at least 72"]
     fn socketcan_vcan_mixed_classical_and_fd() {
+        let _bus = super::super::lock_vcan_test_bus();
         let name = std::env::var("CANVAZ_TEST_VCAN").expect("set CANVAZ_TEST_VCAN to the virtual interface name");
         let mut backend = SocketCanBackend::default();
         let index = backend.channel_index(&name).expect("virtual interface should be listed");

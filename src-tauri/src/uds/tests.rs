@@ -256,6 +256,28 @@ fn decodes_empty_and_populated_dtcs_and_distinguishes_bad_payload_and_terminal_n
 }
 
 #[test]
+fn malformed_reply_replaces_response_pending_details() {
+    let clock = Clock::new();
+    for (frame, prefix) in [
+        (&[5, 0x59, 0x02, 0xaa][..], &[0x59, 0x02, 0xaa][..]),
+        (&[0x10, 8, 0x59, 0x02, 0xaa, 1, 2, 3][..], &[0x59, 0x02, 0xaa, 1, 2, 3][..]),
+    ] {
+        let (mut tx, send) = read_transaction(&clock, Read::Dtcs { mask: 8 });
+        assert!(send.begin(clock.at(1)));
+        send.complete(clock.at(2), Ok(()));
+        receive(&mut tx, &clock, 3, &[3, 0x7f, 0x19, 0x78]);
+        assert!(tx.view.status == Status::ResponsePending);
+
+        receive(&mut tx, &clock, 4, frame);
+        let view = serde_json::to_value(&tx.view).unwrap();
+        assert_eq!(view["status"], "malformed");
+        assert_eq!(view["reply"], json!(prefix));
+        assert_eq!(view["decoded"], Value::Null);
+        assert!(tx.take_dispatch().is_none());
+    }
+}
+
+#[test]
 fn incomplete_echoes_leave_the_active_read_waiting_for_a_matching_reply() {
     let clock = Clock::new();
     for (read, short, malformed, matching) in [
@@ -647,6 +669,43 @@ fn orphaned_response_pending_marks_the_pair_busy_until_a_terminal_reply() {
     assert_eq!(bus.snapshot()["history"][0]["pairing"], "unmatched");
     bus.input(1, live.instance, 2, &target, true, DID_REPLY);
     assert!(bus.uds.read(id, DID).is_ok());
+}
+
+#[test]
+fn orphaned_pending_replies_for_different_services_remain_busy_independently() {
+    let mut bus = Bus::new();
+    let live = LiveChannel::new(settings(false));
+    let target = config(1, FrameFormat::Classical, false);
+    let id = bus.uds.save_target(None, target.clone(), "CAN".into()).unwrap();
+    bus.uds.open(1, live.clone());
+    bus.input(1, live.instance, 1, &target, true, &[3, 0x7f, 0x22, 0x78]);
+    bus.input(1, live.instance, 2, &target, true, &[3, 0x7f, 0x19, 0x78]);
+    bus.input(1, live.instance, 3, &target, true, &[3, 0x59, 0x02, 0xff]);
+    assert!(bus.uds.read(id, DID).unwrap_err().contains("exchange in progress"));
+
+    bus.input(1, live.instance, 4, &target, true, DID_REPLY);
+    assert!(bus.uds.read(id, DID).is_ok());
+}
+
+#[test]
+fn changing_target_endpoints_keeps_previous_reads_bound_to_the_original_target() {
+    let mut bus = Bus::new();
+    let live = LiveChannel::new(settings(false));
+    let mut target = config(1, FrameFormat::Classical, false);
+    let id = bus.uds.save_target(None, target.clone(), "CAN".into()).unwrap();
+    bus.uds.open(1, live);
+    let read = bus.uds.read(id, DID).unwrap();
+    bus.uds.cancel(read);
+
+    target.name = "Renamed".into();
+    assert_eq!(bus.uds.save_target(Some(id), target.clone(), "CAN".into()).unwrap(), id);
+    target.response.id += 1;
+    let retargeted = bus.uds.save_target(Some(id), target, "CAN".into()).unwrap();
+    assert_ne!(retargeted, id);
+    let view = bus.snapshot();
+    assert_eq!(view["targets"][0]["id"], retargeted);
+    assert_eq!(view["reads"][0]["id"], read);
+    assert_eq!(view["reads"][0]["target"], id);
 }
 
 #[test]

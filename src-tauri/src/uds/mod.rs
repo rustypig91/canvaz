@@ -299,21 +299,24 @@ impl Uds {
             return Err("This endpoint pair already has a target on the channel".into());
         }
         let id = if let Some(id) = id {
-            if !self.monitor.targets.contains_key(&id) {
-                return Err("UDS target no longer exists".into());
-            }
+            let previous = &self.monitor.targets.get(&id).ok_or("UDS target no longer exists")?.config;
             if self.transactions.values().any(|tx| tx.target_id() == id && !tx.view.done) {
                 return Err("Cancel the active read before editing its target".into());
             }
+            // History and read results still refer to the original endpoints.
+            let same_route = previous.same_pair(&config) && previous.request == config.request;
             self.monitor.remove(id, now, "UDS target changed");
-            id
+            same_route.then_some(id)
         } else {
             if self.monitor.targets.len() >= TARGET_LIMIT {
                 return Err("Up to 32 UDS targets can be enabled".into());
             }
+            None
+        };
+        let id = id.unwrap_or_else(|| {
             self.next_target += 1;
             self.next_target
-        };
+        });
         config.enabled_at = now;
         self.monitor.insert(id, Target::new(config, channel_name));
         Ok(id)
