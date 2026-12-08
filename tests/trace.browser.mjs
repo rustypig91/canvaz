@@ -726,6 +726,31 @@ try {
     await run.getByText("Stop", { exact: true }).waitFor();
     assert.deepEqual(await page.getByRole("tab").allTextContents(), ["Trace", "Diagnostics", "Plot", "Transmit"]);
     assert.equal(await page.getByRole("tablist", { name: "Views", exact: true }).count(), 1);
+
+    const openedWindows = [];
+    for (const name of ["Trace", "Diagnostics"]) {
+        const opened = page.waitForEvent("popup");
+        await page.getByRole("tab", { name, exact: true }).click({ button: "right" });
+        await detachItem.click();
+        const popup = await opened;
+        await popup.getByRole("main", { name, exact: true }).waitFor();
+        openedWindows.push(popup);
+    }
+    for (const [index, name] of ["Trace", "Diagnostics"].entries()) {
+        await openedWindows[index].close();
+        await page.getByRole("tab", { name, exact: true }).waitFor();
+    }
+    assert.deepEqual(await page.getByRole("tab").allTextContents(), ["Trace", "Diagnostics", "Plot", "Transmit"],
+        "multiple detached tabs return to their original positions when closed in opening order");
+
+    await dragTab("Transmit", content.x + content.width - 15, content.y + content.height / 2);
+    await page.getByRole("tab", { name: "Trace", exact: true }).click();
+    await page.locator("#btn-add-raw-frame").click();
+    const messageCount = await messageEntries.count();
+    await page.locator('#dbc-tree [data-message-id="288"] > summary').dblclick();
+    assert.equal(await messageEntries.count(), messageCount + 1,
+        "double-clicking a DBC message targets the split view the user last interacted with");
+
     assert.deepEqual(errors, []);
     console.log("Quick Send, drag feedback, split resizing, context-menu detach, detached view state, and layout reset passed.");
 } finally {

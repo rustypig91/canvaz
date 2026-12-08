@@ -3,7 +3,7 @@ import "./tabs.css";
 
 type Tab = { id: string; button: HTMLButtonElement; panel: HTMLElement };
 type Group = { element: HTMLElement; bar: HTMLElement };
-type Detached = { popup: Window; group: Group; index: number };
+type Detached = { popup: Window; group: Group; slot: Comment; index: number };
 type Edge = "left" | "right" | "top" | "bottom";
 type Drop = { group: Group; edge?: Edge; before?: Element };
 
@@ -166,7 +166,8 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
     function dock(tab: Tab, drop: Drop) {
         const source = groupFor(tab)!;
         if (drop.group === source && !drop.edge) {
-            if (drop.before !== tab.button) source.bar.insertBefore(tab.button, drop.before ?? null);
+            const before = drop.before ?? null;
+            if (before !== tab.button && before !== tab.button.nextElementSibling) source.bar.insertBefore(tab.button, before);
             activate(tab);
             return;
         }
@@ -196,6 +197,9 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
             if (copy instanceof HTMLLinkElement) copy.href = (style as HTMLLinkElement).href;
             return copy;
         }));
+        // Keep the tab's place among the buttons and other detached tabs.
+        const slot = document.createComment(`Detached ${tab.id} tab`);
+        tab.button.before(slot);
         const index = removeFromGroup(group, tab);
         tab.panel.classList.add("active");
         tab.panel.setAttribute("role", "main");
@@ -205,7 +209,7 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
         child.body.classList.add("detached-tab-window");
         child.body.append(tab.panel);
         detachedDocuments.add(child);
-        detached.set(tab.id, { popup, group, index });
+        detached.set(tab.id, { popup, group, slot, index });
         popup.addEventListener("pagehide", () => restore(tab.id), { once: true });
         onMove(tab.id, previousDocument);
         activate(tab);
@@ -223,7 +227,12 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
         tab.panel.setAttribute("aria-labelledby", tab.button.id);
         tab.panel.removeAttribute("aria-label");
         tab.panel.removeAttribute("tabindex");
-        group.bar.insertBefore(tab.button, group.bar.children[entry.index] ?? null);
+        if (group === entry.group) {
+            entry.slot.replaceWith(tab.button);
+        } else {
+            entry.slot.remove();
+            group.bar.insertBefore(tab.button, group.bar.children[entry.index] ?? null);
+        }
         group.element.append(tab.panel);
         onMove(id, previousDocument);
         activate(tab);
@@ -350,7 +359,12 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
     }
 
     for (const tab of tabsById.values()) {
-        const { button } = tab;
+        const { button, panel } = tab;
+        // Several panels can be visible at once. Sidebar actions follow the
+        // panel the user last worked in, even if they did not click its tab.
+        const rememberPanel = () => { activeTab = tab.id; };
+        panel.addEventListener("pointerdown", rememberPanel, true);
+        panel.addEventListener("focusin", rememberPanel);
         button.title = "Drag to move. Drag outside the window to detach.";
         button.setAttribute("aria-haspopup", "menu");
         let start: { id: number; x: number; y: number } | undefined;
