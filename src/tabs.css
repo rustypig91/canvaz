@@ -16,8 +16,8 @@
     background: var(--bg2);
     border-bottom: 1px solid var(--border);
 }
-.workspace-tabs .tab-btn { touch-action: none; user-select: none; cursor: grab; }
-.workspace-tabs .tab-btn:active { cursor: grabbing; }
+.workspace-tabs .tab-btn { touch-action: none; user-select: none; cursor: default; }
+.workspace-tabs .tab-btn.tab-dragging { cursor: grabbing; }
 .workspace-tabs:has(.tab-btn) + .tabs-empty { display: none; }
 .tabs-empty { color: var(--text-muted); padding: 16px; }
 .tab-drop-marker {
@@ -28,6 +28,5 @@
 }
 .tab-drop-marker.split-preview { opacity: 0.24; }
 .detached-tab-window { display: flex; flex-direction: column; }
-.detached-tab-window .tab-btn { cursor: default; }
 .detached-tab-bar { justify-content: space-between; align-items: center; }
 .dock-tab { margin-inline: 8px; }

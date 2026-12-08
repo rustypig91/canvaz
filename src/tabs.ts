@@ -295,12 +295,16 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
             button.setPointerCapture(event.pointerId);
         });
         button.addEventListener("pointermove", event => {
-            if (event.pointerId === start?.id && moved(event)) preview(findDrop(event, tab));
+            if (event.pointerId !== start?.id) return;
+            const dragged = moved(event);
+            if (dragged) button.classList.add("tab-dragging");
+            preview(dragged ? findDrop(event, tab) : undefined);
         });
         button.addEventListener("pointerup", event => {
             if (event.pointerId !== start?.id) return;
             const dragged = moved(event);
             start = undefined;
+            button.classList.remove("tab-dragging");
             preview(undefined);
             if (!dragged) return;
             suppressClick = true;
@@ -312,7 +316,11 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
                 if (drop) dock(tab, drop);
             }
         });
-        button.addEventListener("lostpointercapture", () => { start = undefined; preview(undefined); });
+        button.addEventListener("lostpointercapture", () => {
+            start = undefined;
+            button.classList.remove("tab-dragging");
+            preview(undefined);
+        });
     }
 
     return {

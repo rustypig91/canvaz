@@ -512,8 +512,10 @@ try {
     await page.setViewportSize({ width: 1200, height: 800 });
     await page.locator("#btn-trace-latest").click();
     async function dragTab(name, x, y) {
-        const bounds = await page.getByRole("tab", { name, exact: true }).boundingBox();
+        const tab = page.getByRole("tab", { name, exact: true });
+        const bounds = await tab.boundingBox();
         await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+        assert.equal(await tab.evaluate(element => getComputedStyle(element).cursor), "default");
         await page.mouse.down();
         await page.mouse.move(x, y, { steps: 10 });
         await page.mouse.up();
