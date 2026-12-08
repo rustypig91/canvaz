@@ -622,6 +622,8 @@ try {
     await diagnostics.close();
     assert.equal(await page.locator("#uds-request-id").inputValue(), "120");
     assert.equal(await page.getByRole("separator", { name: "Resize tab groups" }).count(), 0);
+    assert.deepEqual(await page.getByRole("tab").allTextContents(), ["Plot", "Trace", "Transmit", "Diagnostics"],
+        "restoring the only tab from a right split keeps it after the surviving group");
 
     await page.getByRole("tab", { name: "Trace", exact: true }).click();
     await dragTab("Diagnostics", content.x + content.width / 2, content.y + content.height - 15);
@@ -768,6 +770,27 @@ try {
     await page.locator('#dbc-tree [data-message-id="288"] > summary').dblclick();
     assert.equal(await messageEntries.count(), messageCount + 1,
         "double-clicking a DBC message targets the split view the user last interacted with");
+
+    await page.getByRole("button", { name: "View", exact: true }).click();
+    await page.getByRole("button", { name: "Reset Tab Layout", exact: true }).click();
+    await page.getByRole("separator", { name: "Resize tab groups" }).waitFor({ state: "detached" });
+    await dragTab("Trace", content.x + 15, content.y + content.height / 2);
+    const leftGroup = await page.locator("#tab-trace").boundingBox();
+    await dragTab("Diagnostics", leftGroup.x + leftGroup.width / 2, leftGroup.y + leftGroup.height / 2);
+    const leftWindows = [];
+    for (const name of ["Trace", "Diagnostics"]) {
+        const opened = page.waitForEvent("popup");
+        await page.getByRole("tab", { name, exact: true }).click({ button: "right" });
+        await detachItem.click();
+        const popup = await opened;
+        await popup.getByRole("main", { name, exact: true }).waitFor();
+        leftWindows.push(popup);
+    }
+    await page.getByRole("separator", { name: "Resize tab groups" }).waitFor({ state: "detached" });
+    for (const popup of leftWindows.reverse()) await popup.close();
+    await page.getByRole("tab", { name: "Trace", exact: true }).waitFor();
+    assert.deepEqual(await page.getByRole("tab").allTextContents(), ["Trace", "Diagnostics", "Plot", "Transmit"],
+        "tabs from a collapsed left split retain their order even when closed in reverse");
 
     assert.deepEqual(errors, []);
     console.log("Quick Send, drag feedback, split resizing, context-menu detach, detached view state, and layout reset passed.");

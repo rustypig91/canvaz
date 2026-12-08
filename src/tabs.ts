@@ -3,7 +3,7 @@ import "./tabs.css";
 
 type Tab = { id: string; button: HTMLButtonElement; panel: HTMLElement };
 type Group = { element: HTMLElement; bar: HTMLElement };
-type Detached = { popup: Window; group: Group; slot: Comment; index: number };
+type Detached = { popup: Window; slot: Comment };
 type Edge = "left" | "right" | "top" | "bottom";
 type Drop = { group: Group; edge?: Edge; before?: Element };
 
@@ -156,11 +156,16 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
         tab.button.remove();
         if (group.bar.childElementCount === 0 && groups.size > 1) {
             const split = group.element.parentElement!;
-            const sibling = split.firstElementChild === group.element ? split.lastElementChild! : split.firstElementChild!;
+            const groupIsFirst = split.firstElementChild === group.element;
+            const sibling = groupIsFirst ? split.lastElementChild! : split.firstElementChild!;
+            // Keep detached tabs in layout order when their group collapses.
+            const bars = sibling.querySelectorAll<HTMLElement>(".workspace-tabs");
+            const slots = Array.from(group.bar.childNodes);
+            if (groupIsFirst) bars[0].prepend(...slots);
+            else bars[bars.length - 1].append(...slots);
             split.replaceWith(sibling);
             groups.delete(group.element);
         }
-        return index;
     }
 
     function dock(tab: Tab, drop: Drop) {
@@ -200,7 +205,7 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
         // Keep the tab's place among the buttons and other detached tabs.
         const slot = document.createComment(`Detached ${tab.id} tab`);
         tab.button.before(slot);
-        const index = removeFromGroup(group, tab);
+        removeFromGroup(group, tab);
         tab.panel.classList.add("active");
         tab.panel.setAttribute("role", "main");
         tab.panel.setAttribute("aria-label", title);
@@ -209,7 +214,7 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
         child.body.classList.add("detached-tab-window");
         child.body.append(tab.panel);
         detachedDocuments.add(child);
-        detached.set(tab.id, { popup, group, slot, index });
+        detached.set(tab.id, { popup, slot });
         popup.addEventListener("pagehide", () => restore(tab.id), { once: true });
         onMove(tab.id, previousDocument);
         activate(tab);
@@ -222,18 +227,12 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
         detached.delete(id);
         const previousDocument = tab.panel.ownerDocument;
         detachedDocuments.delete(previousDocument);
-        const group = groups.has(entry.group.element) ? entry.group : groups.values().next().value!;
         tab.panel.setAttribute("role", "tabpanel");
         tab.panel.setAttribute("aria-labelledby", tab.button.id);
         tab.panel.removeAttribute("aria-label");
         tab.panel.removeAttribute("tabindex");
-        if (group === entry.group) {
-            entry.slot.replaceWith(tab.button);
-        } else {
-            entry.slot.remove();
-            group.bar.insertBefore(tab.button, group.bar.children[entry.index] ?? null);
-        }
-        group.element.append(tab.panel);
+        entry.slot.replaceWith(tab.button);
+        groupFor(tab)!.element.append(tab.panel);
         onMove(id, previousDocument);
         activate(tab);
     }
