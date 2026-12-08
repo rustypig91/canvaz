@@ -65,7 +65,9 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
     const groups = new Map([[home.element, home]]);
     const detached = new Map<string, Detached>();
     const opening = new Map<string, Window>();
-    let activeTab = "trace";
+    const defaultTab = initialBar.querySelector<HTMLButtonElement>(".tab-btn.active")!.dataset.tab!;
+    let activeTab = defaultTab;
+    let resetting = false;
 
     for (const button of initialBar.querySelectorAll<HTMLButtonElement>(".tab-btn")) {
         const id = button.dataset.tab!;
@@ -242,7 +244,7 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
 
     function detach(tab: Tab) {
         const group = groupFor(tab);
-        if (!group || detached.has(tab.id) || opening.has(tab.id)) return;
+        if (resetting || !group || detached.has(tab.id) || opening.has(tab.id)) return;
         const hash = `#canvaz-tab-${tab.id}`;
         const popup = window.open(`about:blank${hash}`, "_blank", "popup,width=900,height=620");
         if (!popup) {
@@ -415,16 +417,39 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
         });
     }
 
+    async function closeAll() {
+        const pending = Array.from(opening);
+        opening.clear();
+        await Promise.all([
+            ...pending.map(([id, popup]) => closeWindow(id, popup)),
+            ...Array.from(detached, ([id, { popup }]) => closeWindow(id, popup)),
+        ]);
+    }
+
+    async function resetLayout() {
+        if (resetting) return;
+        resetting = true;
+        try {
+            await closeAll();
+            if (detached.size) return;
+            // Move the existing views in their startup order to preserve their state.
+            for (const { button, panel } of tabsById.values()) {
+                home.bar.append(button);
+                home.element.append(panel);
+            }
+            workspace.replaceChildren(home.element);
+            groups.clear();
+            groups.set(home.element, home);
+            activate(tabsById.get(defaultTab)!);
+        } finally {
+            resetting = false;
+        }
+    }
+
     return {
         restore,
-        async closeAll() {
-            const pending = Array.from(opening);
-            opening.clear();
-            await Promise.all([
-                ...pending.map(([id, popup]) => closeWindow(id, popup)),
-                ...Array.from(detached, ([id, { popup }]) => closeWindow(id, popup)),
-            ]);
-        },
+        closeAll,
+        resetLayout,
         get activeTab() { return activeTab; },
     };
 }

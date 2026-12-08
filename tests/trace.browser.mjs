@@ -30,6 +30,7 @@ try {
         let sequence = 0;
         let history = [];
         window.transmissions = [];
+        window.backendResets = 0;
         const start = Date.now() - 15000;
         window.addFrames = (count, { id: forcedCanId, value: forcedValue } = {}) => {
             const batch = Array.from({ length: count }, () => {
@@ -52,6 +53,7 @@ try {
                 switch (command) {
                     case "plugin:event|listen": listeners.set(args.event, args.handler); return args.handler;
                     case "plugin:window|get_all_windows": return ["main"];
+                    case "reset_backend": window.backendResets++; return null;
                     case "get_version": return "dev";
                     case "update_channel": return "github";
                     case "get_app_data_dir": return "/mock";
@@ -634,12 +636,37 @@ try {
     await plot.close();
     await pane.getByRole("button", { name: "Show data points", pressed: false }).waitFor();
 
+    const windowsClosed = [];
+    for (const name of ["Plot", "Transmit"]) {
+        const opened = page.waitForEvent("popup");
+        await dragTab(name, 1240, 180);
+        const detached = await opened;
+        await detached.getByRole("main", { name }).waitFor();
+        windowsClosed.push(detached.waitForEvent("close"));
+    }
+    assert.equal(await page.getByRole("separator", { name: "Resize tab groups" }).count(), 1);
+    const backendResets = await page.evaluate(() => window.backendResets);
+    await page.getByRole("button", { name: "View", exact: true }).click();
+    await page.getByRole("button", { name: "Reset Tab Layout", exact: true }).click();
+    await Promise.all(windowsClosed);
+    await page.waitForFunction(() => document.querySelectorAll("#content [role=tablist]").length === 1);
+    assert.deepEqual(await page.getByRole("tab").allTextContents(), ["Trace", "Diagnostics", "Plot", "Transmit"]);
+    assert.equal(await page.getByRole("tab", { name: "Trace" }).getAttribute("aria-selected"), "true");
+    assert.equal(await page.evaluate(() => window.backendResets), backendResets, "resetting layout keeps the existing capture session");
+    await waitForFrame(sourceFrame);
+    await waitForFrame(await page.evaluate(() => window.addFrames(1, { id: 288, value: 213 })));
+    await page.getByRole("tab", { name: "Transmit", exact: true }).click();
+    assert.equal(await rawEditor.first().getByRole("textbox", byte).inputValue(), "AB");
+
+    const restoredTrace = await page.getByRole("tab", { name: "Trace", exact: true }).boundingBox();
+    await dragTab("Transmit", restoredTrace.x + 3, restoredTrace.y + restoredTrace.height / 2);
+    assert.equal(await page.getByRole("tab").first().textContent(), "Transmit");
     await page.reload();
     await run.getByText("Stop", { exact: true }).waitFor();
     assert.deepEqual(await page.getByRole("tab").allTextContents(), ["Trace", "Diagnostics", "Plot", "Transmit"]);
     assert.equal(await page.getByRole("tablist", { name: "Views", exact: true }).count(), 1);
     assert.deepEqual(errors, []);
-    console.log("Quick Send, drag feedback, split resizing, context-menu detach, detached view state, and default layout on reload passed.");
+    console.log("Quick Send, drag feedback, split resizing, context-menu detach, detached view state, and layout reset passed.");
 } finally {
     await browser?.close();
     await new Promise(resolve => server.close(resolve));

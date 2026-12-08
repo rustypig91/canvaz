@@ -5983,6 +5983,7 @@ function handleMenuAction(action: string) {
         case "export-csv": exportCsv(); break;
         case "export-trace-csv": exportTraceCsv(); break;
         case "log-to-disk": toggleRecording(); break;
+        case "reset-tab-layout": void tabs.resetLayout(); break;
         case "zoom-in": changeInterfaceZoom(10); break;
         case "zoom-out": changeInterfaceZoom(-10); break;
         case "zoom-reset": changeInterfaceZoom(null); break;
