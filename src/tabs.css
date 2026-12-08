@@ -5,9 +5,25 @@
     flex: 1;
     overflow: hidden;
 }
-.tab-group, .tab-split-vertical { flex-direction: column; }
-.tab-split { gap: 1px; background: var(--border); }
-.tab-group { background: var(--bg); }
+.tab-group { flex-direction: column; background: var(--bg); }
+.tab-split {
+    --tab-split-first: 1fr;
+    --tab-split-second: 1fr;
+    --tab-divider-size: 7px;
+    display: grid;
+}
+.tab-split-horizontal {
+    grid-template-columns: minmax(0, var(--tab-split-first)) var(--tab-divider-size) minmax(0, var(--tab-split-second));
+    grid-template-rows: minmax(0, 1fr);
+}
+.tab-split-vertical {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, var(--tab-split-first)) var(--tab-divider-size) minmax(0, var(--tab-split-second));
+}
+.tab-divider { background: var(--border); touch-action: none; user-select: none; }
+.tab-divider[aria-orientation="vertical"] { cursor: col-resize; }
+.tab-divider[aria-orientation="horizontal"] { cursor: row-resize; }
+.tab-divider:hover, .tab-divider:active, .tab-divider:focus-visible { background: var(--accent); }
 .workspace-tabs {
     display: flex;
     flex-wrap: wrap;
@@ -17,7 +33,11 @@
     border-bottom: 1px solid var(--border);
 }
 .workspace-tabs .tab-btn { touch-action: none; user-select: none; cursor: default; }
-.workspace-tabs .tab-btn.tab-dragging { cursor: grabbing; }
+.workspace-tabs .tab-btn.tab-dragging {
+    cursor: grabbing;
+    color: var(--accent-text);
+    background: color-mix(in srgb, var(--accent) 15%, var(--bg2));
+}
 .workspace-tabs:has(.tab-btn) + .tabs-empty { display: none; }
 .tabs-empty { color: var(--text-muted); padding: 16px; }
 .tab-drop-marker {
@@ -27,6 +47,22 @@
     background: var(--accent);
 }
 .tab-drop-marker.split-preview { opacity: 0.24; }
+.tab-drag-preview {
+    position: fixed;
+    z-index: 10001;
+    pointer-events: none;
+    max-width: calc(100vw - 16px);
+    padding: 8px 12px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--menu-bg);
+    color: var(--text-strong);
+    box-shadow: 0 4px 16px var(--menu-shadow);
+}
+.tab-drag-preview strong, .tab-drag-preview span { display: block; }
+.tab-drag-preview span { color: var(--text-muted); font-size: 12px; }
+.tab-drag-preview-outside { border-color: var(--accent); }
+.tab-drag-preview-outside span { color: var(--accent-text); }
 .detached-tab-window { display: flex; flex-direction: column; }
 .detached-tab-bar { justify-content: space-between; align-items: center; }
 .dock-tab { margin-inline: 8px; }

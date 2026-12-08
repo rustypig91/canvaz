@@ -518,7 +518,34 @@ try {
         assert.equal(await tab.evaluate(element => getComputedStyle(element).cursor), "default");
         await page.mouse.down();
         await page.mouse.move(x, y, { steps: 10 });
+        const preview = page.locator(".tab-drag-preview");
+        await preview.getByText(name, { exact: true }).waitFor();
+        const viewport = page.viewportSize();
+        const outside = x < 0 || x >= viewport.width || y < 0 || y >= viewport.height;
+        assert.match(await preview.textContent(), outside ? /Release to detach/ : /Drag outside the window to detach/);
+        const previewBounds = await preview.boundingBox();
+        assert.ok(previewBounds.x >= 0 && previewBounds.y >= 0 && previewBounds.x + previewBounds.width <= viewport.width
+            && previewBounds.y + previewBounds.height <= viewport.height, "the drag preview stays visible at the window edge");
         await page.mouse.up();
+        await preview.waitFor({ state: "hidden" });
+    }
+    async function resizeTabGroups(orientation, panel, offset) {
+        const divider = page.getByRole("separator", { name: "Resize tab groups" });
+        assert.equal(await divider.getAttribute("aria-orientation"), orientation);
+        const sideBySide = orientation === "vertical";
+        const dimension = sideBySide ? "width" : "height";
+        const before = (await panel.boundingBox())[dimension];
+        const bounds = await divider.boundingBox();
+        const x = bounds.x + bounds.width / 2;
+        const y = bounds.y + bounds.height / 2;
+        await page.mouse.move(x, y);
+        await page.mouse.down();
+        await page.mouse.move(x + (sideBySide ? offset : 0), y + (sideBySide ? 0 : offset), { steps: 8 });
+        await page.mouse.up();
+        assert.ok((await panel.boundingBox())[dimension] > before + offset - 12);
+        const pointerSize = Number(await divider.getAttribute("aria-valuenow"));
+        await divider.press(sideBySide ? "ArrowLeft" : "ArrowUp");
+        assert.equal(Number(await divider.getAttribute("aria-valuenow")), pointerSize - 5);
     }
     const traceTab = await page.locator("#view-trace").boundingBox();
     await dragTab("Plot", traceTab.x + 3, traceTab.y + traceTab.height / 2);
@@ -528,6 +555,7 @@ try {
     await dragTab("Diagnostics", content.x + content.width - 15, content.y + content.height / 2);
     assert.equal(await page.locator("#tab-diagnostics").isVisible(), true);
     assert.equal(await page.locator("#tab-trace").isVisible(), true);
+    await resizeTabGroups("vertical", page.locator("#tab-trace"), 100);
 
     const popupOpened = page.waitForEvent("popup");
     await dragTab("Transmit", 1240, 180);
@@ -552,12 +580,25 @@ try {
 
     const targetName = page.getByRole("textbox", { name: "Target name" });
     await targetName.fill("Powertrain draft");
+    const diagnosticsTab = page.getByRole("tab", { name: "Diagnostics", exact: true });
+    const detachItem = page.getByRole("menuitem", { name: "Detach tab", exact: true });
+    await diagnosticsTab.press("Shift+F10");
+    await detachItem.waitFor();
+    await page.keyboard.press("Escape");
+    await detachItem.waitFor({ state: "hidden" });
+    await page.waitForFunction(() => document.activeElement?.id === "view-diagnostics");
+    await diagnosticsTab.click({ button: "right" });
     const diagnosticsOpened = page.waitForEvent("popup");
-    await dragTab("Diagnostics", 1240, 180);
+    await detachItem.click();
     const diagnostics = await diagnosticsOpened;
     assert.equal(await diagnostics.getByRole("textbox", { name: "Target name" }).inputValue(), "Powertrain draft");
     await diagnostics.close();
     assert.equal(await targetName.inputValue(), "Powertrain draft");
+    assert.equal(await page.getByRole("separator", { name: "Resize tab groups" }).count(), 0);
+
+    await page.getByRole("tab", { name: "Trace", exact: true }).click();
+    await dragTab("Diagnostics", content.x + content.width / 2, content.y + content.height - 15);
+    await resizeTabGroups("horizontal", page.locator("#tab-trace"), 100);
 
     await page.getByRole("tab", { name: "Plot", exact: true }).click();
     await page.locator('#dbc-tree [data-message-id="288"] > summary').dblclick();
@@ -587,7 +628,7 @@ try {
     assert.deepEqual(await page.getByRole("tab").allTextContents(), ["Trace", "Diagnostics", "Plot", "Transmit"]);
     assert.equal(await page.getByRole("tablist", { name: "Views", exact: true }).count(), 1);
     assert.deepEqual(errors, []);
-    console.log("Quick Send, split tabs, detached Transmit, Diagnostics and Plot state, and default layout on reload passed.");
+    console.log("Quick Send, drag feedback, split resizing, context-menu detach, detached view state, and default layout on reload passed.");
 } finally {
     await browser?.close();
     await new Promise(resolve => server.close(resolve));

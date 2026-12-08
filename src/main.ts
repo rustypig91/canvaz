@@ -2902,15 +2902,18 @@ async function saveChannelDialog() {
 
 let ctxMenu: HTMLElement | null = null;
 
-function showContextMenu(x: number, y: number, items: { label: string; danger?: boolean; action: () => void }[], doc = document) {
+function showContextMenu(x: number, y: number, items: { label: string; danger?: boolean; action: () => void }[],
+    doc = document, trigger?: HTMLElement) {
     if (ctxMenu) ctxMenu.remove();
     const menu = document.createElement("div");
     menu.className = "ctx-menu";
+    if (trigger) menu.setAttribute("role", "menu");
     for (const item of items) {
         const btn = document.createElement("button");
         btn.className = "ctx-menu-item" + (item.danger ? " danger" : "");
         btn.textContent = item.label;
-        btn.addEventListener("click", () => { menu.remove(); ctxMenu = null; item.action(); });
+        if (trigger) btn.setAttribute("role", "menuitem");
+        btn.addEventListener("click", () => { ctxMenu = null; menu.remove(); item.action(); });
         menu.appendChild(btn);
     }
     menu.style.left = `${x}px`;
@@ -2922,6 +2925,24 @@ function showContextMenu(x: number, y: number, items: { label: string; danger?: 
     const rect = menu.getBoundingClientRect();
     if (rect.right > doc.defaultView!.innerWidth) menu.style.left = `${x - rect.width}px`;
     if (rect.bottom > doc.defaultView!.innerHeight) menu.style.top = `${y - rect.height}px`;
+    if (trigger) {
+        menu.addEventListener("keydown", event => {
+            if (event.key !== "Escape") return;
+            event.preventDefault();
+            event.stopPropagation();
+            ctxMenu = null;
+            trigger.focus();
+            menu.remove();
+        });
+        menu.addEventListener("focusout", event => {
+            const next = event.relatedTarget as Node | null;
+            // Removing the focused menu can itself dispatch focusout.
+            if (ctxMenu !== menu || !next || menu.contains(next)) return;
+            ctxMenu = null;
+            menu.remove();
+        });
+        menu.querySelector("button")?.focus();
+    }
 }
 
 // ── Hover tooltip ─────────────────────────────────────────────────────────────
@@ -8700,7 +8721,9 @@ window.addEventListener("DOMContentLoaded", async () => {
             else for (const pane of plotPanes) markPaneDirty(pane);
         }
         if (traceTabActive && traceMode === "append") void refreshAppendTrace();
-    }, onTabMoved, message => log("error", message));
+    }, onTabMoved, message => log("error", message), (button, x, y, action) => {
+        showContextMenu(x, y, [{ label: "Detach tab", action }], document, button);
+    });
     void listen<string>("detached-tab-closed", event => tabs.restore(event.payload));
 
     // DBC tree interactions (delegated drag / double-click)

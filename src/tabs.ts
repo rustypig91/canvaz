@@ -39,7 +39,8 @@ export function viewDocument(tab: string): Document {
 }
 
 export function setupTabs(onChange: () => void, onMove: (id: string, previousDocument: Document) => void,
-    onDetachError: (message: string) => void) {
+    onDetachError: (message: string) => void,
+    showDetachMenu: (button: HTMLButtonElement, x: number, y: number, action: () => void) => void) {
     const workspace = document.getElementById("content")!;
     const initialBar = document.getElementById("tab-bar")!;
     const createGroup = (bar = document.createElement("nav")): Group => {
@@ -90,6 +91,57 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
         onChange();
     }
 
+    function splitGroup(group: Group, destination: Group, edge: Edge) {
+        const horizontal = edge === "left" || edge === "right";
+        const split = document.createElement("div");
+        split.className = `tab-split tab-split-${horizontal ? "horizontal" : "vertical"}`;
+        const divider = document.createElement("div");
+        divider.className = "tab-divider";
+        divider.tabIndex = 0;
+        divider.setAttribute("role", "separator");
+        divider.setAttribute("aria-label", "Resize tab groups");
+        divider.setAttribute("aria-orientation", horizontal ? "vertical" : "horizontal");
+        divider.setAttribute("aria-valuemin", "15");
+        divider.setAttribute("aria-valuemax", "85");
+        let percent = 50;
+        divider.setAttribute("aria-valuenow", String(percent));
+
+        function resize(value: number) {
+            percent = Math.max(15, Math.min(85, Math.round(value)));
+            split.style.setProperty("--tab-split-first", `${percent}fr`);
+            split.style.setProperty("--tab-split-second", `${100 - percent}fr`);
+            divider.setAttribute("aria-valuenow", String(percent));
+        }
+
+        const coordinate = (event: PointerEvent) => horizontal ? event.clientX : event.clientY;
+        let drag: { pointerId: number; coordinate: number; percent: number; available: number } | undefined;
+        divider.addEventListener("pointerdown", event => {
+            if (event.button !== 0 || !event.isPrimary) return;
+            const available = horizontal ? split.clientWidth - divider.offsetWidth : split.clientHeight - divider.offsetHeight;
+            if (available <= 0) return;
+            drag = { pointerId: event.pointerId, coordinate: coordinate(event), percent, available };
+            divider.setPointerCapture(event.pointerId);
+        });
+        divider.addEventListener("pointermove", event => {
+            if (!drag || drag.pointerId !== event.pointerId) return;
+            resize(drag.percent + 100 * (coordinate(event) - drag.coordinate) / drag.available);
+        });
+        divider.addEventListener("lostpointercapture", () => { drag = undefined; });
+        divider.addEventListener("keydown", event => {
+            const decrease = horizontal ? "ArrowLeft" : "ArrowUp";
+            const increase = horizontal ? "ArrowRight" : "ArrowDown";
+            const value = event.key === decrease ? percent - 5 : event.key === increase ? percent + 5
+                : event.key === "Home" ? 15 : event.key === "End" ? 85 : undefined;
+            if (value === undefined) return;
+            event.preventDefault();
+            resize(value);
+        });
+
+        group.element.replaceWith(split);
+        if (edge === "left" || edge === "top") split.append(destination.element, divider, group.element);
+        else split.append(group.element, divider, destination.element);
+    }
+
     function removeFromGroup(group: Group, tab: Tab) {
         const buttons = groupButtons(group);
         const index = buttons.indexOf(tab.button);
@@ -98,7 +150,7 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
         tab.button.remove();
         if (group.bar.childElementCount === 0 && groups.size > 1) {
             const split = group.element.parentElement!;
-            const sibling = group.element.previousElementSibling ?? group.element.nextElementSibling!;
+            const sibling = split.firstElementChild === group.element ? split.lastElementChild! : split.firstElementChild!;
             split.replaceWith(sibling);
             groups.delete(group.element);
         }
@@ -116,13 +168,9 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
 
         let destination = drop.group;
         if (drop.edge) {
-            const split = document.createElement("div");
-            split.className = `tab-split tab-split-${drop.edge === "left" || drop.edge === "right" ? "horizontal" : "vertical"}`;
             destination = createGroup();
             groups.set(destination.element, destination);
-            drop.group.element.replaceWith(split);
-            if (drop.edge === "left" || drop.edge === "top") split.append(destination.element, drop.group.element);
-            else split.append(drop.group.element, destination.element);
+            splitGroup(drop.group, destination, drop.edge);
         }
         removeFromGroup(source, tab);
         destination.bar.insertBefore(tab.button, drop.before ?? null);
@@ -152,6 +200,8 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
         tablist.setAttribute("role", "tablist");
         tablist.setAttribute("aria-label", "Views");
         const index = removeFromGroup(group, tab);
+        tab.button.removeAttribute("aria-haspopup");
+        tab.button.removeAttribute("title");
         tab.button.classList.add("active");
         tab.button.setAttribute("aria-selected", "true");
         tab.button.tabIndex = 0;
@@ -175,6 +225,7 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
         const previousDocument = tab.panel.ownerDocument;
         detachedDocuments.delete(previousDocument);
         const group = groups.has(entry.group.element) ? entry.group : groups.values().next().value!;
+        describeDockedTab(tab.button);
         group.bar.insertBefore(tab.button, group.bar.children[entry.index] ?? null);
         group.element.append(tab.panel);
         onMove(id, previousDocument);
@@ -233,7 +284,45 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
     const marker = document.createElement("div");
     marker.className = "tab-drop-marker";
     marker.hidden = true;
-    document.body.append(marker);
+    const dragPreview = document.createElement("div");
+    dragPreview.className = "tab-drag-preview";
+    dragPreview.hidden = true;
+    dragPreview.setAttribute("aria-hidden", "true");
+    const dragName = document.createElement("strong");
+    const dragHint = document.createElement("span");
+    dragPreview.append(dragName, dragHint);
+    document.body.append(marker, dragPreview);
+
+    function outsideWindow({ clientX: x, clientY: y }: PointerEvent) {
+        return x < 0 || x >= window.innerWidth || y < 0 || y >= window.innerHeight;
+    }
+
+    function updateDragPreview(tab: Tab, event: PointerEvent) {
+        const outside = outsideWindow(event);
+        preview(outside ? undefined : findDrop(event, tab));
+        const name = tab.button.textContent!.trim();
+        const hint = outside ? "Release to detach" : "Drag outside the window to detach";
+        if (dragName.textContent !== name) dragName.textContent = name;
+        if (dragHint.textContent !== hint) dragHint.textContent = hint;
+        dragPreview.hidden = false;
+        dragPreview.classList.toggle("tab-drag-preview-outside", outside);
+        // Keep the preview visible even when pointer capture reports coordinates
+        // past the edge of the webview.
+        const { width, height } = dragPreview.getBoundingClientRect();
+        dragPreview.style.left = `${Math.max(8, Math.min(event.clientX + 16, window.innerWidth - width - 8))}px`;
+        dragPreview.style.top = `${Math.max(8, Math.min(event.clientY + 16, window.innerHeight - height - 8))}px`;
+    }
+
+    function hideDragPreview() {
+        dragPreview.hidden = true;
+        preview(undefined);
+    }
+
+    function describeDockedTab(button: HTMLButtonElement) {
+        button.title = "Drag to move. Drag outside the window to detach.";
+        button.setAttribute("aria-haspopup", "menu");
+    }
+
     function findDrop(event: PointerEvent, tab: Tab): Drop | undefined {
         const element = document.elementFromPoint(event.clientX, event.clientY);
         const group = groups.get(element?.closest<HTMLElement>(".tab-group")!);
@@ -270,15 +359,27 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
 
     for (const tab of tabsById.values()) {
         const { button } = tab;
+        describeDockedTab(button);
         let start: { id: number; x: number; y: number } | undefined;
         let suppressClick = false;
         const moved = (event: PointerEvent) => start && Math.hypot(event.clientX - start.x, event.clientY - start.y) >= 6;
         button.addEventListener("click", event => {
             if (!suppressClick || event.detail === 0) activate(tab);
         });
+        button.addEventListener("contextmenu", event => {
+            if (!groupFor(tab)) return;
+            event.preventDefault();
+            showDetachMenu(button, event.clientX, event.clientY, () => detach(tab));
+        });
         button.addEventListener("keydown", event => {
             const group = groupFor(tab);
             if (!group) return;
+            if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+                event.preventDefault();
+                const { left, bottom } = button.getBoundingClientRect();
+                showDetachMenu(button, left, bottom, () => detach(tab));
+                return;
+            }
             const buttons = groupButtons(group);
             const index = buttons.indexOf(button);
             const next = event.key === "Home" ? buttons[0] : event.key === "End" ? buttons[buttons.length - 1]
@@ -296,21 +397,21 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
         });
         button.addEventListener("pointermove", event => {
             if (event.pointerId !== start?.id) return;
-            const dragged = moved(event);
-            if (dragged) button.classList.add("tab-dragging");
-            preview(dragged ? findDrop(event, tab) : undefined);
+            if (moved(event)) {
+                button.classList.add("tab-dragging");
+                updateDragPreview(tab, event);
+            } else hideDragPreview();
         });
         button.addEventListener("pointerup", event => {
             if (event.pointerId !== start?.id) return;
             const dragged = moved(event);
             start = undefined;
             button.classList.remove("tab-dragging");
-            preview(undefined);
+            hideDragPreview();
             if (!dragged) return;
             suppressClick = true;
             window.setTimeout(() => { suppressClick = false; }, 0);
-            const { clientX: x, clientY: y } = event;
-            if (x < 0 || x >= window.innerWidth || y < 0 || y >= window.innerHeight) detach(tab);
+            if (outsideWindow(event)) detach(tab);
             else {
                 const drop = findDrop(event, tab);
                 if (drop) dock(tab, drop);
@@ -319,7 +420,7 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
         button.addEventListener("lostpointercapture", () => {
             start = undefined;
             button.classList.remove("tab-dragging");
-            preview(undefined);
+            hideDragPreview();
         });
     }
 
