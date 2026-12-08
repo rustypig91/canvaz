@@ -648,10 +648,28 @@ try {
         for (let i = 3; i < data.length; i += 4) if (data[i]) return true;
         return false;
     });
-    assert.ok((await canvas.boundingBox()).width > 100);
+    const canvasBounds = await canvas.boundingBox();
+    assert.ok(canvasBounds.width > 100);
+    const resetPlotZoom = detachedPane.getByRole("button", { name: "Reset zoom", exact: true });
+    const zoomStart = canvasBounds.x + canvasBounds.width * 0.3;
+    const zoomEnd = canvasBounds.x + canvasBounds.width * 0.7;
+    const zoomY = canvasBounds.y + canvasBounds.height / 2;
+    await plot.mouse.move(zoomStart, zoomY);
+    await plot.mouse.down();
+    await plot.mouse.move(zoomEnd, zoomY, { steps: 4 });
+    await plot.keyboard.press("Escape");
+    await plot.mouse.up();
+    assert.equal(await resetPlotZoom.isVisible(), false, "Escape cancels drag-to-zoom in the detached Plot");
+
+    await plot.mouse.move(zoomStart, zoomY);
+    await plot.mouse.down();
+    await plot.mouse.move(zoomEnd, zoomY, { steps: 4 });
+    await plot.mouse.up();
+    await resetPlotZoom.click();
     await showPoints.click();
     await plot.close();
     await pane.getByRole("button", { name: "Show data points", pressed: false }).waitFor();
+    await page.getByRole("button", { name: "Resume view", exact: true }).click();
 
     const windowsClosed = [];
     for (const name of ["Plot", "Transmit"]) {

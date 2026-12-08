@@ -435,6 +435,13 @@ function onTabMoved(id: string, previousDocument: Document) {
     if (nextDocument !== document) {
         setupViewInteractions(nextDocument);
         setupInterfaceZoomShortcuts(nextDocument);
+        if (id === "plot") {
+            // The zoom plugin listens for drag cancellation in the document
+            // that loaded it, even after the canvas moves to a popup.
+            nextDocument.addEventListener("keydown", event => {
+                if (event.key === "Escape") document.dispatchEvent(new KeyboardEvent("keydown", { key: event.key }));
+            });
+        }
         interfaceZoomQueue = interfaceZoomQueue.then(() => tabs.setDetachedZoom(interfaceZoomPercent / 100, id));
     }
     ctxMenu?.remove();
