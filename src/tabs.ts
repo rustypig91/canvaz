@@ -426,6 +426,20 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
         ]);
     }
 
+    async function setDetachedZoom(factor: number, tabId?: string) {
+        await Promise.all(Array.from(detached, async ([id, entry]) => {
+            if (tabId !== undefined && tabId !== id) return;
+            try {
+                const window = await WebviewWindow.getByLabel(`detached-tab-${id}`);
+                if (detached.get(id) === entry) await window?.setZoom(factor);
+            } catch (error) {
+                if (detached.get(id) === entry) {
+                    onDetachError(`Could not change interface zoom for the ${tabsById.get(id)!.button.textContent!.trim()} window. ${error}`);
+                }
+            }
+        }));
+    }
+
     async function resetLayout() {
         if (resetting) return;
         resetting = true;
@@ -449,6 +463,7 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
     return {
         restore,
         closeAll,
+        setDetachedZoom,
         resetLayout,
         get activeTab() { return activeTab; },
     };

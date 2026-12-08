@@ -31,6 +31,19 @@ try {
         let history = [];
         window.transmissions = [];
         window.backendResets = 0;
+        window.traceHistoryLoads = 0;
+        window.webviewZooms = {};
+        const detachedWindows = new Map();
+        const open = window.open.bind(window);
+        window.open = (url, ...args) => {
+            const popup = open(url, ...args);
+            if (popup && url?.startsWith("about:blank#canvaz-tab-")) {
+                const label = url.replace("about:blank#canvaz-tab-", "detached-tab-");
+                detachedWindows.set(label, popup);
+                delete window.webviewZooms[label];
+            }
+            return popup;
+        };
         const start = Date.now() - 15000;
         window.addFrames = (count, { id: forcedCanId, value: forcedValue } = {}) => {
             const batch = Array.from({ length: count }, () => {
@@ -47,12 +60,14 @@ try {
             return sequence;
         };
         window.__TAURI_INTERNALS__ = {
-            metadata: { currentWindow: { label: "main" } },
+            metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
             transformCallback(callback) { const id = callbacks.size + 1; callbacks.set(id, callback); return id; },
             async invoke(command, args) {
                 switch (command) {
                     case "plugin:event|listen": listeners.set(args.event, args.handler); return args.handler;
-                    case "plugin:window|get_all_windows": return ["main"];
+                    case "plugin:window|get_all_windows": return ["main", ...[...detachedWindows.keys()].filter(label => !detachedWindows.get(label).closed)];
+                    case "plugin:window|destroy": detachedWindows.get(args.label)?.close(); return null;
+                    case "plugin:webview|set_webview_zoom": window.webviewZooms[args.label] = args.value; return null;
                     case "reset_backend": window.backendResets++; return null;
                     case "get_version": return "dev";
                     case "update_channel": return "github";
@@ -81,9 +96,11 @@ try {
                     case "finish_capture_start": return start;
                     case "parse_dbc": case "open_channel": return dbc;
                     case "get_last_frame_sequence": return sequence;
-                    case "get_frames": return history.slice(-args.limit).map(frame => ({
-                        ...frame, signals: frame.signals.length ? [{ name: "Speed", value: frame.signals[0], raw: frame.signals[1] }] : [],
-                    }));
+                    case "get_frames":
+                        window.traceHistoryLoads++;
+                        return history.slice(-args.limit).map(frame => ({
+                            ...frame, signals: frame.signals.length ? [{ name: "Speed", value: frame.signals[0], raw: frame.signals[1] }] : [],
+                        }));
                     case "get_logs": case "get_signal_history": case "get_bus_stats": return [];
                     case "uds_snapshot": return { targets: [], history: [], reads: [] };
                     default: return null;
@@ -654,9 +671,53 @@ try {
     assert.equal(await page.getByRole("tab", { name: "Trace" }).getAttribute("aria-selected"), "true");
     assert.equal(await page.evaluate(() => window.backendResets), backendResets, "resetting layout keeps the existing capture session");
     await waitForFrame(sourceFrame);
-    await waitForFrame(await page.evaluate(() => window.addFrames(1, { id: 288, value: 213 })));
+    const latestSequence = await page.evaluate(() => window.addFrames(1, { id: 288, value: 213 }));
+    await waitForFrame(latestSequence);
     await page.getByRole("tab", { name: "Transmit", exact: true }).click();
     assert.equal(await rawEditor.first().getByRole("textbox", byte).inputValue(), "AB");
+
+    await page.keyboard.press("Control+=");
+    await page.waitForFunction(() => window.webviewZooms.main === 1.1);
+    const traceOpened = page.waitForEvent("popup");
+    await dragTab("Trace", 1240, 180);
+    const trace = await traceOpened;
+    trace.on("pageerror", error => errors.push(error.message));
+    await trace.getByRole("main", { name: "Trace" }).waitFor();
+    const traceFrame = sequence => trace.locator(`#trace-tbody tr[data-sequence="${sequence}"]`);
+    await traceFrame(latestSequence).waitFor();
+    await trace.locator('#trace-table th[data-col="canId"] .trace-filter-button').click();
+    await trace.getByRole("button", { name: "None", exact: true }).click();
+    await trace.getByText("All frames are hidden by filters").waitFor();
+    await trace.locator("#trace-empty-action").click();
+    assert.equal(await trace.locator("#trace-empty").isVisible(), false, "the empty-state action clears filters in detached Trace");
+
+    await trace.getByRole("button", { name: "All frames" }).click();
+    const liveSequence = await page.evaluate(() => window.addFrames(1, { id: 288, value: 214 }));
+    await traceFrame(liveSequence).waitFor();
+    const historyLoads = await page.evaluate(() => window.traceHistoryLoads);
+    await page.getByRole("tab", { name: "Plot", exact: true }).click();
+    await page.getByRole("tab", { name: "Transmit", exact: true }).click();
+    assert.equal(await page.evaluate(() => window.traceHistoryLoads), historyLoads, "changing other tabs keeps the visible Trace in place");
+
+    await run.click();
+    await run.getByText("Start", { exact: true }).waitFor();
+    await traceFrame(liveSequence).waitFor();
+    await trace.getByRole("button", { name: "Clear", exact: true }).click();
+    await trace.getByText("Capture stopped").waitFor();
+    await trace.locator("#trace-empty-action").click();
+    await run.getByText("Stop", { exact: true }).waitFor();
+    const restartedSequence = await page.evaluate(() => window.addFrames(1, { id: 288, value: 215 }));
+    await traceFrame(restartedSequence).waitFor();
+    assert.equal(await traceFrame(liveSequence).count(), 0);
+
+    assert.equal(await page.evaluate(() => window.webviewZooms["detached-tab-trace"]), 1.1, "detaching keeps the user's interface zoom");
+    await trace.keyboard.press("Control+=");
+    await trace.locator("#interface-zoom-overlay").filter({ hasText: "120%" }).waitFor();
+    assert.deepEqual(await page.evaluate(() => [window.webviewZooms.main, window.webviewZooms["detached-tab-trace"]]), [1.2, 1.2]);
+    await page.keyboard.press("Control+0");
+    await page.waitForFunction(() => window.webviewZooms["detached-tab-trace"] === 1);
+    await trace.close();
+    await waitForFrame(restartedSequence);
 
     const restoredTrace = await page.getByRole("tab", { name: "Trace", exact: true }).boundingBox();
     await dragTab("Transmit", restoredTrace.x + 3, restoredTrace.y + restoredTrace.height / 2);

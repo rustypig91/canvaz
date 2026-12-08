@@ -432,7 +432,11 @@ function markPaneDirty(pane: PlotPane, force = false) {
 function onTabMoved(id: string, previousDocument: Document) {
     const previousWindow = previousDocument.defaultView;
     const nextDocument = viewDocument(id);
-    if (nextDocument !== document) setupViewInteractions(nextDocument);
+    if (nextDocument !== document) {
+        setupViewInteractions(nextDocument);
+        setupInterfaceZoomShortcuts(nextDocument);
+        interfaceZoomQueue = interfaceZoomQueue.then(() => tabs.setDetachedZoom(interfaceZoomPercent / 100, id));
+    }
     ctxMenu?.remove();
     ctxMenu = null;
     hideTooltip();
@@ -446,7 +450,7 @@ function onTabMoved(id: string, previousDocument: Document) {
         if (tracePlotRaf !== null) previousWindow?.cancelAnimationFrame(tracePlotRaf);
         traceAppendRaf = tracePlotRaf = null;
         if (tracePlots.size) startTracePlotLoop();
-        if (traceAppendRenderPending) queueAppendTraceRender();
+        if (traceMode === "append") queueAppendTraceRender();
     }
     const charts = id === "plot" ? plotPanes.map(pane => pane.chart)
         : id === "trace" ? Array.from(tracePlots.values(), plot => plot.chart) : [];
@@ -5404,23 +5408,25 @@ function setTheme(value: unknown, persist = false) {
 // pointer coordinates and the available layout viewport in the same units.
 let interfaceZoomPercent = 100;
 let interfaceZoomQueue: Promise<void> = Promise.resolve();
-let interfaceZoomOverlayTimer: ReturnType<typeof setTimeout>;
+const interfaceZoomOverlayTimers = new WeakMap<HTMLElement, ReturnType<typeof setTimeout>>();
 
-function showInterfaceZoomOverlay(percent: number) {
-    const overlay = document.getElementById("interface-zoom-overlay")!;
-    const container = document.activeElement?.closest("dialog[open]") ?? document.querySelector("dialog[open]") ?? document.body;
+function showInterfaceZoomOverlay(percent: number, doc = document) {
+    if (doc !== document && !doc.defaultView) doc = document;
+    const overlay = doc.getElementById("interface-zoom-overlay")
+        ?? document.getElementById("interface-zoom-overlay")!.cloneNode(false) as HTMLElement;
+    const container = doc.activeElement?.closest("dialog[open]") ?? doc.querySelector("dialog[open]") ?? doc.body;
     if (overlay.parentElement !== container) container.append(overlay);
     overlay.textContent = `${percent}%`;
     overlay.hidden = false;
     if (typeof overlay.showPopover === "function" && !overlay.matches(":popover-open")) overlay.showPopover();
-    clearTimeout(interfaceZoomOverlayTimer);
-    interfaceZoomOverlayTimer = setTimeout(() => {
+    clearTimeout(interfaceZoomOverlayTimers.get(overlay));
+    interfaceZoomOverlayTimers.set(overlay, setTimeout(() => {
         overlay.hidePopover?.();
         overlay.hidden = true;
-    }, 1000);
+    }, 1000));
 }
 
-async function setInterfaceZoom(percent: number, persist = false) {
+async function setInterfaceZoom(percent: number, persist = false, source = document) {
     const next = Number.isFinite(percent) ? Math.max(50, Math.min(200, Math.round(percent / 10) * 10)) : 100;
     if (persist && next === interfaceZoomPercent) return;
     try {
@@ -5429,6 +5435,7 @@ async function setInterfaceZoom(percent: number, persist = false) {
         log("error", `Could not change interface zoom: ${e}`);
         return;
     }
+    await tabs.setDetachedZoom(next / 100);
     interfaceZoomPercent = next;
     document.documentElement.style.setProperty("--interface-zoom", String(next / 100));
     document.getElementById("interface-zoom-value")!.textContent = `Interface zoom: ${next}%`;
@@ -5437,15 +5444,15 @@ async function setInterfaceZoom(percent: number, persist = false) {
     if (persist) {
         preferences.interfaceZoomPercent = next;
         void savePreferences();
-        showInterfaceZoomOverlay(next);
+        showInterfaceZoomOverlay(next, source);
     }
 }
 
-function changeInterfaceZoom(delta: number | null) {
+function changeInterfaceZoom(delta: number | null, source = document) {
     // Serialize repeated zoom requests so every step uses the last successfully applied
     // zoom level, and a failed native call does not leave a stale preference.
     interfaceZoomQueue = interfaceZoomQueue.then(() =>
-        setInterfaceZoom(delta === null ? 100 : interfaceZoomPercent + delta, true));
+        setInterfaceZoom(delta === null ? 100 : interfaceZoomPercent + delta, true, source));
 }
 
 async function flushPreferences() {
@@ -5469,8 +5476,8 @@ async function reloadInterface() {
     location.reload();
 }
 
-function setupInterfaceZoomShortcuts() {
-    document.addEventListener("keydown", e => {
+function setupInterfaceZoomShortcuts(doc = document) {
+    doc.addEventListener("keydown", e => {
         if (e.defaultPrevented || e.altKey || !(e.ctrlKey || e.metaKey)) return;
         let delta: number | null;
         if (e.key === "+" || e.key === "=" || e.code === "NumpadAdd") delta = 10;
@@ -5479,14 +5486,14 @@ function setupInterfaceZoomShortcuts() {
         else return;
         // Keep this available inside dialogs and text fields too.
         e.preventDefault();
-        changeInterfaceZoom(delta);
+        changeInterfaceZoom(delta, doc);
     });
-    document.addEventListener("wheel", e => {
+    doc.addEventListener("wheel", e => {
         if (e.defaultPrevented || e.altKey || !(e.ctrlKey || e.metaKey) || e.deltaY === 0) return;
         e.preventDefault();
         // Keep modified wheel gestures from also zooming the plot's Y axis.
         e.stopPropagation();
-        changeInterfaceZoom(e.deltaY < 0 ? 10 : -10);
+        changeInterfaceZoom(e.deltaY < 0 ? 10 : -10, doc);
     }, { capture: true, passive: false });
 }
 
@@ -6244,7 +6251,7 @@ function updateTraceEmptyState() {
     const button = viewElement("trace-empty-action") as HTMLButtonElement;
     button.hidden = !action;
     button.textContent = action;
-    button.onclick = () => document.getElementById(target)?.click();
+    button.onclick = () => viewElement(target)?.click();
 }
 
 function applyTraceFilter() {
@@ -8715,13 +8722,14 @@ window.addEventListener("DOMContentLoaded", async () => {
     await invoke("reset_backend").catch(e => log("debug", `Backend reset failed: ${e}`));
 
     tabs = setupTabs(() => {
+        const wasTraceVisible = traceTabActive;
         plotTabActive = viewElement("tab-plot")!.classList.contains("active");
         traceTabActive = viewElement("tab-trace")!.classList.contains("active");
         if (plotTabActive && !viewPaused) {
             if (appRunning) startScrollLoop();
             else for (const pane of plotPanes) markPaneDirty(pane);
         }
-        if (traceTabActive && traceMode === "append") void refreshAppendTrace();
+        if (traceTabActive && !wasTraceVisible && traceMode === "append") void refreshAppendTrace();
     }, onTabMoved, message => log("error", message), (button, x, y, action) => {
         showContextMenu(x, y, [{ label: "Detach tab", action }], document, button);
     });
