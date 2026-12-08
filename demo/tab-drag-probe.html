@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Canvaz Tab Drag Probe</title>
+  <style>
+    :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+    body { margin: 24px; }
+    button { padding: 8px 16px; cursor: grab; touch-action: none; user-select: none; }
+    button:active { cursor: grabbing; }
+  </style>
+  <main>
+    <h1>Tab drag probe</h1>
+    <p id="instructions">Drag the sample tab outside this window and release it.</p>
+    <button id="sample" type="button">Sample tab</button>
+    <p id="result" role="status">Ready</p>
+  </main>
+  <script type="module">
+    import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
+
+    const sample = document.getElementById("sample");
+    const result = document.getElementById("result");
+    let drag;
+    let windowCount = 0;
+
+    if (new URLSearchParams(location.search).has("detached")) {
+      document.querySelector("h1").textContent = "Detached sample tab";
+      document.getElementById("instructions").textContent = "This is a separate native Tauri window.";
+      sample.remove();
+      result.remove();
+    }
+
+    function isOutside(event) {
+      return event.clientX < 0 || event.clientX >= window.innerWidth
+        || event.clientY < 0 || event.clientY >= window.innerHeight;
+    }
+
+    sample.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0 || drag) return;
+      sample.setPointerCapture(event.pointerId);
+      drag = { id: event.pointerId, x: event.clientX, y: event.clientY };
+      result.textContent = "Pointer captured. Drag outside the window.";
+    });
+
+    sample.addEventListener("pointermove", (event) => {
+      if (event.pointerId !== drag?.id) return;
+      result.textContent = isOutside(event) ? "Outside. Release to open a window." : "Inside window.";
+    });
+
+    sample.addEventListener("pointerup", (event) => {
+      if (event.pointerId !== drag?.id) return;
+      const distance = Math.hypot(event.clientX - drag.x, event.clientY - drag.y);
+      drag = undefined;
+      if (distance < 6 || !isOutside(event)) {
+        result.textContent = "Released inside. No window opened.";
+        return;
+      }
+
+      result.textContent = "Released outside. Opening the native window…";
+      const detached = new WebviewWindow(`tab-drag-probe-detached-${++windowCount}`, {
+        title: "Canvaz Detached Sample Tab",
+        url: "demo/tab-drag-probe.html?detached",
+        width: 420,
+        height: 200,
+      });
+      void detached.once("tauri://created", () => {
+        result.textContent = "Released outside. Native window created.";
+      });
+      void detached.once("tauri://error", ({ payload }) => {
+        result.textContent = `Window creation failed: ${payload}`;
+      });
+    });
+
+    for (const type of ["pointercancel", "lostpointercapture"]) {
+      sample.addEventListener(type, (event) => {
+        if (event.pointerId !== drag?.id) return;
+        drag = undefined;
+        result.textContent = `Drag ended with ${event.type} before pointer release.`;
+      });
+    }
+  </script>
+</html>

@@ -1,0 +1,25 @@
+{
+  "identifier": "com.christoffer.canvaz.tab-drag-probe",
+  "app": {
+    "windows": [
+      {
+        "label": "tab-drag-probe",
+        "title": "Canvaz Tab Drag Probe",
+        "url": "demo/tab-drag-probe.html",
+        "width": 620,
+        "height": 320,
+        "center": true,
+        "dragDropEnabled": false
+      }
+    ],
+    "security": {
+      "capabilities": [
+        {
+          "identifier": "tab-drag-probe",
+          "windows": ["tab-drag-probe"],
+          "permissions": ["core:webview:allow-create-webview-window"]
+        }
+      ]
+    }
+  }
+}
