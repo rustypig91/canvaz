@@ -16,6 +16,7 @@
     <p id="result" role="status">Ready</p>
   </main>
   <script type="module">
+    import { once, TauriEvent } from "@tauri-apps/api/event";
     import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 
     const sample = document.getElementById("sample");
@@ -47,7 +48,7 @@
       result.textContent = isOutside(event) ? "Outside. Release to open a window." : "Inside window.";
     });
 
-    sample.addEventListener("pointerup", (event) => {
+    sample.addEventListener("pointerup", async (event) => {
       if (event.pointerId !== drag?.id) return;
       const distance = Math.hypot(event.clientX - drag.x, event.clientY - drag.y);
       drag = undefined;
@@ -57,16 +58,32 @@
       }
 
       result.textContent = "Released outside. Opening the native window…";
-      const detached = new WebviewWindow(`tab-drag-probe-detached-${++windowCount}`, {
+      sample.hidden = true;
+      const label = `tab-drag-probe-detached-${++windowCount}`;
+      let unlisten;
+      try {
+        unlisten = await once(TauriEvent.WINDOW_DESTROYED, () => {
+          sample.hidden = false;
+          result.textContent = "Detached window closed. Sample tab restored.";
+        }, { target: { kind: "WebviewWindow", label } });
+      } catch (error) {
+        sample.hidden = false;
+        result.textContent = `Could not listen for the window closing: ${error}`;
+        return;
+      }
+
+      const detached = new WebviewWindow(label, {
         title: "Canvaz Detached Sample Tab",
         url: "demo/tab-drag-probe.html?detached",
         width: 420,
         height: 200,
       });
       void detached.once("tauri://created", () => {
-        result.textContent = "Released outside. Native window created.";
+        if (sample.hidden) result.textContent = "Close the detached window to return the sample tab.";
       });
       void detached.once("tauri://error", ({ payload }) => {
+        void unlisten();
+        sample.hidden = false;
         result.textContent = `Window creation failed: ${payload}`;
       });
     });

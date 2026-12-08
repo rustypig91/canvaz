@@ -17,7 +17,7 @@
         {
           "identifier": "tab-drag-probe",
           "windows": ["tab-drag-probe"],
-          "permissions": ["core:webview:allow-create-webview-window"]
+          "permissions": ["core:event:allow-listen", "core:event:allow-unlisten", "core:webview:allow-create-webview-window"]
         }
       ]
     }
