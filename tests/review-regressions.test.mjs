@@ -1,3 +1,4 @@
+import { mockViewLookups } from "./view-lookup-fixture.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -28,6 +29,7 @@ function harness(names, globals = {}) {
         setupAppendTraceViewport() {}, resetAppendTraceViewport() {}, setupTraceFrameHover() {}, updateQuickSend() {},
         simSendFeedback: new Map(), ...globals,
     });
+    mockViewLookups(context);
     vm.runInContext(code, context);
     return context;
 }

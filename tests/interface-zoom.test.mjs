@@ -28,6 +28,7 @@ function harness(saved = {}) {
     const context = vm.createContext({
         interfaceZoomPercent: 100, interfaceZoomQueue: Promise.resolve(), interfaceZoomOverlayTimer: undefined,
         preferences: {}, preferencesPath: null, preferencesWriteQueue: Promise.resolve(true),
+        tabs: { closeAll: async () => {} },
         document: {
             body,
             documentElement: { style: { setProperty: (name, value) => rootStyles.set(name, value) } },

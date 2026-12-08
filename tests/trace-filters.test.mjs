@@ -1,3 +1,4 @@
+import { mockViewLookups } from "./view-lookup-fixture.mjs";
 ﻿import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -19,6 +20,7 @@ function harness() {
         syncFilteredHeaders() {}, applyTraceFilter() {},
         document: { getElementById: () => null },
     });
+    mockViewLookups(context);
     vm.runInContext(code, context);
     return context;
 }

@@ -5,6 +5,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { clearTraceSourceFrames, copyTraceEndpoint, resetDiagnostics, setupDiagnostics } from "./uds";
+import { applyDetachedTheme, setupTabs, viewDocument, viewElement, viewElements, viewQuery } from "./tabs";
 import {
     Chart,
     LineController,
@@ -393,16 +394,16 @@ function startScrollLoop() {
             applyYRange(pane);
             pane.chart.update();
         }
-        scrollRafId = requestAnimationFrame(tick);
+        scrollRafId = viewDocument("plot").defaultView!.requestAnimationFrame(tick);
     }
-    scrollRafId = requestAnimationFrame(tick);
+    scrollRafId = viewDocument("plot").defaultView!.requestAnimationFrame(tick);
 }
 
 // markPaneDirty: used for one-shot updates when the scroll loop is not running
 // (app stopped, paused interactive edits). When the loop is active it handles
 // all redraws, so this is a no-op in that case.
 const dirtyPanes = new Set<PlotPane>();
-let rafPending = false;
+let plotRedrawRaf: number | null = null;
 function markPaneDirty(pane: PlotPane, force = false) {
     if (!force && viewPaused) return; // data ingestion is suppressed while paused; force=true for user-driven changes
     if (!plotTabActive) return; // don't render when plot tab is not visible
@@ -410,10 +411,9 @@ function markPaneDirty(pane: PlotPane, force = false) {
     // Fallback: one-shot update used when the scroll loop is not running
     // (app stopped, or interactive edits while paused).
     dirtyPanes.add(pane);
-    if (!rafPending) {
-        rafPending = true;
-        requestAnimationFrame(() => {
-            rafPending = false;
+    if (plotRedrawRaf === null) {
+        plotRedrawRaf = viewDocument("plot").defaultView!.requestAnimationFrame(() => {
+            plotRedrawRaf = null;
             for (const p of dirtyPanes) {
                 dirtyPanes.delete(p);
                 if (!p.zoomed && !viewPaused) {
@@ -426,6 +426,36 @@ function markPaneDirty(pane: PlotPane, force = false) {
                 p.chart.update();
             }
         });
+    }
+}
+
+function onTabMoved(id: string, previousDocument: Document) {
+    const previousWindow = previousDocument.defaultView;
+    const nextDocument = viewDocument(id);
+    if (nextDocument !== document) setupViewInteractions(nextDocument);
+    ctxMenu?.remove();
+    ctxMenu = null;
+    hideTooltip();
+    midPan = null;
+    if (id === "plot") {
+        if (scrollRafId !== null) previousWindow?.cancelAnimationFrame(scrollRafId);
+        if (plotRedrawRaf !== null) previousWindow?.cancelAnimationFrame(plotRedrawRaf);
+        scrollRafId = plotRedrawRaf = null;
+    } else if (id === "trace") {
+        if (traceAppendRaf !== null) previousWindow?.cancelAnimationFrame(traceAppendRaf);
+        if (tracePlotRaf !== null) previousWindow?.cancelAnimationFrame(tracePlotRaf);
+        traceAppendRaf = tracePlotRaf = null;
+        if (tracePlots.size) startTracePlotLoop();
+        if (traceAppendRenderPending) queueAppendTraceRender();
+    }
+    const charts = id === "plot" ? plotPanes.map(pane => pane.chart)
+        : id === "trace" ? Array.from(tracePlots.values(), plot => plot.chart) : [];
+    for (const chart of charts) {
+        // Chart.js observes the original document for removals. Rebind before
+        // that observer can treat the move as removal of a live chart.
+        chart.unbindEvents();
+        chart.bindEvents();
+        chart.update("none");
     }
 }
 
@@ -443,6 +473,7 @@ let appStartTime = Date.now();
 let stoppedPlotWindowEnd = 0;
 let demoMode = false;
 let plotTabActive = false; // trace tab is the default active tab (see index.html)
+let tabs: ReturnType<typeof setupTabs>;
 
 function plotWindowEnd(): number {
     return appRunning ? (Date.now() - appStartTime) / 1000 : stoppedPlotWindowEnd;
@@ -640,7 +671,7 @@ async function exportPanePng(pane: PlotPane) {
     out.width = src.width;
     out.height = src.height;
     const ctx = out.getContext("2d")!;
-    ctx.fillStyle = getComputedStyle(pane.el).getPropertyValue("--bg").trim();
+    ctx.fillStyle = pane.el.ownerDocument.defaultView!.getComputedStyle(pane.el).getPropertyValue("--bg").trim();
     ctx.fillRect(0, 0, out.width, out.height);
     ctx.drawImage(src, 0, 0);
     const names = [...pane.series.values()].map(s => s.signalName).join("_") || "plot";
@@ -996,6 +1027,7 @@ function createPlotPane(): PlotPane {
         if (!which) return;
         e.preventDefault();
         e.stopImmediatePropagation();
+        const owner = canvas.ownerDocument.defaultView!;
         const move = (ev: MouseEvent) => {
             const rect = canvas.getBoundingClientRect();
             const xs = (pane.chart.scales as any)["x"];
@@ -1007,11 +1039,11 @@ function createPlotPane(): PlotPane {
             markPaneDirty(pane, true);
         };
         const up = () => {
-            window.removeEventListener("mousemove", move);
-            window.removeEventListener("mouseup", up);
+            owner.removeEventListener("mousemove", move);
+            owner.removeEventListener("mouseup", up);
         };
-        window.addEventListener("mousemove", move);
-        window.addEventListener("mouseup", up);
+        owner.addEventListener("mousemove", move);
+        owner.addEventListener("mouseup", up);
     });
     canvas.addEventListener("mousemove", (e) => {
         if (pane.cursorA === null && pane.cursorB === null) return;
@@ -1071,6 +1103,8 @@ function createPlotPane(): PlotPane {
 
     const now = plotWindowEnd();
     const xStyle = plotScaleStyle();
+    const container = viewElement("plot-panes-container")!;
+    container.insertBefore(el, viewElement("drop-zone-new"));
     const chart = new Chart(canvas, {
         type: "line",
         data: { datasets: [] },
@@ -1184,8 +1218,6 @@ function createPlotPane(): PlotPane {
     pane.el = el;
     pane.chart = chart;
 
-    const container = document.getElementById("plot-panes-container")!;
-    container.insertBefore(el, document.getElementById("drop-zone-new"));
     plotPanes.push(pane);
     setupPaneDrop(el, pane);
     return pane;
@@ -1337,7 +1369,7 @@ function rebindChannelPlots(handle: number, dbc: ParsedDbc, freshCapture: boolea
 // the trace window is noticed without switching the user away from Trace.
 function flashPlotTabButton() {
     if (plotTabActive) return; // already visible, nothing to draw attention to
-    const btn = document.querySelector<HTMLElement>('.tab-btn[data-tab="plot"]');
+    const btn = viewQuery<HTMLElement>('.tab-btn[data-tab="plot"]');
     if (!btn) return;
     btn.classList.remove("tab-btn-flash");
     void btn.offsetWidth; // reflow so re-adding the class restarts the animation
@@ -1752,7 +1784,7 @@ function setupDbcTree() {
         if (row) {
             const found = sigFromRow(row);
             if (!found) return;
-            const activeTab = document.querySelector(".tab-btn.active")?.getAttribute("data-tab");
+            const activeTab = tabs.activeTab;
             if (activeTab === "plot") {
                 const pane = plotPanes[0] ?? createPlotPane();
                 addSignalToPane(pane, found.handle, found.sig);
@@ -1765,7 +1797,7 @@ function setupDbcTree() {
         if (summary) {
             const found = msgFromSummary(summary);
             if (!found) return;
-            const activeTab = document.querySelector(".tab-btn.active")?.getAttribute("data-tab");
+            const activeTab = tabs.activeTab;
             if (activeTab === "plot") {
                 const pane = plotPanes[0] ?? createPlotPane();
                 addMessageSignalsToPane(pane, found.handle, found.msg);
@@ -1817,7 +1849,7 @@ function setupPaneDrop(el: HTMLElement, pane: PlotPane) {
 }
 
 function setupDropZone() {
-    const zone = document.getElementById("drop-zone-new")!;
+    const zone = viewElement("drop-zone-new")!;
     let dragDepth = 0;
     zone.addEventListener("dragenter", (e) => {
         if (!isCanDragEvent(e)) return;
@@ -1852,7 +1884,7 @@ function setupDropZone() {
 }
 
 function setupSimDrop() {
-    const zone = document.getElementById("drop-zone-sim")!;
+    const zone = viewElement("drop-zone-sim")!;
     let dragDepth = 0;
     zone.addEventListener("dragenter", (e) => {
         if (!isCanDragEvent(e)) return;
@@ -2870,7 +2902,7 @@ async function saveChannelDialog() {
 
 let ctxMenu: HTMLElement | null = null;
 
-function showContextMenu(x: number, y: number, items: { label: string; danger?: boolean; action: () => void }[]) {
+function showContextMenu(x: number, y: number, items: { label: string; danger?: boolean; action: () => void }[], doc = document) {
     if (ctxMenu) ctxMenu.remove();
     const menu = document.createElement("div");
     menu.className = "ctx-menu";
@@ -2883,57 +2915,14 @@ function showContextMenu(x: number, y: number, items: { label: string; danger?: 
     }
     menu.style.left = `${x}px`;
     menu.style.top = `${y}px`;
-    document.body.appendChild(menu);
+    doc.body.appendChild(menu);
     ctxMenu = menu;
 
     // Flip if overflowing viewport
     const rect = menu.getBoundingClientRect();
-    if (rect.right > window.innerWidth) menu.style.left = `${x - rect.width}px`;
-    if (rect.bottom > window.innerHeight) menu.style.top = `${y - rect.height}px`;
+    if (rect.right > doc.defaultView!.innerWidth) menu.style.left = `${x - rect.width}px`;
+    if (rect.bottom > doc.defaultView!.innerHeight) menu.style.top = `${y - rect.height}px`;
 }
-
-document.addEventListener("click", () => { if (ctxMenu) { ctxMenu.remove(); ctxMenu = null; } });
-document.addEventListener("keydown", (e) => { if (e.key === "Escape" && ctxMenu) { ctxMenu.remove(); ctxMenu = null; } });
-if (!(import.meta as any).env?.DEV) document.addEventListener("contextmenu", (e) => e.preventDefault());
-
-document.addEventListener("mousemove", (e) => {
-    if (!midPan) return;
-    if (!(e.buttons & 4)) { midPan = null; return; }
-    if (plotPanes.length === 0 || midPan.chartWidth <= 0) return;
-    const range = midPan.startMax - midPan.startMin;
-    const dataDelta = ((e.clientX - midPan.startX) / midPan.chartWidth) * range;
-    const newMin = midPan.startMin - dataDelta;
-    const newMax = midPan.startMax - dataDelta;
-    // Vertical component pans the origin pane's Y axis (canvas y grows
-    // downward: dragging down reveals higher values). A few px of hysteresis
-    // so a plain horizontal pan doesn't pin the Y range as a side effect.
-    if (!midPan.movedY && Math.abs(e.clientY - midPan.startY) > 3) midPan.movedY = true;
-    if (midPan.movedY && midPan.chartHeight > 0) {
-        const yRange = midPan.startYMax - midPan.startYMin;
-        const dataDeltaY = ((e.clientY - midPan.startY) / midPan.chartHeight) * yRange;
-        const ys = (midPan.pane.chart.options.scales as any)["y"];
-        ys.min = midPan.startYMin + dataDeltaY;
-        ys.max = midPan.startYMax + dataDeltaY;
-        delete ys.suggestedMin;
-        delete ys.suggestedMax;
-    }
-    for (const p of plotPanes) {
-        const xs = (p.chart.options.scales as any)["x"];
-        xs.min = newMin;
-        xs.max = newMax;
-        p.chart.update("none");
-    }
-});
-document.addEventListener("mouseup", (e) => {
-    if (e.button !== 1) return;
-    // A drag with a vertical component leaves the pane on a manual Y range —
-    // commit it as a Y-axis lock so it persists and the lock UI reflects it.
-    if (midPan?.movedY) {
-        const ys = (midPan.pane.chart.scales as any)["y"];
-        setYLock(midPan.pane, { min: ys.min, max: ys.max });
-    }
-    midPan = null;
-});
 
 // ── Hover tooltip ─────────────────────────────────────────────────────────────
 // Native `title` tooltips don't reliably re-appear when the pointer moves
@@ -2947,38 +2936,21 @@ function positionTooltip(x: number, y: number) {
     tooltipEl.style.left = `${x + 12}px`;
     tooltipEl.style.top = `${y + 16}px`;
     const r = tooltipEl.getBoundingClientRect();
-    if (r.right > window.innerWidth) tooltipEl.style.left = `${x - r.width - 4}px`;
-    if (r.bottom > window.innerHeight) tooltipEl.style.top = `${y - r.height - 4}px`;
+    if (r.right > tooltipEl.ownerDocument.defaultView!.innerWidth) tooltipEl.style.left = `${x - r.width - 4}px`;
+    if (r.bottom > tooltipEl.ownerDocument.defaultView!.innerHeight) tooltipEl.style.top = `${y - r.height - 4}px`;
 }
 function showTooltip(target: HTMLElement) {
     tipTarget = target;
     if (!tooltipEl) {
         tooltipEl = document.createElement("div");
         tooltipEl.className = "app-tooltip";
-        document.body.appendChild(tooltipEl);
+    }
+    if (tooltipEl.ownerDocument !== target.ownerDocument || !tooltipEl.isConnected) {
+        target.ownerDocument.body.appendChild(tooltipEl);
     }
     tooltipEl.textContent = target.dataset.tip ?? "";
     tooltipEl.style.display = "block";
 }
-document.addEventListener("mouseover", (e) => {
-    const target = (e.target as HTMLElement).closest<HTMLElement>("[data-tip]");
-    if (!target || target.closest(TRACE_FRAME_ROW_SELECTOR)) return;
-    showTooltip(target);
-    positionTooltip(e.clientX, e.clientY);
-});
-document.addEventListener("mousemove", (e) => {
-    if (tipTarget) positionTooltip(e.clientX, e.clientY);
-});
-document.addEventListener("mouseout", (e) => {
-    if (!tipTarget) return;
-    const related = e.relatedTarget as HTMLElement | null;
-    // Keep showing while moving between descendants of the same tipped element;
-    // hide once the pointer leaves it (and isn't entering another tipped element
-    // — that case re-fires mouseover and swaps the text instantly).
-    if (related && related.closest("[data-tip]") === tipTarget) return;
-    hideTooltip();
-});
-
 function hideTooltip() {
     tipTarget = null;
     if (tooltipEl) tooltipEl.style.display = "none";
@@ -2990,17 +2962,82 @@ function positionTraceMenu(menu: HTMLElement, x: number, y: number) {
     traceMenuAnchors.set(menu, { x, y });
     menu.style.left = "0px";
     const { width, height } = menu.getBoundingClientRect();
-    const maxTop = window.innerHeight - height;
+    const maxTop = menu.ownerDocument.defaultView!.innerHeight - height;
     const top = y > maxTop && y >= height ? y - height : y;
-    menu.style.left = `${Math.max(0, Math.min(x, window.innerWidth - width))}px`;
+    menu.style.left = `${Math.max(0, Math.min(x, menu.ownerDocument.defaultView!.innerWidth - width))}px`;
     menu.style.top = `${Math.max(0, Math.min(top, maxTop))}px`;
 }
 
-window.addEventListener("resize", () => {
-    if (!ctxMenu) return;
-    const anchor = traceMenuAnchors.get(ctxMenu);
-    if (anchor) positionTraceMenu(ctxMenu, anchor.x, anchor.y);
-});
+function setupViewInteractions(doc: Document) {
+    doc.addEventListener("click", () => { if (ctxMenu) { ctxMenu.remove(); ctxMenu = null; } });
+    doc.addEventListener("keydown", (e) => { if (e.key === "Escape" && ctxMenu) { ctxMenu.remove(); ctxMenu = null; } });
+    if (!(import.meta as any).env?.DEV) doc.addEventListener("contextmenu", (e) => e.preventDefault());
+
+    doc.addEventListener("mousemove", (e) => {
+        if (!midPan) return;
+        if (!(e.buttons & 4)) { midPan = null; return; }
+        if (plotPanes.length === 0 || midPan.chartWidth <= 0) return;
+        const range = midPan.startMax - midPan.startMin;
+        const dataDelta = ((e.clientX - midPan.startX) / midPan.chartWidth) * range;
+        const newMin = midPan.startMin - dataDelta;
+        const newMax = midPan.startMax - dataDelta;
+        // Vertical component pans the origin pane's Y axis (canvas y grows
+        // downward: dragging down reveals higher values). A few px of hysteresis
+        // so a plain horizontal pan doesn't pin the Y range as a side effect.
+        if (!midPan.movedY && Math.abs(e.clientY - midPan.startY) > 3) midPan.movedY = true;
+        if (midPan.movedY && midPan.chartHeight > 0) {
+            const yRange = midPan.startYMax - midPan.startYMin;
+            const dataDeltaY = ((e.clientY - midPan.startY) / midPan.chartHeight) * yRange;
+            const ys = (midPan.pane.chart.options.scales as any)["y"];
+            ys.min = midPan.startYMin + dataDeltaY;
+            ys.max = midPan.startYMax + dataDeltaY;
+            delete ys.suggestedMin;
+            delete ys.suggestedMax;
+        }
+        for (const p of plotPanes) {
+            const xs = (p.chart.options.scales as any)["x"];
+            xs.min = newMin;
+            xs.max = newMax;
+            p.chart.update("none");
+        }
+    });
+    doc.addEventListener("mouseup", (e) => {
+        if (e.button !== 1) return;
+        // A drag with a vertical component leaves the pane on a manual Y range —
+        // commit it as a Y-axis lock so it persists and the lock UI reflects it.
+        if (midPan?.movedY) {
+            const ys = (midPan.pane.chart.scales as any)["y"];
+            setYLock(midPan.pane, { min: ys.min, max: ys.max });
+        }
+        midPan = null;
+    });
+
+    doc.addEventListener("mouseover", (e) => {
+        const target = (e.target as HTMLElement).closest<HTMLElement>("[data-tip]");
+        if (!target || target.closest(TRACE_FRAME_ROW_SELECTOR)) return;
+        showTooltip(target);
+        positionTooltip(e.clientX, e.clientY);
+    });
+    doc.addEventListener("mousemove", (e) => {
+        if (tipTarget) positionTooltip(e.clientX, e.clientY);
+    });
+    doc.addEventListener("mouseout", (e) => {
+        if (!tipTarget) return;
+        const related = e.relatedTarget as HTMLElement | null;
+        // Keep showing while moving between descendants of the same tipped element;
+        // hide once the pointer leaves it (and isn't entering another tipped element
+        // — that case re-fires mouseover and swaps the text instantly).
+        if (related && related.closest("[data-tip]") === tipTarget) return;
+        hideTooltip();
+    });
+
+    doc.defaultView!.addEventListener("resize", () => {
+        if (!ctxMenu) return;
+        const anchor = traceMenuAnchors.get(ctxMenu);
+        if (anchor) positionTraceMenu(ctxMenu, anchor.x, anchor.y);
+    });
+}
+setupViewInteractions(document);
 
 function showFilterMenu(
     x: number, y: number,
@@ -3051,7 +3088,7 @@ function showFilterMenu(
     allBtn.addEventListener("click", (e) => { e.stopPropagation(); checkboxes.forEach(c => c.el.checked = true); onFilter(null); });
     noneBtn.addEventListener("click", (e) => { e.stopPropagation(); checkboxes.forEach(c => c.el.checked = false); onFilter(new Set()); });
 
-    document.body.appendChild(menu);
+    viewDocument("trace").body.appendChild(menu);
     ctxMenu = menu;
     positionTraceMenu(menu, x, y);
 }
@@ -3102,7 +3139,7 @@ function showRangeFilterMenu(
     clearBtn.addEventListener("click", () => { onChange(null, null); menu.remove(); ctxMenu = null; });
     menu.appendChild(clearBtn);
 
-    document.body.appendChild(menu);
+    viewDocument("trace").body.appendChild(menu);
     ctxMenu = menu;
     positionTraceMenu(menu, x, y);
 }
@@ -3820,7 +3857,7 @@ function simSendOnceControl(buttonClass = "sim-send-once"): string {
 }
 
 function renderSimEntries() {
-    const container = document.getElementById("sim-entries")!;
+    const container = viewElement("sim-entries")!;
     const rows = document.createDocumentFragment();
     for (const [key, entry] of simEntries) {
         rows.appendChild(createSimEntryEl(key, entry));
@@ -3878,7 +3915,7 @@ function bindSimSendOnce(key: string, button: HTMLButtonElement, feedback: HTMLE
     if (initialState) renderSimSendFeedback(button, feedback, initialState);
     const updateControls = () => {
         const state = simSendFeedback.get(key);
-        document.querySelectorAll<HTMLButtonElement>(`[data-send-once-key="${key}"]`).forEach(control => {
+        viewElements<HTMLButtonElement>(`[data-send-once-key="${key}"]`).forEach(control => {
             renderSimSendFeedback(control, control.nextElementSibling as HTMLElement, state);
         });
     };
@@ -4067,7 +4104,7 @@ function updateSimEntryStatus(el: HTMLElement, entry: SimEntry) {
 // transmit nothing. The tooltip lists each transmission.
 function updateSimTxStatus() {
     for (const [key, entry] of simEntries) {
-        const row = document.querySelector<HTMLElement>(`[data-sim-key="${key}"]`);
+        const row = viewQuery<HTMLElement>(`[data-sim-key="${key}"]`);
         if (row) updateSimEntryStatus(row, entry);
     }
     updateQuickSend();
@@ -4117,7 +4154,7 @@ function addSimMessage(handle: number, msg: DbcMessage) {
         periodMs: msg.cycle_time_ms ?? 100, running: false, periodicHandle: null,
     };
     simEntries.set(key, entry);
-    document.getElementById("sim-entries")!.appendChild(createSimEntryEl(key, entry));
+    viewElement("sim-entries")!.appendChild(createSimEntryEl(key, entry));
     updateQuickSend();
     updateSignalHighlights();
     scheduleAutoSave("sim message added");
@@ -4133,7 +4170,7 @@ function addRawFrame() {
         periodMs: 100, running: false, periodicHandle: null,
     };
     simEntries.set(key, entry);
-    document.getElementById("sim-entries")!.appendChild(createSimEntryEl(key, entry));
+    viewElement("sim-entries")!.appendChild(createSimEntryEl(key, entry));
     updateQuickSend();
     scheduleAutoSave("sim raw entry added");
 }
@@ -4155,7 +4192,7 @@ function duplicateSimEntry(entry: SimEntry) {
 
     simEntries.set(key, copy);
     const row = createSimEntryEl(key, copy);
-    document.getElementById("sim-entries")!.appendChild(row);
+    viewElement("sim-entries")!.appendChild(row);
     updateQuickSend();
     updateSignalHighlights();
     scheduleAutoSave("sim entry duplicated");
@@ -4168,7 +4205,7 @@ async function removeSimEntry(key: string) {
     const entry = simEntries.get(key);
     if (entry) await stopSim(key);
     simEntries.delete(key);
-    document.querySelector(`[data-sim-key="${key}"]`)?.remove();
+    viewQuery(`[data-sim-key="${key}"]`)?.remove();
     updateQuickSend();
     updateSignalHighlights();
     scheduleAutoSave("sim entry removed");
@@ -4413,7 +4450,7 @@ async function newProject() {
         pendingSimMessages = [];
 
         simEntries.clear();
-        document.getElementById("sim-entries")!.innerHTML = "";
+        viewElement("sim-entries")!.innerHTML = "";
 
         stoppedPlotWindowEnd = 0;
         clearTrace();
@@ -4564,7 +4601,7 @@ async function applyProject(project: Project) {
     setWindowSize(project.window_size_sec ?? DEFAULT_WINDOW_SEC);
 
     simEntries.clear();
-    document.getElementById("sim-entries")!.innerHTML = "";
+    viewElement("sim-entries")!.innerHTML = "";
 
     // Restore simulation entries below, once all saved pane settings are loaded.
     pendingSimMessages = project.simulate_messages ?? [];
@@ -4586,7 +4623,7 @@ async function applyProject(project: Project) {
             periodMs: raw.period_ms, running: raw.running ?? false, periodicHandle: null,
         };
         simEntries.set(key, entry);
-        document.getElementById("sim-entries")!.appendChild(createSimEntryEl(key, entry));
+        viewElement("sim-entries")!.appendChild(createSimEntryEl(key, entry));
     }
 
     await restoreProjectEntries();
@@ -4610,7 +4647,7 @@ async function applyProject(project: Project) {
 }
 
 function syncFilteredHeaders() {
-    const th = (k: string) => document.querySelector<HTMLElement>(`#trace-table thead th[data-col="${k}"]`);
+    const th = (k: string) => viewQuery<HTMLElement>(`#trace-table thead th[data-col="${k}"]`);
     th("channel")?.classList.toggle("th-filtered", traceFilterChannels !== null);
     th("canId")?.classList.toggle("th-filtered", traceFilterCanIds !== null);
     th("msg")?.classList.toggle("th-filtered", traceFilterMsgNames !== null);
@@ -4665,7 +4702,7 @@ function restoreTraceFilters(f: TraceFiltersConfig) {
 
     traceDataFormat = f.data_format === "dec" || f.data_format === "ascii" ? f.data_format : "hex";
     traceMaxRows = f.max_rows ?? DEFAULT_TRACE_MAX_ROWS;
-    (document.getElementById("input-trace-max") as HTMLInputElement).value = String(traceMaxRows);
+    (viewElement("input-trace-max") as HTMLInputElement).value = String(traceMaxRows);
 
     // Seed "seen" sets from saved filter values so the filter menus open correctly
     traceFilterChannels?.forEach(v => traceSeenChannels.add(v));
@@ -4722,7 +4759,7 @@ async function restoreProjectEntries() {
     if (pendingSimMessages.length > 0) {
         const toRestore = pendingSimMessages;
         pendingSimMessages = [];
-        const simContainer = document.getElementById("sim-entries")!;
+        const simContainer = viewElement("sim-entries")!;
         for (const m of toRestore) {
             const handle = idToHandle(m.channel);
             const msg = handle === undefined ? undefined
@@ -4900,7 +4937,7 @@ function simMessageSettings(entry: SimMessageEntry): SimMessageConfig["signals"]
 // values and generators for any missing messages or signals.
 function reconcileSimMessages(handle: number) {
     const dbc = channels.get(handle)?.dbc;
-    const simContainer = document.getElementById("sim-entries")!;
+    const simContainer = viewElement("sim-entries")!;
     for (const [key, entry] of simEntries) {
         if (entry.kind !== "message" || entry.channel !== handle) continue;
         const msg = dbc?.messages[entry.messageId];
@@ -5325,6 +5362,7 @@ function setTheme(value: unknown, persist = false) {
     const root = document.documentElement;
     if (root.dataset.theme !== resolved) {
         root.dataset.theme = resolved;
+        applyDetachedTheme(resolved);
         plotColors = readPlotColors();
         for (const pane of plotPanes) {
             updatePlotTheme(pane.chart, Array.from(pane.series.values(), series => series.colorIndex));
@@ -5406,6 +5444,7 @@ async function flushPreferences() {
 
 async function reloadInterface() {
     await flushPreferences();
+    await tabs.closeAll();
     location.reload();
 }
 
@@ -6131,9 +6170,9 @@ function traceRowVisible(channelHandle: number, canId: number, bytes: number[], 
 }
 
 function updateTraceEmptyState() {
-    const panel = document.getElementById("trace-empty");
+    const panel = viewElement("trace-empty");
     if (!panel) return;
-    const rows = (document.getElementById("trace-tbody") as HTMLTableSectionElement).rows;
+    const rows = (viewElement("trace-tbody") as HTMLTableSectionElement).rows;
     let visible = false;
     for (const row of rows) {
         if (!row.dataset.expand && row.style.display !== "none") { visible = true; break; }
@@ -6177,10 +6216,10 @@ function updateTraceEmptyState() {
     // Avoid repeating live-region announcements for every incoming frame batch.
     for (const [id, text] of [["trace-empty-title", title], ["trace-empty-description", description],
         ["trace-empty-details", details.join("\n")]]) {
-        const element = document.getElementById(id)!;
+        const element = viewElement(id)!;
         if (element.textContent !== text) element.textContent = text;
     }
-    const button = document.getElementById("trace-empty-action") as HTMLButtonElement;
+    const button = viewElement("trace-empty-action") as HTMLButtonElement;
     button.hidden = !action;
     button.textContent = action;
     button.onclick = () => document.getElementById(target)?.click();
@@ -6193,7 +6232,7 @@ function applyTraceFilter() {
         renderAppendTrace();
         return;
     }
-    const tbody = document.getElementById("trace-tbody") as HTMLTableSectionElement;
+    const tbody = viewElement("trace-tbody") as HTMLTableSectionElement;
     // Overwrite mode: toggle visibility on the fixed set of rows.
     for (const tr of Array.from(tbody.rows) as HTMLTableRowElement[]) {
         if ((tr as HTMLTableRowElement).dataset.expand) continue;
@@ -6281,7 +6320,7 @@ function compareSortKeys(a: TraceSortKey, b: TraceSortKey): number {
 function applyTraceSort() {
     if (!traceSortCol) return;
     const col = traceSortCol;
-    const tbody = document.getElementById("trace-tbody") as HTMLTableSectionElement;
+    const tbody = viewElement("trace-tbody") as HTMLTableSectionElement;
 
     const rows = Array.from(tbody.rows).filter(r => !(r as HTMLTableRowElement).dataset.expand) as HTMLTableRowElement[];
     const dir = traceSortDir === "asc" ? 1 : -1;
@@ -6691,7 +6730,7 @@ function applyTraceEntries(entries: TraceEntry[]) {
     }
 
     if (latestOverwrite.size > 0) {
-        const tbody = document.getElementById("trace-tbody") as HTMLTableSectionElement;
+        const tbody = viewElement("trace-tbody") as HTMLTableSectionElement;
         for (const [key, entry] of latestOverwrite) {
             const existing = traceRowEls.get(key);
             if (existing) {
@@ -6767,7 +6806,7 @@ function updateTraceAppendOffsets() {
 
 function queueAppendTraceRender() {
     if (!traceTabActive || traceAppendRaf !== null) return;
-    traceAppendRaf = requestAnimationFrame(() => {
+    traceAppendRaf = viewDocument("trace").defaultView!.requestAnimationFrame(() => {
         traceAppendRaf = null;
         if (traceMode !== "append" || !traceTabActive) return;
         if (traceAppendRenderPending) renderAppendTrace(true);
@@ -6781,7 +6820,7 @@ function renderAppendTrace(preserveScroll = false) {
         return;
     }
     traceAppendRenderPending = false;
-    const container = document.getElementById("trace-container")!;
+    const container = viewElement("trace-container")!;
     const scrollTop = container.scrollTop;
     const anchorIndex = preserveScroll && scrollTop > 0 ? traceAppendIndexAt(scrollTop) : -1;
     const anchor = traceAppendVisible[anchorIndex];
@@ -6822,8 +6861,8 @@ function renderAppendTrace(preserveScroll = false) {
 }
 
 function renderAppendTraceViewport(requestedScrollTop?: number) {
-    const container = document.getElementById("trace-container")!;
-    const tbody = document.getElementById("trace-tbody") as HTMLTableSectionElement;
+    const container = viewElement("trace-container")!;
+    const tbody = viewElement("trace-tbody") as HTMLTableSectionElement;
     const table = tbody.parentElement as HTMLTableElement;
     const viewportHeight = container.clientHeight;
     if (!viewportHeight) return;
@@ -6875,7 +6914,7 @@ function renderAppendTraceViewport(requestedScrollTop?: number) {
 }
 
 function updateTraceSpacer(id: string, height: number) {
-    const cell = document.getElementById(id) as HTMLTableCellElement;
+    const cell = viewElement(id) as HTMLTableCellElement;
     const value = height + "px";
     if (cell.style.height !== value) cell.style.height = value;
 }
@@ -6885,7 +6924,7 @@ function resetAppendTraceViewport() {
     traceAppendOffsets = [0];
     traceAppendExpanded.clear();
     traceAppendRows.clear();
-    const container = document.getElementById("trace-container")!;
+    const container = viewElement("trace-container")!;
     if (container.classList.contains("trace-windowed")) {
         container.classList.remove("trace-windowed");
         updateTraceSpacer("trace-spacer-before", 0);
@@ -7060,7 +7099,7 @@ function clearTrace() {
     pendingTraceClear = null;
     ++traceLoadGeneration;
     traceAppendRenderPending = false;
-    const tbody = document.getElementById("trace-tbody") as HTMLTableSectionElement;
+    const tbody = viewElement("trace-tbody") as HTMLTableSectionElement;
     if (tipTarget && tbody.contains(tipTarget)) hideTooltip();
     destroyAllTracePlots();
     tbody.innerHTML = "";
@@ -7082,7 +7121,7 @@ function clearTrace() {
 }
 
 function refreshTraceFormat() {
-    const tbody = document.getElementById("trace-tbody") as HTMLTableSectionElement;
+    const tbody = viewElement("trace-tbody") as HTMLTableSectionElement;
     for (const tr of Array.from(tbody.rows)) {
         const bytes: number[] = JSON.parse((tr as HTMLTableRowElement).dataset.bytes ?? "[]");
         const dc = (tr as HTMLTableRowElement).querySelector<HTMLTableCellElement>('[data-col="data"]');
@@ -7139,11 +7178,11 @@ function traceFilterCriteria(): { key: string; text: string; clear: () => void }
 }
 
 function renderTraceFilterSummary() {
-    const summary = document.getElementById("trace-filter-summary");
+    const summary = viewElement("trace-filter-summary");
     if (!summary) return;
     const criteria = traceFilterCriteria();
     summary.hidden = criteria.length === 0;
-    const list = document.getElementById("trace-filter-criteria")!;
+    const list = viewElement("trace-filter-criteria")!;
     list.replaceChildren();
     for (const criterion of criteria) {
         const button = document.createElement("button");
@@ -7158,20 +7197,20 @@ function renderTraceFilterSummary() {
             criterion.clear();
             applyTraceFilter();
             const remaining = list.querySelectorAll<HTMLButtonElement>("button");
-            (remaining[Math.min(index, remaining.length - 1)] ?? document.querySelector<HTMLButtonElement>(".trace-filter-button"))?.focus();
+            (remaining[Math.min(index, remaining.length - 1)] ?? viewQuery<HTMLButtonElement>(".trace-filter-button"))?.focus();
         });
         list.appendChild(button);
     }
 }
 
 function updateClearFiltersBtn() {
-    const btn = document.getElementById("btn-clear-filters") as HTMLButtonElement | null;
+    const btn = viewElement("btn-clear-filters") as HTMLButtonElement | null;
     if (btn) btn.style.display = anyFilterActive() ? "" : "none";
     syncFilteredHeaders();
 }
 
 function clearAllFilters() {
-    const restoreFocus = document.getElementById("trace-filter-summary")?.contains(document.activeElement);
+    const restoreFocus = viewElement("trace-filter-summary")?.contains(viewDocument("trace").activeElement);
     traceFilterChannels = null;
     traceFilterCanIds = null;
     traceFilterMsgNames = null;
@@ -7189,12 +7228,12 @@ function clearAllFilters() {
     traceFilterData.fill(null);
     syncFilteredHeaders();
     applyTraceFilter();
-    if (restoreFocus) document.querySelector<HTMLButtonElement>(".trace-filter-button")?.focus();
+    if (restoreFocus) viewQuery<HTMLButtonElement>(".trace-filter-button")?.focus();
 }
 
 function updateSortIndicators() {
     for (const def of TRACE_COL_DEFS) {
-        const th = document.querySelector<HTMLElement>(`#trace-table thead th[data-col="${def.key}"]`);
+        const th = viewQuery<HTMLElement>(`#trace-table thead th[data-col="${def.key}"]`);
         if (!th) continue;
         const node = th.childNodes[0];
         if (node) node.textContent = def.label + (traceSortCol === def.key ? (traceSortDir === "asc" ? " ▲" : " ▼") : "");
@@ -7202,7 +7241,7 @@ function updateSortIndicators() {
 }
 
 function calcColDropTarget(clientX: number, dragKey: string): string | null {
-    const ths = Array.from(document.querySelectorAll<HTMLTableCellElement>("#trace-table thead th"));
+    const ths = viewElements<HTMLTableCellElement>("#trace-table thead th");
     for (const th of ths) {
         if (th.dataset.col === dragKey) continue;
         const rect = th.getBoundingClientRect();
@@ -7215,9 +7254,9 @@ function updateColDropIndicator(before: string | null) {
     if (!colDropIndicator) {
         colDropIndicator = document.createElement("div");
         colDropIndicator.id = "col-drop-indicator";
-        document.body.appendChild(colDropIndicator);
     }
-    const ths = Array.from(document.querySelectorAll<HTMLTableCellElement>("#trace-table thead th"));
+    viewDocument("trace").body.appendChild(colDropIndicator);
+    const ths = viewElements<HTMLTableCellElement>("#trace-table thead th");
     let x: number;
     if (before === null) {
         const last = ths[ths.length - 1];
@@ -7226,7 +7265,7 @@ function updateColDropIndicator(before: string | null) {
         const th = ths.find(t => t.dataset.col === before);
         x = th ? th.getBoundingClientRect().left : 0;
     }
-    const trRect = document.querySelector("#trace-table thead tr")!.getBoundingClientRect();
+    const trRect = viewQuery("#trace-table thead tr")!.getBoundingClientRect();
     colDropIndicator.style.left = `${x}px`;
     colDropIndicator.style.top = `${trRect.top}px`;
     colDropIndicator.style.height = `${trRect.height}px`;
@@ -7268,14 +7307,14 @@ function updateTraceTableMinWidth() {
     // Keep the flexible last column readable when the viewport is narrow;
     // the existing trace container supplies horizontal scrolling.
     const width = visibleTraceCols().reduce((sum, key) => sum + traceColumnWidth(key), 0);
-    (document.getElementById("trace-table") as HTMLTableElement).style.minWidth = `${width}px`;
+    (viewElement("trace-table") as HTMLTableElement).style.minWidth = `${width}px`;
 }
 
 function rebuildTraceColumns() {
     const visible = visibleTraceCols();
     const absorber = traceAbsorberCol(visible);
 
-    const colgroup = document.querySelector("#trace-table colgroup")!;
+    const colgroup = viewQuery("#trace-table colgroup")!;
     colgroup.innerHTML = visible.map(k => {
         if (k === absorber) return `<col>`;
         const w = traceColumnWidth(k);
@@ -7284,17 +7323,17 @@ function rebuildTraceColumns() {
 
     updateTraceTableMinWidth();
 
-    const headerRow = document.querySelector("#trace-table thead tr")!;
+    const headerRow = viewQuery("#trace-table thead tr")!;
     headerRow.innerHTML = visible.map(k => {
         const def = TRACE_COL_DEFS.find(d => d.key === k)!;
         return `<th data-col="${k}">${def.label}</th>`;
     }).join("");
     traceHeaderEls = Array.from(headerRow.children) as HTMLTableCellElement[];
     for (const id of ["trace-spacer-before", "trace-spacer-after"]) {
-        (document.getElementById(id) as HTMLTableCellElement).colSpan = visible.length;
+        (viewElement(id) as HTMLTableCellElement).colSpan = visible.length;
     }
 
-    const tbody = document.getElementById("trace-tbody") as HTMLTableSectionElement;
+    const tbody = viewElement("trace-tbody") as HTMLTableSectionElement;
     for (const tr of Array.from(tbody.rows)) {
         const row = tr as HTMLTableRowElement;
         if (row.dataset.expand) { row.cells[0].colSpan = visible.length; continue; }
@@ -7307,7 +7346,7 @@ function rebuildTraceColumns() {
 
 function setupTraceHeaders() {
     const ths = traceHeaderEls;
-    const traceCols = Array.from(document.querySelectorAll<HTMLElement>("#trace-table colgroup col"));
+    const traceCols = viewElements<HTMLElement>("#trace-table colgroup col");
     const absorber = traceAbsorberCol(visibleTraceCols());
 
     ths.forEach((th, i) => {
@@ -7320,6 +7359,7 @@ function setupTraceHeaders() {
             handle.className = "col-resizer";
             handle.addEventListener("click", (e) => e.stopPropagation());
             handle.addEventListener("mousedown", (e) => {
+                const doc = th.ownerDocument;
                 e.preventDefault(); e.stopPropagation();
                 // Freeze every fixed column at its currently rendered width
                 // before the drag. If any specified width disagrees with the
@@ -7336,7 +7376,7 @@ function setupTraceHeaders() {
                 });
                 const startX = e.clientX, startW = th.offsetWidth;
                 handle.classList.add("active");
-                document.body.classList.add("col-resizing");
+                doc.body.classList.add("col-resizing");
                 const onMove = (ev: MouseEvent) => {
                     const w = Math.max(traceColumnMinWidth(key), startW + ev.clientX - startX);
                     if (traceCols[i]) traceCols[i].style.width = `${w}px`;
@@ -7344,12 +7384,12 @@ function setupTraceHeaders() {
                     updateTraceTableMinWidth();
                 };
                 const onUp = () => {
-                    handle.classList.remove("active"); document.body.classList.remove("col-resizing");
-                    document.removeEventListener("mousemove", onMove);
-                    document.removeEventListener("mouseup", onUp);
+                    handle.classList.remove("active"); doc.body.classList.remove("col-resizing");
+                    doc.removeEventListener("mousemove", onMove);
+                    doc.removeEventListener("mouseup", onUp);
                 };
-                document.addEventListener("mousemove", onMove);
-                document.addEventListener("mouseup", onUp);
+                doc.addEventListener("mousemove", onMove);
+                doc.addEventListener("mouseup", onUp);
             });
             th.appendChild(handle);
         }
@@ -7365,6 +7405,7 @@ function setupTraceHeaders() {
 
         // Drag to reorder
         th.addEventListener("mousedown", (e) => {
+            const doc = th.ownerDocument;
             if ((e.target as HTMLElement).closest(".col-resizer")) return;
             const startX = e.clientX;
             let dragging = false;
@@ -7375,8 +7416,8 @@ function setupTraceHeaders() {
                     colDragGhost = document.createElement("div");
                     colDragGhost.className = "col-drag-ghost";
                     colDragGhost.textContent = TRACE_COL_DEFS.find(d => d.key === key)?.label ?? key;
-                    document.body.appendChild(colDragGhost);
-                    document.body.classList.add("col-resizing");
+                    doc.body.appendChild(colDragGhost);
+                    doc.body.classList.add("col-resizing");
                 }
                 if (!dragging) return;
                 colDragGhost!.style.left = `${ev.clientX + 12}px`;
@@ -7385,11 +7426,11 @@ function setupTraceHeaders() {
                 if (before !== colDropBefore) { colDropBefore = before; updateColDropIndicator(before); }
             };
             const onUp = () => {
-                document.removeEventListener("mousemove", onMove);
-                document.removeEventListener("mouseup", onUp);
+                doc.removeEventListener("mousemove", onMove);
+                doc.removeEventListener("mouseup", onUp);
                 colDragGhost?.remove(); colDragGhost = null;
                 hideColDropIndicator();
-                document.body.classList.remove("col-resizing");
+                doc.body.classList.remove("col-resizing");
                 if (dragging && colDragKey) {
                     const before = colDropBefore;
                     colDragKey = null; colDropBefore = undefined;
@@ -7402,8 +7443,8 @@ function setupTraceHeaders() {
                     }
                 } else { colDragKey = null; colDropBefore = undefined; }
             };
-            document.addEventListener("mousemove", onMove);
-            document.addEventListener("mouseup", onUp);
+            doc.addEventListener("mousemove", onMove);
+            doc.addEventListener("mouseup", onUp);
         });
 
         const onFilterOpen = (open: (e: { clientX: number; clientY: number; preventDefault(): void }) => void) => {
@@ -7625,7 +7666,7 @@ function setupTraceHeaders() {
                     syncFilteredHeaders(); applyTraceFilter();
                 });
                 menu.appendChild(clearBtn);
-                document.body.appendChild(menu); ctxMenu = menu;
+                viewDocument("trace").body.appendChild(menu); ctxMenu = menu;
                 positionTraceMenu(menu, e.clientX, e.clientY);
             });
         } else if (key === "dir") {
@@ -7743,11 +7784,11 @@ function tracePlotTick() {
         tp.dirty = false;
     }
     if (removed) rebuildTracePlotKeys();
-    tracePlotRaf = requestAnimationFrame(tracePlotTick);
+    tracePlotRaf = viewDocument("trace").defaultView!.requestAnimationFrame(tracePlotTick);
 }
 
 function startTracePlotLoop() {
-    if (tracePlotRaf === null) tracePlotRaf = requestAnimationFrame(tracePlotTick);
+    if (tracePlotRaf === null) tracePlotRaf = viewDocument("trace").defaultView!.requestAnimationFrame(tracePlotTick);
 }
 
 async function toggleTracePlot(sigRow: HTMLTableRowElement, handle: number, msgId: number, sig: DbcSignal, dbcRevision?: number) {
@@ -7938,7 +7979,7 @@ function traceSignalForRow(sigRow: HTMLTableRowElement) {
 }
 
 function setupAppendTraceViewport() {
-    const container = document.getElementById("trace-container")!;
+    const container = viewElement("trace-container")!;
     const updateViewport = () => {
         if (traceMode === "append") queueAppendTraceRender();
     };
@@ -7962,7 +8003,7 @@ function setupTraceFrameHover(tbody: HTMLElement) {
 
     // Layout can dispatch mouse events as rows pass a stationary pointer.
     // Only let a change in pointer position start a new frame hover.
-    document.addEventListener("mousemove", e => {
+    tbody.addEventListener("mousemove", e => {
         if (e.clientX === lastX && e.clientY === lastY) return;
         lastX = e.clientX;
         lastY = e.clientY;
@@ -7994,7 +8035,7 @@ function setupTraceFrameHover(tbody: HTMLElement) {
 
 function setAllAppendDetails(expanded: boolean) {
     if (traceAppendRenderPending) renderAppendTrace(true);
-    const scrollTop = document.getElementById("trace-container")!.scrollTop;
+    const scrollTop = viewElement("trace-container")!.scrollTop;
     const anchor = traceAppendIndexAt(scrollTop);
     const offsetInFrame = scrollTop - traceAppendOffsets[anchor];
     if (expanded) {
@@ -8029,35 +8070,35 @@ function setupTrace() {
     rebuildTraceColumns();
     updateTraceEmptyState();
     setupAppendTraceViewport();
-    setupTraceFrameHover(document.getElementById("trace-tbody")!);
+    setupTraceFrameHover(viewElement("trace-tbody")!);
 
-    document.getElementById("btn-clear-trace")!.addEventListener("click", () => clearCapturedTrace());
+    viewElement("btn-clear-trace")!.addEventListener("click", () => clearCapturedTrace());
 
     // Expand/collapse every decoded frame in the filtered trace.
-    document.getElementById("btn-trace-expand-all")!.addEventListener("click", () => {
+    viewElement("btn-trace-expand-all")!.addEventListener("click", () => {
         if (traceMode === "append") { setAllAppendDetails(true); return; }
-        const tbody = document.getElementById("trace-tbody") as HTMLTableSectionElement;
+        const tbody = viewElement("trace-tbody") as HTMLTableSectionElement;
         for (const tr of Array.from(tbody.rows) as HTMLTableRowElement[]) {
             if (tr.dataset.expand || tr.style.display === "none") continue;
             expandTraceRow(tr);
         }
     });
-    document.getElementById("btn-trace-collapse-all")!.addEventListener("click", () => {
+    viewElement("btn-trace-collapse-all")!.addEventListener("click", () => {
         if (traceMode === "append") { setAllAppendDetails(false); return; }
-        const tbody = document.getElementById("trace-tbody") as HTMLTableSectionElement;
+        const tbody = viewElement("trace-tbody") as HTMLTableSectionElement;
         for (const tr of Array.from(tbody.querySelectorAll<HTMLTableRowElement>("tr[data-expand]"))) {
             const parent = tr.previousElementSibling as HTMLTableRowElement | null;
             if (parent) collapseTraceRow(parent, tr);
             else { destroyTracePlot(tr); tr.remove(); }
         }
     });
-    document.getElementById("btn-clear-filters")!.addEventListener("click", () => {
+    viewElement("btn-clear-filters")!.addEventListener("click", () => {
         clearAllFilters();
         scheduleAutoSave("trace filters cleared");
     });
 
     // ── Columns visibility button ─────────────────────────────────────────────
-    document.getElementById("btn-trace-cols")!.addEventListener("click", (e) => {
+    viewElement("btn-trace-cols")!.addEventListener("click", (e) => {
         e.stopPropagation();
         if (ctxMenu) { ctxMenu.remove(); ctxMenu = null; return; }
         const btn = e.currentTarget as HTMLElement;
@@ -8099,12 +8140,12 @@ function setupTrace() {
         });
         menu.appendChild(resetBtn);
         ctxMenu = menu;
-        document.body.appendChild(menu);
+        viewDocument("trace").body.appendChild(menu);
         positionTraceMenu(menu, rect.left, rect.bottom + 4);
     });
 
     // ── Trace row expansion ───────────────────────────────────────────────────
-    document.getElementById("trace-tbody")!.addEventListener("click", (e) => {
+    viewElement("trace-tbody")!.addEventListener("click", (e) => {
         const target = e.target as HTMLElement;
 
         // Click on a signal row inside an expansion: toggle its inline plot.
@@ -8138,7 +8179,7 @@ function setupTrace() {
     });
 
     // Trace rows can supply the on-wire identifier and format for a UDS target.
-    document.getElementById("trace-tbody")!.addEventListener("contextmenu", (e) => {
+    viewElement("trace-tbody")!.addEventListener("contextmenu", (e) => {
         const target = e.target as HTMLElement;
         const sigRow = target.closest<HTMLTableRowElement>(".trace-expand-table tbody tr");
         if (sigRow) {
@@ -8147,7 +8188,7 @@ function setupTrace() {
             e.preventDefault();
             showContextMenu(e.clientX, e.clientY, [
                 { label: "Add to Plot", action: () => addSignalToNewPlotFromTrace(signal.handle, signal.sig, signal.dbcRevision) },
-            ]);
+            ], viewDocument("trace"));
             return;
         }
         const row = target.closest<HTMLTableRowElement>("tr[data-canid]");
@@ -8159,14 +8200,14 @@ function setupTrace() {
         showContextMenu(e.clientX, e.clientY, [
             { label: "Use as UDS request ID", action: () => copyTraceEndpoint("request", channel, endpoint, format) },
             { label: "Use as UDS response ID", action: () => copyTraceEndpoint("response", channel, endpoint, format) },
-        ]);
+        ], viewDocument("trace"));
     });
 
-    document.getElementById("btn-trace-latest")!.addEventListener("click", () => setTraceMode("overwrite"));
-    document.getElementById("btn-trace-all")!.addEventListener("click", () => setTraceMode("append"));
+    viewElement("btn-trace-latest")!.addEventListener("click", () => setTraceMode("overwrite"));
+    viewElement("btn-trace-all")!.addEventListener("click", () => setTraceMode("append"));
     updateTraceModeControls();
 
-    document.getElementById("input-trace-max")!.addEventListener("change", (e) => {
+    viewElement("input-trace-max")!.addEventListener("change", (e) => {
         const input = e.target as HTMLInputElement;
         const min = Number(input.min);
         const max = Number(input.max);
@@ -8199,8 +8240,8 @@ function updatePauseViewBtn() {
 }
 
 function updateTraceModeControls() {
-    const latest = document.getElementById("btn-trace-latest") as HTMLButtonElement;
-    const all = document.getElementById("btn-trace-all") as HTMLButtonElement;
+    const latest = viewElement("btn-trace-latest") as HTMLButtonElement;
+    const all = viewElement("btn-trace-all") as HTMLButtonElement;
     const latestActive = traceMode === "overwrite";
     latest.classList.toggle("active", latestActive);
     all.classList.toggle("active", !latestActive);
@@ -8248,7 +8289,7 @@ function resumeFromPause() {
     }
 
     // Flush pending trace updates
-    const tbody = document.getElementById("trace-tbody") as HTMLTableSectionElement;
+    const tbody = viewElement("trace-tbody") as HTMLTableSectionElement;
     if (traceMode === "overwrite") {
         for (const [key, entry] of tracePendingOverwrite) {
             const existing = traceRowEls.get(key);
@@ -8651,36 +8692,16 @@ window.addEventListener("DOMContentLoaded", async () => {
     // previous load are still registered/open. Reset it before we rebuild state.
     await invoke("reset_backend").catch(e => log("debug", `Backend reset failed: ${e}`));
 
-    // Tab switching
-    document.querySelectorAll<HTMLButtonElement>(".tab-btn").forEach(btn => {
-        btn.addEventListener("keydown", e => {
-            const tabs = Array.from(document.querySelectorAll<HTMLButtonElement>(".tab-btn"));
-            const index = tabs.indexOf(btn);
-            const next = e.key === "Home" ? tabs[0] : e.key === "End" ? tabs[tabs.length - 1]
-                : e.key === "ArrowRight" ? tabs[(index + 1) % tabs.length]
-                : e.key === "ArrowLeft" ? tabs[(index + tabs.length - 1) % tabs.length] : undefined;
-            if (next) { e.preventDefault(); next.click(); next.focus(); }
-        });
-        btn.addEventListener("click", () => {
-            document.querySelectorAll<HTMLButtonElement>(".tab-btn").forEach(b => {
-                b.setAttribute("aria-selected", String(b === btn));
-                b.tabIndex = b === btn ? 0 : -1;
-            });
-            document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
-            document.querySelectorAll(".tab-content").forEach(c => c.classList.remove("active"));
-            btn.classList.add("active");
-            document.getElementById(`tab-${btn.dataset.tab}`)!.classList.add("active");
-            plotTabActive = btn.dataset.tab === "plot";
-            traceTabActive = btn.dataset.tab === "trace";
-            if (plotTabActive && !viewPaused) {
-                if (appRunning) startScrollLoop();
-                else for (const pane of plotPanes) markPaneDirty(pane);
-            }
-            if (traceTabActive && traceMode === "append") {
-                void refreshAppendTrace();
-            }
-        });
-    });
+    tabs = setupTabs(() => {
+        plotTabActive = viewElement("tab-plot")!.classList.contains("active");
+        traceTabActive = viewElement("tab-trace")!.classList.contains("active");
+        if (plotTabActive && !viewPaused) {
+            if (appRunning) startScrollLoop();
+            else for (const pane of plotPanes) markPaneDirty(pane);
+        }
+        if (traceTabActive && traceMode === "append") void refreshAppendTrace();
+    }, onTabMoved, message => log("error", message));
+    void listen<string>("detached-tab-closed", event => tabs.restore(event.payload));
 
     // DBC tree interactions (delegated drag / double-click)
     setupDbcTree();
@@ -8752,7 +8773,7 @@ window.addEventListener("DOMContentLoaded", async () => {
         setDbcLabel(null);
     });
 
-    document.getElementById("btn-add-raw-frame")!.addEventListener("click", addRawFrame);
+    viewElement("btn-add-raw-frame")!.addEventListener("click", addRawFrame);
 
     // Play / Stop
     const runButton = document.getElementById("btn-app-run") as HTMLButtonElement;

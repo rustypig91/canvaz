@@ -14,6 +14,7 @@ mod logger;
 mod project;
 mod sim_generator;
 mod updater;
+mod tab_windows;
 mod uds;
 #[cfg(windows)]
 mod windows_runtime;
@@ -705,6 +706,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .setup(|app| {
+            tab_windows::create_main_window(app)?;
             #[cfg(windows)]
             let native_window_resize = if let Some(window) = app.get_webview_window("main") {
                 windows_runtime::configure_main_window(&window)?
@@ -794,6 +796,7 @@ pub fn run() {
         .build(distribution::context())
         .expect("error while building tauri application")
         .run(|app, event| {
+            tab_windows::on_run_event(app, &event);
             if matches!(event, tauri::RunEvent::Exit) {
                 app.state::<TauriState>().can_manager.lock().unwrap().stop_recording();
             }

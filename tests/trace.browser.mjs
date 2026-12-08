@@ -43,6 +43,7 @@ try {
             });
             history = history.concat(batch).slice(-10000);
             callbacks.get(listeners.get("can-frame-batch"))?.({ event: "can-frame-batch", payload: batch });
+            return sequence;
         };
         window.__TAURI_INTERNALS__ = {
             metadata: { currentWindow: { label: "main" } },
@@ -50,6 +51,7 @@ try {
             async invoke(command, args) {
                 switch (command) {
                     case "plugin:event|listen": listeners.set(args.event, args.handler); return args.handler;
+                    case "plugin:window|get_all_windows": return ["main"];
                     case "get_version": return "dev";
                     case "update_channel": return "github";
                     case "get_app_data_dir": return "/mock";
@@ -506,8 +508,84 @@ try {
     const copySend = list.getByRole("button", { name: /Send once: Wake up \(copy\)/ });
     await copySend.click();
     await copySend.locator("..").getByText("Sent", { exact: true }).waitFor();
+
+    await page.setViewportSize({ width: 1200, height: 800 });
+    await page.locator("#btn-trace-latest").click();
+    async function dragTab(name, x, y) {
+        const bounds = await page.getByRole("tab", { name, exact: true }).boundingBox();
+        await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+        await page.mouse.down();
+        await page.mouse.move(x, y, { steps: 10 });
+        await page.mouse.up();
+    }
+    const traceTab = await page.locator("#view-trace").boundingBox();
+    await dragTab("Plot", traceTab.x + 3, traceTab.y + traceTab.height / 2);
+    assert.deepEqual(await page.getByRole("tab").allTextContents(), ["Plot", "Trace", "Diagnostics", "Transmit"]);
+    await page.locator("#view-trace").click();
+    const content = await page.locator("#content").boundingBox();
+    await dragTab("Diagnostics", content.x + content.width - 15, content.y + content.height / 2);
+    assert.equal(await page.locator("#tab-diagnostics").isVisible(), true);
+    assert.equal(await page.locator("#tab-trace").isVisible(), true);
+
+    const popupOpened = page.waitForEvent("popup");
+    await dragTab("Transmit", 1240, 180);
+    const detached = await popupOpened;
+    detached.on("pageerror", error => errors.push(error.message));
+    await detached.getByRole("tab", { name: "Transmit" }).waitFor();
+    assert.equal(await page.getByRole("tab", { name: "Transmit" }).count(), 0);
+    const detachedRaw = detached.locator('.sim-group[data-sim-key^="raw::"]').first();
+    assert.equal(await detachedRaw.getByRole("textbox", byte).inputValue(), "AB");
+    await detachedRaw.getByRole("button", { name: "Send once", exact: true }).click();
+    await detachedRaw.getByText(/^Sent/).waitFor();
+    await waitForFrame(await page.evaluate(() => window.addFrames(1, { id: 288, value: 201 })));
+    await detached.close();
+    await page.getByRole("tab", { name: "Transmit" }).waitFor();
+    assert.equal(await rawEditor.first().getByRole("textbox", byte).inputValue(), "AB");
+
+    const reopened = page.waitForEvent("popup");
+    await dragTab("Transmit", 1240, 180);
+    const detachedAgain = await reopened;
+    await detachedAgain.getByRole("button", { name: "Dock tab" }).click();
+    await page.getByRole("tab", { name: "Transmit" }).waitFor();
+
+    const targetName = page.getByRole("textbox", { name: "Target name" });
+    await targetName.fill("Powertrain draft");
+    const diagnosticsOpened = page.waitForEvent("popup");
+    await dragTab("Diagnostics", 1240, 180);
+    const diagnostics = await diagnosticsOpened;
+    assert.equal(await diagnostics.getByRole("textbox", { name: "Target name" }).inputValue(), "Powertrain draft");
+    await diagnostics.close();
+    assert.equal(await targetName.inputValue(), "Powertrain draft");
+
+    await page.getByRole("tab", { name: "Plot", exact: true }).click();
+    await page.locator('#dbc-tree [data-message-id="288"] > summary').dblclick();
+    const pane = page.locator(".plot-pane").first();
+    await pane.getByRole("button", { name: "Show data points", pressed: false }).click();
+    const plotOpened = page.waitForEvent("popup");
+    await dragTab("Plot", 1240, 180);
+    const plot = await plotOpened;
+    const detachedPane = plot.locator(".plot-pane").first();
+    const showPoints = detachedPane.getByRole("button", { name: "Show data points", pressed: true });
+    await showPoints.waitFor();
+    const canvas = detachedPane.locator("canvas");
+    await plot.waitForFunction(() => {
+        const canvas = document.querySelector(".plot-pane canvas");
+        if (!canvas?.width || !canvas.height) return false;
+        const { data } = canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height);
+        for (let i = 3; i < data.length; i += 4) if (data[i]) return true;
+        return false;
+    });
+    assert.ok((await canvas.boundingBox()).width > 100);
+    await showPoints.click();
+    await plot.close();
+    await pane.getByRole("button", { name: "Show data points", pressed: false }).waitFor();
+
+    await page.reload();
+    await run.getByText("Stop", { exact: true }).waitFor();
+    assert.deepEqual(await page.getByRole("tab").allTextContents(), ["Trace", "Diagnostics", "Plot", "Transmit"]);
+    assert.equal(await page.getByRole("tablist", { name: "Views", exact: true }).count(), 1);
     assert.deepEqual(errors, []);
-    console.log("Quick Send transmits configured frames from Trace and Plot. Names and the expanded state survive reload.");
+    console.log("Quick Send, split tabs, detached Transmit, Diagnostics and Plot state, and default layout on reload passed.");
 } finally {
     await browser?.close();
     await new Promise(resolve => server.close(resolve));

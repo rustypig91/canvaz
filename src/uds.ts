@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { viewElement } from "./tabs";
 
 type LinkFormat = "classical" | "fd";
 type Endpoint = { id: number; extended: boolean };
@@ -42,7 +43,7 @@ const labels: Record<string, string> = {
     overall_expired: "Overall timeout", tx_failure: "Transmit failed", malformed: "Malformed reply",
     cancelled: "Cancelled", disconnected: "Disconnected",
 };
-const el = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
+const el = <T extends HTMLElement = HTMLElement>(id: string) => viewElement(id) as T;
 const field = (id: string) => el<HTMLInputElement | HTMLSelectElement>(id);
 const value = (id: string) => field(id).value;
 const hex = (n: number, width = 2) => n.toString(16).toUpperCase().padStart(width, "0");

@@ -1,3 +1,4 @@
+import { mockViewLookups } from "./view-lookup-fixture.mjs";
 ﻿import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -44,6 +45,7 @@ function harness(kind = "raw", invoke = async () => 42) {
         setTimeout: callback => { timers.set(++timerId, callback); return timerId; },
         clearTimeout: id => timers.delete(id),
     });
+    mockViewLookups(ctx);
     vm.runInContext(code, ctx);
     const refresh = () => ctx.updateSimTxStatus();
     const state = () => controls[".sim-state"].textContent;

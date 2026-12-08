@@ -1,0 +1,10 @@
+// These tests run selected frontend functions in a VM with a single fake document.
+export function mockViewLookups(context) {
+    context.viewElement = id => context.document.getElementById(id);
+    context.viewQuery = selector => context.document.querySelector(selector);
+    context.viewElements = selector => Array.from(context.document.querySelectorAll(selector));
+    context.viewDocument = () => context.document?.defaultView ? context.document : {
+        ...context.document,
+        defaultView: context.window ?? { requestAnimationFrame: context.requestAnimationFrame },
+    };
+}
