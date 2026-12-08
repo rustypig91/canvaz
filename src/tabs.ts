@@ -38,6 +38,10 @@ export function viewDocument(tab: string): Document {
     return tabsById.get(tab)?.panel.ownerDocument ?? document;
 }
 
+export function viewTabButton(id: string): HTMLButtonElement {
+    return tabsById.get(id)!.button;
+}
+
 export function setupTabs(onChange: () => void, onMove: (id: string, previousDocument: Document) => void,
     onDetachError: (message: string) => void,
     showDetachMenu: (button: HTMLButtonElement, x: number, y: number, action: () => void) => void) {
@@ -181,7 +185,8 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
     function placeInWindow(tab: Tab, popup: Window, group: Group) {
         const child = popup.document;
         const previousDocument = tab.panel.ownerDocument;
-        child.title = `${tab.button.textContent!.trim()} — Canvaz`;
+        const title = tab.button.textContent!.trim();
+        child.title = `${title} — Canvaz`;
         child.documentElement.lang = document.documentElement.lang;
         child.documentElement.dataset.theme = document.documentElement.dataset.theme;
         child.head.append(...Array.from(document.querySelectorAll<HTMLLinkElement | HTMLStyleElement>('link[rel="stylesheet"], style'), style => {
@@ -189,27 +194,14 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
             if (copy instanceof HTMLLinkElement) copy.href = (style as HTMLLinkElement).href;
             return copy;
         }));
-        const dockButton = document.createElement("button");
-        dockButton.type = "button";
-        dockButton.className = "btn dock-tab";
-        dockButton.textContent = "Dock tab";
-        dockButton.addEventListener("click", () => void closeWindow(tab.id, popup));
-        const bar = document.createElement("div");
-        bar.className = "workspace-tabs detached-tab-bar";
-        const tablist = document.createElement("nav");
-        tablist.setAttribute("role", "tablist");
-        tablist.setAttribute("aria-label", "Views");
         const index = removeFromGroup(group, tab);
-        tab.button.removeAttribute("aria-haspopup");
-        tab.button.removeAttribute("title");
-        tab.button.classList.add("active");
-        tab.button.setAttribute("aria-selected", "true");
-        tab.button.tabIndex = 0;
-        tablist.append(tab.button);
-        bar.append(tablist, dockButton);
         tab.panel.classList.add("active");
+        tab.panel.setAttribute("role", "main");
+        tab.panel.setAttribute("aria-label", title);
+        tab.panel.removeAttribute("aria-labelledby");
+        tab.panel.tabIndex = -1;
         child.body.classList.add("detached-tab-window");
-        child.body.append(bar, tab.panel);
+        child.body.append(tab.panel);
         detachedDocuments.add(child);
         detached.set(tab.id, { popup, group, index });
         popup.addEventListener("pagehide", () => restore(tab.id), { once: true });
@@ -225,7 +217,10 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
         const previousDocument = tab.panel.ownerDocument;
         detachedDocuments.delete(previousDocument);
         const group = groups.has(entry.group.element) ? entry.group : groups.values().next().value!;
-        describeDockedTab(tab.button);
+        tab.panel.setAttribute("role", "tabpanel");
+        tab.panel.setAttribute("aria-labelledby", tab.button.id);
+        tab.panel.removeAttribute("aria-label");
+        tab.panel.removeAttribute("tabindex");
         group.bar.insertBefore(tab.button, group.bar.children[entry.index] ?? null);
         group.element.append(tab.panel);
         onMove(id, previousDocument);
@@ -318,11 +313,6 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
         preview(undefined);
     }
 
-    function describeDockedTab(button: HTMLButtonElement) {
-        button.title = "Drag to move. Drag outside the window to detach.";
-        button.setAttribute("aria-haspopup", "menu");
-    }
-
     function findDrop(event: PointerEvent, tab: Tab): Drop | undefined {
         const element = document.elementFromPoint(event.clientX, event.clientY);
         const group = groups.get(element?.closest<HTMLElement>(".tab-group")!);
@@ -359,7 +349,8 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
 
     for (const tab of tabsById.values()) {
         const { button } = tab;
-        describeDockedTab(button);
+        button.title = "Drag to move. Drag outside the window to detach.";
+        button.setAttribute("aria-haspopup", "menu");
         let start: { id: number; x: number; y: number } | undefined;
         let suppressClick = false;
         const moved = (event: PointerEvent) => start && Math.hypot(event.clientX - start.x, event.clientY - start.y) >= 6;

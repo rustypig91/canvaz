@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { viewElement } from "./tabs";
+import { viewElement, viewTabButton } from "./tabs";
 
 type LinkFormat = "classical" | "fd";
 type Endpoint = { id: number; extended: boolean };
@@ -124,7 +124,7 @@ export let resetDiagnostics = () => {};
 export let clearTraceSourceFrames = () => {};
 
 export function copyTraceEndpoint(direction: "request" | "response", channel: number, endpoint: Endpoint, format: LinkFormat) {
-    el("view-diagnostics").click();
+    viewTabButton("diagnostics").click();
     newTarget();
     refreshChannels();
     if (value("uds-channel") !== String(channel) || value("uds-format") !== format) {
@@ -263,7 +263,7 @@ export async function setupDiagnostics(channels: () => [number, string][], captu
 
     async function showInTrace(message: Message) {
         const selection = ++traceSelection;
-        el("view-trace").click();
+        viewTabButton("trace").click();
         el("trace-uds-source").hidden = false;
         el("trace-uds-heading").focus();
         el("trace-uds-status").textContent = "Looking up captured frames…";
@@ -455,13 +455,14 @@ export async function setupDiagnostics(channels: () => [number, string][], captu
         }
     }
 
-    el("view-diagnostics").addEventListener("click", () => {
+    viewTabButton("diagnostics").addEventListener("click", () => {
         refreshChannels();
         void refresh();
     });
     el("trace-uds-close").addEventListener("click", () => {
         clearTraceSourceFrames();
-        el("view-trace").focus();
+        const traceTab = viewTabButton("trace");
+        (traceTab.isConnected ? traceTab : el("tab-trace")).focus();
     });
     targetForm.addEventListener("input", () => { ++draftRevision; });
     targetForm.addEventListener("submit", event => {

@@ -64,5 +64,3 @@
 .tab-drag-preview-outside { border-color: var(--accent); }
 .tab-drag-preview-outside span { color: var(--accent-text); }
 .detached-tab-window { display: flex; flex-direction: column; }
-.detached-tab-bar { justify-content: space-between; align-items: center; }
-.dock-tab { margin-inline: 8px; }

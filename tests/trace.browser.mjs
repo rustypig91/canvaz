@@ -561,7 +561,9 @@ try {
     await dragTab("Transmit", 1240, 180);
     const detached = await popupOpened;
     detached.on("pageerror", error => errors.push(error.message));
-    await detached.getByRole("tab", { name: "Transmit" }).waitFor();
+    await detached.getByRole("main", { name: "Transmit" }).waitFor();
+    assert.equal(await detached.getByRole("tablist").count(), 0);
+    assert.equal(await detached.getByRole("button", { name: "Dock tab", exact: true }).count(), 0);
     assert.equal(await page.getByRole("tab", { name: "Transmit" }).count(), 0);
     const detachedRaw = detached.locator('.sim-group[data-sim-key^="raw::"]').first();
     assert.equal(await detachedRaw.getByRole("textbox", byte).inputValue(), "AB");
@@ -575,7 +577,8 @@ try {
     const reopened = page.waitForEvent("popup");
     await dragTab("Transmit", 1240, 180);
     const detachedAgain = await reopened;
-    await detachedAgain.getByRole("button", { name: "Dock tab" }).click();
+    await detachedAgain.getByRole("main", { name: "Transmit" }).waitFor();
+    await detachedAgain.close();
     await page.getByRole("tab", { name: "Transmit" }).waitFor();
 
     const targetName = page.getByRole("textbox", { name: "Target name" });
@@ -592,8 +595,13 @@ try {
     await detachItem.click();
     const diagnostics = await diagnosticsOpened;
     assert.equal(await diagnostics.getByRole("textbox", { name: "Target name" }).inputValue(), "Powertrain draft");
+    await page.getByRole("tab", { name: "Trace", exact: true }).click();
+    const sourceFrame = await page.evaluate(() => window.addFrames(1, { id: 288, value: 212 }));
+    await frame(sourceFrame).click({ button: "right" });
+    await page.getByText("Use as UDS request ID", { exact: true }).click();
+    assert.equal(await diagnostics.locator("#uds-request-id").inputValue(), "120");
     await diagnostics.close();
-    assert.equal(await targetName.inputValue(), "Powertrain draft");
+    assert.equal(await page.locator("#uds-request-id").inputValue(), "120");
     assert.equal(await page.getByRole("separator", { name: "Resize tab groups" }).count(), 0);
 
     await page.getByRole("tab", { name: "Trace", exact: true }).click();
@@ -607,6 +615,9 @@ try {
     const plotOpened = page.waitForEvent("popup");
     await dragTab("Plot", 1240, 180);
     const plot = await plotOpened;
+    const plotView = plot.getByRole("main", { name: "Plot" });
+    await plotView.waitFor();
+    assert.equal((await plotView.boundingBox()).y, 0, "Plot starts at the top of the detached window's content area");
     const detachedPane = plot.locator(".plot-pane").first();
     const showPoints = detachedPane.getByRole("button", { name: "Show data points", pressed: true });
     await showPoints.waitFor();
