@@ -518,6 +518,10 @@ try {
     await emptyTargets.waitFor();
     assert.equal(await targetPicker.isDisabled(), true);
     assert.deepEqual(await targetPicker.locator("option").allTextContents(), ["No UDS targets yet"]);
+    for (const control of [editTarget, disableTarget]) {
+        assert.equal(await control.isVisible(), true);
+        assert.equal(await control.isDisabled(), true);
+    }
     assert.equal(await addRequest.isEnabled(), true);
     assert.equal(await page.evaluate(() => document.activeElement?.id), "uds-add-target");
     assert.deepEqual(errors, []);

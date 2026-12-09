@@ -368,11 +368,8 @@ export async function setupDiagnostics(
         picker.disabled = !hasTargets;
         const target = selected ? snapshot.targets.find(item => item.id === liveIds.get(selected!)) : undefined;
         const updating = saving || (selected !== null && restoring.has(selected));
-        for (const id of ["uds-edit-target", "uds-remove-target"]) {
-            const button = el<HTMLButtonElement>(id);
-            button.hidden = !hasTargets;
-            button.disabled = !selected || updating;
-        }
+        el<HTMLButtonElement>("uds-edit-target").disabled = !selected || updating;
+        el<HTMLButtonElement>("uds-remove-target").disabled = !selected || updating;
         el<HTMLButtonElement>("uds-save-target").disabled = saving;
         el("uds-target-status").textContent = selected
             ? `${idLabel(selected.request)} → ${idLabel(selected.response)} · ${formatLabel(selected.format)} · ${
