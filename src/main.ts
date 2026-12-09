@@ -429,6 +429,11 @@ function markPaneDirty(pane: PlotPane, force = false) {
     }
 }
 
+function cancelPlotZoomDrag() {
+    // The zoom plugin registers its Escape handler in the main document.
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+}
+
 function onTabMoved(id: string, previousDocument: Document) {
     const previousWindow = previousDocument.defaultView;
     const nextDocument = viewDocument(id);
@@ -436,10 +441,8 @@ function onTabMoved(id: string, previousDocument: Document) {
         setupViewInteractions(nextDocument);
         setupInterfaceZoomShortcuts(nextDocument);
         if (id === "plot") {
-            // The zoom plugin listens for drag cancellation in the document
-            // that loaded it, even after the canvas moves to a popup.
             nextDocument.addEventListener("keydown", event => {
-                if (event.key === "Escape") document.dispatchEvent(new KeyboardEvent("keydown", { key: event.key }));
+                if (event.key === "Escape") cancelPlotZoomDrag();
             });
         }
         interfaceZoomQueue = interfaceZoomQueue.then(() => tabs.setDetachedZoom(interfaceZoomPercent / 100, id));
@@ -449,10 +452,15 @@ function onTabMoved(id: string, previousDocument: Document) {
     hideTooltip();
     midPan = null;
     if (id === "plot") {
+        // A release in the new window must not complete a drag started in the old one.
+        cancelPlotZoomDrag();
         if (scrollRafId !== null) previousWindow?.cancelAnimationFrame(scrollRafId);
         if (plotRedrawRaf !== null) previousWindow?.cancelAnimationFrame(plotRedrawRaf);
         scrollRafId = plotRedrawRaf = null;
     } else if (id === "trace") {
+        cancelTraceColumnDrag?.();
+        colDropIndicator?.remove();
+        colDropIndicator = null;
         setupTraceFrameHover(viewElement("trace-tbody")!);
         if (traceAppendRaf !== null) previousWindow?.cancelAnimationFrame(traceAppendRaf);
         if (tracePlotRaf !== null) previousWindow?.cancelAnimationFrame(tracePlotRaf);
@@ -6104,10 +6112,8 @@ function visibleTraceCols(): string[] {
 let traceColOrder: string[] = TRACE_COL_DEFS.map(d => d.key);
 let traceColHidden = new Set<string>();
 let traceColWidths: Record<string, number> = {};
-let colDragKey: string | null = null;
-let colDragGhost: HTMLDivElement | null = null;
-let colDropBefore: string | null | undefined = undefined;
 let colDropIndicator: HTMLDivElement | null = null;
+let cancelTraceColumnDrag: (() => void) | undefined;
 
 const traceRowEls = new Map<string, HTMLTableRowElement>();
 const tracePendingOverwrite = new Map<string, TraceEntry>(); // accumulates overwrite updates while viewPaused
@@ -7412,6 +7418,7 @@ function setupTraceHeaders() {
             handle.addEventListener("mousedown", (e) => {
                 const doc = th.ownerDocument;
                 e.preventDefault(); e.stopPropagation();
+                cancelTraceColumnDrag?.();
                 // Freeze every fixed column at its currently rendered width
                 // before the drag. If any specified width disagrees with the
                 // rendered one (widths restored from a project saved at another
@@ -7438,7 +7445,9 @@ function setupTraceHeaders() {
                     handle.classList.remove("active"); doc.body.classList.remove("col-resizing");
                     doc.removeEventListener("mousemove", onMove);
                     doc.removeEventListener("mouseup", onUp);
+                    cancelTraceColumnDrag = undefined;
                 };
+                cancelTraceColumnDrag = onUp;
                 doc.addEventListener("mousemove", onMove);
                 doc.addEventListener("mouseup", onUp);
             });
@@ -7458,42 +7467,42 @@ function setupTraceHeaders() {
         th.addEventListener("mousedown", (e) => {
             const doc = th.ownerDocument;
             if ((e.target as HTMLElement).closest(".col-resizer")) return;
+            cancelTraceColumnDrag?.();
             const startX = e.clientX;
-            let dragging = false;
+            let ghost: HTMLDivElement | undefined;
+            let dropBefore: string | null | undefined;
             const onMove = (ev: MouseEvent) => {
-                if (!dragging && Math.abs(ev.clientX - startX) >= 5) {
-                    dragging = true;
-                    colDragKey = key;
-                    colDragGhost = document.createElement("div");
-                    colDragGhost.className = "col-drag-ghost";
-                    colDragGhost.textContent = TRACE_COL_DEFS.find(d => d.key === key)?.label ?? key;
-                    doc.body.appendChild(colDragGhost);
+                if (!ghost && Math.abs(ev.clientX - startX) >= 5) {
+                    ghost = doc.createElement("div");
+                    ghost.className = "col-drag-ghost";
+                    ghost.textContent = TRACE_COL_DEFS.find(d => d.key === key)?.label ?? key;
+                    doc.body.appendChild(ghost);
                     doc.body.classList.add("col-resizing");
                 }
-                if (!dragging) return;
-                colDragGhost!.style.left = `${ev.clientX + 12}px`;
-                colDragGhost!.style.top = `${ev.clientY - 8}px`;
+                if (!ghost) return;
+                ghost.style.left = `${ev.clientX + 12}px`;
+                ghost.style.top = `${ev.clientY - 8}px`;
                 const before = calcColDropTarget(ev.clientX, key);
-                if (before !== colDropBefore) { colDropBefore = before; updateColDropIndicator(before); }
+                if (before !== dropBefore) { dropBefore = before; updateColDropIndicator(before); }
             };
-            const onUp = () => {
+            const cleanup = () => {
                 doc.removeEventListener("mousemove", onMove);
                 doc.removeEventListener("mouseup", onUp);
-                colDragGhost?.remove(); colDragGhost = null;
+                ghost?.remove();
                 hideColDropIndicator();
                 doc.body.classList.remove("col-resizing");
-                if (dragging && colDragKey) {
-                    const before = colDropBefore;
-                    colDragKey = null; colDropBefore = undefined;
-                    if (before !== key) {
-                        traceColOrder = traceColOrder.filter(k => k !== key);
-                        const idx = before === null ? traceColOrder.length : traceColOrder.indexOf(before as string);
-                        traceColOrder.splice(idx >= 0 ? idx : traceColOrder.length, 0, key);
-                        rebuildTraceColumns();
-                        scheduleAutoSave("trace column reordered");
-                    }
-                } else { colDragKey = null; colDropBefore = undefined; }
+                cancelTraceColumnDrag = undefined;
             };
+            const onUp = () => {
+                cleanup();
+                if (dropBefore === undefined) return;
+                traceColOrder = traceColOrder.filter(k => k !== key);
+                const idx = dropBefore === null ? traceColOrder.length : traceColOrder.indexOf(dropBefore);
+                traceColOrder.splice(idx >= 0 ? idx : traceColOrder.length, 0, key);
+                rebuildTraceColumns();
+                scheduleAutoSave("trace column reordered");
+            };
+            cancelTraceColumnDrag = cleanup;
             doc.addEventListener("mousemove", onMove);
             doc.addEventListener("mouseup", onUp);
         });

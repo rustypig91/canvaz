@@ -674,8 +674,15 @@ try {
     await plot.mouse.up();
     await resetPlotZoom.click();
     await showPoints.click();
+    await plot.mouse.move(zoomStart, zoomY);
+    await plot.mouse.down();
+    await plot.mouse.move(zoomEnd, zoomY, { steps: 4 });
     await plot.close();
     await pane.getByRole("button", { name: "Show data points", pressed: false }).waitFor();
+    const restoredCanvas = await pane.locator("canvas").boundingBox();
+    await page.mouse.click(restoredCanvas.x + restoredCanvas.width * 0.9, restoredCanvas.y - 5);
+    assert.equal(await pane.getByRole("button", { name: "Reset zoom", exact: true }).isVisible(), false,
+        "closing the detached Plot during a zoom drag cancels the gesture before docking");
     await page.getByRole("button", { name: "Resume view", exact: true }).click();
 
     const windowsClosed = [];
@@ -756,8 +763,27 @@ try {
     assert.deepEqual(await page.evaluate(() => [window.webviewZooms.main, window.webviewZooms["detached-tab-trace"]]), [1.2, 1.2]);
     await page.keyboard.press("Control+0");
     await page.waitForFunction(() => window.webviewZooms["detached-tab-trace"] === 1);
+    const columnResizer = trace.locator('#trace-table th[data-col="canId"] .col-resizer');
+    const resizerBounds = await columnResizer.boundingBox();
+    const resizerX = resizerBounds.x + resizerBounds.width / 2;
+    const resizerY = resizerBounds.y + resizerBounds.height / 2;
+    await trace.mouse.move(resizerX, resizerY);
+    await trace.mouse.down();
+    await trace.mouse.move(resizerX + 30, resizerY);
+    assert.equal(await trace.locator(".col-resizer.active").count(), 1);
     await trace.close();
     await waitForFrame(restartedSequence);
+    assert.equal(await page.locator(".col-resizer.active").count(), 0,
+        "closing detached Trace during a column resize clears the active handle");
+    const traceHeaders = page.locator("#trace-table th");
+    const firstHeader = await traceHeaders.first().boundingBox();
+    const restoredIdHeader = await page.locator('#trace-table th[data-col="canId"]').boundingBox();
+    await page.mouse.move(restoredIdHeader.x + 10, restoredIdHeader.y + restoredIdHeader.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(firstHeader.x + 5, firstHeader.y + firstHeader.height / 2, { steps: 4 });
+    await page.mouse.up();
+    assert.equal(await traceHeaders.first().getAttribute("data-col"), "canId",
+        "Trace columns can still be reordered after docking");
 
     const restoredTrace = await page.getByRole("tab", { name: "Trace", exact: true }).boundingBox();
     await dragTab("Transmit", restoredTrace.x + 3, restoredTrace.y + restoredTrace.height / 2);
