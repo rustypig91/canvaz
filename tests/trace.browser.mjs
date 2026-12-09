@@ -627,6 +627,7 @@ try {
     await page.getByText("Use as UDS request ID", { exact: true }).click();
     await diagnostics.getByRole("dialog", { name: "Add UDS target" }).waitFor();
     assert.equal(await diagnostics.locator("#uds-request-id").inputValue(), "120");
+    assert.deepEqual(await diagnostics.locator("#uds-target-form button").evaluateAll(buttons => buttons.map(button => button.tabIndex)), [-1, -1, -1]);
     await diagnostics.keyboard.press("Shift+Tab");
     assert.equal(await diagnostics.evaluate(() => document.activeElement?.id), "uds-channel");
     await diagnostics.keyboard.press("Tab");

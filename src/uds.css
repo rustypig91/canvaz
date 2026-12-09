@@ -98,8 +98,8 @@
   min-width: 0;
 }
 
-.uds-target-toolbar p {
-  margin: 0;
+.uds-target-toolbar select:disabled {
+  color: var(--text-muted);
 }
 
 .uds-fields textarea {

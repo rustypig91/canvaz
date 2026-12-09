@@ -363,12 +363,9 @@ export async function setupDiagnostics(
         options("uds-read-target", savedTargets.map((saved, index) => {
             const target = snapshot.targets.find(item => item.id === liveIds.get(saved));
             return [String(index), `${saved.name} · ${target?.channel_name ?? saved.channel}`];
-        }));
+        }), hasTargets ? undefined : "No UDS targets yet");
         picker.value = selected ? String(savedTargets.indexOf(selected)) : "";
-        picker.hidden = !hasTargets;
         picker.disabled = !hasTargets;
-        el("uds-read-target-label").hidden = !hasTargets;
-        el("uds-no-targets").hidden = hasTargets;
         const target = selected ? snapshot.targets.find(item => item.id === liveIds.get(selected!)) : undefined;
         const updating = saving || (selected !== null && restoring.has(selected));
         for (const id of ["uds-edit-target", "uds-remove-target"]) {

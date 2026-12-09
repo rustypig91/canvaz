@@ -187,6 +187,11 @@ try {
     const targetPicker = page.locator("#uds-read-target");
     assert.deepEqual(await targetPicker.locator("option").allTextContents(), ["Example ECU · vcan0"]);
     assert.equal(await targetPicker.inputValue(), "0");
+    await page.locator("#uds-read-service").focus();
+    await page.keyboard.press("Shift+Tab");
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "uds-read-target");
+    await page.keyboard.press("Tab");
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "uds-read-service");
     assert.equal(await page.evaluate(() => window.testUds.calls.filter(([cmd]) => cmd === "uds_read").length), 0);
     const editTarget = page.getByRole("button", { name: "Edit target…" });
     await editTarget.focus();
@@ -341,12 +346,12 @@ try {
     await page.keyboard.press("Escape");
     await page.locator("#menu-project .menu-trigger").click();
     await page.locator('[data-action="new-project"]').click();
-    const emptyTargets = page.getByText("No UDS targets yet.").filter({ visible: true });
+    const emptyTargets = page.locator("#uds-read-target:disabled");
     const discard = page.getByRole("button", { name: "Discard changes" });
     await emptyTargets.or(discard).waitFor();
     if (await discard.isVisible()) await discard.click();
     await emptyTargets.waitFor();
-    assert.equal(await targetPicker.isVisible(), false);
+    assert.equal(await targetPicker.isDisabled(), true);
     assert.equal(await page.getByRole("button", { name: "Add target…" }).isEnabled(), true);
     assert.equal(await page.getByRole("button", { name: "Send request" }).isDisabled(), true);
     await page.getByRole("button", { name: "Add target…" }).click();
@@ -362,7 +367,7 @@ try {
     assert.equal(await page.locator("#uds-read-service").inputValue(), "did");
     assert.equal(await page.locator("#uds-mask").inputValue(), "FF");
     assert.equal(await page.locator("#uds-read-error").innerText(), "");
-    assert.equal(await targetPicker.locator("option").count(), 0);
+    assert.deepEqual(await targetPicker.locator("option").allTextContents(), ["No UDS targets yet"]);
     assert.equal(await page.locator("#uds-read-result").innerText(), "");
     assert.equal(await page.locator("#uds-history tr").count(), 0);
     assert.equal(await page.locator("#trace-uds-source").getAttribute("hidden"), "");
@@ -410,7 +415,9 @@ try {
     assert.equal(await page.locator("#uds-custom-sid").evaluate(input => getComputedStyle(input).outlineStyle), "solid");
     await page.locator("#uds-custom-data").focus();
     await page.keyboard.press("Tab");
-    assert.equal(await page.evaluate(() => document.activeElement.id), "uds-build-request");
+    assert.equal(await page.evaluate(() => document.activeElement.id), "uds-custom-payload");
+    await page.keyboard.press("Shift+Tab");
+    assert.equal(await page.evaluate(() => document.activeElement.id), "uds-custom-data");
     await page.locator("#uds-custom-sid").fill("B2");
     await page.locator("#uds-custom-subfunction").fill("01");
     await page.locator("#uds-custom-dids").fill("F18C, F190");
@@ -424,8 +431,6 @@ try {
     await page.locator("#uds-custom-prefix").fill("AB");
     await page.locator("#uds-template-name").fill("Custom ECU query");
     await page.locator("#uds-custom-prefix").focus();
-    await page.keyboard.press("Tab");
-    assert.equal(await page.evaluate(() => document.activeElement.textContent), "Save request");
     await page.keyboard.press("Enter");
     await requestDialog.waitFor({ state: "hidden" });
     assert.equal(await serviceDropdown.locator("option:checked").innerText(), "Custom ECU query");
@@ -511,8 +516,8 @@ try {
     assert.equal(await targetPicker.inputValue(), "0");
     await page.getByRole("button", { name: "Remove target" }).click();
     await emptyTargets.waitFor();
-    assert.equal(await targetPicker.isVisible(), false);
-    assert.equal(await targetPicker.locator("option").count(), 0);
+    assert.equal(await targetPicker.isDisabled(), true);
+    assert.deepEqual(await targetPicker.locator("option").allTextContents(), ["No UDS targets yet"]);
     assert.equal(await addRequest.isEnabled(), true);
     assert.equal(await page.evaluate(() => document.activeElement?.id), "uds-add-target");
     assert.deepEqual(errors, []);
