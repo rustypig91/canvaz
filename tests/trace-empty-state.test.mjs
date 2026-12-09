@@ -1,3 +1,4 @@
+import { mockViewLookups } from "./view-lookup-fixture.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -20,6 +21,7 @@ function harness() {
         firstCaptureFrameSequence: 0, startupFirstFrameSequence: null, nextChannelOpenAttempt: 0, lastTraceSequence: 0, clearedTraceSequence: 0, pendingTraceClear: null, appRunning: false, viewPaused: false, tipTarget: null,
         anyFilterActive: () => context.filtered, filtered: false,
         queueAppendTraceRender() { if (context.traceTabActive) context.renderAppendTrace(); } });
+    mockViewLookups(context);
     vm.runInContext(code, context);
     return { context, elements, clicks, title: () => elements.get("trace-empty-title").textContent,
         update: () => context.updateTraceEmptyState(), action: () => elements.get("trace-empty-action").onclick() };

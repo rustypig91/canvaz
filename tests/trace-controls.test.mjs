@@ -1,3 +1,4 @@
+import { mockViewLookups } from "./view-lookup-fixture.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -34,6 +35,7 @@ function harness() {
         async loadTraceFrames() { context.historyLoads = (context.historyLoads ?? 0) + 1; return true; },
         renderAppendTrace() { context.renders = (context.renders ?? 0) + 1; },
     });
+    mockViewLookups(context);
     vm.runInContext(code, context);
     return { context, buttons, listeners };
 }

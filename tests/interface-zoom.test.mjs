@@ -26,8 +26,9 @@ function harness(saved = {}) {
     let timerId = 0;
     const buttons = new Map(["zoom-in", "zoom-out"].map(action => [action, { disabled: false }]));
     const context = vm.createContext({
-        interfaceZoomPercent: 100, interfaceZoomQueue: Promise.resolve(), interfaceZoomOverlayTimer: undefined,
+        interfaceZoomPercent: 100, interfaceZoomQueue: Promise.resolve(), interfaceZoomOverlayTimers: new WeakMap(),
         preferences: {}, preferencesPath: null, preferencesWriteQueue: Promise.resolve(true),
+        tabs: { closeAll: async () => {}, setDetachedZoom: async () => {} },
         document: {
             body,
             documentElement: { style: { setProperty: (name, value) => rootStyles.set(name, value) } },

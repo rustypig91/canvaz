@@ -30,6 +30,20 @@ try {
         let sequence = 0;
         let history = [];
         window.transmissions = [];
+        window.backendResets = 0;
+        window.traceHistoryLoads = 0;
+        window.webviewZooms = {};
+        const detachedWindows = new Map();
+        const open = window.open.bind(window);
+        window.open = (url, ...args) => {
+            const popup = open(url, ...args);
+            if (popup && url?.startsWith("about:blank#canvaz-tab-")) {
+                const label = url.replace("about:blank#canvaz-tab-", "detached-tab-");
+                detachedWindows.set(label, popup);
+                delete window.webviewZooms[label];
+            }
+            return popup;
+        };
         const start = Date.now() - 15000;
         window.addFrames = (count, { id: forcedCanId, value: forcedValue } = {}) => {
             const batch = Array.from({ length: count }, () => {
@@ -43,13 +57,18 @@ try {
             });
             history = history.concat(batch).slice(-10000);
             callbacks.get(listeners.get("can-frame-batch"))?.({ event: "can-frame-batch", payload: batch });
+            return sequence;
         };
         window.__TAURI_INTERNALS__ = {
-            metadata: { currentWindow: { label: "main" } },
+            metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
             transformCallback(callback) { const id = callbacks.size + 1; callbacks.set(id, callback); return id; },
             async invoke(command, args) {
                 switch (command) {
                     case "plugin:event|listen": listeners.set(args.event, args.handler); return args.handler;
+                    case "plugin:window|get_all_windows": return ["main", ...[...detachedWindows.keys()].filter(label => !detachedWindows.get(label).closed)];
+                    case "plugin:window|destroy": detachedWindows.get(args.label)?.close(); return null;
+                    case "plugin:webview|set_webview_zoom": window.webviewZooms[args.label] = args.value; return null;
+                    case "reset_backend": window.backendResets++; return null;
                     case "get_version": return "dev";
                     case "update_channel": return "github";
                     case "get_app_data_dir": return "/mock";
@@ -77,9 +96,11 @@ try {
                     case "finish_capture_start": return start;
                     case "parse_dbc": case "open_channel": return dbc;
                     case "get_last_frame_sequence": return sequence;
-                    case "get_frames": return history.slice(-args.limit).map(frame => ({
-                        ...frame, signals: frame.signals.length ? [{ name: "Speed", value: frame.signals[0], raw: frame.signals[1] }] : [],
-                    }));
+                    case "get_frames":
+                        window.traceHistoryLoads++;
+                        return history.slice(-args.limit).map(frame => ({
+                            ...frame, signals: frame.signals.length ? [{ name: "Speed", value: frame.signals[0], raw: frame.signals[1] }] : [],
+                        }));
                     case "get_logs": case "get_signal_history": case "get_bus_stats": return [];
                     case "uds_snapshot": return { targets: [], history: [], reads: [] };
                     default: return null;
@@ -118,6 +139,11 @@ try {
     const latestHover = await rowAtPointer(latestPointer);
     assert.equal(latestHover.sequence, 9998);
     await page.locator(".app-tooltip").waitFor();
+    await page.mouse.move(latestPointer.x, 5);
+    assert.equal(await page.locator(".app-tooltip").isVisible(), false);
+    await page.mouse.move(latestPointer.x, latestPointer.y);
+    assert.equal(await page.locator(".app-tooltip").isVisible(), true,
+        "returning to the same Trace cell after leaving the table restores its tooltip");
     await page.evaluate(() => window.addFrames(2));
     await waitForFrame(10000);
     assert.deepEqual(await rowAtPointer(latestPointer), { sequence: 10000, color: latestHover.color });
@@ -127,7 +153,7 @@ try {
     await waitForFrame(10000);
     const initialMount = await frames.count();
     assert.ok(initialMount < 100, `mounted ${initialMount} rows for a 10,000-frame capture`);
-    await viewport.press("End");
+    await scrollTo(1);
     await waitForFrame(1);
     assert.equal(await frames.last().getAttribute("data-sequence"), "1");
     assert.ok(await frames.count() < 100);
@@ -253,7 +279,7 @@ try {
     await page.getByRole("button", { name: "Start", exact: true }).waitFor();
     const maxRows = page.locator("#input-trace-max");
     await maxRows.fill("100");
-    await maxRows.press("Tab");
+    await maxRows.blur();
     await scrollTo(1);
     await waitForFrame(20301);
     assert.equal(await frames.last().getAttribute("data-sequence"), "20301");
@@ -472,7 +498,7 @@ try {
     assert.equal(await messageCopy.getByRole("spinbutton", speed).inputValue(), "12");
     await messageCopy.getByRole("button", { name: "Start", exact: true }).waitFor();
     await messageCopy.getByRole("spinbutton", speed).fill("34");
-    await messageCopy.getByRole("spinbutton", speed).press("Tab");
+    await messageCopy.getByRole("spinbutton", speed).blur();
     assert.equal(await message.getByRole("spinbutton", speed).inputValue(), "12");
 
     const raw = rawEditor.first();
@@ -506,8 +532,342 @@ try {
     const copySend = list.getByRole("button", { name: /Send once: Wake up \(copy\)/ });
     await copySend.click();
     await copySend.locator("..").getByText("Sent", { exact: true }).waitFor();
+
+    await page.setViewportSize({ width: 1200, height: 800 });
+    await page.locator("#btn-trace-latest").click();
+    async function dragTab(name, x, y) {
+        const tab = page.getByRole("tab", { name, exact: true });
+        const bounds = await tab.boundingBox();
+        await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+        assert.equal(await tab.evaluate(element => getComputedStyle(element).cursor), "default");
+        await page.mouse.down();
+        await page.mouse.move(x, y, { steps: 10 });
+        const preview = page.locator(".tab-drag-preview");
+        await preview.getByText(name, { exact: true }).waitFor();
+        const viewport = page.viewportSize();
+        const outside = x < 0 || x >= viewport.width || y < 0 || y >= viewport.height;
+        assert.match(await preview.textContent(), outside ? /Release to detach/ : /Drag outside the window to detach/);
+        const previewBounds = await preview.boundingBox();
+        assert.ok(previewBounds.x >= 0 && previewBounds.y >= 0 && previewBounds.x + previewBounds.width <= viewport.width
+            && previewBounds.y + previewBounds.height <= viewport.height, "the drag preview stays visible at the window edge");
+        await page.mouse.up();
+        await preview.waitFor({ state: "hidden" });
+    }
+    async function resizeTabGroups(orientation, panel, offset) {
+        const divider = page.getByRole("separator", { name: "Resize tab groups" });
+        assert.equal(await divider.getAttribute("aria-orientation"), orientation);
+        const sideBySide = orientation === "vertical";
+        const dimension = sideBySide ? "width" : "height";
+        const before = (await panel.boundingBox())[dimension];
+        const bounds = await divider.boundingBox();
+        const x = bounds.x + bounds.width / 2;
+        const y = bounds.y + bounds.height / 2;
+        await page.mouse.move(x, y);
+        await page.mouse.down();
+        await page.mouse.move(x + (sideBySide ? offset : 0), y + (sideBySide ? 0 : offset), { steps: 8 });
+        await page.mouse.up();
+        assert.ok((await panel.boundingBox())[dimension] > before + offset - 12);
+        const pointerSize = Number(await divider.getAttribute("aria-valuenow"));
+        await divider.press(sideBySide ? "ArrowLeft" : "ArrowUp");
+        assert.equal(Number(await divider.getAttribute("aria-valuenow")), pointerSize - 5);
+    }
+    const traceTab = await page.locator("#view-trace").boundingBox();
+    await dragTab("Plot", traceTab.x + 3, traceTab.y + traceTab.height / 2);
+    assert.deepEqual(await page.getByRole("tab").allTextContents(), ["Plot", "Trace", "Diagnostics", "Transmit"]);
+    await page.locator("#view-trace").click();
+    const content = await page.locator("#content").boundingBox();
+    await dragTab("Diagnostics", content.x + content.width - 15, content.y + content.height / 2);
+    assert.equal(await page.locator("#tab-diagnostics").isVisible(), true);
+    assert.equal(await page.locator("#tab-trace").isVisible(), true);
+    await resizeTabGroups("vertical", page.locator("#tab-trace"), 100);
+
+    const popupOpened = page.waitForEvent("popup");
+    await dragTab("Transmit", 1240, 180);
+    const detached = await popupOpened;
+    detached.on("pageerror", error => errors.push(error.message));
+    await detached.getByRole("main", { name: "Transmit" }).waitFor();
+    assert.equal(await detached.getByRole("tablist").count(), 0);
+    assert.equal(await detached.getByRole("button", { name: "Dock tab", exact: true }).count(), 0);
+    assert.equal(await page.getByRole("tab", { name: "Transmit" }).count(), 0);
+    const detachedRaw = detached.locator('.sim-group[data-sim-key^="raw::"]').first();
+    assert.equal(await detachedRaw.getByRole("textbox", byte).inputValue(), "AB");
+    await detachedRaw.getByRole("button", { name: "Send once", exact: true }).click();
+    await detachedRaw.getByText(/^Sent/).waitFor();
+    await waitForFrame(await page.evaluate(() => window.addFrames(1, { id: 288, value: 201 })));
+    await detached.close();
+    await page.getByRole("tab", { name: "Transmit" }).waitFor();
+    assert.equal(await rawEditor.first().getByRole("textbox", byte).inputValue(), "AB");
+
+    const reopened = page.waitForEvent("popup");
+    await dragTab("Transmit", 1240, 180);
+    const detachedAgain = await reopened;
+    await detachedAgain.getByRole("main", { name: "Transmit" }).waitFor();
+    await detachedAgain.close();
+    await page.getByRole("tab", { name: "Transmit" }).waitFor();
+
+    const targetName = page.getByRole("textbox", { name: "Target name" });
+    await targetName.fill("Powertrain draft");
+    const diagnosticsTab = page.getByRole("tab", { name: "Diagnostics", exact: true });
+    const detachItem = page.getByRole("menuitem", { name: "Detach tab", exact: true });
+    await diagnosticsTab.press("Shift+F10");
+    await detachItem.waitFor();
+    await page.keyboard.press("Escape");
+    await detachItem.waitFor({ state: "hidden" });
+    await page.waitForFunction(() => document.activeElement?.id === "view-diagnostics");
+    await diagnosticsTab.click({ button: "right" });
+    const diagnosticsOpened = page.waitForEvent("popup");
+    await detachItem.click();
+    const diagnostics = await diagnosticsOpened;
+    assert.equal(await diagnostics.getByRole("textbox", { name: "Target name" }).inputValue(), "Powertrain draft");
+    await page.getByRole("tab", { name: "Trace", exact: true }).click();
+    const sourceFrame = await page.evaluate(() => window.addFrames(1, { id: 288, value: 212 }));
+    await frame(sourceFrame).click({ button: "right" });
+    await page.getByText("Use as UDS request ID", { exact: true }).click();
+    assert.equal(await diagnostics.locator("#uds-request-id").inputValue(), "120");
+    await diagnostics.close();
+    assert.equal(await page.locator("#uds-request-id").inputValue(), "120");
+    assert.equal(await page.getByRole("separator", { name: "Resize tab groups" }).count(), 0);
+    assert.deepEqual(await page.getByRole("tab").allTextContents(), ["Plot", "Trace", "Transmit", "Diagnostics"],
+        "restoring the only tab from a right split keeps it after the surviving group");
+
+    await page.getByRole("tab", { name: "Trace", exact: true }).click();
+    await dragTab("Diagnostics", content.x + content.width / 2, content.y + content.height - 15);
+    await resizeTabGroups("horizontal", page.locator("#tab-trace"), 100);
+
+    await page.getByRole("tab", { name: "Plot", exact: true }).click();
+    await page.locator('#dbc-tree [data-message-id="288"] > summary').dblclick();
+    const pane = page.locator(".plot-pane").first();
+    await pane.getByRole("button", { name: "Show data points", pressed: false }).click();
+    const plotOpened = page.waitForEvent("popup");
+    await dragTab("Plot", 1240, 180);
+    const plot = await plotOpened;
+    const plotView = plot.getByRole("main", { name: "Plot" });
+    await plotView.waitFor();
+    assert.equal((await plotView.boundingBox()).y, 0, "Plot starts at the top of the detached window's content area");
+    const detachedPane = plot.locator(".plot-pane").first();
+    const showPoints = detachedPane.getByRole("button", { name: "Show data points", pressed: true });
+    await showPoints.waitFor();
+    const canvas = detachedPane.locator("canvas");
+    await plot.waitForFunction(() => {
+        const canvas = document.querySelector(".plot-pane canvas");
+        if (!canvas?.width || !canvas.height) return false;
+        const { data } = canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height);
+        for (let i = 3; i < data.length; i += 4) if (data[i]) return true;
+        return false;
+    });
+    const canvasBounds = await canvas.boundingBox();
+    assert.ok(canvasBounds.width > 100);
+    const resetPlotZoom = detachedPane.getByRole("button", { name: "Reset zoom", exact: true });
+    const zoomStart = canvasBounds.x + canvasBounds.width * 0.3;
+    const zoomEnd = canvasBounds.x + canvasBounds.width * 0.7;
+    const zoomY = canvasBounds.y + canvasBounds.height / 2;
+    await plot.mouse.move(zoomStart, zoomY);
+    await plot.mouse.down();
+    await plot.mouse.move(zoomEnd, zoomY, { steps: 4 });
+    await plot.keyboard.press("Escape");
+    await plot.mouse.up();
+    assert.equal(await resetPlotZoom.isVisible(), false, "Escape cancels drag-to-zoom in the detached Plot");
+
+    await plot.mouse.move(zoomStart, zoomY);
+    await plot.mouse.down();
+    await plot.mouse.move(zoomEnd, zoomY, { steps: 4 });
+    await plot.mouse.up();
+    await resetPlotZoom.click();
+    await showPoints.click();
+    await plot.mouse.move(zoomStart, zoomY);
+    await plot.mouse.down();
+    await plot.mouse.move(zoomEnd, zoomY, { steps: 4 });
+    await plot.close();
+    await pane.getByRole("button", { name: "Show data points", pressed: false }).waitFor();
+    const restoredCanvas = await pane.locator("canvas").boundingBox();
+    await page.mouse.click(restoredCanvas.x + restoredCanvas.width * 0.9, restoredCanvas.y - 5);
+    assert.equal(await pane.getByRole("button", { name: "Reset zoom", exact: true }).isVisible(), false,
+        "closing the detached Plot during a zoom drag cancels the gesture before docking");
+    await page.getByRole("button", { name: "Resume view", exact: true }).click();
+
+    const windowsClosed = [];
+    for (const name of ["Plot", "Transmit"]) {
+        const opened = page.waitForEvent("popup");
+        await dragTab(name, 1240, 180);
+        const detached = await opened;
+        await detached.getByRole("main", { name }).waitFor();
+        windowsClosed.push(detached.waitForEvent("close"));
+    }
+    assert.equal(await page.getByRole("separator", { name: "Resize tab groups" }).count(), 1);
+    const backendResets = await page.evaluate(() => window.backendResets);
+    await page.getByRole("button", { name: "View", exact: true }).click();
+    await page.getByRole("button", { name: "Reset Tab Layout", exact: true }).click();
+    await Promise.all(windowsClosed);
+    await page.waitForFunction(() => document.querySelectorAll("#content [role=tablist]").length === 1);
+    assert.deepEqual(await page.getByRole("tab").allTextContents(), ["Trace", "Diagnostics", "Plot", "Transmit"]);
+    assert.equal(await page.getByRole("tab", { name: "Trace" }).getAttribute("aria-selected"), "true");
+    assert.equal(await page.evaluate(() => window.backendResets), backendResets, "resetting layout keeps the existing capture session");
+    await waitForFrame(sourceFrame);
+    const latestSequence = await page.evaluate(() => window.addFrames(1, { id: 288, value: 213 }));
+    await waitForFrame(latestSequence);
+    await page.getByRole("tab", { name: "Transmit", exact: true }).click();
+    assert.equal(await rawEditor.first().getByRole("textbox", byte).inputValue(), "AB");
+
+    await page.keyboard.press("Control+=");
+    await page.waitForFunction(() => window.webviewZooms.main === 1.1);
+    const traceOpened = page.waitForEvent("popup");
+    await dragTab("Trace", 1240, 180);
+    const trace = await traceOpened;
+    trace.on("pageerror", error => errors.push(error.message));
+    await trace.getByRole("main", { name: "Trace" }).waitFor();
+    const traceFrame = sequence => trace.locator(`#trace-tbody tr[data-sequence="${sequence}"]`);
+    await traceFrame(latestSequence).waitFor();
+    const formatBounds = await traceFrame(latestSequence).locator('td[data-col="format"]').boundingBox();
+    const formatX = formatBounds.x + formatBounds.width / 2;
+    const formatY = formatBounds.y + formatBounds.height / 2;
+    const detachedTooltip = trace.locator(".app-tooltip");
+    await trace.mouse.move(formatX, formatY);
+    await detachedTooltip.waitFor();
+    await trace.mouse.move(formatX, 5);
+    await detachedTooltip.waitFor({ state: "hidden" });
+    await trace.mouse.move(formatX, formatY);
+    await detachedTooltip.waitFor();
+    await trace.mouse.move(formatX, -1);
+    await detachedTooltip.waitFor({ state: "hidden" });
+    await trace.mouse.move(formatX, formatY);
+    assert.equal(await detachedTooltip.isVisible(), true,
+        "returning directly to the same cell from outside detached Trace restores its tooltip");
+    await trace.locator('#trace-table th[data-col="canId"] .trace-filter-button').click();
+    await trace.getByRole("button", { name: "None", exact: true }).click();
+    await trace.getByText("All frames are hidden by filters").waitFor();
+    await trace.locator("#trace-empty-action").click();
+    assert.equal(await trace.locator("#trace-empty").isVisible(), false, "the empty-state action clears filters in detached Trace");
+
+    await trace.getByRole("button", { name: "All frames" }).click();
+    const liveSequence = await page.evaluate(() => window.addFrames(1, { id: 288, value: 214 }));
+    await traceFrame(liveSequence).waitFor();
+    const historyLoads = await page.evaluate(() => window.traceHistoryLoads);
+    await page.getByRole("tab", { name: "Plot", exact: true }).click();
+    await page.getByRole("tab", { name: "Transmit", exact: true }).click();
+    assert.equal(await page.evaluate(() => window.traceHistoryLoads), historyLoads, "changing other tabs keeps the visible Trace in place");
+
+    await run.click();
+    await run.getByText("Start", { exact: true }).waitFor();
+    await traceFrame(liveSequence).waitFor();
+    await trace.getByRole("button", { name: "Clear", exact: true }).click();
+    await trace.getByText("Capture stopped").waitFor();
+    await trace.locator("#trace-empty-action").click();
+    await run.getByText("Stop", { exact: true }).waitFor();
+    const restartedSequence = await page.evaluate(() => window.addFrames(1, { id: 288, value: 215 }));
+    await traceFrame(restartedSequence).waitFor();
+    assert.equal(await traceFrame(liveSequence).count(), 0);
+
+    assert.equal(await page.evaluate(() => window.webviewZooms["detached-tab-trace"]), 1.1, "detaching keeps the user's interface zoom");
+    await trace.keyboard.press("Control+=");
+    await trace.locator("#interface-zoom-overlay").filter({ hasText: "120%" }).waitFor();
+    assert.deepEqual(await page.evaluate(() => [window.webviewZooms.main, window.webviewZooms["detached-tab-trace"]]), [1.2, 1.2]);
+    await page.keyboard.press("Control+0");
+    await page.waitForFunction(() => window.webviewZooms["detached-tab-trace"] === 1);
+    const columnResizer = trace.locator('#trace-table th[data-col="canId"] .col-resizer');
+    const resizerBounds = await columnResizer.boundingBox();
+    const resizerX = resizerBounds.x + resizerBounds.width / 2;
+    const resizerY = resizerBounds.y + resizerBounds.height / 2;
+    await trace.mouse.move(resizerX, resizerY);
+    await trace.mouse.down();
+    await trace.mouse.move(resizerX + 30, resizerY);
+    assert.equal(await trace.locator(".col-resizer.active").count(), 1);
+    await trace.close();
+    await waitForFrame(restartedSequence);
+    assert.equal(await page.locator(".col-resizer.active").count(), 0,
+        "closing detached Trace during a column resize clears the active handle");
+    const traceHeaders = page.locator("#trace-table th");
+    const firstHeader = await traceHeaders.first().boundingBox();
+    const restoredIdHeader = await page.locator('#trace-table th[data-col="canId"]').boundingBox();
+    await page.mouse.move(restoredIdHeader.x + 10, restoredIdHeader.y + restoredIdHeader.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(firstHeader.x + 5, firstHeader.y + firstHeader.height / 2, { steps: 4 });
+    await page.mouse.up();
+    assert.equal(await traceHeaders.first().getAttribute("data-col"), "canId",
+        "Trace columns can still be reordered after docking");
+
+    const restoredTrace = await page.getByRole("tab", { name: "Trace", exact: true }).boundingBox();
+    await dragTab("Transmit", restoredTrace.x + 3, restoredTrace.y + restoredTrace.height / 2);
+    assert.equal(await page.getByRole("tab").first().textContent(), "Transmit");
+    await page.reload();
+    await run.getByText("Stop", { exact: true }).waitFor();
+    assert.deepEqual(await page.getByRole("tab").allTextContents(), ["Trace", "Diagnostics", "Plot", "Transmit"]);
+    assert.equal(await page.getByRole("tablist", { name: "Views", exact: true }).count(), 1);
+
+    const openedWindows = [];
+    for (const name of ["Trace", "Diagnostics"]) {
+        const opened = page.waitForEvent("popup");
+        await page.getByRole("tab", { name, exact: true }).click({ button: "right" });
+        await detachItem.click();
+        const popup = await opened;
+        await popup.getByRole("main", { name, exact: true }).waitFor();
+        openedWindows.push(popup);
+    }
+    for (const [index, name] of ["Trace", "Diagnostics"].entries()) {
+        await openedWindows[index].close();
+        await page.getByRole("tab", { name, exact: true }).waitFor();
+    }
+    assert.deepEqual(await page.getByRole("tab").allTextContents(), ["Trace", "Diagnostics", "Plot", "Transmit"],
+        "multiple detached tabs return to their original positions when closed in opening order");
+
+    await page.getByRole("tab", { name: "Trace", exact: true }).press("Shift+F10");
+    const keyboardOpened = page.waitForEvent("popup");
+    await detachItem.press("Enter");
+    const keyboardPopup = await keyboardOpened;
+    const detachedPanel = keyboardPopup.getByRole("main", { name: "Trace", exact: true });
+    await detachedPanel.waitFor();
+    await keyboardPopup.waitForFunction(() =>
+        Array.from(document.querySelectorAll('link[rel="stylesheet"]')).every(link => link.sheet));
+    assert.equal(await keyboardPopup.evaluate(() => document.activeElement?.id), "tab-trace",
+        "keyboard detachment moves focus into the detached panel");
+    assert.equal(await detachedPanel.evaluate(panel => getComputedStyle(panel).outlineStyle), "none",
+        "the detached panel container has no focus outline");
+    await keyboardPopup.keyboard.press("Tab");
+    assert.equal(await detachedPanel.evaluate(panel => panel === document.activeElement), true,
+        "Tab does not move browser focus in a detached window");
+    await keyboardPopup.close();
+    const restoredTraceTab = page.getByRole("tab", { name: "Trace", exact: true });
+    await restoredTraceTab.waitFor();
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "view-trace",
+        "closing a keyboard-detached panel restores focus to its tab");
+    assert.equal(await restoredTraceTab.evaluate(tab => getComputedStyle(tab).outlineStyle), "none",
+        "the main window also suppresses keyboard focus outlines");
+    await maxRows.focus();
+    assert.deepEqual(await maxRows.evaluate(input => {
+        const style = getComputedStyle(input);
+        return [style.outlineStyle, style.boxShadow];
+    }), ["none", "none"], "fields have no keyboard focus ring");
+
+    await dragTab("Transmit", content.x + content.width - 15, content.y + content.height / 2);
+    await page.getByRole("tab", { name: "Trace", exact: true }).click();
+    await page.locator("#btn-add-raw-frame").click();
+    const messageCount = await messageEntries.count();
+    await page.locator('#dbc-tree [data-message-id="288"] > summary').dblclick();
+    assert.equal(await messageEntries.count(), messageCount + 1,
+        "double-clicking a DBC message targets the split view the user last interacted with");
+
+    await page.getByRole("button", { name: "View", exact: true }).click();
+    await page.getByRole("button", { name: "Reset Tab Layout", exact: true }).click();
+    await page.getByRole("separator", { name: "Resize tab groups" }).waitFor({ state: "detached" });
+    await dragTab("Trace", content.x + 15, content.y + content.height / 2);
+    const leftGroup = await page.locator("#tab-trace").boundingBox();
+    await dragTab("Diagnostics", leftGroup.x + leftGroup.width / 2, leftGroup.y + leftGroup.height / 2);
+    const leftWindows = [];
+    for (const name of ["Trace", "Diagnostics"]) {
+        const opened = page.waitForEvent("popup");
+        await page.getByRole("tab", { name, exact: true }).click({ button: "right" });
+        await detachItem.click();
+        const popup = await opened;
+        await popup.getByRole("main", { name, exact: true }).waitFor();
+        leftWindows.push(popup);
+    }
+    await page.getByRole("separator", { name: "Resize tab groups" }).waitFor({ state: "detached" });
+    for (const popup of leftWindows.reverse()) await popup.close();
+    await page.getByRole("tab", { name: "Trace", exact: true }).waitFor();
+    assert.deepEqual(await page.getByRole("tab").allTextContents(), ["Trace", "Diagnostics", "Plot", "Transmit"],
+        "tabs from a collapsed left split retain their order even when closed in reverse");
+
     assert.deepEqual(errors, []);
-    console.log("Quick Send transmits configured frames from Trace and Plot. Names and the expanded state survive reload.");
+    console.log("Quick Send, drag feedback, split resizing, context-menu detach, detached view state, and layout reset passed.");
 } finally {
     await browser?.close();
     await new Promise(resolve => server.close(resolve));
