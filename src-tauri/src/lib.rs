@@ -225,8 +225,10 @@ fn reload_backends(start_capture: Option<bool>, state: State<'_, TauriState>) ->
 /// Parse a DBC file from disk. Lets the frontend show a channel's signal tree
 /// before the channel is opened.
 #[tauri::command]
-fn parse_dbc(path: String) -> Result<ParsedDbc, String> {
-    ParsedDbc::new(&path)
+fn parse_dbc(channel_handle: u32, path: String, state: State<'_, TauriState>) -> Result<ParsedDbc, String> {
+    let dbc = Arc::new(ParsedDbc::new(&path)?);
+    state.capture_state.lock().map_err(|e| e.to_string())?.set_editor_dbc(channel_handle, Some(Arc::clone(&dbc)))?;
+    Ok((*dbc).clone())
 }
 
 // ── Send commands ─────────────────────────────────────────────────────────────
@@ -263,9 +265,9 @@ struct EncodedMessage {
 }
 
 #[tauri::command]
-fn encode_message(cmd: SendMessageCmd, dbc_path: Option<String>, state: State<'_, TauriState>) -> Result<EncodedMessage, String> {
+fn encode_message(cmd: SendMessageCmd, dbc_revision: u32, state: State<'_, TauriState>) -> Result<EncodedMessage, String> {
     let frame = state.can_manager.lock().map_err(|e| e.to_string())?.encode_message(
-        cmd.channel_handle, cmd.message_id, &cmd.signal_values, &cmd.generators, cmd.tx, dbc_path.as_deref(),
+        cmd.channel_handle, cmd.message_id, &cmd.signal_values, &cmd.generators, cmd.tx, Some(dbc_revision),
     )?;
     Ok(EncodedMessage {
         can_id: frame.can_id,

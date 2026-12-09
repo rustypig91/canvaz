@@ -272,6 +272,8 @@ struct ChannelData {
     startup_frames: Option<VecDeque<StoredFrame>>,
     last_frame_timestamps: HashMap<TraceFrameKey, u64>,
     dbc: Option<Arc<ParsedDbc>>,
+    /// Definition last loaded for the editor, including before hardware opens.
+    editor_dbc: Option<Arc<ParsedDbc>>,
     info: ChannelInfo,
     /// User-chosen display name used in CSV exports; `info.name` stays the
     /// hardware identity used for lookup.
@@ -322,6 +324,7 @@ impl ChannelData {
             startup_frames: None,
             last_frame_timestamps: HashMap::new(),
             dbc: None,
+            editor_dbc: None,
             info,
             display_name: None,
             protocol: Protocol::None,
@@ -454,6 +457,21 @@ impl ManagerShared {
 
     pub(crate) fn last_frame_sequence(&self) -> u64 {
         self.next_frame_sequence - 1
+    }
+
+    pub(crate) fn set_editor_dbc(&mut self, handle: u32, dbc: Option<Arc<ParsedDbc>>) -> Result<(), String> {
+        self.channels.get_mut(&handle).ok_or("Channel not found")?.editor_dbc = dbc;
+        Ok(())
+    }
+
+    fn message_dbc(&self, handle: u32, editor_revision: Option<u32>) -> Result<Arc<ParsedDbc>, String> {
+        let channel = self.channels.get(&handle);
+        if let Some(revision) = editor_revision {
+            channel.and_then(|ch| ch.editor_dbc.as_ref()).filter(|dbc| dbc.revision == revision)
+                .cloned().ok_or_else(|| "The loaded DBC changed. Try converting again.".into())
+        } else {
+            channel.and_then(|ch| ch.dbc.clone()).ok_or_else(|| "No DBC loaded for this channel".into())
+        }
     }
 
     pub(crate) fn get_signal_history(&self, handle: u32, message_id: u32, signal_name: &str, since_ms: u64, dbc_revision: Option<u32>) -> Vec<SignalSample> {
@@ -925,7 +943,7 @@ impl CanManager {
             let can = guard.cans.get_mut(&backend_name).ok_or("Backend not found")?;
             let started_ms = can.start_channel(hw_index, settings, tx, rx);
             guard.capture_start_ms.get_or_insert(started_ms);
-            return Ok(dbc.map(|d| (*d).clone()));
+            return guard.opened_channel_dbc(handle, dbc);
         }
 
         let manager = &mut *guard;
@@ -941,6 +959,11 @@ impl CanManager {
         };
         manager.capture_start_ms.get_or_insert(started_ms);
 
+        manager.opened_channel_dbc(handle, dbc)
+    }
+
+    fn opened_channel_dbc(&self, handle: u32, dbc: Option<Arc<ParsedDbc>>) -> Result<Option<ParsedDbc>, String> {
+        self.shared.lock().map_err(|_| "Lock poisoned".to_string())?.set_editor_dbc(handle, dbc.clone())?;
         Ok(dbc.map(|d| (*d).clone()))
     }
 
@@ -1129,9 +1152,9 @@ impl CanManager {
         signal_values: &HashMap<String, f64>,
         generators: &HashMap<String, SignalGen>,
         tx: TxFormat,
-        dbc_path: Option<&str>,
+        editor_revision: Option<u32>,
     ) -> Result<CanFrame, String> {
-        let (mut frame, source) = self.message_payload(handle, msg_id, signal_values, generators, tx, dbc_path)?;
+        let (mut frame, source) = self.message_payload(handle, msg_id, signal_values, generators, tx, editor_revision)?;
         // Evaluate generators once at t=0 for checksums and counters.
         if let Some(mut source) = source {
             frame.data = source();
@@ -1181,15 +1204,9 @@ impl CanManager {
         signal_values: &HashMap<String, f64>,
         generators: &HashMap<String, SignalGen>,
         tx: TxFormat,
-        dbc_path: Option<&str>,
+        editor_revision: Option<u32>,
     ) -> Result<(CanFrame, Option<FrameDataSource>), String> {
-        let dbc = if let Some(path) = dbc_path {
-            Arc::new(ParsedDbc::new(path)?)
-        } else {
-            self.shared.lock().map_err(|_| "Lock poisoned".to_string())?
-                .channels.get(&handle).and_then(|channel| channel.dbc.clone())
-                .ok_or("No DBC loaded for this channel")?
-        };
+        let dbc = self.shared.lock().map_err(|_| "Lock poisoned".to_string())?.message_dbc(handle, editor_revision)?;
         let msg = dbc.messages.get(&msg_id).ok_or_else(|| format!("Message 0x{msg_id:X} not in DBC"))?;
         encode_dbc_transmission(msg, signal_values, generators, tx)
     }
@@ -1816,6 +1833,35 @@ mod tests {
         );
         assert_eq!(history[0].value, 25.0);
         assert_eq!(sequences(&channel), [7, 8]);
+    }
+
+    #[test]
+    fn message_conversion_uses_the_loaded_editor_dbc() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("editor.dbc");
+        let definition = |start_bit| format!(
+            "VERSION \"\"\n\nNS_ :\n\nBS_:\n\nBU_:\n\nBO_ 291 Status: 2 Vector__XXX\n SG_ Value : {start_bit}|8@1+ (1,0) [0|255] \"\" Vector__XXX\n"
+        );
+        std::fs::write(&path, definition(0)).unwrap();
+        let loaded = Arc::new(ParsedDbc::new(path.to_str().unwrap()).unwrap());
+        let mut shared = ManagerShared::new();
+        let info = ChannelInfo { backend: "test".into(), name: "test".into(), capabilities: None };
+        shared.channels.insert(1, ChannelData::new(info));
+        shared.set_editor_dbc(1, Some(Arc::clone(&loaded))).unwrap();
+
+        std::fs::write(&path, definition(8)).unwrap();
+        let from_disk = Arc::new(ParsedDbc::new(path.to_str().unwrap()).unwrap());
+        let dbc = shared.message_dbc(1, Some(loaded.revision)).unwrap();
+        let values = HashMap::from([("Value".into(), 42.0)]);
+        let payload = |dbc: &ParsedDbc| {
+            let (frame, _) = encode_dbc_transmission(&dbc.messages[&0x123], &values, &HashMap::new(), TxFormat::default()).unwrap();
+            frame.data
+        };
+        assert_eq!(payload(&dbc), [42, 0]);
+        assert_eq!(payload(&from_disk), [0, 42]);
+
+        shared.set_editor_dbc(1, Some(from_disk)).unwrap();
+        assert!(shared.message_dbc(1, Some(loaded.revision)).is_err());
     }
 
     #[test]

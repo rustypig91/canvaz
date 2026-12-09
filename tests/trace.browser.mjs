@@ -24,7 +24,7 @@ try {
         const canId = sequence => 0x120 + sequence % 2;
         const signal = { name: "Speed", start_bit: 0, length: 16, little_endian: true, signed: false,
             factor: 1, offset: 0, min: 0, max: 65535, unit: "km/h", enum_values: [] };
-        const dbc = { nodes: ["ECU"], messages: {
+        const dbc = { revision: 1, nodes: ["ECU"], messages: {
             288: { id: 288, key: 288, name: "Status", transmitter: "ECU", dlc: 8, signals: [signal] },
         } };
         let sequence = 0;
@@ -524,6 +524,11 @@ try {
     await page.keyboard.press("Escape");
     assert.equal(await raw.evaluate(entry => entry === document.activeElement), true);
     await raw.press("Shift+F10");
+    await page.keyboard.press("Tab");
+    assert.equal(await transmitMenu.count(), 0);
+    assert.equal(await raw.getByRole("spinbutton", { name: "Transmission period in milliseconds" })
+        .evaluate(input => input === document.activeElement), true);
+    await raw.press("Shift+F10");
     await page.keyboard.press("Enter");
     const rawCopy = rawEditor.last();
     assert.equal(await rawEditor.count(), 2);
@@ -948,7 +953,7 @@ try {
     assert.deepEqual(await page.evaluate(() => window.messageEncodes.at(-1)), {
         cmd: { format: "classical", brs: false, channel_handle: 1, message_id: 0x120,
             signal_values: { Speed: 4660 }, generators: {} },
-        dbcPath: "mock.dbc",
+        dbcRevision: 1,
     });
     assert.equal(await page.evaluate(() => window.transmissions.length), sendsBeforeConversion);
     await page.waitForFunction(() => {

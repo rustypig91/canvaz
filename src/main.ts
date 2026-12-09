@@ -2477,7 +2477,7 @@ async function loadChannelDbc(handle: number): Promise<void> {
     pgnMapCache.delete(handle);
     if (!ch.config.dbc_path) { ch.dbc = null; return; }
     try {
-        ch.dbc = await invoke<ParsedDbc>("parse_dbc", { path: ch.config.dbc_path });
+        ch.dbc = await invoke<ParsedDbc>("parse_dbc", { channelHandle: handle, path: ch.config.dbc_path });
     } catch (e) {
         ch.dbc = null;
         log("error", `Failed to parse DBC: ${e}`);
@@ -2984,9 +2984,11 @@ function showContextMenu(x: number, y: number, items: ContextMenuItem[], doc = d
                 enabledItems[(index + step + enabledItems.length) % enabledItems.length]?.focus();
                 return;
             }
-            if (event.key !== "Escape") return;
-            event.preventDefault();
-            event.stopPropagation();
+            if (event.key !== "Escape" && event.key !== "Tab") return;
+            if (event.key === "Escape") {
+                event.preventDefault();
+                event.stopPropagation();
+            }
             ctxMenu = null;
             trigger.focus();
             menu.remove();
@@ -4208,7 +4210,7 @@ function simConversionError(entry: SimMessageEntry): string {
         return "Stop periodic transmission before converting to raw";
     }
     const channel = channels.get(entry.channel);
-    if (!channel?.dbc || (!channel.open && !channel.config.dbc_path)) return "Load the DBC before converting to raw";
+    if (!channel?.dbc) return "Load the DBC before converting to raw";
     return simFormatError(entry, "fd");
 }
 
@@ -4375,18 +4377,16 @@ async function convertSimMessage(key: string, entry: SimMessageEntry, owner: Doc
     if (simEntries.get(key) !== entry || convertingSimMessages.has(entry) || simConversionError(entry)) return;
 
     const channel = channels.get(entry.channel)!;
-    const dbc = channel.dbc;
-    const dbcPath = channel.open ? null : channel.config.dbc_path;
+    const dbcRevision = channel.dbc!.revision;
     const cmd = simMessageCommand(entry);
     const encodedSettings = JSON.stringify(cmd);
     convertingSimMessages.add(entry);
     try {
         const frame = await invoke<{
             can_id: number; is_extended: boolean; format: FrameFormat; brs: boolean; data: number[];
-        }>("encode_message", { cmd, dbcPath });
+        }>("encode_message", { cmd, dbcRevision });
         if (simEntries.get(key) !== entry) return;
-        if (simConversionError(entry) || channels.get(entry.channel) !== channel || channel.dbc !== dbc
-            || (channel.open ? null : channel.config.dbc_path) !== dbcPath
+        if (simConversionError(entry) || channels.get(entry.channel) !== channel || channel.dbc?.revision !== dbcRevision
             || JSON.stringify(simMessageCommand(entry)) !== encodedSettings) {
             log("warn", "Transmit settings changed during conversion. Try converting again.");
             return;
