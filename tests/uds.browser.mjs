@@ -184,7 +184,13 @@ try {
     await page.getByRole("button", { name: "Save target" }).click();
     assert.equal(await page.evaluate(() => window.testUds.calls.findLast(([command]) => command === "uds_save_target")[1].id), 1);
     await page.locator("#uds-target-dialog").waitFor({ state: "hidden" });
-    assert.equal(await page.locator("#uds-read-target option:checked").innerText(), "Example ECU · vcan0");
+    const targetPicker = page.locator("#uds-read-target");
+    assert.equal(await targetPicker.locator("option:checked").innerText(), "Example ECU · vcan0");
+    await targetPicker.selectOption({ label: "Choose a target" });
+    assert.equal(await targetPicker.inputValue(), "");
+    assert.equal(await page.getByRole("button", { name: "Send request" }).isDisabled(), true);
+    assert.equal(await page.getByRole("button", { name: "Edit target…" }).isDisabled(), true);
+    await targetPicker.selectOption({ label: "Example ECU · vcan0" });
     assert.equal(await page.evaluate(() => window.testUds.calls.filter(([cmd]) => cmd === "uds_read").length), 0);
     const editTarget = page.getByRole("button", { name: "Edit target…" });
     await editTarget.focus();
@@ -494,6 +500,14 @@ try {
     await page.getByText("Reply 62 F1 90 42", { exact: true }).waitFor();
     assert.equal(await page.evaluate(() => window.testUds.calls.filter(([command]) => command === "uds_save_target").length), 1);
     await page.waitForFunction(() => JSON.parse(sessionStorage.getItem("test-project")).uds.targets[0].channel === "socketcan:vcan0");
+    await targetPicker.selectOption({ label: "Choose a target" });
+    await page.evaluate(() => window.testUds.emit("tauri://close-requested", {}));
+    await page.waitForFunction(() => JSON.parse(sessionStorage.getItem("test-project")).uds.selected === -1);
+    await page.reload();
+    await page.getByRole("button", { name: "Stop", exact: true }).waitFor();
+    await page.getByRole("tab", { name: "Diagnostics" }).click();
+    assert.equal(await targetPicker.inputValue(), "");
+    assert.equal(await targetPicker.locator("option").count(), 2);
     assert.deepEqual(errors, []);
     console.log("UDS monitoring, target and custom request dialogs, CAN FD requests, and session restore passed with mocked Tauri IPC");
 } finally {

@@ -358,7 +358,6 @@ export async function setupDiagnostics(
     }
 
     function renderTargets() {
-        if (!selected && savedTargets.length === 1) selected = savedTargets[0];
         options("uds-read-target", savedTargets.map((saved, index) => {
             const target = snapshot.targets.find(item => item.id === liveIds.get(saved));
             return [String(index), `${saved.name} · ${target?.channel_name ?? saved.channel}`];
@@ -594,7 +593,7 @@ export async function setupDiagnostics(
             if (generation !== projectGeneration) return;
             liveIds.delete(saved);
             savedTargets = savedTargets.filter(item => item !== saved);
-            if (selected === saved) selected = null;
+            if (selected === saved) selected = savedTargets.length === 1 ? savedTargets[0] : null;
             renderTargets();
             settingsChanged();
         } finally {
