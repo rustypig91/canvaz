@@ -4,7 +4,7 @@ import { open as dialogOpen, save as dialogSave } from "@tauri-apps/plugin-dialo
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { applyUdsSettings, clearTraceSourceFrames, copyTraceEndpoint, getUdsSettings, resetDiagnostics, restoreUdsTargets, setupDiagnostics, type UdsSettings } from "./uds";
+import { applyUdsSettings, clearTraceSourceFrames, getUdsSettings, resetDiagnostics, restoreUdsTargets, setupDiagnostics, type UdsSettings } from "./uds";
 import { applyDetachedTheme, setupTabs, viewDocument, viewElement, viewElements, viewQuery } from "./tabs";
 import {
     Chart,
@@ -8324,28 +8324,15 @@ function setupTrace() {
         expandTraceRow(tr);
     });
 
-    // Trace rows can supply the on-wire identifier and format for a UDS target.
     viewElement("trace-tbody")!.addEventListener("contextmenu", (e) => {
         const target = e.target as HTMLElement;
         const sigRow = target.closest<HTMLTableRowElement>(".trace-expand-table tbody tr");
-        if (sigRow) {
-            const signal = traceSignalForRow(sigRow);
-            if (!signal) return;
-            e.preventDefault();
-            showContextMenu(e.clientX, e.clientY, [
-                { label: "Add to Plot", action: () => addSignalToNewPlotFromTrace(signal.handle, signal.sig, signal.dbcRevision) },
-            ], viewDocument("trace"));
-            return;
-        }
-        const row = target.closest<HTMLTableRowElement>("tr[data-canid]");
-        if (!row || row.dataset.err || row.dataset.reassembled) return;
-        const channel = Number(row.dataset.channelHandle);
-        const endpoint = { id: Number(row.dataset.canid), extended: row.dataset.ext === "1" };
-        const format = row.dataset.format === "fd" ? "fd" : "classical";
+        if (!sigRow) return;
+        const signal = traceSignalForRow(sigRow);
+        if (!signal) return;
         e.preventDefault();
         showContextMenu(e.clientX, e.clientY, [
-            { label: "Use as UDS request ID", action: () => copyTraceEndpoint("request", channel, endpoint, format) },
-            { label: "Use as UDS response ID", action: () => copyTraceEndpoint("response", channel, endpoint, format) },
+            { label: "Add to Plot", action: () => addSignalToNewPlotFromTrace(signal.handle, signal.sig, signal.dbcRevision) },
         ], viewDocument("trace"));
     });
 

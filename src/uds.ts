@@ -149,31 +149,11 @@ function options(id: string, items: Iterable<[string, string]>, placeholder?: st
     if (next.some(([value]) => value === previous)) select.value = previous;
 }
 
-let refreshChannels = () => {};
-let newTarget = () => {};
-let syncLinkFormat = () => {};
 export let resetDiagnostics = () => {};
 export let clearTraceSourceFrames = () => {};
 export let getUdsSettings = (): UdsSettings | undefined => undefined;
 export let applyUdsSettings = async (_settings?: UdsSettings, _renamedChannels?: ReadonlyMap<string, string>) => {};
 export let restoreUdsTargets = async (_renamedChannels?: ReadonlyMap<string, string>) => {};
-
-export function copyTraceEndpoint(direction: "request" | "response", channel: number, endpoint: Endpoint, format: LinkFormat) {
-    viewTabButton("diagnostics").click();
-    newTarget();
-    refreshChannels();
-    if (value("uds-channel") !== String(channel) || value("uds-format") !== format) {
-        const other = direction === "request" ? "response" : "request";
-        field(`uds-${other}-id`).value = "";
-        field(`uds-${other}-width`).value = "11";
-    }
-    field("uds-channel").value = String(channel);
-    field("uds-format").value = format;
-    syncLinkFormat();
-    field(`uds-${direction}-id`).value = hex(endpoint.id, endpoint.extended ? 8 : 3);
-    field(`uds-${direction}-width`).value = endpoint.extended ? "29" : "11";
-    field(`uds-${direction}-id`).focus();
-}
 
 export async function setupDiagnostics(
     channels: () => [number, string][],
@@ -211,17 +191,16 @@ export async function setupDiagnostics(
     const statusBits: HTMLInputElement[] = [];
     const filters = ["channel", "target", "service", "result"];
 
-    refreshChannels = () => {
+    const refreshChannels = () => {
         options("uds-channel", channels().map(([id, name]) => [String(id), name]), "Choose a channel");
         for (const saved of liveIds.keys()) {
             if (idToHandle(saved.channel) === undefined) liveIds.delete(saved);
         }
     };
-    syncLinkFormat = () => { el("uds-brs-field").hidden = value("uds-format") !== "fd"; };
+    const syncLinkFormat = () => { el("uds-brs-field").hidden = value("uds-format") !== "fd"; };
     const setEditing = (id: number | null) => {
         editing = id;
         el("uds-target-heading").textContent = editingSaved ? "Edit UDS target" : "Add UDS target";
-        el<HTMLButtonElement>("uds-pick-trace").disabled = !!editingSaved;
     };
     const resetDraft = () => {
         ++draftGeneration;
@@ -231,11 +210,6 @@ export async function setupDiagnostics(
         syncLinkFormat();
         el<HTMLDetailsElement>("uds-timing").open = false;
         el("uds-target-error").textContent = "";
-    };
-    newTarget = () => {
-        if (editingSaved) resetDraft();
-        else ++draftRevision;
-        if (!targetDialog.open) targetDialog.showModal();
     };
     clearTraceSourceFrames = () => {
         ++traceSelection;
@@ -662,10 +636,6 @@ export async function setupDiagnostics(
     });
     el("uds-cancel-edit").addEventListener("click", () => { targetDialog.close(); resetDraft(); });
     targetDialog.addEventListener("cancel", resetDraft);
-    el("uds-pick-trace").addEventListener("click", () => {
-        targetDialog.close();
-        viewTabButton("trace").click();
-    });
     el("uds-read-target").addEventListener("change", () => {
         const choice = value("uds-read-target");
         selected = choice ? savedTargets[Number(choice)] : null;

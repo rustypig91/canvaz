@@ -146,9 +146,8 @@ Physical SocketCAN, Kvaser CANlib, and PCAN-Basic adapter testing remains pendin
 1. Add your CAN channel, leave the DBC field empty, and start capture. Open
    **Diagnostics** next to Trace and select **Add target…**. Give the target a
    name and select its channel, link format, tester request ID, and ECU
-   response ID. The tester sends on the request ID. The ECU sends on the response ID. Obtain
-   the pair from your network configuration or existing tester. You can also
-   right-click raw frames in **Trace** to copy their IDs and widths into the form.
+   response ID. The tester sends on the request ID. The ECU sends on the
+   response ID. Obtain the pair from your network configuration or existing tester.
    **Example only:** request `0x7E0`, response `0x7E8`, both 11-bit Classical CAN.
 2. Select **Save target**. To monitor an existing tester, run it while capture
    is active. The monitor observes new frames from multiple targets and channels, including listen-only

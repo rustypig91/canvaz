@@ -606,10 +606,6 @@ try {
     await page.getByRole("tab", { name: "Transmit" }).waitFor();
 
     const diagnosticsTab = page.getByRole("tab", { name: "Diagnostics", exact: true });
-    await diagnosticsTab.click();
-    await page.getByRole("button", { name: "Add target…" }).click();
-    await page.getByRole("textbox", { name: "Target name" }).fill("Powertrain draft");
-    await page.getByRole("button", { name: "Pick ID from Trace" }).click();
     const detachItem = page.getByRole("menuitem", { name: "Detach tab", exact: true });
     await diagnosticsTab.press("Shift+F10");
     await detachItem.waitFor();
@@ -620,26 +616,24 @@ try {
     const diagnosticsOpened = page.waitForEvent("popup");
     await detachItem.click();
     const diagnostics = await diagnosticsOpened;
-    assert.equal(await diagnostics.locator("#uds-name").inputValue(), "Powertrain draft");
-    await page.getByRole("tab", { name: "Trace", exact: true }).click();
-    const sourceFrame = await page.evaluate(() => window.addFrames(1, { id: 288, value: 212 }));
-    await frame(sourceFrame).click({ button: "right" });
-    await page.getByText("Use as UDS request ID", { exact: true }).click();
-    await diagnostics.getByRole("dialog", { name: "Add UDS target" }).waitFor();
-    assert.equal(await diagnostics.locator("#uds-request-id").inputValue(), "120");
-    assert.deepEqual(await diagnostics.locator("#uds-target-form button").evaluateAll(buttons => buttons.map(button => button.tabIndex)), [-1, -1, -1]);
+    await diagnostics.getByRole("button", { name: "Add target…" }).click();
+    const targetDialog = diagnostics.getByRole("dialog", { name: "Add UDS target" });
+    await targetDialog.waitFor();
+    await diagnostics.locator("#uds-request-id").fill("120");
+    assert.deepEqual(await targetDialog.getByRole("button").evaluateAll(buttons => buttons.map(button => button.tabIndex)), [-1, -1]);
     await diagnostics.keyboard.press("Shift+Tab");
     assert.equal(await diagnostics.evaluate(() => document.activeElement?.id), "uds-channel");
     await diagnostics.keyboard.press("Tab");
     assert.equal(await diagnostics.evaluate(() => document.activeElement?.id), "uds-request-id");
-    await diagnostics.getByRole("button", { name: "Pick ID from Trace" }).click();
+    await targetDialog.getByRole("button", { name: "Cancel" }).click();
     await diagnostics.close();
-    assert.equal(await page.locator("#uds-request-id").inputValue(), "120");
+    assert.equal(await page.locator("#uds-request-id").inputValue(), "");
     assert.equal(await page.getByRole("separator", { name: "Resize tab groups" }).count(), 0);
     assert.deepEqual(await page.getByRole("tab").allTextContents(), ["Plot", "Trace", "Transmit", "Diagnostics"],
         "restoring the only tab from a right split keeps it after the surviving group");
 
     await page.getByRole("tab", { name: "Trace", exact: true }).click();
+    const sourceFrame = await page.evaluate(() => window.addFrames(1, { id: 288, value: 212 }));
     await dragTab("Diagnostics", content.x + content.width / 2, content.y + content.height - 15);
     await resizeTabGroups("horizontal", page.locator("#tab-trace"), 100);
 
