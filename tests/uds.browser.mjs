@@ -84,6 +84,14 @@ try {
                         return id;
                     }
                     case "uds_read": {
+                        if (args.read.service === "did") {
+                            network.reads = [{
+                                id: 11, target: args.id, channel: 1, instance: 1, read: args.read, requested: [0x22, 0xf1, 0x90],
+                                status: "positive", done: true, sent: true, reply: [0x62, 0xf1, 0x90, 0x42], detail: null,
+                                decoded: { kind: "did_data", did: 0xf190, data: [0x42] },
+                            }];
+                            return 11;
+                        }
                         if (args.read.service === "custom") {
                             network.reads = [{
                                 id: 13, target: args.id, channel: 1, instance: 1, read: args.read, requested: args.read.payload,
@@ -374,31 +382,18 @@ try {
     const serviceDropdown = page.locator("#uds-read-service");
     const addRequest = page.getByRole("button", { name: "Add custom request…" });
     const editRequest = page.getByRole("button", { name: "Edit request…" });
+    await page.locator("#uds-did").fill("F190");
+    await sendRead.click();
+    await page.getByText("Reply 62 F1 90 42", { exact: true }).waitFor();
+    assert.deepEqual(await page.evaluate(() => window.testUds.calls.findLast(([command]) => command === "uds_read")[1].read),
+        { service: "did", did: 0xf190 });
     assert.equal(await requestDialog.isVisible(), false);
     assert.equal(await editRequest.isDisabled(), true);
     await addRequest.click();
     await page.getByRole("dialog", { name: "Add custom request" }).waitFor();
     await page.keyboard.press("Tab");
-    assert.equal(await page.evaluate(() => document.activeElement.id), "uds-custom-payload",
-        "Tab skips the collapsed builder");
-    await page.keyboard.press("Tab");
-    assert.equal(await page.evaluate(() => document.activeElement.id), "uds-template-name",
-        "Tab skips the reply dropdown and action buttons, then wraps inside the dialog");
-    await page.keyboard.press("Shift+Tab");
-    assert.equal(await page.evaluate(() => document.activeElement.id), "uds-custom-payload");
-    // Let the browser handle Shift+Tab directly, as when focus enters from outside the webview.
-    await page.evaluate(() => {
-        function letBrowserHandleTab(event) {
-            if (event.key !== "Tab") return;
-            event.stopPropagation();
-            document.removeEventListener("keydown", letBrowserHandleTab);
-        }
-        document.addEventListener("keydown", letBrowserHandleTab);
-    });
-    await page.keyboard.press("Shift+Tab");
-    assert.equal(await page.evaluate(() => document.activeElement.id), "uds-template-name",
-        "native reverse tabbing also skips the request builder summary");
-    await page.getByText("Build request from fields").click();
+    assert.equal(await page.evaluate(() => document.activeElement.textContent), "Build request from fields");
+    await page.keyboard.press("Enter");
     await page.keyboard.press("Tab");
     assert.equal(await page.evaluate(() => document.activeElement.id), "uds-custom-sid");
     await page.keyboard.press("Tab");
@@ -408,8 +403,7 @@ try {
     assert.equal(await page.locator("#uds-custom-sid").evaluate(input => getComputedStyle(input).outlineStyle), "solid");
     await page.locator("#uds-custom-data").focus();
     await page.keyboard.press("Tab");
-    assert.equal(await page.evaluate(() => document.activeElement.id), "uds-custom-payload",
-        "Tab skips the Copy to request button");
+    assert.equal(await page.evaluate(() => document.activeElement.id), "uds-build-request");
     await page.locator("#uds-custom-sid").fill("B2");
     await page.locator("#uds-custom-subfunction").fill("01");
     await page.locator("#uds-custom-dids").fill("F18C, F190");
@@ -417,10 +411,15 @@ try {
     await page.getByRole("button", { name: "Copy to request" }).click();
     assert.equal(await page.locator("#uds-custom-payload").inputValue(), "B2 01 F1 8C F1 90 AA BB CC");
     await page.locator("#uds-custom-payload").fill("B2 01 F1 8C F1 90 AA BB CC 00");
+    await page.keyboard.press("Tab");
+    assert.equal(await page.evaluate(() => document.activeElement.id), "uds-custom-reply");
     await page.locator("#uds-custom-reply").selectOption("prefix");
     await page.locator("#uds-custom-prefix").fill("AB");
     await page.locator("#uds-template-name").fill("Custom ECU query");
-    await requestDialog.getByRole("button", { name: "Save request" }).click();
+    await page.locator("#uds-custom-prefix").focus();
+    await page.keyboard.press("Tab");
+    assert.equal(await page.evaluate(() => document.activeElement.textContent), "Save request");
+    await page.keyboard.press("Enter");
     await requestDialog.waitFor({ state: "hidden" });
     assert.equal(await serviceDropdown.locator("option:checked").innerText(), "Custom ECU query");
     assert.equal(await page.locator("#uds-selected-request").innerText(), "10 bytes · B2 01 F1 8C F1 90 AA BB CC 00");

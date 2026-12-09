@@ -118,11 +118,12 @@ jobs:
         shell: bash
         run: cp apt-assets/*.deb release-assets/
 
-      - name: Test Trace in Chromium
+      - name: Test Trace and Diagnostics in Chromium
         if: matrix.platform == 'ubuntu-22.04' && github.event_name == 'pull_request'
         run: |
           npx playwright install --with-deps --only-shell chromium
           node tests/trace.browser.mjs
+          node tests/uds.browser.mjs
 
       # Stage all installable packages before compiling the demo variant.
       # Never bundle or distribute the demo binary.

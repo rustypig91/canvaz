@@ -70,6 +70,12 @@ struct RequestTransfer {
     last_consecutive_at: Option<Instant>,
 }
 
+struct ReplyTransfer {
+    assembly: Assembly,
+    previous_status: Status,
+    response_window: (Instant, Instant),
+}
+
 pub(crate) struct Dispatch {
     pub(super) live: LiveChannel,
     pub(super) ticket: Arc<DiagnosticTx>,
@@ -93,7 +99,7 @@ pub(super) struct Transaction {
     sending: Option<Send>,
     dispatch: Option<Dispatch>,
     request_transfer: Option<RequestTransfer>,
-    assembly: Option<Assembly>,
+    reply_transfer: Option<ReplyTransfer>,
     pub finished_at: Option<Instant>,
     pub changed: bool,
 }
@@ -132,7 +138,7 @@ impl Transaction {
             sending: None,
             dispatch: None,
             request_transfer,
-            assembly: None,
+            reply_transfer: None,
             finished_at: None,
             changed: true,
         };
@@ -221,8 +227,8 @@ impl Transaction {
         if let Some(sending) = self.sending.take() {
             sending.ticket.cancel();
         }
-        if let Some(assembly) = self.assembly.take() {
-            self.view.reply = assembly.data;
+        if let Some(transfer) = self.reply_transfer.take() {
+            self.view.reply = transfer.assembly.data;
         }
         self.dispatch = None;
         self.status(status);
@@ -314,7 +320,7 @@ impl Transaction {
         }
         let status = if deadline == self.overall {
             Status::OverallExpired
-        } else if self.view.status == Status::WaitingFlowControl || self.assembly.is_some() {
+        } else if self.view.status == Status::WaitingFlowControl || self.reply_transfer.is_some() {
             Status::Stalled
         } else {
             Status::ResponseTimeout
@@ -362,7 +368,7 @@ impl Transaction {
             }
             return;
         }
-        if self.assembly.is_some() {
+        if self.reply_transfer.is_some() {
             // A new reply can interrupt the transfer before Flow Control starts.
             let interruption = match &packet {
                 _ if data.first().is_some_and(|pci| pci >> 4 == 1) => Some("A second First Frame interrupted the ISO-TP reply"),
@@ -380,12 +386,17 @@ impl Transaction {
             return;
         }
 
-        if let Some(assembly) = self.assembly.as_mut() {
+        if let Some(transfer) = self.reply_transfer.as_mut() {
             match packet {
-                Ok(Packet::Consecutive { sequence, data }) => match assembly.push(sequence, data) {
+                Ok(Packet::Consecutive { sequence, data }) => match transfer.assembly.push(sequence, data) {
                     Ok(true) => {
-                        let reply = self.assembly.take().unwrap().data;
-                        self.reply(reply, at);
+                        let transfer = self.reply_transfer.take().unwrap();
+                        if self.view.read.identifies(&transfer.assembly.data) {
+                            self.reply(transfer.assembly.data, at);
+                        } else {
+                            self.status(transfer.previous_status);
+                            self.timer = Some(transfer.response_window);
+                        }
                     }
                     Ok(false) => {
                         // An early fragment can arrive before the driver's Flow Control completion.
@@ -409,7 +420,11 @@ impl Transaction {
                     self.malformed_reply(data, "Invalid length announced by the matching First Frame", at);
                     return;
                 }
-                self.assembly = Some(Assembly::new(length, link_len, data));
+                self.reply_transfer = Some(ReplyTransfer {
+                    assembly: Assembly::new(length, link_len, data),
+                    previous_status: self.view.status,
+                    response_window: (earliest, deadline),
+                });
                 self.view.reply.clear();
                 self.view.decoded = None;
                 self.status(Status::FlowControlQueued);
@@ -454,11 +469,6 @@ impl Transaction {
     }
 
     fn reply(&mut self, reply: Vec<u8>, at: Instant) {
-        if !self.view.read.identifies(&reply) {
-            self.status(Status::Waiting);
-            self.timer = Some((at, (at + self.config.timing.p2()).min(self.overall)));
-            return;
-        }
         self.view.reply = reply;
         match self.view.read.reply(&self.view.reply) {
             Ok(decoded @ Some(Decoded::Negative { code: 0x78, .. })) => {

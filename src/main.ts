@@ -3032,6 +3032,7 @@ function setupViewInteractions(doc: Document) {
     const textFields = "textarea, input:not([type]), input:is([type=text], [type=search], [type=number], [type=password], [type=email], [type=tel], [type=url])";
     const nonTextStops = `:is(a[href], area[href], button, select, summary, input, iframe, audio[controls], video[controls], [contenteditable]:not([contenteditable=false]), [tabindex]):not(:is(${textFields}))`;
     const removeTabStop = (element: Element) => {
+        if (element.closest("#tab-diagnostics, #view-diagnostics")) return;
         if (element.getAttribute("tabindex") !== "-1") element.setAttribute("tabindex", "-1");
     };
     doc.querySelectorAll(nonTextStops).forEach(removeTabStop);
@@ -3074,6 +3075,8 @@ function setupViewInteractions(doc: Document) {
     doc.defaultView!.addEventListener("keydown", event => {
         if (event.defaultPrevented || event.isComposing) return;
         if ((event.key === "Tab" || event.code === "Tab") && !event.altKey && !event.ctrlKey && !event.metaKey) {
+            if (doc.activeElement?.closest("#tab-diagnostics, #view-diagnostics[aria-selected=true]")
+                || doc.querySelector("#tab-diagnostics dialog:modal")) return;
             event.preventDefault();
             tabToTextField(event.shiftKey);
             return;

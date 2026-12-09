@@ -450,7 +450,11 @@ impl Target {
                 pending.earliest_reply <= start.at && start.at <= pending.deadline
                     && pending.response_prefix.as_ref().map_or_else(
                         || decode::relates(&pending.payload, &payload),
-                        |prefix| payload.starts_with(prefix) || matches!(payload.as_slice(), [0x7f, sid, _] if *sid == pending.payload[0]),
+                        |prefix| match payload.as_slice() {
+                            [0x7f, sid, _] => *sid == pending.payload[0],
+                            [0x7f, ..] => false,
+                            _ => payload.starts_with(prefix),
+                        },
                     )
             });
             let result = match payload.as_slice() {

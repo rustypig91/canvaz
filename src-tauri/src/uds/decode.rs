@@ -33,15 +33,17 @@ impl Read {
     }
 
     pub(super) fn identifies(&self, prefix: &[u8]) -> bool {
-        self.is_negative(prefix)
-            || match self {
-                Self::Did { did } => prefix.starts_with(&[0x62, (did >> 8) as u8, *did as u8]),
-                Self::Dtcs { .. } => prefix.starts_with(&[0x59, 0x02]),
-                Self::Custom { response_prefix, .. } if !response_prefix.is_empty() => {
-                    prefix.starts_with(response_prefix)
-                }
-                Self::Custom { payload, .. } => relates(payload, prefix),
+        if prefix.starts_with(&[0x7f]) {
+            return self.is_negative(prefix);
+        }
+        match self {
+            Self::Did { did } => prefix.starts_with(&[0x62, (did >> 8) as u8, *did as u8]),
+            Self::Dtcs { .. } => prefix.starts_with(&[0x59, 0x02]),
+            Self::Custom { response_prefix, .. } if !response_prefix.is_empty() => {
+                prefix.starts_with(response_prefix)
             }
+            Self::Custom { payload, .. } => relates(payload, prefix),
+        }
     }
 
     pub(super) fn is_negative(&self, prefix: &[u8]) -> bool {
@@ -49,6 +51,9 @@ impl Read {
     }
 
     pub(super) fn identifies_first(&self, prefix: &[u8], length: usize) -> bool {
+        if prefix.starts_with(&[0x7f]) {
+            return self.is_negative(prefix);
+        }
         self.identifies(prefix)
             || matches!(self, Self::Did { did } if length > 4095 && prefix == [0x62, (did >> 8) as u8])
             || self.custom_response_prefix().is_some_and(|expected| length >= expected.len() && expected.starts_with(prefix))

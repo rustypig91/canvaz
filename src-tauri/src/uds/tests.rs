@@ -147,6 +147,69 @@ fn custom_fd_request_obeys_flow_control_and_reassembles_a_proprietary_reply() {
 }
 
 #[test]
+fn custom_prefix_ignores_negative_replies_for_other_services() {
+    let mut bus = Bus::new();
+    let live = LiveChannel::new(settings(false));
+    bus.uds.open(1, live.clone());
+    let target = config(1, FrameFormat::Classical, false);
+    let id = bus.uds.save_target(None, target.clone(), "CAN".into()).unwrap();
+    bus.uds.read(id, Read::Custom {
+        payload: vec![0xb2], response_prefix: vec![0x7f], send_only: false,
+    }).unwrap();
+    let send = bus.uds.take_dispatches().pop().unwrap();
+    assert!(send.ticket.begin(bus.clock.at(1)));
+    bus.sent(&send, bus.clock.at(1), 2);
+    bus.input(1, live.instance, 3, &target, true, &[3, 0x7f, 0xb3, 0x31]);
+    assert_eq!(bus.snapshot()["reads"][0]["status"], "waiting");
+    assert_eq!(bus.snapshot()["history"][0]["pairing"], "unmatched");
+    bus.input(1, live.instance, 4, &target, true, &[3, 0x7f, 0xb2, 0x31]);
+    assert_eq!(bus.snapshot()["reads"][0]["status"], "negative");
+    assert_eq!(bus.snapshot()["history"][0]["pairing"], "matched");
+}
+
+#[test]
+fn mismatched_segmented_reply_preserves_the_pending_response_window() {
+    let clock = Clock::new();
+    let target = config(1, FrameFormat::Classical, false);
+    let live = LiveChannel::new(settings(false));
+    let mut tx = Transaction::new(1, 1, target, live, Read::Custom {
+        payload: vec![0xb2], response_prefix: vec![0xf2, 1, 2, 3, 4, 5, 6], send_only: false,
+    }, clock.at(0));
+    let send = tx.take_dispatch().unwrap();
+    assert!(send.ticket.begin(clock.at(1)));
+    send.ticket.complete(clock.at(2), Ok(()));
+    receive(&mut tx, &clock, 3, &[3, 0x7f, 0xb2, 0x78]);
+    receive(&mut tx, &clock, 4, &[0x10, 8, 0xf2, 1, 2, 3, 4, 5]);
+    let flow = tx.take_dispatch().unwrap();
+    assert!(flow.ticket.begin(clock.at(5)));
+    flow.ticket.complete(clock.at(6), Ok(()));
+    receive(&mut tx, &clock, 7, &[0x21, 0xff, 0xff]);
+    assert!(tx.view.status == Status::ResponsePending);
+    tx.tick(clock.at(2000));
+    assert!(!tx.view.done);
+    receive(&mut tx, &clock, 2001, &[7, 0xf2, 1, 2, 3, 4, 5, 6]);
+    assert!(tx.view.status == Status::Positive);
+}
+
+#[test]
+fn raw_request_matches_the_standard_session_control_echo() {
+    let clock = Clock::new();
+    let target = config(1, FrameFormat::Classical, false);
+    let live = LiveChannel::new(settings(false));
+    let mut tx = Transaction::new(1, 1, target, live, Read::Custom {
+        payload: vec![0x10, 0x03], response_prefix: Vec::new(), send_only: false,
+    }, clock.at(0));
+    let request = tx.take_dispatch().unwrap();
+    assert_eq!(request.frame.data[..3], [2, 0x10, 0x03]);
+    assert!(request.ticket.begin(clock.at(1)));
+    request.ticket.complete(clock.at(2), Ok(()));
+    receive(&mut tx, &clock, 3, &[6, 0x50, 0x01, 0, 0x32, 1, 0xf4]);
+    assert!(tx.view.status == Status::Waiting);
+    receive(&mut tx, &clock, 4, &[6, 0x50, 0x03, 0, 0x32, 1, 0xf4]);
+    assert!(tx.view.status == Status::Positive);
+}
+
+#[test]
 fn send_only_custom_requests_do_not_leave_the_target_busy() {
     let mut bus = Bus::new();
     let live = LiveChannel::new(settings(false));

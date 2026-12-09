@@ -628,7 +628,7 @@ try {
     await diagnostics.getByRole("dialog", { name: "Add UDS target" }).waitFor();
     assert.equal(await diagnostics.locator("#uds-request-id").inputValue(), "120");
     await diagnostics.keyboard.press("Shift+Tab");
-    assert.equal(await diagnostics.evaluate(() => document.activeElement?.id), "uds-name");
+    assert.equal(await diagnostics.evaluate(() => document.activeElement?.id), "uds-channel");
     await diagnostics.keyboard.press("Tab");
     assert.equal(await diagnostics.evaluate(() => document.activeElement?.id), "uds-request-id");
     await diagnostics.getByRole("button", { name: "Pick ID from Trace" }).click();
