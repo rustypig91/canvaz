@@ -453,6 +453,7 @@ function onTabMoved(id: string, previousDocument: Document) {
         if (plotRedrawRaf !== null) previousWindow?.cancelAnimationFrame(plotRedrawRaf);
         scrollRafId = plotRedrawRaf = null;
     } else if (id === "trace") {
+        setupTraceFrameHover(viewElement("trace-tbody")!);
         if (traceAppendRaf !== null) previousWindow?.cancelAnimationFrame(traceAppendRaf);
         if (tracePlotRaf !== null) previousWindow?.cancelAnimationFrame(tracePlotRaf);
         traceAppendRaf = tracePlotRaf = null;
@@ -8023,7 +8024,11 @@ function setupAppendTraceViewport() {
     new ResizeObserver(updateViewport).observe(container);
 }
 
+let cleanupTraceFrameHover: (() => void) | undefined;
+
 function setupTraceFrameHover(tbody: HTMLElement) {
+    cleanupTraceFrameHover?.();
+    const listeners = new AbortController();
     let hoveredRow: HTMLTableRowElement | null = null;
     let hoveredCell: HTMLTableCellElement | null = null;
     let lastX: number | undefined;
@@ -8038,8 +8043,9 @@ function setupTraceFrameHover(tbody: HTMLElement) {
     };
 
     // Layout can dispatch mouse events as rows pass a stationary pointer.
-    // Only let a change in pointer position start a new frame hover.
-    tbody.addEventListener("mousemove", e => {
+    // Track movement outside the table too, so returning to the same cell
+    // counts as movement even when the pointer lands at its old coordinates.
+    tbody.ownerDocument.addEventListener("mousemove", e => {
         if (e.clientX === lastX && e.clientY === lastY) return;
         lastX = e.clientX;
         lastY = e.clientY;
@@ -8063,10 +8069,14 @@ function setupTraceFrameHover(tbody: HTMLElement) {
         const tip = target.closest<HTMLElement>("[data-tip]");
         if (tip && tip !== tipTarget) showTooltip(tip);
         if (!tip && tipTarget && row.contains(tipTarget)) hideTooltip();
-    }, true);
+    }, { capture: true, signal: listeners.signal });
     tbody.addEventListener("mouseout", e => {
         if (!hoveredRow?.contains(e.relatedTarget as Node | null)) setHoveredRow(null);
-    });
+    }, { signal: listeners.signal });
+    cleanupTraceFrameHover = () => {
+        listeners.abort();
+        setHoveredRow(null);
+    };
 }
 
 function setAllAppendDetails(expanded: boolean) {

@@ -139,6 +139,11 @@ try {
     const latestHover = await rowAtPointer(latestPointer);
     assert.equal(latestHover.sequence, 9998);
     await page.locator(".app-tooltip").waitFor();
+    await page.mouse.move(latestPointer.x, 5);
+    assert.equal(await page.locator(".app-tooltip").isVisible(), false);
+    await page.mouse.move(latestPointer.x, latestPointer.y);
+    assert.equal(await page.locator(".app-tooltip").isVisible(), true,
+        "returning to the same Trace cell after leaving the table restores its tooltip");
     await page.evaluate(() => window.addFrames(2));
     await waitForFrame(10000);
     assert.deepEqual(await rowAtPointer(latestPointer), { sequence: 10000, color: latestHover.color });
@@ -705,6 +710,16 @@ try {
     await trace.getByRole("main", { name: "Trace" }).waitFor();
     const traceFrame = sequence => trace.locator(`#trace-tbody tr[data-sequence="${sequence}"]`);
     await traceFrame(latestSequence).waitFor();
+    const formatBounds = await traceFrame(latestSequence).locator('td[data-col="format"]').boundingBox();
+    const formatX = formatBounds.x + formatBounds.width / 2;
+    const formatY = formatBounds.y + formatBounds.height / 2;
+    const detachedTooltip = trace.locator(".app-tooltip");
+    await trace.mouse.move(formatX, formatY);
+    await detachedTooltip.waitFor();
+    await trace.mouse.move(formatX, 5);
+    await detachedTooltip.waitFor({ state: "hidden" });
+    await trace.mouse.move(formatX, formatY);
+    await detachedTooltip.waitFor();
     await trace.locator('#trace-table th[data-col="canId"] .trace-filter-button').click();
     await trace.getByRole("button", { name: "None", exact: true }).click();
     await trace.getByText("All frames are hidden by filters").waitFor();
