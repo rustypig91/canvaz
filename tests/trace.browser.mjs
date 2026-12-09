@@ -153,7 +153,7 @@ try {
     await waitForFrame(10000);
     const initialMount = await frames.count();
     assert.ok(initialMount < 100, `mounted ${initialMount} rows for a 10,000-frame capture`);
-    await viewport.press("End");
+    await scrollTo(1);
     await waitForFrame(1);
     assert.equal(await frames.last().getAttribute("data-sequence"), "1");
     assert.ok(await frames.count() < 100);
@@ -279,7 +279,7 @@ try {
     await page.getByRole("button", { name: "Start", exact: true }).waitFor();
     const maxRows = page.locator("#input-trace-max");
     await maxRows.fill("100");
-    await maxRows.press("Tab");
+    await maxRows.blur();
     await scrollTo(1);
     await waitForFrame(20301);
     assert.equal(await frames.last().getAttribute("data-sequence"), "20301");
@@ -498,7 +498,7 @@ try {
     assert.equal(await messageCopy.getByRole("spinbutton", speed).inputValue(), "12");
     await messageCopy.getByRole("button", { name: "Start", exact: true }).waitFor();
     await messageCopy.getByRole("spinbutton", speed).fill("34");
-    await messageCopy.getByRole("spinbutton", speed).press("Tab");
+    await messageCopy.getByRole("spinbutton", speed).blur();
     assert.equal(await message.getByRole("spinbutton", speed).inputValue(), "12");
 
     const raw = rawEditor.first();
@@ -795,6 +795,9 @@ try {
         "keyboard detachment moves focus into the detached panel");
     assert.equal(await detachedPanel.evaluate(panel => getComputedStyle(panel).outlineStyle), "none",
         "the detached panel container has no focus outline");
+    await keyboardPopup.keyboard.press("Tab");
+    assert.equal(await detachedPanel.evaluate(panel => panel === document.activeElement), true,
+        "Tab does not move browser focus in a detached window");
     await keyboardPopup.close();
     const restoredTraceTab = page.getByRole("tab", { name: "Trace", exact: true });
     await restoredTraceTab.waitFor();

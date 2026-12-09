@@ -3004,6 +3004,20 @@ function positionTraceMenu(menu: HTMLElement, x: number, y: number) {
 function setupViewInteractions(doc: Document) {
     doc.addEventListener("click", () => { if (ctxMenu) { ctxMenu.remove(); ctxMenu = null; } });
     doc.addEventListener("keydown", (e) => { if (e.key === "Escape" && ctxMenu) { ctxMenu.remove(); ctxMenu = null; } });
+    // Cancel browser navigation after app shortcut handlers have run.
+    doc.defaultView!.addEventListener("keydown", event => {
+        if (event.defaultPrevented || event.isComposing) return;
+        if (event.key === "Tab") {
+            event.preventDefault();
+            return;
+        }
+        if (!/^(Arrow(Up|Down|Left|Right)|Home|End|PageUp|PageDown)$/.test(event.key)) return;
+        const target = event.target as HTMLElement | null;
+        if (target?.isContentEditable || target?.matches?.(
+            "input:not([type=button], [type=submit], [type=reset], [type=checkbox]), select, textarea",
+        )) return;
+        event.preventDefault();
+    });
     if (!(import.meta as any).env?.DEV) doc.addEventListener("contextmenu", (e) => e.preventDefault());
 
     doc.addEventListener("mousemove", (e) => {

@@ -212,12 +212,9 @@ try {
     await page.locator(".btn-ylock.active").click();
     await zoomOverlay.waitFor({ state: "hidden" });
     await page.locator("#view-trace").click();
-    async function tabTo(selector) {
-        for (let n = 0; n < 150; n++) {
-            if (await page.evaluate(s => document.activeElement?.matches(s), selector)) return;
-            await page.keyboard.press("Tab");
-        }
-        throw new Error(`Cannot reach ${selector} with Tab`);
+    async function focusControl(selector) {
+        await page.locator(selector).first().focus();
+        await focused(selector);
     }
     async function focused(selector) {
         try { await page.waitForFunction(s => document.activeElement?.matches(s), selector, { timeout: 3000 }); }
@@ -225,7 +222,11 @@ try {
     }
     // At the minimum supported size, the form body scrolls and its actions stay visible.
     await page.setViewportSize({ width: 900, height: 600 });
-    await tabTo("#btn-add-channel");
+    await focusControl("#btn-add-channel");
+    await page.keyboard.press("Tab");
+    await focused("#btn-add-channel");
+    await page.keyboard.press("Shift+Tab");
+    await focused("#btn-add-channel");
     await page.keyboard.press("Enter");
     await focused("#select-iface");
     await page.locator(".channel-dialog-header").hover();
@@ -242,39 +243,38 @@ try {
     assert.equal(await zoomOverlay.evaluate(element => element.matches(":popover-open")), true,
         "zoom feedback reopens if the browser closed the popover");
     await page.keyboard.press("ArrowDown");
-    await tabTo("#advanced-timing > summary");
+    await focusControl("#advanced-timing > summary");
     await page.keyboard.press("Enter");
     await page.waitForSelector("#timing-options-rows tr");
     assert.equal(await page.locator("#timing-options-rows td").nth(1).textContent(), "8 (reference)");
-    await tabTo("#advanced-timing > summary");
+    await focusControl("#advanced-timing > summary");
     await page.keyboard.press("Enter");
 
-    await tabTo("#select-can-mode");
+    await focusControl("#select-can-mode");
     await page.keyboard.press("End");
-    await tabTo("#select-data-bitrate");
+    await focusControl("#select-data-bitrate");
     const dataRate = page.locator("#select-data-bitrate");
     assert.equal(await dataRate.inputValue(), "2000000");
     assert.equal(await dataRate.locator('option[value="auto"]').count(), 0);
     await page.keyboard.press("End");
     assert.equal(await dataRate.inputValue(), "custom");
-    await tabTo("#input-data-bitrate-custom");
+    await focusControl("#input-data-bitrate-custom");
     await page.keyboard.type("3000000");
-    await page.keyboard.press("Shift+Tab");
+    await dataRate.focus();
     await page.keyboard.press("Home");
     await page.keyboard.press("ArrowDown");
     await page.keyboard.press("ArrowDown");
     assert.equal(await dataRate.inputValue(), "2000000");
     assert.equal(await page.locator("#input-data-bitrate-custom").isVisible(), false);
-    await page.keyboard.press("Shift+Tab");
-    await focused("#select-bitrate");
+    await focusControl("#select-bitrate");
     await page.keyboard.press("End");
-    await tabTo("#input-bitrate-custom");
+    await focusControl("#input-bitrate-custom");
     await page.keyboard.type("500000");
-    await tabTo("#select-data-bitrate");
+    await focusControl("#select-data-bitrate");
     await page.keyboard.press("End");
     assert.equal(await page.locator("#input-data-bitrate-custom").inputValue(), "3000000");
 
-    await tabTo("#advanced-timing > summary");
+    await focusControl("#advanced-timing > summary");
     const channelDialog = page.locator("#dialog-channel");
     const actions = page.locator(".channel-dialog-footer");
     const collapsedBounds = await channelDialog.boundingBox();
@@ -293,16 +293,18 @@ try {
     await page.setViewportSize({ width: 450, height: 300 });
     const timingScroll = page.locator(".timing-table-scroll");
     assert.ok(await timingScroll.evaluate(el => el.scrollWidth > el.clientWidth));
-    await tabTo(".timing-table-scroll");
+    await timingScroll.focus();
     await page.keyboard.press("ArrowRight");
-    await page.waitForFunction(() => document.querySelector(".timing-table-scroll").scrollLeft > 0);
+    assert.equal(await timingScroll.evaluate(el => new Promise(resolve => {
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve(el.scrollLeft)));
+    })), 0, "ArrowRight does not scroll a focused container");
     await page.setViewportSize({ width: 900, height: 600 });
     assert.equal(await timingRows.first().locator("td").nth(3).textContent(), "80.00%");
-    await tabTo("#select-timing-options-phase");
+    await focusControl("#select-timing-options-phase");
     await page.keyboard.press("End");
     assert.match(await timingRows.first().locator("td").nth(2).textContent(), /3.000.000/);
     assert.equal(await timingRows.locator("input:checked").count(), 0, "viewing options keeps automatic timing");
-    await tabTo('#timing-options-rows input');
+    await focusControl('#timing-options-rows input');
     await page.keyboard.press("Space");
     await timingRows.nth(1).locator("td").nth(2).click();
     await focused("#timing-options-rows tr:nth-child(2) input");
@@ -312,7 +314,7 @@ try {
     await page.keyboard.press("ArrowDown");
     assert.equal(await timingRows.nth(1).locator("input").isChecked(), true);
     assert.equal(await page.locator("#advanced-timing-status").textContent(), "Calculated option selected");
-    await tabTo("#advanced-timing > summary");
+    await focusControl("#advanced-timing > summary");
     await page.keyboard.press("Enter");
     await page.waitForSelector("#advanced-timing:not([open])");
     await page.keyboard.press("Enter");
@@ -332,21 +334,21 @@ try {
     await page.waitForSelector("#timing-options-results:not([hidden])");
     assert.equal(await page.locator("#advanced-timing-status").textContent(), "Selected option unavailable");
     assert.equal(await timingRows.count(), 1);
-    await tabTo("#btn-clear-timing-option");
+    await focusControl("#btn-clear-timing-option");
     await page.keyboard.press("Enter");
     assert.equal(await page.locator("#advanced-timing-status").textContent(), "Automatic");
     await page.evaluate(() => { window.hideSelectedTimingOption = false; });
-    await tabTo("#select-timing-options-phase");
+    await focusControl("#select-timing-options-phase");
     await page.keyboard.press("Home");
     assert.equal(await timingRows.locator("input:checked").count(), 0, "phase changes preserve a cleared selection");
-    await tabTo("#input-nominal-sjw");
+    await focusControl("#input-nominal-sjw");
     await page.keyboard.type("99");
     await page.waitForFunction(() => document.getElementById("timing-options-status").textContent.includes("No options match"));
     assert.equal(await page.locator("#timing-options-results").isVisible(), false);
     await page.keyboard.press("ControlOrMeta+A");
     await page.keyboard.press("Backspace");
     await page.waitForSelector("#timing-options-rows tr");
-    await tabTo("#input-nominal-sample-point");
+    await focusControl("#input-nominal-sample-point");
     await page.keyboard.type("87.5");
     await page.waitForSelector("#timing-options-status strong");
     const timingStatus = await page.locator("#timing-options-status").innerText();
@@ -355,7 +357,7 @@ try {
     assert.match(timingStatus, /enter a sample point or SJW above.*blank for automatic timing/);
     assert.equal(await page.locator("#timing-options-results").isVisible(), false);
     await focused("#input-nominal-sample-point");
-    await tabTo("#advanced-timing > summary");
+    await focusControl("#advanced-timing > summary");
     await page.keyboard.press("Enter");
     await page.waitForSelector("#advanced-timing:not([open])");
     assert.deepEqual(await channelDialog.boundingBox(), collapsedBounds);
@@ -365,11 +367,11 @@ try {
     await page.keyboard.press("Enter");
     await focused("#select-iface");
 
-    await tabTo("#input-channel-name");
+    await focusControl("#input-channel-name");
     await page.keyboard.type("Keyboard CAN");
-    await tabTo("#btn-browse-dbc");
+    await focusControl("#btn-browse-dbc");
     await page.keyboard.press("Enter");
-    await tabTo("#btn-channel-apply");
+    await focusControl("#btn-channel-apply");
     await page.evaluate(() => { window.holdChannelRegistration = true; });
     await page.keyboard.press("Enter");
     await page.waitForFunction(() => window.finishChannelRegistration);
@@ -382,12 +384,12 @@ try {
     await focused("#btn-add-channel");
     await page.waitForSelector(".msg-group");
     assert.match(await page.locator(".ch-name").textContent(), /Keyboard CAN/);
-    await tabTo(".btn-edit-ch");
+    await focusControl(".btn-edit-ch");
     await page.keyboard.press("Enter");
     await page.waitForSelector("#dialog-channel[open]");
     await page.keyboard.press("Escape");
     await focused(".btn-edit-ch");
-    await tabTo(".ecu-summary");
+    await focusControl(".ecu-summary");
     await page.keyboard.press("ArrowLeft");
     assert.equal(await page.locator(".ecu-group").evaluate(el => el.open), false);
     await page.keyboard.press("ArrowRight");
@@ -400,12 +402,12 @@ try {
     await page.keyboard.press("p");
     await page.keyboard.press("s");
     assert.equal(await page.locator("#view-trace").getAttribute("aria-selected"), "true");
-    await tabTo("#view-trace");
+    await focusControl("#view-trace");
     await page.keyboard.press("ArrowRight");
     await focused("#view-diagnostics");
     assert.equal(await page.locator("#view-diagnostics").getAttribute("aria-selected"), "true");
     await page.keyboard.press("ArrowRight");
-    await tabTo(".signal-row");
+    await focusControl(".signal-row");
     await page.keyboard.press("Enter");
     await page.waitForSelector(".signal-row.in-plot");
     assert.equal(await page.locator("#view-plot").getAttribute("aria-selected"), "true");
@@ -432,36 +434,36 @@ try {
     assert.equal(await page.locator(".plot-pane").count(), 1);
     await page.setViewportSize({ width: 1280, height: 720 });
     await page.locator(".signal-row").focus();
-    await tabTo("#view-plot");
+    await focusControl("#view-plot");
     await page.keyboard.press("ArrowRight");
-    await tabTo(".signal-row");
+    await focusControl(".signal-row");
     await page.keyboard.press("Enter");
     await page.waitForSelector(".sim-msg-name");
     assert.equal(await page.locator(".sim-msg-name").textContent(), "Engine");
     assert.equal(await page.locator("#view-simulate").getAttribute("aria-selected"), "true");
-    await tabTo("#view-simulate");
+    await focusControl("#view-simulate");
     await page.keyboard.press("Home");
     await focused("#view-trace");
     assert.equal(await page.locator("#view-trace").getAttribute("aria-selected"), "true");
-    await tabTo(".trace-filter-button");
+    await focusControl(".trace-filter-button");
     await page.keyboard.press("Enter");
     await page.waitForSelector('.ctx-menu[role="dialog"]');
     await page.keyboard.press("Escape");
     await focused(".trace-filter-button");
-    await tabTo('th[data-col="format"] .trace-filter-button');
+    await focusControl('th[data-col="format"] .trace-filter-button');
     await page.keyboard.press("Enter");
     await page.waitForSelector('.ctx-menu[aria-label="Format filter"]');
     assert.equal(await page.locator('.ctx-menu input[type="checkbox"]').count(), 7);
-    await page.keyboard.press("Tab"); // None
+    await page.getByRole("button", { name: "None", exact: true }).focus();
     await page.keyboard.press("Enter");
     assert.equal(await page.locator('[data-criterion="format"]').textContent(), "Format: None (all frames hidden) ×");
-    await page.keyboard.press("Tab"); // Classical CAN
+    await page.getByRole("checkbox", { name: "Classical CAN", exact: true }).focus();
     await page.keyboard.press("Space");
     assert.equal(await page.locator('[data-criterion="format"]').textContent(), "Format: Classical CAN ×");
     await page.keyboard.press("Escape");
     await focused('th[data-col="format"] .trace-filter-button');
     assert.equal(await page.locator('th[data-col="format"] .trace-filter-button').getAttribute("aria-label"), "Filter Format: active");
-    await tabTo('[data-criterion="format"]');
+    await focusControl('[data-criterion="format"]');
     await page.keyboard.press("Enter");
     assert.equal(await page.locator("#trace-filter-summary").isVisible(), false);
     assert.equal(await page.locator('th[data-col="format"] .trace-filter-button').getAttribute("aria-label"), "Filter Format: not filtered");
@@ -573,7 +575,7 @@ try {
     const dataFilter = page.locator('.ctx-menu[aria-label="Data filter"]');
     const byteCount = dataFilter.getByRole("spinbutton", { name: "Bytes to check" });
     await byteCount.fill("64");
-    await byteCount.press("Tab");
+    await byteCount.blur();
     const dataFilterBounds = await dataFilter.boundingBox();
     assert.ok(dataFilterBounds.y >= 0 && dataFilterBounds.y + dataFilterBounds.height <= 300,
         "the Data filter stays inside the viewport when the byte grid grows");
@@ -588,7 +590,7 @@ try {
     }, null, { timeout: 1500 });
     await page.keyboard.press("Escape");
     await page.setViewportSize({ width: 900, height: 600 });
-    await tabTo("#menu-about .menu-trigger");
+    await focusControl("#menu-about .menu-trigger");
     await page.keyboard.press("ArrowDown");
     await page.keyboard.press("End");
     await page.keyboard.press("Enter");
