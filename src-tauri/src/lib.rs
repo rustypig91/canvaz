@@ -266,8 +266,9 @@ struct EncodedMessage {
 
 #[tauri::command]
 fn encode_message(cmd: SendMessageCmd, dbc_revision: u32, state: State<'_, TauriState>) -> Result<EncodedMessage, String> {
-    let frame = state.can_manager.lock().map_err(|e| e.to_string())?.encode_message(
-        cmd.channel_handle, cmd.message_id, &cmd.signal_values, &cmd.generators, cmd.tx, Some(dbc_revision),
+    // Opening hardware can hold the manager lock while waiting for the password dialog.
+    let frame = can_manager::ManagerShared::encode_message_once(
+        &state.capture_state, cmd.channel_handle, cmd.message_id, &cmd.signal_values, &cmd.generators, cmd.tx, Some(dbc_revision),
     )?;
     Ok(EncodedMessage {
         can_id: frame.can_id,

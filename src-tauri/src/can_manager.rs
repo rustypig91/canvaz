@@ -474,6 +474,38 @@ impl ManagerShared {
         }
     }
 
+    pub(crate) fn encode_message_once(
+        shared: &Mutex<Self>,
+        handle: u32,
+        msg_id: u32,
+        signal_values: &HashMap<String, f64>,
+        generators: &HashMap<String, SignalGen>,
+        tx: TxFormat,
+        editor_revision: Option<u32>,
+    ) -> Result<CanFrame, String> {
+        let (mut frame, source) = Self::message_payload(shared, handle, msg_id, signal_values, generators, tx, editor_revision)?;
+        // Evaluate generators once at t=0 for checksums and counters.
+        if let Some(mut source) = source {
+            frame.data = source();
+        }
+        Ok(frame)
+    }
+
+    /// Encode a DBC message and zero-fill to its legal wire length before applying generators.
+    fn message_payload(
+        shared: &Mutex<Self>,
+        handle: u32,
+        msg_id: u32,
+        signal_values: &HashMap<String, f64>,
+        generators: &HashMap<String, SignalGen>,
+        tx: TxFormat,
+        editor_revision: Option<u32>,
+    ) -> Result<(CanFrame, Option<FrameDataSource>), String> {
+        let dbc = shared.lock().map_err(|_| "Lock poisoned".to_string())?.message_dbc(handle, editor_revision)?;
+        let msg = dbc.messages.get(&msg_id).ok_or_else(|| format!("Message 0x{msg_id:X} not in DBC"))?;
+        encode_dbc_transmission(msg, signal_values, generators, tx)
+    }
+
     pub(crate) fn get_signal_history(&self, handle: u32, message_id: u32, signal_name: &str, since_ms: u64, dbc_revision: Option<u32>) -> Vec<SignalSample> {
         self.channels
             .get(&handle)
@@ -1141,25 +1173,8 @@ impl CanManager {
     ) -> Result<(), String> {
         self.ensure_not_listen_only(handle)?;
         let (backend_name, hw_index) = self.backend_index(handle)?;
-        let frame = self.encode_message(handle, msg_id, signal_values, generators, tx, None)?;
+        let frame = ManagerShared::encode_message_once(&self.shared, handle, msg_id, signal_values, generators, tx, None)?;
         self.cans.get(&backend_name).ok_or("Backend not found")?.send_once(hw_index, frame)
-    }
-
-    pub fn encode_message(
-        &self,
-        handle: u32,
-        msg_id: u32,
-        signal_values: &HashMap<String, f64>,
-        generators: &HashMap<String, SignalGen>,
-        tx: TxFormat,
-        editor_revision: Option<u32>,
-    ) -> Result<CanFrame, String> {
-        let (mut frame, source) = self.message_payload(handle, msg_id, signal_values, generators, tx, editor_revision)?;
-        // Evaluate generators once at t=0 for checksums and counters.
-        if let Some(mut source) = source {
-            frame.data = source();
-        }
-        Ok(frame)
     }
 
     pub fn add_periodic_frame(&self, handle: u32, frame: CanFrame, period_ms: u64) -> Result<u64, String> {
@@ -1195,22 +1210,6 @@ impl CanManager {
             .remove_periodic(hw_index, periodic_handle)
     }
 
-    /// Encode a DBC message and zero-fill from its declared size to the next
-    /// legal CAN FD wire length before applying any checksum generators.
-    fn message_payload(
-        &self,
-        handle: u32,
-        msg_id: u32,
-        signal_values: &HashMap<String, f64>,
-        generators: &HashMap<String, SignalGen>,
-        tx: TxFormat,
-        editor_revision: Option<u32>,
-    ) -> Result<(CanFrame, Option<FrameDataSource>), String> {
-        let dbc = self.shared.lock().map_err(|_| "Lock poisoned".to_string())?.message_dbc(handle, editor_revision)?;
-        let msg = dbc.messages.get(&msg_id).ok_or_else(|| format!("Message 0x{msg_id:X} not in DBC"))?;
-        encode_dbc_transmission(msg, signal_values, generators, tx)
-    }
-
     pub fn add_periodic_message(
         &self,
         handle: u32,
@@ -1222,7 +1221,7 @@ impl CanManager {
     ) -> Result<u64, String> {
         self.ensure_not_listen_only(handle)?;
         let (backend_name, hw_index) = self.backend_index(handle)?;
-        let (frame, source) = self.message_payload(handle, msg_id, signal_values, generators, tx, None)?;
+        let (frame, source) = ManagerShared::message_payload(&self.shared, handle, msg_id, signal_values, generators, tx, None)?;
         self.cans.get(&backend_name).ok_or("Backend not found")?.add_periodic(hw_index, frame, period_ms, source)
     }
 
@@ -1238,7 +1237,7 @@ impl CanManager {
     ) -> Result<(), String> {
         self.ensure_not_listen_only(handle)?;
         let (backend_name, hw_index) = self.backend_index(handle)?;
-        let (frame, source) = self.message_payload(handle, msg_id, signal_values, generators, tx, None)?;
+        let (frame, source) = ManagerShared::message_payload(&self.shared, handle, msg_id, signal_values, generators, tx, None)?;
         let replacement = FrameUpdate {
             data: frame.data,
             can_id: Some(frame.can_id),
@@ -1848,20 +1847,19 @@ mod tests {
         let info = ChannelInfo { backend: "test".into(), name: "test".into(), capabilities: None };
         shared.channels.insert(1, ChannelData::new(info));
         shared.set_editor_dbc(1, Some(Arc::clone(&loaded))).unwrap();
+        let shared = Mutex::new(shared);
 
         std::fs::write(&path, definition(8)).unwrap();
         let from_disk = Arc::new(ParsedDbc::new(path.to_str().unwrap()).unwrap());
-        let dbc = shared.message_dbc(1, Some(loaded.revision)).unwrap();
         let values = HashMap::from([("Value".into(), 42.0)]);
-        let payload = |dbc: &ParsedDbc| {
-            let (frame, _) = encode_dbc_transmission(&dbc.messages[&0x123], &values, &HashMap::new(), TxFormat::default()).unwrap();
-            frame.data
+        let convert = |revision| {
+            ManagerShared::encode_message_once(&shared, 1, 0x123, &values, &HashMap::new(), TxFormat::default(), Some(revision))
         };
-        assert_eq!(payload(&dbc), [42, 0]);
-        assert_eq!(payload(&from_disk), [0, 42]);
+        assert_eq!(convert(loaded.revision).unwrap().data, [42, 0]);
 
-        shared.set_editor_dbc(1, Some(from_disk)).unwrap();
-        assert!(shared.message_dbc(1, Some(loaded.revision)).is_err());
+        shared.lock().unwrap().set_editor_dbc(1, Some(Arc::clone(&from_disk))).unwrap();
+        assert!(convert(loaded.revision).is_err());
+        assert_eq!(convert(from_disk.revision).unwrap().data, [0, 42]);
     }
 
     #[test]
