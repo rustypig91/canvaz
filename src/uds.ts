@@ -155,8 +155,8 @@ let syncLinkFormat = () => {};
 export let resetDiagnostics = () => {};
 export let clearTraceSourceFrames = () => {};
 export let getUdsSettings = (): UdsSettings | undefined => undefined;
-export let applyUdsSettings = async (_settings?: UdsSettings) => {};
-export let restoreUdsTargets = async () => {};
+export let applyUdsSettings = async (_settings?: UdsSettings, _renamedChannels?: ReadonlyMap<string, string>) => {};
+export let restoreUdsTargets = async (_renamedChannels?: ReadonlyMap<string, string>) => {};
 
 export function copyTraceEndpoint(direction: "request" | "response", channel: number, endpoint: Endpoint, format: LinkFormat) {
     viewTabButton("diagnostics").click();
@@ -286,13 +286,13 @@ export async function setupDiagnostics(
         const mask = value("uds-mask");
         if (!savedTargets.length && !templates.length && service === "did" && !did && mask === "FF"
             && !hasCustomDraft(draft)) return;
-        return { targets: [...savedTargets], selected: selected ? savedTargets.indexOf(selected) : -1,
+        return { targets: savedTargets.map(target => ({ ...target })), selected: selected ? savedTargets.indexOf(selected) : -1,
             service, did, mask, custom: draft, templates: [...templates] };
     };
 
-    applyUdsSettings = async settings => {
+    applyUdsSettings = async (settings, renamedChannels) => {
         if (!settings) return;
-        savedTargets = settings.targets;
+        savedTargets = settings.targets.map(target => ({ ...target }));
         selected = savedTargets[settings.selected] ?? null;
         templates = settings.templates;
         unnamedDraft = settings.custom;
@@ -300,11 +300,20 @@ export async function setupDiagnostics(
         field("uds-mask").value = settings.mask;
         syncMaskBits();
         renderReadService(settings.service);
-        await restoreUdsTargets();
+        await restoreUdsTargets(renamedChannels);
         await refresh();
     };
 
-    restoreUdsTargets = async () => {
+    restoreUdsTargets = async renamedChannels => {
+        let channelChanged = false;
+        for (const saved of savedTargets) {
+            const resolved = renamedChannels?.get(saved.channel);
+            if (resolved !== undefined && resolved !== saved.channel) {
+                saved.channel = resolved;
+                channelChanged = true;
+            }
+        }
+        if (channelChanged) settingsChanged();
         refreshChannels();
         const generation = projectGeneration;
         for (const saved of savedTargets) {

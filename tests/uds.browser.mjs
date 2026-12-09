@@ -47,10 +47,12 @@ try {
                         network.reads = [];
                         network.live = false;
                         return null;
-                    case "create_channel": return { handle: Number(sessionStorage.getItem("test-handle") ?? 1), backend: "socketcan", available: true };
+                    case "create_channel": return { handle: Number(sessionStorage.getItem("test-handle") ?? 1),
+                        backend: sessionStorage.getItem("test-backend") ?? "socketcan", available: true };
                     case "reload_backends": {
                         const handle = Number(sessionStorage.getItem("test-handle") ?? 1);
-                        return { remapped: [{ old_handle: handle, new_handle: handle, backend: "socketcan", available: true }], first_frame_sequence: 1 };
+                        return { remapped: [{ old_handle: handle, new_handle: handle,
+                            backend: sessionStorage.getItem("test-backend") ?? "socketcan", available: true }], first_frame_sequence: 1 };
                     }
                     case "open_channel": network.live = true; return null;
                     case "finish_capture_start":
@@ -454,6 +456,7 @@ try {
     await addRequest.click();
     await page.evaluate(async () => {
         sessionStorage.setItem("test-handle", "7");
+        sessionStorage.setItem("test-backend", "kvaser");
         const draft = document.getElementById("uds-custom-payload");
         draft.value = "B2 02";
         draft.dispatchEvent(new Event("input", { bubbles: true }));
@@ -481,6 +484,16 @@ try {
     assert.equal(calls.find(([command]) => command === "uds_save_target")[1].config.channel, 7);
     assert.equal(calls.find(([command]) => command === "uds_save_target")[1].config.brs, true);
     assert.equal(calls.some(([command]) => command === "uds_read"), false);
+    await page.getByRole("button", { name: "Stop", exact: true }).click();
+    await page.getByRole("button", { name: "Start", exact: true }).waitFor();
+    await page.evaluate(() => sessionStorage.setItem("test-backend", "socketcan"));
+    await page.getByRole("button", { name: "Start", exact: true }).click();
+    await page.getByRole("button", { name: "Stop", exact: true }).waitFor();
+    await page.locator("#uds-did").fill("F190");
+    await sendRead.click();
+    await page.getByText("Reply 62 F1 90 42", { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => window.testUds.calls.filter(([command]) => command === "uds_save_target").length), 1);
+    await page.waitForFunction(() => JSON.parse(sessionStorage.getItem("test-project")).uds.targets[0].channel === "socketcan:vcan0");
     assert.deepEqual(errors, []);
     console.log("UDS monitoring, target and custom request dialogs, CAN FD requests, and session restore passed with mocked Tauri IPC");
 } finally {

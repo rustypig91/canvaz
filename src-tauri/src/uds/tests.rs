@@ -147,6 +147,39 @@ fn custom_fd_request_obeys_flow_control_and_reassembles_a_proprietary_reply() {
 }
 
 #[test]
+fn built_in_reads_use_can_fd_and_decode_standard_replies() {
+    let mut bus = Bus::new();
+    let live = LiveChannel::new(settings(false));
+    bus.uds.open(1, live.clone());
+    let target = config(1, FrameFormat::Fd, false);
+    let id = bus.uds.save_target(None, target.clone(), "CAN FD".into()).unwrap();
+
+    bus.uds.read(id, DID).unwrap();
+    let send = bus.uds.take_dispatches().pop().unwrap();
+    assert_eq!(send.frame.metadata, FrameMetadata::fd(false, false));
+    assert_eq!(send.frame.data, [3, 0x22, 0xf1, 0x90]);
+    assert!(send.ticket.begin(bus.clock.at(1)));
+    bus.sent(&send, bus.clock.at(1), 2);
+    bus.input(1, live.instance, 3, &target, true, &[0, 10, 0x62, 0xf1, 0x90, 1, 2, 3, 4, 5, 6, 7]);
+    let result = bus.snapshot();
+    assert_eq!(result["reads"][0]["status"], "positive");
+    assert_eq!(result["reads"][0]["decoded"]["data"], json!([1, 2, 3, 4, 5, 6, 7]));
+    assert_eq!(result["history"][0]["pairing"], "matched");
+
+    bus.uds.read(id, Read::Dtcs { mask: 8 }).unwrap();
+    let send = bus.uds.take_dispatches().pop().unwrap();
+    assert_eq!(send.frame.metadata, FrameMetadata::fd(false, false));
+    assert_eq!(send.frame.data, [3, 0x19, 2, 8]);
+    assert!(send.ticket.begin(bus.clock.at(4)));
+    bus.sent(&send, bus.clock.at(4), 5);
+    bus.input(1, live.instance, 6, &target, true, &[3, 0x59, 2, 0xff]);
+    let result = bus.snapshot();
+    assert_eq!(result["reads"][0]["status"], "positive");
+    assert_eq!(result["reads"][0]["decoded"]["records"], json!([]));
+    assert_eq!(result["history"][0]["pairing"], "matched");
+}
+
+#[test]
 fn custom_prefix_ignores_negative_replies_for_other_services() {
     let mut bus = Bus::new();
     let live = LiveChannel::new(settings(false));
@@ -185,6 +218,9 @@ fn mismatched_segmented_reply_preserves_the_pending_response_window() {
     flow.ticket.complete(clock.at(6), Ok(()));
     receive(&mut tx, &clock, 7, &[0x21, 0xff, 0xff]);
     assert!(tx.view.status == Status::ResponsePending);
+    let restored = serde_json::to_value(&tx.view).unwrap();
+    assert_eq!(restored["reply"], json!([0x7f, 0xb2, 0x78]));
+    assert_eq!(restored["decoded"]["code"], 0x78);
     tx.tick(clock.at(2000));
     assert!(!tx.view.done);
     receive(&mut tx, &clock, 2001, &[7, 0xf2, 1, 2, 3, 4, 5, 6]);

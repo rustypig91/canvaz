@@ -74,6 +74,8 @@ struct ReplyTransfer {
     assembly: Assembly,
     previous_status: Status,
     response_window: (Instant, Instant),
+    previous_reply: Vec<u8>,
+    previous_decoded: Option<Decoded>,
 }
 
 pub(crate) struct Dispatch {
@@ -396,6 +398,8 @@ impl Transaction {
                         } else {
                             self.status(transfer.previous_status);
                             self.timer = Some(transfer.response_window);
+                            self.view.reply = transfer.previous_reply;
+                            self.view.decoded = transfer.previous_decoded;
                         }
                     }
                     Ok(false) => {
@@ -424,9 +428,9 @@ impl Transaction {
                     assembly: Assembly::new(length, link_len, data),
                     previous_status: self.view.status,
                     response_window: (earliest, deadline),
+                    previous_reply: mem::take(&mut self.view.reply),
+                    previous_decoded: self.view.decoded.take(),
                 });
-                self.view.reply.clear();
-                self.view.decoded = None;
                 self.status(Status::FlowControlQueued);
                 self.send(vec![0x30, 0, 0], true, (at + FLOW_CONTROL_TIMEOUT).min(self.overall));
             }

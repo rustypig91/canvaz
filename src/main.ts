@@ -4673,6 +4673,7 @@ async function applyProject(project: Project) {
     ghostChannels = [];
     resetDiagnostics();
 
+    const renamedIds = new Map<string, string>();
     for (const ch of project.channels) {
         const backend = ch.backend ?? "socketcan";
         const bitrate = ch.bitrate ?? null;
@@ -4685,13 +4686,15 @@ async function applyProject(project: Project) {
         if (res.handle === undefined) {
             console.warn(`Channel ${ch.name} (${backend}) inactive: ${res.error}`);
             ghostChannels.push({ config, error: res.error! });
+        } else if (backend !== config.backend) {
+            renamedIds.set(`${backend}:${ch.name}`, `${config.backend}:${ch.name}`);
         }
     }
 
     refreshChannelList();
     renderDbcTree();
     rebuildTraceColumns(); // J1939 columns follow the loaded channels' protocols
-    await applyUdsSettings(project.uds);
+    await applyUdsSettings(project.uds, renamedIds);
 
     // Remove existing panes and create blank placeholders with correct settings.
     // Signals are restored below, using the preloaded DBCs even while offline.
@@ -4975,9 +4978,12 @@ async function refreshHardware(startCapture = false): Promise<boolean> {
     // searches every backend for the name, so a guessed backend still works.
     const recovered: GhostChannel[] = [];
     for (const ghost of [...ghostChannels]) {
+        const { backend, name } = ghost.config;
         const res = await registerChannel(ghost.config);
-        if (res.handle !== undefined) recovered.push(ghost);
-        else ghost.error = res.error!; // stays as ghost
+        if (res.handle !== undefined) {
+            recovered.push(ghost);
+            if (backend !== ghost.config.backend) renamedIds.set(`${backend}:${name}`, `${ghost.config.backend}:${name}`);
+        } else ghost.error = res.error!; // stays as ghost
     }
     for (const g of recovered) ghostChannels.splice(ghostChannels.indexOf(g), 1);
     let resolvedRawChannel = false;
@@ -4990,6 +4996,7 @@ async function refreshHardware(startCapture = false): Promise<boolean> {
         resolvedRawChannel = true;
     }
     if (resolvedRawChannel) renderSimEntries();
+    await restoreUdsTargets(renamedIds);
     renderChannelList();
     return true;
 }
