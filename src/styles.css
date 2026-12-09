@@ -778,6 +778,7 @@ body.resizing {
 .ctx-menu-item:hover { background: var(--bg3); }
 .ctx-menu-item.danger { color: var(--danger-text); }
 .ctx-menu-item.danger:hover { background: color-mix(in srgb, var(--danger) 15%, var(--bg2)); }
+.ctx-menu-item:disabled { opacity: 0.55; cursor: default; background: none; }
 .filter-menu, .data-filter-menu, .range-filter-menu, .columns-menu { max-height: 100vh; max-width: 100vw; overflow: auto; }
 .filter-menu { padding: 6px; min-width: 160px; max-height: min(320px, 100vh); }
 .filter-controls { display: flex; gap: 4px; margin-bottom: 6px; padding-bottom: 6px; border-bottom: 1px solid var(--border); }
@@ -1152,9 +1153,6 @@ body.resizing {
   flex-shrink: 0;
 }
 .sim-kind-badge.kind-msg { background: rgba(59,130,246,0.2); color: var(--accent-text); }
-.sim-convert { border: 0; font-family: inherit; }
-.sim-convert:enabled { cursor: pointer; }
-.sim-kind-badge.sim-convert:enabled:hover { background: rgba(59,130,246,0.35); }
 .sim-kind-badge.kind-raw { background: rgba(249,115,22,0.2); color: var(--simulate-text); }
 
 .sim-msg-name { font-weight: 600; font-size: 12px; }

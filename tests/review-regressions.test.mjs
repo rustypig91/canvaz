@@ -290,6 +290,7 @@ test("raw frame edits and DBC period edits schedule persistence while stopped", 
         dataset = {};
         listeners = new Map();
         children = new Map();
+        setAttribute() {}
         addEventListener(type, fn) { this.listeners.set(type, fn); }
         querySelector(selector) {
             if (!this.children.has(selector)) this.children.set(selector, new Element());
@@ -433,6 +434,7 @@ test("switching a raw FD frame to Classical CAN requires an explicit length whil
         dataset = {};
         handlers = new Map();
         children = new Map();
+        setAttribute() {}
         addEventListener(event, callback) { this.handlers.set(event, callback); }
         querySelector(selector) {
             if (!this.children.has(selector)) this.children.set(selector, new Element());
