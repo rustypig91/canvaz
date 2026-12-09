@@ -8070,6 +8070,10 @@ function setupTraceFrameHover(tbody: HTMLElement) {
         if (tip && tip !== tipTarget) showTooltip(tip);
         if (!tip && tipTarget && row.contains(tipTarget)) hideTooltip();
     }, { capture: true, signal: listeners.signal });
+    tbody.ownerDocument.documentElement.addEventListener("mouseleave", () => {
+        lastX = lastY = undefined;
+        setHoveredRow(null);
+    }, { signal: listeners.signal });
     tbody.addEventListener("mouseout", e => {
         if (!hoveredRow?.contains(e.relatedTarget as Node | null)) setHoveredRow(null);
     }, { signal: listeners.signal });

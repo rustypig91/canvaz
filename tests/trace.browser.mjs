@@ -720,6 +720,11 @@ try {
     await detachedTooltip.waitFor({ state: "hidden" });
     await trace.mouse.move(formatX, formatY);
     await detachedTooltip.waitFor();
+    await trace.mouse.move(formatX, -1);
+    await detachedTooltip.waitFor({ state: "hidden" });
+    await trace.mouse.move(formatX, formatY);
+    assert.equal(await detachedTooltip.isVisible(), true,
+        "returning directly to the same cell from outside detached Trace restores its tooltip");
     await trace.locator('#trace-table th[data-col="canId"] .trace-filter-button').click();
     await trace.getByRole("button", { name: "None", exact: true }).click();
     await trace.getByText("All frames are hidden by filters").waitFor();
