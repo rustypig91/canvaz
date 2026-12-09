@@ -293,7 +293,7 @@ export async function setupDiagnostics(
     applyUdsSettings = async (settings, renamedChannels) => {
         if (!settings) return;
         savedTargets = settings.targets.map(target => ({ ...target }));
-        selected = savedTargets[settings.selected] ?? null;
+        selected = savedTargets[settings.selected] ?? savedTargets[0] ?? null;
         templates = settings.templates;
         unnamedDraft = settings.custom;
         field("uds-did").value = settings.did;
@@ -358,15 +358,24 @@ export async function setupDiagnostics(
     }
 
     function renderTargets() {
+        const hasTargets = savedTargets.length > 0;
+        const picker = el<HTMLSelectElement>("uds-read-target");
         options("uds-read-target", savedTargets.map((saved, index) => {
             const target = snapshot.targets.find(item => item.id === liveIds.get(saved));
             return [String(index), `${saved.name} · ${target?.channel_name ?? saved.channel}`];
-        }), "Choose a target");
-        field("uds-read-target").value = selected ? String(savedTargets.indexOf(selected)) : "";
+        }));
+        picker.value = selected ? String(savedTargets.indexOf(selected)) : "";
+        picker.hidden = !hasTargets;
+        picker.disabled = !hasTargets;
+        el("uds-read-target-label").hidden = !hasTargets;
+        el("uds-no-targets").hidden = hasTargets;
         const target = selected ? snapshot.targets.find(item => item.id === liveIds.get(selected!)) : undefined;
         const updating = saving || (selected !== null && restoring.has(selected));
-        el<HTMLButtonElement>("uds-edit-target").disabled = !selected || updating;
-        el<HTMLButtonElement>("uds-remove-target").disabled = !selected || updating;
+        for (const id of ["uds-edit-target", "uds-remove-target"]) {
+            const button = el<HTMLButtonElement>(id);
+            button.hidden = !hasTargets;
+            button.disabled = !selected || updating;
+        }
         el<HTMLButtonElement>("uds-save-target").disabled = saving;
         el("uds-target-status").textContent = selected
             ? `${idLabel(selected.request)} → ${idLabel(selected.response)} · ${formatLabel(selected.format)} · ${
@@ -419,8 +428,7 @@ export async function setupDiagnostics(
         );
         const empty = el("uds-history-empty");
         empty.hidden = visible.length > 0;
-        empty.textContent = snapshot.history.length ? "No messages match these filters."
-            : snapshot.targets.length ? "No UDS messages captured yet." : "Enable a target to start observing new frames.";
+        empty.textContent = snapshot.history.length ? "No messages match these filters." : "No UDS messages captured yet.";
         const visibleIds = new Set(visible.map(entry => String(entry.id)));
         const rows = new Map<string, HTMLTableRowElement>();
         for (const row of Array.from(table.rows)) {
@@ -470,13 +478,13 @@ export async function setupDiagnostics(
         const target = snapshot.targets.find(target => target.id === id);
         const result = target ? snapshot.reads.find(read => read.target === id) : !selected ? snapshot.reads.find(read => read.id === lastRead) : undefined;
         let eligibility = "";
-        if (!selected) eligibility = "Choose a UDS target.";
-        else if (!target) eligibility = "Assign a CAN channel to this target.";
-        else if (!captureRunning() || !target.live) eligibility = `Start capture on a compatible ${formatLabel(target.config.format)} channel to send a request.`;
-        else if (!target.can_read) eligibility = "This channel is listen-only.";
-        else if (target.busy && (!result || result.done || result.target !== id)) eligibility = "This channel or endpoint pair is busy.";
+        if (target) {
+            if (!captureRunning() || !target.live) eligibility = `Start capture on a compatible ${formatLabel(target.config.format)} channel to send a request.`;
+            else if (!target.can_read) eligibility = "This channel is listen-only.";
+            else if (target.busy && (!result || result.done || result.target !== id)) eligibility = "This channel or endpoint pair is busy.";
+        } else if (selected) eligibility = "Assign a CAN channel to this target.";
         el("uds-read-eligibility").textContent = eligibility;
-        el<HTMLButtonElement>("uds-send").disabled = !!eligibility || !!target?.busy || sending;
+        el<HTMLButtonElement>("uds-send").disabled = !target || !!eligibility || target.busy || sending;
         const cancel = el<HTMLButtonElement>("uds-cancel-read");
         cancel.hidden = !result || result.done;
         cancel.dataset.transactionId = String(result?.id ?? "");
@@ -585,6 +593,9 @@ export async function setupDiagnostics(
     el("uds-remove-target").addEventListener("click", () => void runAction("uds-settings-error", async generation => {
         const saved = selected;
         if (!saved || saving) return;
+        const remove = el("uds-remove-target");
+        const owner = remove.ownerDocument;
+        const wasFocused = owner.activeElement === remove;
         saving = true;
         renderTargets();
         try {
@@ -593,8 +604,10 @@ export async function setupDiagnostics(
             if (generation !== projectGeneration) return;
             liveIds.delete(saved);
             savedTargets = savedTargets.filter(item => item !== saved);
-            if (selected === saved) selected = savedTargets.length === 1 ? savedTargets[0] : null;
+            if (selected === saved) selected = savedTargets[0] ?? null;
+            const restoreFocus = !selected && wasFocused && (owner.activeElement === remove || owner.activeElement === owner.body);
             renderTargets();
+            if (restoreFocus) el("uds-add-target").focus();
             settingsChanged();
         } finally {
             if (generation === projectGeneration) {

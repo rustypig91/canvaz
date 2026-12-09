@@ -330,11 +330,12 @@
               <section class="uds-card" aria-labelledby="uds-read-heading">
                 <h2 id="uds-read-heading">Send a UDS request</h2>
                 <div class="uds-target-toolbar">
-                  <label for="uds-read-target">Target</label>
-                  <select id="uds-read-target" form="uds-read-form" required></select>
+                  <label id="uds-read-target-label" for="uds-read-target" hidden>Target</label>
+                  <select id="uds-read-target" form="uds-read-form" required disabled hidden></select>
+                  <p id="uds-no-targets" role="status">No UDS targets yet.</p>
                   <button class="btn" type="button" id="uds-add-target">Add target…</button>
-                  <button class="btn" type="button" id="uds-edit-target" disabled>Edit target…</button>
-                  <button class="btn" type="button" id="uds-remove-target" disabled>Remove target</button>
+                  <button class="btn" type="button" id="uds-edit-target" disabled hidden>Edit target…</button>
+                  <button class="btn" type="button" id="uds-remove-target" disabled hidden>Remove target</button>
                 </div>
                 <p id="uds-target-status" role="status"></p>
                 <p id="uds-settings-error" role="status"></p>
