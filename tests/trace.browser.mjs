@@ -828,6 +828,8 @@ try {
         Array.from(document.querySelectorAll('link[rel="stylesheet"]')).every(link => link.sheet));
     assert.equal(await keyboardPopup.evaluate(() => document.activeElement?.id), "tab-trace",
         "keyboard detachment moves focus into the detached panel");
+    assert.equal(await detachedPanel.evaluate(panel => getComputedStyle(panel).outlineStyle), "none",
+        "the detached panel container does not draw an outline around the window");
     await keyboardPopup.keyboard.press("Tab");
     const detachedMaxRows = keyboardPopup.locator("#input-trace-max");
     assert.equal(await detachedMaxRows.evaluate(input => input === document.activeElement), true,
