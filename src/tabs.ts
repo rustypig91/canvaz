@@ -218,6 +218,7 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
         popup.addEventListener("pagehide", () => restore(tab.id), { once: true });
         onMove(tab.id, previousDocument);
         activate(tab);
+        tab.panel.focus({ preventScroll: true });
     }
 
     function restore(id: string) {
@@ -235,6 +236,9 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
         groupFor(tab)!.element.append(tab.panel);
         onMove(id, previousDocument);
         activate(tab);
+        if (!resetting && document.activeElement === document.body) {
+            tab.button.focus({ preventScroll: true });
+        }
     }
 
     async function closeWindow(id: string, popup: Window) {

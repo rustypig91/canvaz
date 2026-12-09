@@ -783,6 +783,18 @@ try {
     assert.deepEqual(await page.getByRole("tab").allTextContents(), ["Trace", "Diagnostics", "Plot", "Transmit"],
         "multiple detached tabs return to their original positions when closed in opening order");
 
+    await page.getByRole("tab", { name: "Trace", exact: true }).press("Shift+F10");
+    const keyboardOpened = page.waitForEvent("popup");
+    await detachItem.press("Enter");
+    const keyboardPopup = await keyboardOpened;
+    await keyboardPopup.getByRole("main", { name: "Trace", exact: true }).waitFor();
+    assert.equal(await keyboardPopup.evaluate(() => document.activeElement?.id), "tab-trace",
+        "keyboard detachment moves focus into the detached panel");
+    await keyboardPopup.close();
+    await page.getByRole("tab", { name: "Trace", exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "view-trace",
+        "closing a keyboard-detached panel restores focus to its tab");
+
     await dragTab("Transmit", content.x + content.width - 15, content.y + content.height / 2);
     await page.getByRole("tab", { name: "Trace", exact: true }).click();
     await page.locator("#btn-add-raw-frame").click();
