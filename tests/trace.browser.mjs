@@ -787,13 +787,26 @@ try {
     const keyboardOpened = page.waitForEvent("popup");
     await detachItem.press("Enter");
     const keyboardPopup = await keyboardOpened;
-    await keyboardPopup.getByRole("main", { name: "Trace", exact: true }).waitFor();
+    const detachedPanel = keyboardPopup.getByRole("main", { name: "Trace", exact: true });
+    await detachedPanel.waitFor();
+    await keyboardPopup.waitForFunction(() =>
+        Array.from(document.querySelectorAll('link[rel="stylesheet"]')).every(link => link.sheet));
     assert.equal(await keyboardPopup.evaluate(() => document.activeElement?.id), "tab-trace",
         "keyboard detachment moves focus into the detached panel");
+    assert.equal(await detachedPanel.evaluate(panel => getComputedStyle(panel).outlineStyle), "none",
+        "the detached panel container has no focus outline");
     await keyboardPopup.close();
-    await page.getByRole("tab", { name: "Trace", exact: true }).waitFor();
+    const restoredTraceTab = page.getByRole("tab", { name: "Trace", exact: true });
+    await restoredTraceTab.waitFor();
     assert.equal(await page.evaluate(() => document.activeElement?.id), "view-trace",
         "closing a keyboard-detached panel restores focus to its tab");
+    assert.equal(await restoredTraceTab.evaluate(tab => getComputedStyle(tab).outlineStyle), "none",
+        "the main window also suppresses keyboard focus outlines");
+    await maxRows.focus();
+    assert.deepEqual(await maxRows.evaluate(input => {
+        const style = getComputedStyle(input);
+        return [style.outlineStyle, style.boxShadow];
+    }), ["none", "none"], "fields have no keyboard focus ring");
 
     await dragTab("Transmit", content.x + content.width - 15, content.y + content.height / 2);
     await page.getByRole("tab", { name: "Trace", exact: true }).click();
