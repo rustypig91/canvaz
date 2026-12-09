@@ -605,9 +605,11 @@ try {
     await detachedAgain.close();
     await page.getByRole("tab", { name: "Transmit" }).waitFor();
 
-    const targetName = page.getByRole("textbox", { name: "Target name" });
-    await targetName.fill("Powertrain draft");
     const diagnosticsTab = page.getByRole("tab", { name: "Diagnostics", exact: true });
+    await diagnosticsTab.click();
+    await page.getByRole("button", { name: "Add target…" }).click();
+    await page.getByRole("textbox", { name: "Target name" }).fill("Powertrain draft");
+    await page.getByRole("button", { name: "Pick ID from Trace" }).click();
     const detachItem = page.getByRole("menuitem", { name: "Detach tab", exact: true });
     await diagnosticsTab.press("Shift+F10");
     await detachItem.waitFor();
@@ -618,12 +620,18 @@ try {
     const diagnosticsOpened = page.waitForEvent("popup");
     await detachItem.click();
     const diagnostics = await diagnosticsOpened;
-    assert.equal(await diagnostics.getByRole("textbox", { name: "Target name" }).inputValue(), "Powertrain draft");
+    assert.equal(await diagnostics.locator("#uds-name").inputValue(), "Powertrain draft");
     await page.getByRole("tab", { name: "Trace", exact: true }).click();
     const sourceFrame = await page.evaluate(() => window.addFrames(1, { id: 288, value: 212 }));
     await frame(sourceFrame).click({ button: "right" });
     await page.getByText("Use as UDS request ID", { exact: true }).click();
+    await diagnostics.getByRole("dialog", { name: "Add UDS target" }).waitFor();
     assert.equal(await diagnostics.locator("#uds-request-id").inputValue(), "120");
+    await diagnostics.keyboard.press("Shift+Tab");
+    assert.equal(await diagnostics.evaluate(() => document.activeElement?.id), "uds-name");
+    await diagnostics.keyboard.press("Tab");
+    assert.equal(await diagnostics.evaluate(() => document.activeElement?.id), "uds-request-id");
+    await diagnostics.getByRole("button", { name: "Pick ID from Trace" }).click();
     await diagnostics.close();
     assert.equal(await page.locator("#uds-request-id").inputValue(), "120");
     assert.equal(await page.getByRole("separator", { name: "Resize tab groups" }).count(), 0);
@@ -819,23 +827,20 @@ try {
         Array.from(document.querySelectorAll('link[rel="stylesheet"]')).every(link => link.sheet));
     assert.equal(await keyboardPopup.evaluate(() => document.activeElement?.id), "tab-trace",
         "keyboard detachment moves focus into the detached panel");
-    assert.equal(await detachedPanel.evaluate(panel => getComputedStyle(panel).outlineStyle), "none",
-        "the detached panel container has no focus outline");
     await keyboardPopup.keyboard.press("Tab");
-    assert.equal(await detachedPanel.evaluate(panel => panel === document.activeElement), true,
-        "Tab does not move browser focus in a detached window");
+    const detachedMaxRows = keyboardPopup.locator("#input-trace-max");
+    assert.equal(await detachedMaxRows.evaluate(input => input === document.activeElement), true,
+        "Tab skips the toolbar buttons in the detached panel");
+    assert.equal(await detachedMaxRows.evaluate(input => getComputedStyle(input).outlineStyle), "solid",
+        "the detached window shows the focused control");
     await keyboardPopup.close();
     const restoredTraceTab = page.getByRole("tab", { name: "Trace", exact: true });
     await restoredTraceTab.waitFor();
     assert.equal(await page.evaluate(() => document.activeElement?.id), "view-trace",
         "closing a keyboard-detached panel restores focus to its tab");
-    assert.equal(await restoredTraceTab.evaluate(tab => getComputedStyle(tab).outlineStyle), "none",
-        "the main window also suppresses keyboard focus outlines");
     await maxRows.focus();
-    assert.deepEqual(await maxRows.evaluate(input => {
-        const style = getComputedStyle(input);
-        return [style.outlineStyle, style.boxShadow];
-    }), ["none", "none"], "fields have no keyboard focus ring");
+    assert.equal(await maxRows.evaluate(input => getComputedStyle(input).outlineStyle), "solid",
+        "the main window shows the focused input");
 
     await dragTab("Transmit", content.x + content.width - 15, content.y + content.height / 2);
     await page.getByRole("tab", { name: "Trace", exact: true }).click();

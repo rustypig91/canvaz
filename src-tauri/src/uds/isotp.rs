@@ -1,6 +1,40 @@
 use crate::can_communication::{fd_len_to_dlc, FrameFormat, FD_LENGTHS};
 
-pub(super) const MAX_PAYLOAD: usize = 4095;
+pub(super) const MAX_PAYLOAD: usize = 65_536;
+
+pub(super) fn initial_frame(format: FrameFormat, payload: &[u8]) -> (Vec<u8>, usize) {
+    let link_len = if format == FrameFormat::Fd { 64 } else { 8 };
+    let single_capacity = if format == FrameFormat::Fd { 62 } else { 7 };
+    let mut frame = Vec::new();
+    if payload.len() <= single_capacity {
+        if payload.len() > 7 {
+            frame.push(0);
+        }
+        frame.push(payload.len() as u8);
+        frame.extend_from_slice(payload);
+        return (frame, payload.len());
+    }
+
+    if payload.len() <= 4095 {
+        frame.extend_from_slice(&(0x1000 | payload.len() as u16).to_be_bytes());
+    } else {
+        frame.extend_from_slice(&[0x10, 0]);
+        frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    }
+    let consumed = link_len - frame.len();
+    frame.extend_from_slice(&payload[..consumed]);
+    (frame, consumed)
+}
+
+pub(super) fn pad_frame(format: FrameFormat, frame: &mut Vec<u8>, padding: Option<u8>) {
+    let minimum = frame.len().max(if padding.is_some() { 8 } else { 0 });
+    let length = if format == FrameFormat::Fd {
+        *FD_LENGTHS.iter().find(|&&length| length >= minimum).unwrap()
+    } else {
+        minimum
+    };
+    frame.resize(length, padding.unwrap_or(0));
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Flow {
@@ -75,9 +109,12 @@ pub(super) fn parse(format: FrameFormat, bytes: &[u8]) -> Result<Packet<'_>, Inv
                 };
                 let length = u32::from_be_bytes(encoded.try_into().unwrap());
                 if length > MAX_PAYLOAD as u32 {
-                    return Err(invalid("ISO-TP payload exceeds 4095 bytes"));
+                    return Err(invalid("ISO-TP payload exceeds 65536 bytes"));
                 }
-                return Err(invalid("Invalid ISO-TP 32-bit length escape"));
+                if length <= 4095 {
+                    return Err(invalid("Invalid ISO-TP 32-bit length escape"));
+                }
+                length as usize
             } else {
                 (nibble << 8) | usize::from(low)
             };
@@ -174,9 +211,9 @@ mod tests {
 
     #[test]
     fn first_frame_rejects_escape_before_allocation_and_sequence_rolls_over() {
-        let invalid = parse(FrameFormat::Classical, &[0x10, 0, 0, 0, 0x10, 0, 0x62, 0]).unwrap_err();
+        let invalid = parse(FrameFormat::Classical, &[0x10, 0, 0, 1, 0, 1, 0x62, 0]).unwrap_err();
         assert_eq!(invalid.prefix, [0x62, 0]);
-        assert!(invalid.reason.contains("4095"));
+        assert!(invalid.reason.contains("65536"));
         let mut message = Assembly::new(120, 8, &[0; 6]);
         for count in 1..=16 {
             assert!(!message.push(count & 0x0f, &[count; 7]).unwrap());
@@ -187,5 +224,25 @@ mod tests {
         assert!(message.push(2, &[2; 7]).is_err());
         assert!(message.push(1, &[1; 6]).is_err());
         assert_eq!(message.data.len(), 6);
+    }
+
+    #[test]
+    fn encodes_and_parses_single_and_first_frames_at_length_boundaries() {
+        for (format, single_max) in [(FrameFormat::Classical, 7), (FrameFormat::Fd, 62)] {
+            for length in [1, single_max, single_max + 1, 4095, 4096, MAX_PAYLOAD] {
+                let payload = vec![0xb2; length];
+                let (mut frame, consumed) = initial_frame(format, &payload);
+                pad_frame(format, &mut frame, None);
+                match parse(format, &frame).unwrap() {
+                    Packet::Single(data) if length <= single_max => assert_eq!(data, payload),
+                    Packet::First { length: announced, data, .. } if length > single_max => {
+                        assert_eq!(announced, length);
+                        assert_eq!(data, &payload[..consumed]);
+                        assert_eq!(frame[1] == 0 && frame[0] == 0x10, length >= 4096);
+                    }
+                    packet => panic!("Unexpected packet for {format:?} at {length} bytes: {packet:?}"),
+                }
+            }
+        }
     }
 }

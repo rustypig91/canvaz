@@ -4,7 +4,7 @@ import { open as dialogOpen, save as dialogSave } from "@tauri-apps/plugin-dialo
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { clearTraceSourceFrames, copyTraceEndpoint, resetDiagnostics, setupDiagnostics } from "./uds";
+import { applyUdsSettings, clearTraceSourceFrames, copyTraceEndpoint, getUdsSettings, resetDiagnostics, restoreUdsTargets, setupDiagnostics, type UdsSettings } from "./uds";
 import { applyDetachedTheme, setupTabs, viewDocument, viewElement, viewElements, viewQuery } from "./tabs";
 import {
     Chart,
@@ -248,6 +248,7 @@ interface Project {
     trace_filters?: TraceFiltersConfig;
     trace_columns?: TraceColumnsConfig;
     window_size_sec?: number;
+    uds?: UdsSettings;
 }
 
 // ── Plot pane state ───────────────────────────────────────────────────────────
@@ -1984,6 +1985,26 @@ function sidebarValueText(key: string, value: number, raw: number | undefined, u
 
 let sessionFilePath: string | null = null;
 let autoSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let sessionSaveQueue = Promise.resolve();
+
+function queueSessionSave(path: string, project: Project) {
+    sessionSaveQueue = sessionSaveQueue.then(async () => {
+        try {
+            await invoke("save_project", { path, project });
+        } catch (e) {
+            log("warn", `Session auto-save failed: ${e}`);
+        }
+    });
+}
+
+async function flushSessionAutosave() {
+    if (!restoringProject && sessionFilePath && autoSaveTimer !== null) {
+        clearTimeout(autoSaveTimer);
+        autoSaveTimer = null;
+        queueSessionSave(sessionFilePath, buildProject());
+    }
+    await sessionSaveQueue;
+}
 
 let projectDirty = false;
 let restoringProject = true;
@@ -2015,13 +2036,9 @@ function scheduleAutoSave(reason: string) {
     }
 
     if (autoSaveTimer) clearTimeout(autoSaveTimer);
-    autoSaveTimer = setTimeout(async () => {
-        try {
-            await invoke("save_project", { path, project });
-        }
-        // warn, not error: don't light up the error badge for a transient miss,
-        // but the user should still see their session isn't being persisted.
-        catch (e) { log("warn", `Session auto-save failed: ${e}`); }
+    autoSaveTimer = setTimeout(() => {
+        autoSaveTimer = null;
+        queueSessionSave(path, project);
     }, 1000);
 }
 let projectPath: string | null = null;
@@ -3012,11 +3029,53 @@ function positionTraceMenu(menu: HTMLElement, x: number, y: number) {
 function setupViewInteractions(doc: Document) {
     doc.addEventListener("click", () => { if (ctxMenu) { ctxMenu.remove(); ctxMenu = null; } });
     doc.addEventListener("keydown", (e) => { if (e.key === "Escape" && ctxMenu) { ctxMenu.remove(); ctxMenu = null; } });
-    // Cancel browser navigation after app shortcut handlers have run.
+    const textFields = "textarea, input:not([type]), input:is([type=text], [type=search], [type=number], [type=password], [type=email], [type=tel], [type=url])";
+    const nonTextStops = `:is(a[href], area[href], button, select, summary, input, iframe, audio[controls], video[controls], [contenteditable]:not([contenteditable=false]), [tabindex]):not(:is(${textFields}))`;
+    const removeTabStop = (element: Element) => {
+        if (element.getAttribute("tabindex") !== "-1") element.setAttribute("tabindex", "-1");
+    };
+    doc.querySelectorAll(nonTextStops).forEach(removeTabStop);
+    // Keep the native tab order restricted even when the webview handles Tab itself.
+    new MutationObserver(records => {
+        for (const record of records) {
+            if (record.type === "attributes") {
+                const element = record.target as Element;
+                if (element.matches(nonTextStops)) removeTabStop(element);
+            }
+            record.addedNodes.forEach(node => {
+                if (node.nodeType !== Node.ELEMENT_NODE) return;
+                const element = node as Element;
+                if (element.matches(nonTextStops)) removeTabStop(element);
+                element.querySelectorAll(nonTextStops).forEach(removeTabStop);
+            });
+        }
+    }).observe(doc.documentElement, {
+        subtree: true,
+        childList: true,
+        attributeFilter: ["tabindex", "href", "controls", "contenteditable"],
+    });
+
+    function tabToTextField(backward: boolean) {
+        const active = doc.activeElement;
+        const modals = doc.querySelectorAll("dialog:modal");
+        const scope = active?.closest("dialog:modal") ?? modals[modals.length - 1] ?? doc;
+        const fields = Array.from(scope.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(textFields)).filter(field =>
+            field.tabIndex >= 0 && !field.readOnly && !field.matches(":disabled") && !field.closest("[inert]")
+            && field.getClientRects().length > 0 && field.checkVisibility?.() !== false
+            && doc.defaultView!.getComputedStyle(field).visibility === "visible",
+        );
+        if (backward) fields.reverse();
+        const direction = backward ? Node.DOCUMENT_POSITION_PRECEDING : Node.DOCUMENT_POSITION_FOLLOWING;
+        const next = active ? fields.find(field => active.compareDocumentPosition(field) & direction) : undefined;
+        (next ?? fields[0])?.focus();
+    }
+
+    // Keep page-scrolling keys from moving the workspace after app shortcuts run.
     doc.defaultView!.addEventListener("keydown", event => {
         if (event.defaultPrevented || event.isComposing) return;
-        if (event.key === "Tab") {
+        if ((event.key === "Tab" || event.code === "Tab") && !event.altKey && !event.ctrlKey && !event.metaKey) {
             event.preventDefault();
+            tabToTextField(event.shiftKey);
             return;
         }
         if (!/^(Arrow(Up|Down|Left|Right)|Home|End|PageUp|PageDown)$/.test(event.key)) return;
@@ -4477,6 +4536,7 @@ function buildProject(): Project {
             max_rows: traceMaxRows,
         },
         window_size_sec: windowSizeSec,
+        uds: getUdsSettings(),
         trace_columns: {
             order: traceColOrder,
             hidden: [...traceColHidden],
@@ -4628,6 +4688,7 @@ async function applyProject(project: Project) {
     refreshChannelList();
     renderDbcTree();
     rebuildTraceColumns(); // J1939 columns follow the loaded channels' protocols
+    await applyUdsSettings(project.uds);
 
     // Remove existing panes and create blank placeholders with correct settings.
     // Signals are restored below, using the preloaded DBCs even while offline.
@@ -4848,7 +4909,7 @@ async function restoreProjectEntries() {
         // message-level simulation indicators now that simEntries is populated.
         updateSignalHighlights();
     }
-
+    void restoreUdsTargets();
 }
 
 async function refreshHardware(startCapture = false): Promise<boolean> {
@@ -5501,7 +5562,7 @@ async function flushPreferences() {
 }
 
 async function reloadInterface() {
-    await flushPreferences();
+    await Promise.all([flushPreferences(), flushSessionAutosave()]);
     await tabs.closeAll();
     location.reload();
 }
@@ -5666,6 +5727,7 @@ function openUpdateDialog(opts: {
             await invoke("download_update", { version: opts.skipVersion });
             message.textContent = "Saving session and installing update…";
             if (autoSaveTimer) clearTimeout(autoSaveTimer);
+            await sessionSaveQueue;
             const sessionPath = sessionFilePath ?? `${await invoke<string>("get_app_data_dir")}/last-session.canvaz`;
             await invoke("save_project", { path: sessionPath, project: buildProject() });
             await flushPreferences();
@@ -8887,7 +8949,7 @@ window.addEventListener("DOMContentLoaded", async () => {
             return;
         }
         windowClosing = true;
-        await flushPreferences();
+        await Promise.all([flushPreferences(), flushSessionAutosave()]);
     }).catch(e => log("error", `Could not prepare to save preferences on close: ${e}`));
     setupMenuBar();
     setupInterfaceZoomShortcuts();
@@ -8968,6 +9030,9 @@ window.addEventListener("DOMContentLoaded", async () => {
     await setupDiagnostics(
         () => [...channels].filter(([, channel]) => channel.info.backend !== "none").map(([handle]) => [handle, channelName(handle)]),
         () => appRunning && !stoppingCapture,
+        handleToId,
+        idToHandle,
+        () => scheduleAutoSave("UDS settings"),
     );
 
     // Events — the backend batches frames and emits one event per ~33 ms tick.

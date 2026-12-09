@@ -26,7 +26,7 @@ const RESULT_AGE: Duration = Duration::from_secs(300);
 const MAX_TIMING_MS: u64 = 120_000;
 const FLOW_CONTROL_TIMEOUT: Duration = Duration::from_secs(1);
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
 pub(crate) struct Endpoint {
     id: u32,
     extended: bool,
@@ -42,9 +42,9 @@ impl Endpoint {
     }
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(default)]
-struct Timing {
+pub(crate) struct Timing {
     p2_ms: u64,
     p2_star_ms: u64,
     n_cr_ms: u64,
@@ -95,6 +95,8 @@ pub(crate) struct TargetConfig {
     request: Endpoint,
     response: Endpoint,
     format: FrameFormat,
+    #[serde(default)]
+    brs: bool,
     #[serde(default)]
     timing: Timing,
     #[serde(skip, default = "Instant::now")]
@@ -289,6 +291,9 @@ impl Uds {
         }
         config.request.validate()?;
         config.response.validate()?;
+        if config.brs && config.format != FrameFormat::Fd {
+            return Err("Bit rate switching requires CAN FD".into());
+        }
         if config.request == config.response {
             return Err("The request and response must use distinct on-wire CAN identifiers".into());
         }
@@ -335,6 +340,7 @@ impl Uds {
     }
 
     pub fn read(&mut self, id: u32, read: Read) -> Result<u64, String> {
+        read.validate()?;
         let now = Instant::now();
         self.collect_finished();
         self.flush_completed_sends();
@@ -345,8 +351,8 @@ impl Uds {
         if live.settings.listen_only {
             return Err("Channel is listen-only — UDS reads are disabled".into());
         }
-        if target.config.format != FrameFormat::Classical {
-            return Err("Active UDS reads require a Classical CAN target".into());
+        if target.config.format == FrameFormat::Fd && live.settings.mode != FrameFormat::Fd {
+            return Err("This UDS target requires a CAN FD channel".into());
         }
         if self.transactions.contains_key(&channel) {
             return Err("There is already a UDS read in flight on this channel".into());
@@ -444,7 +450,7 @@ impl Uds {
             }
             if local && boundary.diagnostic.is_some() {
                 if let Some(tx) = self.transactions.get(&channel).filter(|tx| boundary.diagnostic == Some(tx.view.id)) {
-                    self.monitor.input(&frame, Some(tx.target_id()));
+                    self.monitor.input(&frame, Some((tx.target_id(), tx.request())));
                 }
             } else {
                 self.monitor.input(&frame, None);
@@ -462,7 +468,7 @@ impl Uds {
             } else {
                 tx.input(&frame);
             }
-            if tx.has_dispatch() {
+            if tx.has_dispatch() || tx.next_send_at().is_some() {
                 self.wake_dispatcher();
             }
         }
@@ -527,6 +533,17 @@ impl Uds {
         self.transactions.values_mut().filter_map(Transaction::take_dispatch).collect()
     }
 
+    pub fn next_send_at(&self) -> Option<Instant> {
+        self.transactions.values().filter_map(Transaction::next_send_at).min()
+    }
+
+    pub fn dispatch_due(&mut self, now: Instant) -> Vec<Dispatch> {
+        for transaction in self.transactions.values_mut() {
+            transaction.dispatch_due(now);
+        }
+        self.take_dispatches()
+    }
+
     fn flush_completed_sends(&mut self) {
         let flush: Vec<_> = self
             .deferred
@@ -545,7 +562,7 @@ impl Uds {
         for transaction in self.transactions.values_mut() {
             transaction.tick(now);
         }
-        let dispatches = self.take_dispatches();
+        let dispatches = self.dispatch_due(now);
         self.collect_finished();
         self.flush_completed_sends();
         self.expire_monitor(now);
@@ -572,7 +589,7 @@ impl Uds {
                     channel_name: target.channel_name.clone(),
                     config: target.config.clone(),
                     live: compatible,
-                    can_read: live.is_some_and(|live| !live.settings.listen_only && target.config.format == FrameFormat::Classical),
+                    can_read: compatible && live.is_some_and(|live| !live.settings.listen_only),
                     busy: target.busy() || self.transactions.contains_key(&target.config.channel),
                     seen: target.seen,
                 }

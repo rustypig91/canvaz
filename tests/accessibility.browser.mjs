@@ -224,9 +224,8 @@ try {
     await page.setViewportSize({ width: 900, height: 600 });
     await focusControl("#btn-add-channel");
     await page.keyboard.press("Tab");
-    await focused("#btn-add-channel");
-    await page.keyboard.press("Shift+Tab");
-    await focused("#btn-add-channel");
+    await focused("#signal-search");
+    await focusControl("#btn-add-channel");
     await page.keyboard.press("Enter");
     await focused("#select-iface");
     await page.locator(".channel-dialog-header").hover();

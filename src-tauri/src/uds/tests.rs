@@ -17,6 +17,7 @@ fn config(channel: u32, format: FrameFormat, extended: bool) -> TargetConfig {
         name: format!("ECU {channel}"),
         channel,
         format,
+        brs: false,
         timing: Timing::default(),
         enabled_at: Instant::now(),
         request: Endpoint { id: 0x7e0, extended },
@@ -39,7 +40,7 @@ fn receive(tx: &mut Transaction, clock: &Clock, ms: u64, data: &[u8]) {
     tx.input(&Input {
         channel: tx.config.channel,
         endpoint: tx.config.response,
-        format: FrameFormat::Classical,
+        format: tx.config.format,
         stamp: Stamp {
             at: clock.at(ms),
             timestamp_ms: 0,
@@ -55,13 +56,14 @@ fn read_transaction(clock: &Clock, read: Read) -> (Transaction, Arc<DiagnosticTx
     let mut target = config(1, FrameFormat::Classical, true);
     target.timing.padding = Some(0xcc);
     let live = LiveChannel::new(settings(false));
+    let expected = read.payload();
     let mut tx = Transaction::new(1, 1, target, live, read, clock.at(0));
     let dispatch = tx.take_dispatch().unwrap();
     assert_eq!(dispatch.frame.can_id, 0x7e0);
     assert!(dispatch.frame.is_extended);
     assert_eq!(dispatch.frame.metadata.format, FrameFormat::Classical);
     assert_eq!(dispatch.frame.data[0], 3);
-    assert_eq!(&dispatch.frame.data[1..4], read.payload());
+    assert_eq!(&dispatch.frame.data[1..4], expected);
     assert_eq!(&dispatch.frame.data[4..], &[0xcc; 4]);
     (tx, dispatch.ticket)
 }
@@ -70,6 +72,148 @@ const DID: Read = Read::Did { did: 0xf190 };
 const DID_REPLY: &[u8] = &[4, 0x62, 0xf1, 0x90, 0x41, 0xcc, 0xcc, 0xcc];
 const DID_FIRST: &[u8] = &[0x10, 10, 0x62, 0xf1, 0x90, 0x41, 0x42, 0x43];
 const DID_LAST: &[u8] = &[0x21, 0x44, 0x45, 0x46, 0x47, 0xcc, 0xcc, 0xcc];
+
+#[test]
+fn custom_fd_request_obeys_flow_control_and_reassembles_a_proprietary_reply() {
+    let clock = Clock::new();
+    let mut target = config(1, FrameFormat::Fd, false);
+    target.brs = true;
+    target.timing.padding = Some(0xcc);
+    let live = LiveChannel::new(settings(false));
+    let request = Read::Custom {
+        payload: (0..200).map(|i| (i + 0xb2) as u8).collect(),
+        response_prefix: vec![0xab, 0x42],
+        send_only: false,
+    };
+    let payload = request.payload();
+    let mut tx = Transaction::new(1, 1, target, live, request, clock.at(0));
+    let first = tx.take_dispatch().unwrap();
+    assert_eq!(first.frame.metadata, FrameMetadata::fd(true, false));
+    assert_eq!(&first.frame.data[..2], &[0x10, 200]);
+    assert_eq!(&first.frame.data[2..], &payload[..62]);
+    assert!(first.ticket.begin(clock.at(1)));
+    receive(&mut tx, &clock, 2, &[0x31, 0, 0]);
+    first.ticket.complete(clock.at(3), Ok(()));
+    tx.tick(clock.at(3));
+    assert!(tx.view.status == Status::WaitingFlowControl);
+    assert!(tx.take_dispatch().is_none());
+    receive(&mut tx, &clock, 4, &[0x30, 1, 5]);
+    let cf1 = tx.take_dispatch().unwrap();
+    assert_eq!(cf1.frame.data[0], 0x21);
+    assert_eq!(&cf1.frame.data[1..], &payload[62..125]);
+    assert!(cf1.ticket.begin(clock.at(5)));
+    cf1.ticket.complete(clock.at(6), Ok(()));
+    tx.tick(clock.at(6));
+    assert!(tx.view.status == Status::WaitingFlowControl);
+
+    receive(&mut tx, &clock, 7, &[0x30, 0, 5]);
+    assert_eq!(tx.next_send_at(), Some(clock.at(11)));
+    tx.dispatch_due(clock.at(10));
+    assert!(tx.take_dispatch().is_none());
+    tx.dispatch_due(clock.at(11));
+    let cf2 = tx.take_dispatch().unwrap();
+    assert_eq!(cf2.frame.data[0], 0x22);
+    assert_eq!(&cf2.frame.data[1..], &payload[125..188]);
+    assert!(cf2.ticket.begin(clock.at(11)));
+    cf2.ticket.complete(clock.at(12), Ok(()));
+    tx.tick(clock.at(12));
+    assert_eq!(tx.next_send_at(), Some(clock.at(17)));
+    tx.dispatch_due(clock.at(17));
+    let last = tx.take_dispatch().unwrap();
+    assert_eq!(last.frame.data[0], 0x23);
+    assert_eq!(&last.frame.data[1..13], &payload[188..]);
+    assert_eq!(&last.frame.data[13..], &[0xcc; 3]);
+    assert!(last.ticket.begin(clock.at(18)));
+    receive(&mut tx, &clock, 19, &[3, 0x7f, 0xb2, 0x78]);
+    last.ticket.complete(clock.at(20), Ok(()));
+    tx.tick(clock.at(20));
+    assert!(tx.view.status == Status::ResponsePending);
+
+    receive(&mut tx, &clock, 21, &[2, 0xab, 0x41]);
+    assert!(!tx.view.done);
+    let mut reply_first = vec![0x10, 66, 0xab, 0x42];
+    reply_first.resize(64, 0x55);
+    receive(&mut tx, &clock, 22, &reply_first);
+    let flow = tx.take_dispatch().unwrap();
+    assert_eq!(flow.frame.metadata, FrameMetadata::fd(true, false));
+    assert_eq!(&flow.frame.data[..3], &[0x30, 0, 0]);
+    assert!(flow.ticket.begin(clock.at(23)));
+    flow.ticket.complete(clock.at(24), Ok(()));
+    receive(&mut tx, &clock, 25, &[0x21, 1, 2, 3, 4]);
+    assert!(tx.view.status == Status::Positive);
+    assert_eq!(tx.view.reply.len(), 66);
+    assert_eq!(&tx.view.reply[..2], &[0xab, 0x42]);
+    assert_eq!(&tx.view.reply[62..], &[1, 2, 3, 4]);
+}
+
+#[test]
+fn send_only_custom_requests_do_not_leave_the_target_busy() {
+    let mut bus = Bus::new();
+    let live = LiveChannel::new(settings(false));
+    bus.uds.open(1, live.clone());
+    let target = config(1, FrameFormat::Classical, false);
+    let id = bus.uds.save_target(None, target.clone(), "CAN".into()).unwrap();
+    let request = Read::Custom { payload: vec![0xb2], response_prefix: Vec::new(), send_only: true };
+    let tx_id = bus.uds.read(id, request.clone()).unwrap();
+    let send = bus.uds.take_dispatches().pop().unwrap();
+    assert_eq!(&send.frame.data, &[1, 0xb2]);
+    assert!(send.ticket.begin(bus.clock.at(1)));
+    send.ticket.complete(bus.clock.at(2), Ok(()));
+    bus.uds.frame(1, &send.frame, FrameBoundary {
+        instance: live.instance, at: bus.clock.at(2), diagnostic: Some(tx_id), send_started: Some(bus.clock.at(1)),
+    }, 1, 2, true);
+    bus.uds.tick(bus.clock.at(3));
+    let snapshot = bus.snapshot();
+    assert_eq!(snapshot["reads"][0]["status"], "sent");
+    assert_eq!(snapshot["history"][0]["pairing"], "send_only");
+    assert!(bus.uds.read(id, request).is_ok());
+}
+
+#[test]
+fn classical_custom_request_and_reply_cross_the_12_bit_length_boundary() {
+    let clock = Clock::new();
+    let target = config(1, FrameFormat::Classical, false);
+    let live = LiveChannel::new(settings(false));
+    let mut payload: Vec<u8> = (0..4096).map(|i| i as u8).collect();
+    payload[0] = 0xb2;
+    let mut tx = Transaction::new(1, 1, target, live, Read::Custom {
+        payload: payload.clone(), response_prefix: Vec::new(), send_only: false,
+    }, clock.at(0));
+    let first = tx.take_dispatch().unwrap();
+    assert_eq!(&first.frame.data[..6], &[0x10, 0, 0, 0, 0x10, 0]);
+    assert_eq!(&first.frame.data[6..], &payload[..2]);
+    assert!(first.ticket.begin(clock.at(1)));
+    first.ticket.complete(clock.at(2), Ok(()));
+    receive(&mut tx, &clock, 3, &[0x30, 0, 0]);
+    let mut at = 4;
+    for (index, chunk) in payload[2..].chunks(7).enumerate() {
+        let frame = tx.take_dispatch().unwrap();
+        assert_eq!(frame.frame.data[0], 0x20 | ((index + 1) & 0x0f) as u8);
+        assert_eq!(&frame.frame.data[1..], chunk);
+        assert!(frame.ticket.begin(clock.at(at)));
+        frame.ticket.complete(clock.at(at + 1), Ok(()));
+        at += 2;
+        tx.tick(clock.at(at));
+    }
+    assert!(tx.take_dispatch().is_none());
+    assert!(tx.view.status == Status::Waiting);
+
+    payload[0] = 0xf2;
+    receive(&mut tx, &clock, at, &[0x10, 0, 0, 0, 0x10, 0, payload[0], payload[1]]);
+    let flow = tx.take_dispatch().unwrap();
+    assert_eq!(flow.frame.data, [0x30, 0, 0]);
+    assert!(flow.ticket.begin(clock.at(at + 1)));
+    flow.ticket.complete(clock.at(at + 2), Ok(()));
+    at += 3;
+    for (index, chunk) in payload[2..].chunks(7).enumerate() {
+        let mut frame = vec![0x20 | ((index + 1) & 0x0f) as u8];
+        frame.extend_from_slice(chunk);
+        receive(&mut tx, &clock, at, &frame);
+        at += 1;
+    }
+    assert!(tx.view.status == Status::Positive);
+    assert_eq!(tx.view.reply, payload);
+}
 
 #[test]
 fn p2_and_p2_star_use_send_and_receive_boundaries_and_accept_fast_segmented_replies() {
@@ -694,7 +838,7 @@ fn passive_partial_and_overlapping_messages_never_become_a_false_match() {
     bus.input(1, instance, 2, &target, true, DID_FIRST);
     bus.input(1, instance, 3, &target, false, &[0x32, 0, 0]);
     bus.input(1, instance, 4, &target, true, DID_LAST);
-    bus.input(1, instance, 5, &target, true, &[0x10, 0, 0, 0, 0x10, 0, 0x62, 0xf1]);
+    bus.input(1, instance, 5, &target, true, &[0x10, 0, 0, 1, 0, 1, 0x62, 0xf1]);
     bus.uds.tick(bus.clock.at(6000));
     bus.input(1, instance, 6001, &target, false, &[3, 0x22, 0xf1, 0x90]);
     assert!(bus.uds.read(id, DID).unwrap_err().contains("progress"));
@@ -704,7 +848,7 @@ fn passive_partial_and_overlapping_messages_never_become_a_false_match() {
     let history = snapshot["history"].as_array().unwrap();
     assert_eq!(history[0]["pairing"], "uncertain");
     assert_eq!(history[0]["latency_ms"], Value::Null);
-    assert_eq!(history[3]["detail"], "ISO-TP payload exceeds 4095 bytes");
+    assert_eq!(history[3]["detail"], "ISO-TP payload exceeds 65536 bytes");
     assert_eq!(history[4]["result"], "incomplete");
     assert_eq!(history[5]["sequences"], json!([2, 3]));
     assert_eq!(history[6]["result"], "positive");
