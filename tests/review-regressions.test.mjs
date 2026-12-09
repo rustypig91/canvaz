@@ -8,7 +8,7 @@ import ts from "typescript";
 const source = ts.createSourceFile("main.ts", readFileSync(new URL("../src/main.ts", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
 function harness(names, globals = {}) {
     names = [...new Set([...names, "defaultSimFormat", "restoreSimMessageTransmission", "simFormatControls", "simFormatError", "canRegisterSim"])];
-    if (names.includes("sendSimOnce")) names.push("simEntryStatus");
+    if (names.includes("sendSimOnce")) names.push("simEntryStatus", "simMessageCommand");
     if (names.includes("createSimEntryEl")) names.push("simNameField", "simSendOnceControl", "bindSimSendOnce");
     if (names.includes("onCanFrameBatch")) names.push("applyTraceEntries", "appendTraceEntries");
     if (names.includes("finishStoppingCapture") && !names.includes("plotWindowEnd")) names.push("plotWindowEnd");

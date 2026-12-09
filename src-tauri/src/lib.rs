@@ -253,6 +253,29 @@ fn send_message(cmd: SendMessageCmd, state: State<'_, TauriState>) -> Result<(),
         .send_message(cmd.channel_handle, cmd.message_id, &cmd.signal_values, &cmd.generators, cmd.tx)
 }
 
+#[derive(Serialize)]
+struct EncodedMessage {
+    can_id: u32,
+    is_extended: bool,
+    format: FrameFormat,
+    brs: bool,
+    data: Vec<u8>,
+}
+
+#[tauri::command]
+fn encode_message(cmd: SendMessageCmd, dbc_path: Option<String>, state: State<'_, TauriState>) -> Result<EncodedMessage, String> {
+    let frame = state.can_manager.lock().map_err(|e| e.to_string())?.encode_message(
+        cmd.channel_handle, cmd.message_id, &cmd.signal_values, &cmd.generators, cmd.tx, dbc_path.as_deref(),
+    )?;
+    Ok(EncodedMessage {
+        can_id: frame.can_id,
+        is_extended: frame.is_extended,
+        format: frame.metadata.format,
+        brs: frame.metadata.brs,
+        data: frame.data,
+    })
+}
+
 #[derive(Deserialize)]
 struct SendFrameCmd {
     #[serde(flatten)]
@@ -767,6 +790,7 @@ pub fn run() {
             parse_dbc,
             created_channels,
             send_message,
+            encode_message,
             send_frame,
             add_periodic_frame,
             add_periodic_message,

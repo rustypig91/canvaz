@@ -3030,9 +3030,10 @@ function setupViewInteractions(doc: Document) {
     doc.addEventListener("click", () => { if (ctxMenu) { ctxMenu.remove(); ctxMenu = null; } });
     doc.addEventListener("keydown", (e) => { if (e.key === "Escape" && ctxMenu) { ctxMenu.remove(); ctxMenu = null; } });
     const textFields = "textarea, input:not([type]), input:is([type=text], [type=search], [type=number], [type=password], [type=email], [type=tel], [type=url])";
-    const nonTextStops = `:is(a[href], area[href], button, select, summary, input, iframe, audio[controls], video[controls], [contenteditable]:not([contenteditable=false]), [tabindex]):not(:is(${textFields}))`;
+    const tabStops = `${textFields}, .sim-convert`;
+    const nonTextStops = `:is(a[href], area[href], button, select, summary, input, iframe, audio[controls], video[controls], [contenteditable]:not([contenteditable=false]), [tabindex]):not(:is(${tabStops}))`;
     const removeTabStop = (element: Element) => {
-        if (element.closest("#tab-diagnostics")) return;
+        if (element.closest("#tab-diagnostics, #dialog-confirm")) return;
         if (element.getAttribute("tabindex") !== "-1") element.setAttribute("tabindex", "-1");
     };
     doc.querySelectorAll(nonTextStops).forEach(removeTabStop);
@@ -3056,12 +3057,12 @@ function setupViewInteractions(doc: Document) {
         attributeFilter: ["tabindex", "href", "controls", "contenteditable"],
     });
 
-    function tabToTextField(backward: boolean) {
+    function focusNextTabStop(backward: boolean) {
         const active = doc.activeElement;
         const modals = doc.querySelectorAll("dialog:modal");
         const scope = active?.closest("dialog:modal") ?? modals[modals.length - 1] ?? doc;
-        const fields = Array.from(scope.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(textFields)).filter(field =>
-            field.tabIndex >= 0 && !field.readOnly && !field.matches(":disabled") && !field.closest("[inert]")
+        const fields = Array.from(scope.querySelectorAll<HTMLElement>(tabStops)).filter(field =>
+            field.tabIndex >= 0 && !field.matches("[readonly], :disabled") && !field.closest("[inert]")
             && field.getClientRects().length > 0 && field.checkVisibility?.() !== false
             && doc.defaultView!.getComputedStyle(field).visibility === "visible",
         );
@@ -3075,10 +3076,10 @@ function setupViewInteractions(doc: Document) {
     doc.defaultView!.addEventListener("keydown", event => {
         if (event.defaultPrevented || event.isComposing) return;
         if ((event.key === "Tab" || event.code === "Tab") && !event.altKey && !event.ctrlKey && !event.metaKey) {
-            if (doc.activeElement?.closest("#tab-diagnostics, #view-diagnostics[aria-selected=true]")
+            if (doc.activeElement?.closest("#tab-diagnostics, #view-diagnostics[aria-selected=true], #dialog-confirm")
                 || doc.querySelector("#tab-diagnostics dialog:modal")) return;
             event.preventDefault();
-            tabToTextField(event.shiftKey);
+            focusNextTabStop(event.shiftKey);
             return;
         }
         if (!/^(Arrow(Up|Down|Left|Right)|Home|End|PageUp|PageDown)$/.test(event.key)) return;
@@ -3545,6 +3546,7 @@ interface SimRawEntry {
 type SimEntry = SimMessageEntry | SimRawEntry;
 
 const simEntries = new Map<string, SimEntry>();
+const convertingSimMessages = new WeakSet<SimMessageEntry>();
 const quickSendRows = new Map<string, HTMLElement>();
 interface SimSendFeedback {
     pending: boolean;
@@ -3620,7 +3622,7 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
         const muxRaw0 = currentMuxRaw();
         el.innerHTML = `
       <div class="sim-group-header toolbar">
-        <span class="sim-kind-badge kind-msg">MSG</span>
+        <button type="button" class="sim-kind-badge kind-msg sim-convert" aria-label="Convert to Raw">MSG</button>
         <span class="sim-msg-name">${escapeHtml(entry.messageName)}</span>
         <span class="label-muted sim-msg-id">${idHex}</span>
         <span class="ch-badge">${escapeHtml(channelName(entry.channel))}</span>
@@ -3689,6 +3691,9 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
         }).join("")}
       </div>`;
 
+        el.querySelector(".sim-convert")!.addEventListener("click", () => {
+            void convertSimMessage(key, entry, el.ownerDocument);
+        });
         el.querySelector<HTMLInputElement>(".sim-period")!.addEventListener("input", async (e) => {
             entry.periodMs = parseInt((e.target as HTMLInputElement).value) || 100;
             scheduleAutoSave("sim period changed");
@@ -4145,6 +4150,15 @@ function canRegisterSim(entry: SimEntry): boolean {
     return appRunning && !!channel?.open && !channel.config.listen_only && !simFormatError(entry, channel.config.mode);
 }
 
+function simConversionError(entry: SimMessageEntry): string {
+    if (entry.running || entry.periodicHandle !== null || entry.pendingStarts || entry.pendingStops) {
+        return "Stop periodic transmission before converting to raw";
+    }
+    const channel = channels.get(entry.channel);
+    if (!channel?.dbc || (!channel.open && !channel.config.dbc_path)) return "Load the DBC before converting to raw";
+    return simFormatError(entry, "fd");
+}
+
 // Use the same confirmed registration as the footer, including while removal is pending.
 function simEntryStatus(entry: SimEntry) {
     const ch = channels.get(entry.channel);
@@ -4212,6 +4226,12 @@ function updateSimEntryStatus(el: HTMLElement, entry: SimEntry) {
     send.disabled = state.sendDisabled;
     send.title = state.reason || "Send one frame";
     el.querySelector<HTMLButtonElement>(".sim-remove")!.disabled = !!(entry.pendingStarts || entry.pendingStops);
+    if (entry.kind === "message") {
+        const convert = el.querySelector<HTMLButtonElement>(".sim-convert")!;
+        const reason = convertingSimMessages.has(entry) ? "Converting to raw…" : simConversionError(entry);
+        convert.disabled = !!reason;
+        convert.title = reason || "Convert to Raw";
+    }
 }
 
 // Footer indicator: how many periodic transmissions are actively registered
@@ -4292,6 +4312,61 @@ function addRawFrame() {
     scheduleAutoSave("sim raw entry added");
 }
 
+function simMessageCommand(entry: SimMessageEntry) {
+    return {
+        format: entry.format, brs: entry.brs, channel_handle: entry.channel, message_id: entry.messageId,
+        signal_values: simSignalValues(entry), generators: simGenerators(entry),
+    };
+}
+
+async function convertSimMessage(key: string, entry: SimMessageEntry, owner: Document) {
+    if (convertingSimMessages.has(entry) || simConversionError(entry)) return;
+    if (!await showConfirm(
+        "Convert this message to a raw frame? This is irreversible. The signal settings and generators will be replaced with fixed bytes.",
+        "Yes", "No", owner,
+    )) return;
+    if (simEntries.get(key) !== entry || convertingSimMessages.has(entry) || simConversionError(entry)) return;
+
+    const channel = channels.get(entry.channel)!;
+    const dbc = channel.dbc;
+    const dbcPath = channel.open ? null : channel.config.dbc_path;
+    const cmd = simMessageCommand(entry);
+    const encodedSettings = JSON.stringify(cmd);
+    convertingSimMessages.add(entry);
+    updateSimTxStatus();
+    try {
+        const frame = await invoke<{
+            can_id: number; is_extended: boolean; format: FrameFormat; brs: boolean; data: number[];
+        }>("encode_message", { cmd, dbcPath });
+        if (simEntries.get(key) !== entry) return;
+        if (simConversionError(entry) || channels.get(entry.channel) !== channel || channel.dbc !== dbc
+            || (channel.open ? null : channel.config.dbc_path) !== dbcPath
+            || JSON.stringify(simMessageCommand(entry)) !== encodedSettings) {
+            log("warn", "Transmit settings changed during conversion. Try converting again.");
+            return;
+        }
+
+        const raw: SimRawEntry = {
+            kind: "raw", name: entry.name ?? entry.messageName, channel: entry.channel,
+            canId: frame.can_id, isExtended: frame.is_extended, format: frame.format, brs: frame.brs,
+            dlc: frame.data.length,
+            data: Array.from({ length: frame.format === "fd" ? 64 : 8 }, (_, i) => frame.data[i] ?? 0),
+            periodMs: entry.periodMs, running: false, periodicHandle: null,
+        };
+        simEntries.set(key, raw);
+        const replacement = createSimEntryEl(key, raw);
+        viewQuery(`[data-sim-key="${key}"]`)?.replaceWith(replacement);
+        replacement.querySelector<HTMLInputElement>(".sim-canid-input")!.focus();
+        updateSignalHighlights();
+        scheduleAutoSave("sim message converted to raw");
+    } catch (e) {
+        log("error", `Could not convert message to raw: ${e}`);
+    } finally {
+        convertingSimMessages.delete(entry);
+        updateSimTxStatus();
+    }
+}
+
 function duplicateSimEntry(entry: SimEntry) {
     const { running, periodicHandle, operation, pendingStarts, pendingStops, txError, ...config } = entry;
     const key = config.kind === "message" ? `msg::${++msgEntryCounter}` : `raw::${++rawEntryCounter}`;
@@ -4338,7 +4413,7 @@ async function sendSimOnce(key: string): Promise<string> {
     }
     try {
         if (entry.kind === "message") {
-            await invoke("send_message", { cmd: { format: entry.format, brs: entry.brs, channel_handle: entry.channel, message_id: entry.messageId, signal_values: simSignalValues(entry), generators: simGenerators(entry) } });
+            await invoke("send_message", { cmd: simMessageCommand(entry) });
         } else {
             await invoke("send_frame", { cmd: { format: entry.format, brs: entry.brs, channel_handle: entry.channel, can_id: entry.canId, data: entry.data.slice(0, entry.dlc), is_extended: entry.isExtended } });
         }
@@ -5285,26 +5360,31 @@ async function finishStoppingCapture() {
     log("info", "Stopped");
 }
 
-function showConfirm(message: string, actionLabel: string): Promise<boolean> {
+function showConfirm(message: string, actionLabel: string, cancelLabel = "Cancel", owner = document): Promise<boolean> {
     return new Promise((resolve) => {
-        const dialog = document.getElementById("dialog-confirm") as HTMLDialogElement;
+        const mainDialog = document.getElementById("dialog-confirm") as HTMLDialogElement;
         // Global shortcuts can request another confirmation while this one is open.
         // Keep the visible prompt tied to exactly one pending action.
-        if (dialog.open) {
+        if (mainDialog.open || (owner !== document && owner.getElementById("dialog-confirm"))) {
             resolve(false);
             return;
         }
-        document.getElementById("dialog-confirm-msg")!.textContent = message;
+        const detached = owner !== document;
+        const dialog = detached ? owner.body.appendChild(mainDialog.cloneNode(true) as HTMLDialogElement) : mainDialog;
+        owner.getElementById("dialog-confirm-msg")!.textContent = message;
 
-        const ok = document.getElementById("btn-confirm-ok")!;
-        const cancel = document.getElementById("btn-confirm-cancel")!;
+        const ok = owner.getElementById("btn-confirm-ok")!;
+        const cancel = owner.getElementById("btn-confirm-cancel")!;
         ok.textContent = actionLabel;
+        cancel.textContent = cancelLabel;
 
         const done = (result: boolean) => {
             ok.removeEventListener("click", onOk);
             cancel.removeEventListener("click", onCancel);
             dialog.removeEventListener("cancel", onCancel);
+            if (detached) owner.defaultView?.removeEventListener("pagehide", onCancel);
             dialog.close();
+            if (detached) dialog.remove();
             resolve(result);
         };
         const onOk = () => done(true);
@@ -5316,6 +5396,7 @@ function showConfirm(message: string, actionLabel: string): Promise<boolean> {
         ok.addEventListener("click", onOk);
         cancel.addEventListener("click", onCancel);
         dialog.addEventListener("cancel", onCancel); // Escape key
+        if (detached) owner.defaultView?.addEventListener("pagehide", onCancel);
         dialog.showModal();
         cancel.focus();
     });

@@ -6,12 +6,12 @@ import vm from "node:vm";
 import ts from "typescript";
 
 const source = ts.createSourceFile("main.ts", readFileSync(new URL("../src/main.ts", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
-const names = ["simEntryStatus", "simFormatError", "canRegisterSim", "updateSimEntryStatus", "updateSimTxStatus", "queueSimOperation",
+const names = ["simEntryStatus", "simFormatError", "simConversionError", "canRegisterSim", "updateSimEntryStatus", "updateSimTxStatus", "queueSimOperation",
     "startSim", "stopSim", "openConfiguredChannels", "startApp", "finishStartingCapture", "stopApp", "finishStoppingCapture", "plotWindowEnd",
     "onChannelError", "closeFailedChannel", "openChannelByHandle", "rebindChannelPlots",
     "scheduleChannelRecovery", "attemptChannelRecovery", "recoverChannel", "reconcileSimMessages", "restoreProjectEntries", "simMessageSettings", "defaultSimFormat", "restoreSimMessageTransmission"];
 const declarations = source.statements.filter(n => (ts.isFunctionDeclaration(n) && names.includes(n.name?.text))
-    || (ts.isVariableStatement(n) && n.declarationList.declarations.some(d => d.name.getText(source) === "FD_LENGTHS")));
+    || (ts.isVariableStatement(n) && n.declarationList.declarations.some(d => ["FD_LENGTHS", "convertingSimMessages"].includes(d.name.getText(source)))));
 const code = ts.transpileModule(declarations.map(n => n.getText(source)).join("\n"), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
 }).outputText;
@@ -26,7 +26,7 @@ function harness(kind = "raw", invoke = async () => 42) {
         config: { listen_only: false }, open: true, available: true };
     const timers = new Map();
     let timerId = 0;
-    const controls = Object.fromEntries([".sim-state", ".sim-toggle", ".sim-send-once", ".sim-remove"].map(key => [key, element()]));
+    const controls = Object.fromEntries([".sim-state", ".sim-toggle", ".sim-send-once", ".sim-remove", ".sim-convert"].map(key => [key, element()]));
     const footer = element(), count = element();
     const row = { querySelector: selector => controls[selector] };
     const ctx = vm.createContext({

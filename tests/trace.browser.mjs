@@ -30,6 +30,7 @@ try {
         let sequence = 0;
         let history = [];
         window.transmissions = [];
+        window.messageEncodes = [];
         window.backendResets = 0;
         window.traceHistoryLoads = 0;
         window.webviewZooms = {};
@@ -82,6 +83,13 @@ try {
                     case "load_project": return JSON.parse(sessionStorage.getItem(args.path)) ??
                         { channels: [{ name: "vcan0", backend: "socketcan", dbc_path: "mock.dbc" }],
                             plot_panes: [], trace_filters: { max_rows: 10000 } };
+                    case "encode_message": {
+                        window.messageEncodes.push(args);
+                        if (window.failEncode) throw new Error("DBC no longer available");
+                        const speed = args.cmd.signal_values.Speed;
+                        return { can_id: args.cmd.message_id, is_extended: false, format: "classical",
+                            brs: false, data: [speed & 0xFF, speed >> 8, 0, 0, 0, 0, 0, 0] };
+                    }
                     case "send_message": case "send_frame": case "add_periodic_message": case "add_periodic_frame":
                         window.transmissions.push([command, args.cmd]);
                         if (window.deferSend) {
@@ -870,6 +878,68 @@ try {
     await page.getByRole("tab", { name: "Trace", exact: true }).waitFor();
     assert.deepEqual(await page.getByRole("tab").allTextContents(), ["Trace", "Diagnostics", "Plot", "Transmit"],
         "tabs from a collapsed left split retain their order even when closed in reverse");
+
+    await page.getByRole("tab", { name: "Transmit", exact: true }).click();
+    await run.getByText("Stop", { exact: true }).waitFor();
+    await run.click();
+    await page.locator('#dbc-tree [data-message-id="288"] > summary').dblclick();
+    const sourceMessage = messageEntries.last();
+    const conversionKey = await sourceMessage.getAttribute("data-sim-key");
+    const conversionRow = page.locator(`[data-sim-key="${conversionKey}"]`);
+    const convert = conversionRow.getByRole("button", { name: "Convert to Raw" });
+    await conversionRow.getByRole("textbox", { name: "Name", exact: true }).fill("Conversion check");
+    const period = conversionRow.getByRole("spinbutton", { name: "Transmission period in milliseconds" });
+    await period.fill("250");
+    await conversionRow.getByRole("spinbutton", { name: "Speed: Physical signal value" }).fill("4660");
+    await conversionRow.getByRole("button", { name: "Arm", exact: true }).click();
+    assert.equal(await convert.isDisabled(), true);
+    await conversionRow.getByRole("button", { name: "Disarm", exact: true }).click();
+    const sendsBeforeConversion = await page.evaluate(() => window.transmissions.length);
+    await convert.press("Enter");
+    const confirmation = page.getByRole("dialog", { name: "Confirm action" });
+    await confirmation.getByText(/irreversible/).waitFor();
+    const no = confirmation.getByRole("button", { name: "No", exact: true });
+    const yes = confirmation.getByRole("button", { name: "Yes", exact: true });
+    assert.equal(await no.evaluate(button => button === document.activeElement), true);
+    await no.click();
+    assert.equal(await convert.isVisible(), true);
+    assert.deepEqual(await page.evaluate(() => window.messageEncodes), []);
+
+    await page.evaluate(() => { window.failEncode = true; });
+    await convert.click();
+    await yes.click();
+    await page.waitForFunction(() => window.messageEncodes.length === 1);
+    await convert.waitFor();
+    await page.evaluate(() => { window.failEncode = false; });
+    await convert.click();
+    await page.keyboard.press("Tab");
+    assert.equal(await yes.evaluate(button => button === document.activeElement), true);
+    await page.keyboard.press("Enter");
+    await conversionRow.getByText("RAW", { exact: true }).waitFor();
+    assert.equal(await conversionRow.getByRole("textbox", { name: "CAN ID in hexadecimal" }).inputValue(), "120");
+    assert.equal(await conversionRow.getByRole("combobox", { name: "Data length" }).inputValue(), "8");
+    assert.equal(await period.inputValue(), "250");
+    assert.equal(await conversionRow.getByRole("textbox", { name: "Data byte 1 in hexadecimal" }).inputValue(), "34");
+    assert.equal(await conversionRow.getByRole("textbox", { name: "Data byte 2 in hexadecimal" }).inputValue(), "12");
+    assert.deepEqual(await page.evaluate(() => window.messageEncodes.at(-1)), {
+        cmd: { format: "classical", brs: false, channel_handle: 1, message_id: 0x120,
+            signal_values: { Speed: 4660 }, generators: {} },
+        dbcPath: "mock.dbc",
+    });
+    assert.equal(await page.evaluate(() => window.transmissions.length), sendsBeforeConversion);
+    await page.waitForFunction(() => {
+        const saved = JSON.parse(sessionStorage.getItem("/mock/last-session.canvaz"));
+        return saved?.simulate_raw_frames.some(frame => frame.name === "Conversion check")
+            && saved.simulate_messages.every(message => message.name !== "Conversion check");
+    });
+    await page.reload();
+    await run.getByText("Stop", { exact: true }).waitFor();
+    await page.getByRole("tab", { name: "Transmit", exact: true }).click();
+    const reopenedRaw = page.locator(".sim-group").filter({ has: page.getByText("RAW", { exact: true }) });
+    const reopenedNames = await reopenedRaw.locator(".sim-name").evaluateAll(inputs => inputs.map(input => input.value));
+    const reopenedIndex = reopenedNames.indexOf("Conversion check");
+    assert.ok(reopenedIndex >= 0);
+    assert.equal(await reopenedRaw.nth(reopenedIndex).getByRole("textbox", { name: "Data byte 1 in hexadecimal" }).inputValue(), "34");
 
     assert.deepEqual(errors, []);
     console.log("Quick Send, drag feedback, split resizing, context-menu detach, detached view state, and layout reset passed.");

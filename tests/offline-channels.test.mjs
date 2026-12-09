@@ -10,7 +10,7 @@ import ts from "typescript";
 const source = ts.createSourceFile("main.ts", readFileSync(new URL("../src/main.ts", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
 function harness(names, globals) {
     names = [...new Set([...names, "savedDbcMessage", "dbcMessageId", "simMessageSettings", "defaultSimFormat", "restoreSimMessageTransmission"])];
-    if (names.includes("sendSimOnce")) names.push("simEntryStatus");
+    if (names.includes("sendSimOnce")) names.push("simEntryStatus", "simMessageCommand");
     const functions = source.statements.filter(n => ts.isFunctionDeclaration(n) && names.includes(n.name?.text));
     assert.equal(functions.length, names.length);
     const constants = source.statements.filter(n => ts.isVariableStatement(n)

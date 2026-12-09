@@ -1118,12 +1118,25 @@ impl CanManager {
     ) -> Result<(), String> {
         self.ensure_not_listen_only(handle)?;
         let (backend_name, hw_index) = self.backend_index(handle)?;
-        let (mut frame, source) = self.message_payload(handle, msg_id, signal_values, generators, tx)?;
+        let frame = self.encode_message(handle, msg_id, signal_values, generators, tx, None)?;
+        self.cans.get(&backend_name).ok_or("Backend not found")?.send_once(hw_index, frame)
+    }
+
+    pub fn encode_message(
+        &self,
+        handle: u32,
+        msg_id: u32,
+        signal_values: &HashMap<String, f64>,
+        generators: &HashMap<String, SignalGen>,
+        tx: TxFormat,
+        dbc_path: Option<&str>,
+    ) -> Result<CanFrame, String> {
+        let (mut frame, source) = self.message_payload(handle, msg_id, signal_values, generators, tx, dbc_path)?;
         // Evaluate generators once at t=0 for checksums and counters.
         if let Some(mut source) = source {
             frame.data = source();
         }
-        self.cans.get(&backend_name).ok_or("Backend not found")?.send_once(hw_index, frame)
+        Ok(frame)
     }
 
     pub fn add_periodic_frame(&self, handle: u32, frame: CanFrame, period_ms: u64) -> Result<u64, String> {
@@ -1168,10 +1181,15 @@ impl CanManager {
         signal_values: &HashMap<String, f64>,
         generators: &HashMap<String, SignalGen>,
         tx: TxFormat,
+        dbc_path: Option<&str>,
     ) -> Result<(CanFrame, Option<FrameDataSource>), String> {
-        let dbc = self.shared.lock().map_err(|_| "Lock poisoned".to_string())?
-            .channels.get(&handle).and_then(|channel| channel.dbc.clone())
-            .ok_or("No DBC loaded for this channel")?;
+        let dbc = if let Some(path) = dbc_path {
+            Arc::new(ParsedDbc::new(path)?)
+        } else {
+            self.shared.lock().map_err(|_| "Lock poisoned".to_string())?
+                .channels.get(&handle).and_then(|channel| channel.dbc.clone())
+                .ok_or("No DBC loaded for this channel")?
+        };
         let msg = dbc.messages.get(&msg_id).ok_or_else(|| format!("Message 0x{msg_id:X} not in DBC"))?;
         encode_dbc_transmission(msg, signal_values, generators, tx)
     }
@@ -1187,7 +1205,7 @@ impl CanManager {
     ) -> Result<u64, String> {
         self.ensure_not_listen_only(handle)?;
         let (backend_name, hw_index) = self.backend_index(handle)?;
-        let (frame, source) = self.message_payload(handle, msg_id, signal_values, generators, tx)?;
+        let (frame, source) = self.message_payload(handle, msg_id, signal_values, generators, tx, None)?;
         self.cans.get(&backend_name).ok_or("Backend not found")?.add_periodic(hw_index, frame, period_ms, source)
     }
 
@@ -1203,7 +1221,7 @@ impl CanManager {
     ) -> Result<(), String> {
         self.ensure_not_listen_only(handle)?;
         let (backend_name, hw_index) = self.backend_index(handle)?;
-        let (frame, source) = self.message_payload(handle, msg_id, signal_values, generators, tx)?;
+        let (frame, source) = self.message_payload(handle, msg_id, signal_values, generators, tx, None)?;
         let replacement = FrameUpdate {
             data: frame.data,
             can_id: Some(frame.can_id),

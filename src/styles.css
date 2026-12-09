@@ -1152,6 +1152,9 @@ body.resizing {
   flex-shrink: 0;
 }
 .sim-kind-badge.kind-msg { background: rgba(59,130,246,0.2); color: var(--accent-text); }
+.sim-convert { border: 0; font-family: inherit; }
+.sim-convert:enabled { cursor: pointer; }
+.sim-kind-badge.sim-convert:enabled:hover { background: rgba(59,130,246,0.35); }
 .sim-kind-badge.kind-raw { background: rgba(249,115,22,0.2); color: var(--simulate-text); }
 
 .sim-msg-name { font-weight: 600; font-size: 12px; }
