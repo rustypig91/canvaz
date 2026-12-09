@@ -3030,10 +3030,9 @@ function setupViewInteractions(doc: Document) {
     doc.addEventListener("click", () => { if (ctxMenu) { ctxMenu.remove(); ctxMenu = null; } });
     doc.addEventListener("keydown", (e) => { if (e.key === "Escape" && ctxMenu) { ctxMenu.remove(); ctxMenu = null; } });
     const textFields = "textarea, input:not([type]), input:is([type=text], [type=search], [type=number], [type=password], [type=email], [type=tel], [type=url])";
-    const buttons = "button, input:is([type=button], [type=submit], [type=reset], [type=image]), [role=button]";
     const nonTextStops = `:is(a[href], area[href], button, select, summary, input, iframe, audio[controls], video[controls], [contenteditable]:not([contenteditable=false]), [tabindex]):not(:is(${textFields}))`;
     const removeTabStop = (element: Element) => {
-        if (element.closest("#tab-diagnostics") && !element.matches(buttons)) return;
+        if (element.closest("#tab-diagnostics")) return;
         if (element.getAttribute("tabindex") !== "-1") element.setAttribute("tabindex", "-1");
     };
     doc.querySelectorAll(nonTextStops).forEach(removeTabStop);

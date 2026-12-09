@@ -620,12 +620,15 @@ try {
     const targetDialog = diagnostics.getByRole("dialog", { name: "Add UDS target" });
     await targetDialog.waitFor();
     await diagnostics.locator("#uds-request-id").fill("120");
-    assert.deepEqual(await targetDialog.getByRole("button").evaluateAll(buttons => buttons.map(button => button.tabIndex)), [-1, -1]);
+    assert.deepEqual(await targetDialog.getByRole("button").evaluateAll(buttons => buttons.map(button => button.tabIndex)), [0, 0]);
     await diagnostics.keyboard.press("Shift+Tab");
     assert.equal(await diagnostics.evaluate(() => document.activeElement?.id), "uds-channel");
     await diagnostics.keyboard.press("Tab");
     assert.equal(await diagnostics.evaluate(() => document.activeElement?.id), "uds-request-id");
-    await targetDialog.getByRole("button", { name: "Cancel" }).click();
+    await targetDialog.getByRole("button", { name: "Save target" }).focus();
+    await diagnostics.keyboard.press("Tab");
+    assert.equal(await diagnostics.evaluate(() => document.activeElement?.id), "uds-cancel-edit");
+    await diagnostics.keyboard.press("Enter");
     await diagnostics.close();
     assert.equal(await page.locator("#uds-request-id").inputValue(), "");
     assert.equal(await page.getByRole("separator", { name: "Resize tab groups" }).count(), 0);

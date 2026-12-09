@@ -95,9 +95,10 @@ try {
                             return 11;
                         }
                         if (args.read.service === "custom") {
+                            const reply = args.read.payload[0] === 0x3e ? [0x7e, 0] : [0xab, 0x42];
                             network.reads = [{
                                 id: 13, target: args.id, channel: 1, instance: 1, read: args.read, requested: args.read.payload,
-                                status: "positive", done: true, sent: true, reply: [0xab, 0x42], detail: null, decoded: null,
+                                status: "positive", done: true, sent: true, reply, detail: null, decoded: null,
                             }];
                             return 13;
                         }
@@ -180,9 +181,13 @@ try {
     assert.equal(await targetPicker.inputValue(), "0");
     await page.locator("#uds-read-service").focus();
     await page.keyboard.press("Shift+Tab");
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "uds-remove-target");
+    await page.keyboard.press("Shift+Tab");
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "uds-edit-target");
+    await page.keyboard.press("Shift+Tab");
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "uds-add-target");
+    await page.keyboard.press("Shift+Tab");
     assert.equal(await page.evaluate(() => document.activeElement?.id), "uds-read-target");
-    await page.keyboard.press("Tab");
-    assert.equal(await page.evaluate(() => document.activeElement?.id), "uds-read-service");
     assert.equal(await page.evaluate(() => window.testUds.calls.filter(([cmd]) => cmd === "uds_read").length), 0);
     const editTarget = page.getByRole("button", { name: "Edit target…" });
     await editTarget.focus();
@@ -392,7 +397,10 @@ try {
         { service: "did", did: 0xf190 });
     assert.equal(await requestDialog.isVisible(), false);
     assert.equal(await editRequest.isDisabled(), true);
-    await addRequest.click();
+    await page.locator("#uds-did").focus();
+    await page.keyboard.press("Tab");
+    assert.equal(await page.evaluate(() => document.activeElement.id), "uds-add-request");
+    await page.keyboard.press("Enter");
     await page.getByRole("dialog", { name: "Add custom request" }).waitFor();
     await page.keyboard.press("Tab");
     assert.equal(await page.evaluate(() => document.activeElement.textContent), "Build request from fields");
@@ -406,9 +414,11 @@ try {
     assert.equal(await page.locator("#uds-custom-sid").evaluate(input => getComputedStyle(input).outlineStyle), "solid");
     await page.locator("#uds-custom-data").focus();
     await page.keyboard.press("Tab");
+    assert.equal(await page.evaluate(() => document.activeElement.id), "uds-build-request");
+    await page.keyboard.press("Tab");
     assert.equal(await page.evaluate(() => document.activeElement.id), "uds-custom-payload");
     await page.keyboard.press("Shift+Tab");
-    assert.equal(await page.evaluate(() => document.activeElement.id), "uds-custom-data");
+    assert.equal(await page.evaluate(() => document.activeElement.id), "uds-build-request");
     await page.locator("#uds-custom-sid").fill("B2");
     await page.locator("#uds-custom-subfunction").fill("01");
     await page.locator("#uds-custom-dids").fill("F18C, F190");
@@ -449,11 +459,25 @@ try {
     await page.locator("#uds-custom-payload").fill("00");
     await page.keyboard.press("Escape");
     assert.equal(await requestDialog.isVisible(), false);
-    await sendRead.click();
+    await page.keyboard.press("Tab");
+    assert.equal(await page.evaluate(() => document.activeElement.id), "uds-remove-request");
+    await page.keyboard.press("Tab");
+    assert.equal(await page.evaluate(() => document.activeElement.id), "uds-send");
+    await page.keyboard.press("Enter");
     await page.getByText("Reply AB 42", { exact: true }).waitFor();
     const sent = await page.evaluate(() => window.testUds.calls.findLast(([command]) => command === "uds_read")[1].read);
     assert.deepEqual(sent, { service: "custom", payload: [0xb2, 1, 0xf1, 0x8c, 0xf1, 0x90, 0xaa, 0xbb, 0xcc, 0],
         response_prefix: [0xab], send_only: false });
+    await addRequest.click();
+    await page.locator("#uds-template-name").fill("Tester Present");
+    await page.locator("#uds-custom-payload").fill("3E 00");
+    await requestDialog.getByRole("button", { name: "Save request" }).click();
+    await requestDialog.waitFor({ state: "hidden" });
+    await sendRead.click();
+    await page.getByText("Reply 7E 00", { exact: true }).waitFor();
+    assert.deepEqual(await page.evaluate(() => window.testUds.calls.findLast(([command]) => command === "uds_read")[1].read),
+        { service: "custom", payload: [0x3e, 0], response_prefix: [], send_only: false });
+    await serviceDropdown.selectOption({ label: "ECU version query" });
     await addRequest.click();
     await page.evaluate(async () => {
         sessionStorage.setItem("test-handle", "7");

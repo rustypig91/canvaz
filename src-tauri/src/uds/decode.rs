@@ -54,6 +54,14 @@ impl Read {
         if prefix.starts_with(&[0x7f]) {
             return self.is_negative(prefix);
         }
+        if let Self::Custom { payload, response_prefix, .. } = self {
+            if let ([0x3d, parameters @ ..], [0x7d, echo @ ..]) = (payload.as_slice(), prefix) {
+                if response_prefix.is_empty() {
+                    return write_memory_echo(parameters)
+                        .is_some_and(|expected| length == expected.len() + 1 && expected.starts_with(echo));
+                }
+            }
+        }
         self.identifies(prefix)
             || matches!(self, Self::Did { did } if length > 4095 && prefix == [0x62, (did >> 8) as u8])
             || self.custom_response_prefix().is_some_and(|expected| length >= expected.len() && expected.starts_with(prefix))
@@ -299,6 +307,16 @@ pub(super) fn suppresses_positive_response(request: &[u8]) -> bool {
     matches!(request, [sid, sub, ..] if has_echoed_subfunction(*sid) && sub & 0x80 != 0)
 }
 
+fn write_memory_echo(parameters: &[u8]) -> Option<&[u8]> {
+    let &format = parameters.first()?;
+    let address_bytes = usize::from(format & 0x0f);
+    let size_bytes = usize::from(format >> 4);
+    if address_bytes == 0 || size_bytes == 0 {
+        return None;
+    }
+    parameters.get(..1 + address_bytes + size_bytes)
+}
+
 pub(super) fn relates(request: &[u8], reply: &[u8]) -> bool {
     let Some((&sid, parameters)) = request.split_first() else { return false };
     if !matches_service(sid, reply) {
@@ -319,12 +337,7 @@ pub(super) fn relates(request: &[u8], reply: &[u8]) -> bool {
         0x31 => matches!((parameters, echo), ([sub, high, low, ..], [echo_sub, echo_high, echo_low, ..])
             if sub & 0x7f == *echo_sub && high == echo_high && low == echo_low),
         0x36 | 0x38 => parameters.first().is_some_and(|value| echo.first() == Some(value)),
-        0x3d => {
-            let Some(&format) = parameters.first() else { return false };
-            let address_bytes = usize::from(format & 0x0f);
-            let size_bytes = usize::from(format >> 4);
-            address_bytes > 0 && size_bytes > 0 && parameters.get(..1 + address_bytes + size_bytes) == Some(echo)
-        }
+        0x3d => write_memory_echo(parameters) == Some(echo),
         sid if has_echoed_subfunction(sid) => {
             matches!((parameters.first(), echo.first()), (Some(sub), Some(echo_sub)) if sub & 0x7f == *echo_sub)
         }

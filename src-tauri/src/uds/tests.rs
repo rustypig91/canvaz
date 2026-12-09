@@ -246,6 +246,44 @@ fn raw_request_matches_the_standard_session_control_echo() {
 }
 
 #[test]
+fn standard_reply_with_a_segmented_exact_echo_matches_after_reassembly() {
+    let clock = Clock::new();
+    let target = config(1, FrameFormat::Classical, false);
+    let live = LiveChannel::new(settings(false));
+    let request = Read::Custom {
+        payload: vec![0x3d, 0x24, 0x11, 0x22, 0x33, 0x44, 0, 1, 0x5a],
+        response_prefix: Vec::new(),
+        send_only: false,
+    };
+    let mut tx = Transaction::new(1, 1, target, live, request, clock.at(0));
+    let first = tx.take_dispatch().unwrap();
+    assert!(first.ticket.begin(clock.at(1)));
+    first.ticket.complete(clock.at(2), Ok(()));
+    receive(&mut tx, &clock, 3, &[0x30, 0, 0]);
+    let last = tx.take_dispatch().unwrap();
+    assert!(last.ticket.begin(clock.at(4)));
+    last.ticket.complete(clock.at(5), Ok(()));
+
+    receive(&mut tx, &clock, 6, &[0x10, 9, 0x7d, 0x24, 0x11, 0x22, 0x33, 0x44]);
+    receive(&mut tx, &clock, 7, &[0x10, 8, 0x7d, 0x24, 0x11, 0x22, 0x33, 0x45]);
+    assert!(tx.take_dispatch().is_none());
+
+    for (at, size) in [(8, 2), (12, 1)] {
+        receive(&mut tx, &clock, at, &[0x10, 8, 0x7d, 0x24, 0x11, 0x22, 0x33, 0x44]);
+        let flow = tx.take_dispatch().expect("send Flow Control for the matching First Frame");
+        assert_eq!(flow.frame.data, [0x30, 0, 0]);
+        assert!(flow.ticket.begin(clock.at(at + 1)));
+        flow.ticket.complete(clock.at(at + 2), Ok(()));
+        receive(&mut tx, &clock, at + 3, &[0x21, 0, size]);
+        if size == 2 {
+            assert!(tx.view.status == Status::Waiting);
+        }
+    }
+    assert!(tx.view.status == Status::Positive);
+    assert_eq!(tx.view.reply, [0x7d, 0x24, 0x11, 0x22, 0x33, 0x44, 0, 1]);
+}
+
+#[test]
 fn send_only_custom_requests_do_not_leave_the_target_busy() {
     let mut bus = Bus::new();
     let live = LiveChannel::new(settings(false));

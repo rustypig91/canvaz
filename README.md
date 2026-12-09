@@ -9,7 +9,7 @@ Store builds use [separate settings and session data](docs/store-data.md).
 ## Features
 
 - **Trace** — live frame table with frame format and flags, with filtering by channel, CAN ID, message name, byte length, direction, cycle time, and data bytes
-- **Diagnostics → UDS** — monitor live ISO-TP conversations and explicitly read DIDs or DTCs without a DBC
+- **Diagnostics → UDS** — monitor live ISO-TP conversations and test standard or OEM services without a DBC
 - **Plot** — real-time signal plots with zoom, multi-signal panes, and drag-and-drop from the DBC browser
 - **Transmit** — send DBC-defined messages or raw frames once or on a configurable interval
 - **DBC browser** — load a DBC file per channel, browse messages and signals, see live decoded values (including value-table enums) and min/max
@@ -177,9 +177,10 @@ Physical SocketCAN, Kvaser CANlib, and PCAN-Basic adapter testing remains pendin
    Name the request and enter the UDS payload starting with the service ID,
    or build it from fields and copy the bytes into the request. Canvaz adds
    the ISO-TP framing. **Standard UDS reply** matches the positive SID and
-   known echoed fields. **Match a hex prefix** sets the expected positive
-   reply bytes for a service with a different response format.
-   **No reply expected** completes when transmission succeeds.
+   known echoed fields. For example, save `3E 00` as a Tester Present request
+   and look for `7E 00` in the reply. For an OEM service with a different
+   response format, use **Match a hex prefix** and enter the expected reply
+   bytes. **No reply expected** completes when transmission succeeds.
 6. Select a built-in or saved request and choose **Send request**. Each channel
    can run one request at a time. Keep the ID pair exclusive while the
    request is active. UDS has no transaction ID, so another tester or a
