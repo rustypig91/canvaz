@@ -1,44 +1,113 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "service", rename_all = "snake_case")]
 pub(crate) enum Read {
     Did { did: u16 },
     Dtcs { mask: u8 },
+    Custom {
+        #[serde(skip_serializing)]
+        payload: Vec<u8>,
+        #[serde(default)]
+        response_prefix: Vec<u8>,
+        #[serde(default)]
+        send_only: bool,
+    },
 }
 
 impl Read {
-    pub(super) fn payload(self) -> [u8; 3] {
+    pub(super) fn payload(&self) -> Vec<u8> {
         match self {
-            Self::Did { did } => [0x22, (did >> 8) as u8, did as u8],
-            Self::Dtcs { mask } => [0x19, 0x02, mask],
+            Self::Did { did } => vec![0x22, (did >> 8) as u8, *did as u8],
+            Self::Dtcs { mask } => vec![0x19, 0x02, *mask],
+            Self::Custom { payload, .. } => payload.clone(),
         }
     }
 
-    pub(super) fn identifies(self, prefix: &[u8]) -> bool {
-        let payload = self.payload();
-        prefix.starts_with(&[0x7f, payload[0]])
-            || match self {
-                Self::Did { .. } => prefix.starts_with(&[0x62, payload[1], payload[2]]),
-                Self::Dtcs { .. } => prefix.starts_with(&[0x59, payload[1]]),
-            }
+    fn sid(&self) -> u8 {
+        match self {
+            Self::Did { .. } => 0x22,
+            Self::Dtcs { .. } => 0x19,
+            Self::Custom { payload, .. } => payload[0],
+        }
     }
 
-    pub(super) fn reply(self, bytes: &[u8]) -> Result<Decoded, &'static str> {
-        if bytes.starts_with(&[0x7f]) {
+    pub(super) fn identifies(&self, prefix: &[u8]) -> bool {
+        if prefix.starts_with(&[0x7f]) {
+            return self.is_negative(prefix);
+        }
+        match self {
+            Self::Did { did } => prefix.starts_with(&[0x62, (did >> 8) as u8, *did as u8]),
+            Self::Dtcs { .. } => prefix.starts_with(&[0x59, 0x02]),
+            Self::Custom { response_prefix, .. } if !response_prefix.is_empty() => {
+                prefix.starts_with(response_prefix)
+            }
+            Self::Custom { payload, .. } => relates(payload, prefix),
+        }
+    }
+
+    pub(super) fn is_negative(&self, prefix: &[u8]) -> bool {
+        prefix.starts_with(&[0x7f, self.sid()])
+    }
+
+    pub(super) fn identifies_first(&self, prefix: &[u8], length: usize) -> bool {
+        if prefix.starts_with(&[0x7f]) {
+            return self.is_negative(prefix);
+        }
+        if let Self::Custom { payload, response_prefix, .. } = self {
+            if let ([0x3d, parameters @ ..], [0x7d, echo @ ..]) = (payload.as_slice(), prefix) {
+                if response_prefix.is_empty() {
+                    return write_memory_echo(parameters)
+                        .is_some_and(|expected| length == expected.len() + 1 && expected.starts_with(echo));
+                }
+            }
+        }
+        self.identifies(prefix)
+            || matches!(self, Self::Did { did } if length > 4095 && prefix == [0x62, (did >> 8) as u8])
+            || self.custom_response_prefix().is_some_and(|expected| length >= expected.len() && expected.starts_with(prefix))
+            || matches!(self, Self::Custom { response_prefix, .. } if response_prefix.is_empty()
+                && length > 4095 && self.sid().checked_add(0x40) == prefix.first().copied())
+    }
+
+    pub(super) fn custom_response_prefix(&self) -> Option<&[u8]> {
+        match self {
+            Self::Custom { response_prefix, .. } if !response_prefix.is_empty() => Some(response_prefix),
+            _ => None,
+        }
+    }
+
+    pub(super) fn send_only(&self) -> bool {
+        matches!(self, Self::Custom { send_only: true, .. })
+    }
+
+    pub(super) fn validate(&self) -> Result<(), String> {
+        if let Self::Custom { payload, response_prefix, .. } = self {
+            if payload.is_empty() || payload.len() > super::isotp::MAX_PAYLOAD {
+                return Err("Enter a UDS request of 1–65536 bytes, including the service ID".into());
+            }
+            if response_prefix.len() > super::isotp::MAX_PAYLOAD {
+                return Err("Response prefix exceeds 65536 bytes".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn reply(&self, bytes: &[u8]) -> Result<Option<Decoded>, &'static str> {
+        if bytes.starts_with(&[0x7f, self.sid()]) {
             return match bytes {
-                [0x7f, sid, code] if *sid == self.payload()[0] => Ok(Decoded::Negative {
+                [0x7f, _, code] => Ok(Some(Decoded::Negative {
                     code: *code,
                     name: nrc_name(*code),
-                }),
+                })),
                 _ => Err("Invalid UDS negative response length"),
             };
         }
         match (self, bytes) {
-            (Self::Did { did }, [0x62, high, low, data @ ..]) if u16::from_be_bytes([*high, *low]) == did && !data.is_empty() => {
-                Ok(Decoded::DidData { did, data: data.to_vec() })
+            (Self::Did { did }, [0x62, high, low, data @ ..]) if u16::from_be_bytes([*high, *low]) == *did && !data.is_empty() => {
+                Ok(Some(Decoded::DidData { did: *did, data: data.to_vec() }))
             }
-            (Self::Dtcs { .. }, [0x59, 0x02, availability, records @ ..]) if records.len() % 4 == 0 => Ok(dtc_data(*availability, records)),
+            (Self::Dtcs { .. }, [0x59, 0x02, availability, records @ ..]) if records.len() % 4 == 0 => Ok(Some(dtc_data(*availability, records))),
+            (Self::Custom { .. }, _) => Ok(None),
             (Self::Did { .. }, _) => Err("Invalid ReadDataByIdentifier response length"),
             (Self::Dtcs { .. }, _) => Err("Invalid ReadDTCInformation response length"),
         }
@@ -238,6 +307,16 @@ pub(super) fn suppresses_positive_response(request: &[u8]) -> bool {
     matches!(request, [sid, sub, ..] if has_echoed_subfunction(*sid) && sub & 0x80 != 0)
 }
 
+fn write_memory_echo(parameters: &[u8]) -> Option<&[u8]> {
+    let &format = parameters.first()?;
+    let address_bytes = usize::from(format & 0x0f);
+    let size_bytes = usize::from(format >> 4);
+    if address_bytes == 0 || size_bytes == 0 {
+        return None;
+    }
+    parameters.get(..1 + address_bytes + size_bytes)
+}
+
 pub(super) fn relates(request: &[u8], reply: &[u8]) -> bool {
     let Some((&sid, parameters)) = request.split_first() else { return false };
     if !matches_service(sid, reply) {
@@ -258,12 +337,7 @@ pub(super) fn relates(request: &[u8], reply: &[u8]) -> bool {
         0x31 => matches!((parameters, echo), ([sub, high, low, ..], [echo_sub, echo_high, echo_low, ..])
             if sub & 0x7f == *echo_sub && high == echo_high && low == echo_low),
         0x36 | 0x38 => parameters.first().is_some_and(|value| echo.first() == Some(value)),
-        0x3d => {
-            let Some(&format) = parameters.first() else { return false };
-            let address_bytes = usize::from(format & 0x0f);
-            let size_bytes = usize::from(format >> 4);
-            address_bytes > 0 && size_bytes > 0 && parameters.get(..1 + address_bytes + size_bytes) == Some(echo)
-        }
+        0x3d => write_memory_echo(parameters) == Some(echo),
         sid if has_echoed_subfunction(sid) => {
             matches!((parameters.first(), echo.first()), (Some(sub), Some(echo_sub)) if sub & 0x7f == *echo_sub)
         }

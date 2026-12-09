@@ -28,6 +28,7 @@ function harness(saved = {}) {
     const context = vm.createContext({
         interfaceZoomPercent: 100, interfaceZoomQueue: Promise.resolve(), interfaceZoomOverlayTimers: new WeakMap(),
         preferences: {}, preferencesPath: null, preferencesWriteQueue: Promise.resolve(true),
+        flushSessionAutosave: async () => {},
         tabs: { closeAll: async () => {}, setDetachedZoom: async () => {} },
         document: {
             body,

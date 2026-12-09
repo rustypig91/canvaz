@@ -18,6 +18,7 @@ function harness() {
         traceFilterCycleMin: null, traceFilterCycleMax: null, traceFilterData: Array(64).fill(null),
         channelName: h => `Channel ${h}`, fmtId: n => n.toString(16), fmtPgn: String, fmtJ1939Addr: n => n.toString(16),
         syncFilteredHeaders() {}, applyTraceFilter() {},
+        getUdsSettings: () => undefined,
         document: { getElementById: () => null },
     });
     mockViewLookups(context);

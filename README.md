@@ -9,7 +9,7 @@ Store builds use [separate settings and session data](docs/store-data.md).
 ## Features
 
 - **Trace** — live frame table with frame format and flags, with filtering by channel, CAN ID, message name, byte length, direction, cycle time, and data bytes
-- **Diagnostics → UDS** — monitor live ISO-TP conversations and explicitly read DIDs or DTCs without a DBC
+- **Diagnostics → UDS** — monitor live ISO-TP conversations and test standard or OEM services without a DBC
 - **Plot** — real-time signal plots with zoom, multi-signal panes, and drag-and-drop from the DBC browser
 - **Transmit** — send DBC-defined messages or raw frames once or on a configurable interval
 - **DBC browser** — load a DBC file per channel, browse messages and signals, see live decoded values (including value-table enums) and min/max
@@ -144,14 +144,13 @@ Physical SocketCAN, Kvaser CANlib, and PCAN-Basic adapter testing remains pendin
 ## UDS diagnostics without a DBC
 
 1. Add your CAN channel, leave the DBC field empty, and start capture. Open
-   **Diagnostics → UDS** next to Trace. Give the target a name and select its
-   channel, link format, and the tester request and ECU response IDs. The
-   tester sends on the request ID. The ECU sends on the response ID. Obtain
-   the pair from your network configuration or existing tester. You can also
-   right-click raw frames in **Trace** to copy their IDs and widths into the form.
+   **Diagnostics** next to Trace and select **Add target…**. Give the target a
+   name and select its channel, link format, tester request ID, and ECU
+   response ID. The tester sends on the request ID. The ECU sends on the
+   response ID. Obtain the pair from your network configuration or existing tester.
    **Example only:** request `0x7E0`, response `0x7E8`, both 11-bit Classical CAN.
-2. Select **Enable target** and run the existing tester. The monitor observes
-   new frames from multiple targets and channels, including listen-only
+2. Select **Save target**. To monitor an existing tester, run it while capture
+   is active. The monitor observes new frames from multiple targets and channels, including listen-only
    channels. It supports point-to-point ISO-TP with the address entirely in
    the CAN ID, including configured 29-bit normal-fixed pairs. Select
    Classical CAN or CAN FD for each target. Classical targets also work on
@@ -163,20 +162,30 @@ Physical SocketCAN, Kvaser CANlib, and PCAN-Basic adapter testing remains pendin
    incomplete transfers and pairing. A DID response with unknown boundaries
    keeps its original bytes. **Show in Trace** looks up each source frame by
    capture sequence, including frames hidden by the current display filters.
+   For long transfers, up to 1280 source frames are linked.
    Expired frames are counted in the source panel. Trace display pause leaves
-   the monitor and live CSV recording running. Targets live in memory.
+   the monitor and live CSV recording running. Targets and custom requests
+   are saved with the project and restored by session autosave.
    History keeps the latest 256 entries for up to five minutes, including
    after you stop. The raw Trace retention window is configured separately.
-4. To transmit an explicit read, select a Classical CAN target on a live,
-   writable channel. Choose **Read data identifier** and enter one 16-bit
-   DID, or choose **Read DTCs by status mask** and enter an 8-bit mask. The
-   status-bit labels explain each mask bit. Select **Send read** to start.
-   Results show the requested value, raw response, and decoded fields,
-   including a valid empty DTC list. A channel can run one read at a time.
-   Keep the ID pair exclusive while the read is active. UDS has no transaction
-   ID, so another tester or a late identical reply can be mistaken for this
-   reply. Each read has one attempt. **Cancel read** drops sends that are
-   still queued. A send already handed to the driver may appear on the bus.
+4. To test a service, select a target on a live, writable Classical CAN or
+   CAN FD channel. **Read data identifier** takes a 16-bit DID and
+   **Read DTCs by status mask** takes an 8-bit mask. These built-in services
+   show decoded fields alongside the raw reply, including a valid empty
+   DTC list.
+5. For other standard services or OEM services, choose **Add custom request…**.
+   Name the request and enter the UDS payload starting with the service ID,
+   or build it from fields and copy the bytes into the request. Canvaz adds
+   the ISO-TP framing. **Standard UDS reply** matches the positive SID and
+   known echoed fields. For example, save `3E 00` as a Tester Present request
+   and look for `7E 00` in the reply. For an OEM service with a different
+   response format, use **Match a hex prefix** and enter the expected reply
+   bytes. **No reply expected** completes when transmission succeeds.
+6. Select a built-in or saved request and choose **Send request**. Each channel
+   can run one request at a time. Keep the ID pair exclusive while the
+   request is active. UDS has no transaction ID, so another tester or a
+   late identical reply can be mistaken for this reply. **Cancel request**
+   drops queued sends. A send already handed to the driver may appear on the bus.
 
 ### UDS timing and padding
 
@@ -193,7 +202,7 @@ pad requests and Flow Control to eight bytes with that value. Incoming ISO-TP
 lengths delimit the UDS payload and exclude link padding. Active Flow Control
 uses Continue To Send with block size 0 and STmin 0. It has up to one second
 to transmit, subject to the overall deadline. ISO-TP payloads are capped at
-4095 bytes.
+65,536 bytes.
 
 P2 and N_Cr use successful backend send boundaries. The Kvaser boundary is
 CANlib `canWriteWait` success, which waits for transmission. SocketCAN uses

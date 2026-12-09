@@ -26,7 +26,7 @@ function harness(channel, { policyError = false, storeError = false } = {}) {
         currentVersion: "v0.6.4", preferences: { skippedVersion: "v0.6.5" },
         RELEASES_LATEST_API: "https://api.github.com/repos/rustypig91/canvaz/releases/latest",
         RELEASES_PAGE_URL: "https://github.com/rustypig91/canvaz/releases/latest",
-        AbortSignal, autoSaveTimer: null, sessionFilePath: "/mock/last-session.canvaz",
+        AbortSignal, autoSaveTimer: null, sessionSaveQueue: Promise.resolve(), sessionFilePath: "/mock/last-session.canvaz",
         document: { getElementById: element, querySelector: () => action },
         invoke: async (command, args) => {
             calls.push([command, args]);

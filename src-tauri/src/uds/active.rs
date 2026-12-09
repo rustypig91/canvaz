@@ -1,16 +1,15 @@
 use std::mem;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::can_communication::{CanFrame, DiagnosticTx, FrameFormat, LiveChannel};
+use crate::can_communication::{CanFrame, DiagnosticTx, FrameFormat, LiveChannel, TxFormat};
 
 use super::decode::{Decoded, Read};
-use super::isotp::{self, Assembly, Packet};
+use super::isotp::{self, Assembly, Flow, Packet};
 use super::{Input, TargetConfig, FLOW_CONTROL_TIMEOUT};
 
-// 4095 bytes can take up to 585 Classical CAN consecutive frames.
 const EARLY_RX_LIMIT: usize = 600;
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
@@ -22,6 +21,8 @@ pub(super) enum Status {
     ResponsePending,
     FlowControlQueued,
     Receiving,
+    WaitingFlowControl,
+    Sent,
     Positive,
     Negative,
     ResponseTimeout,
@@ -40,7 +41,7 @@ pub(super) struct ResultView {
     channel: u32,
     instance: u64,
     read: Read,
-    requested: [u8; 3],
+    requested: Vec<u8>,
     pub status: Status,
     pub done: bool,
     sent: bool,
@@ -58,6 +59,23 @@ struct Send {
     ticket: Arc<DiagnosticTx>,
     early: Vec<Received>,
     flow_control: bool,
+}
+
+struct RequestTransfer {
+    offset: usize,
+    sequence: u8,
+    block_remaining: Option<u8>,
+    separation: Duration,
+    next_at: Option<Instant>,
+    last_consecutive_at: Option<Instant>,
+}
+
+struct ReplyTransfer {
+    assembly: Assembly,
+    previous_status: Status,
+    response_window: (Instant, Instant),
+    previous_reply: Vec<u8>,
+    previous_decoded: Option<Decoded>,
 }
 
 pub(crate) struct Dispatch {
@@ -82,7 +100,8 @@ pub(super) struct Transaction {
     timer: Option<(Instant, Instant)>,
     sending: Option<Send>,
     dispatch: Option<Dispatch>,
-    assembly: Option<Assembly>,
+    request_transfer: Option<RequestTransfer>,
+    reply_transfer: Option<ReplyTransfer>,
     pub finished_at: Option<Instant>,
     pub changed: bool,
 }
@@ -90,6 +109,15 @@ pub(super) struct Transaction {
 impl Transaction {
     pub fn new(id: u64, target: u32, config: TargetConfig, live: LiveChannel, read: Read, now: Instant) -> Self {
         let requested = read.payload();
+        let (first, offset) = isotp::initial_frame(config.format, &requested);
+        let request_transfer = (offset < requested.len()).then_some(RequestTransfer {
+            offset,
+            sequence: 1,
+            block_remaining: Some(0),
+            separation: Duration::ZERO,
+            next_at: None,
+            last_consecutive_at: None,
+        });
         let mut transaction = Self {
             overall: now + config.timing.overall(),
             view: ResultView {
@@ -111,11 +139,12 @@ impl Transaction {
             timer: None,
             sending: None,
             dispatch: None,
-            assembly: None,
+            request_transfer,
+            reply_transfer: None,
             finished_at: None,
             changed: true,
         };
-        transaction.send(vec![3, requested[0], requested[1], requested[2]], false, transaction.overall);
+        transaction.send(first, false, transaction.overall);
         transaction
     }
 
@@ -125,9 +154,7 @@ impl Transaction {
     }
 
     fn send(&mut self, mut data: Vec<u8>, flow_control: bool, deadline: Instant) {
-        if let Some(padding) = self.config.timing.padding {
-            data.resize(8, padding);
-        }
+        isotp::pad_frame(self.config.format, &mut data, self.config.timing.padding);
         let ticket = Arc::new(DiagnosticTx::new(self.view.id, self.live.instance, deadline));
         self.sending = Some(Send {
             ticket: ticket.clone(),
@@ -141,7 +168,7 @@ impl Transaction {
                 can_id: self.config.request.id,
                 is_extended: self.config.request.extended,
                 data,
-                metadata: Default::default(),
+                metadata: TxFormat { format: Some(self.config.format), brs: Some(self.config.brs) }.metadata(self.live.settings.mode),
                 timestamp_ms: None,
                 error: None,
             },
@@ -157,8 +184,42 @@ impl Transaction {
         self.dispatch.is_some()
     }
 
+    pub fn next_send_at(&self) -> Option<Instant> {
+        if self.view.done {
+            return None;
+        }
+        self.request_transfer.as_ref()?.next_at
+    }
+
+    pub fn dispatch_due(&mut self, now: Instant) {
+        if self.next_send_at().is_none_or(|at| now < at) {
+            return;
+        }
+        if now >= self.overall {
+            self.finish(Status::OverallExpired, None, now);
+            return;
+        }
+        let transfer = self.request_transfer.as_mut().unwrap();
+        let capacity = if self.config.format == FrameFormat::Fd { 63 } else { 7 };
+        let end = (transfer.offset + capacity).min(self.view.requested.len());
+        let mut frame = vec![0x20 | transfer.sequence];
+        frame.extend_from_slice(&self.view.requested[transfer.offset..end]);
+        transfer.offset = end;
+        transfer.sequence = (transfer.sequence + 1) & 0x0f;
+        transfer.next_at = None;
+        if let Some(remaining) = transfer.block_remaining.as_mut() {
+            *remaining -= 1;
+        }
+        self.status(Status::Sending);
+        self.send(frame, false, self.overall);
+    }
+
     pub fn target_id(&self) -> u32 {
         self.view.target
+    }
+
+    pub fn request(&self) -> &Read {
+        &self.view.read
     }
 
     pub fn finish(&mut self, status: Status, detail: impl Into<Option<String>>, now: Instant) {
@@ -168,8 +229,8 @@ impl Transaction {
         if let Some(sending) = self.sending.take() {
             sending.ticket.cancel();
         }
-        if let Some(assembly) = self.assembly.take() {
-            self.view.reply = assembly.data;
+        if let Some(transfer) = self.reply_transfer.take() {
+            self.view.reply = transfer.assembly.data;
         }
         self.dispatch = None;
         self.status(status);
@@ -196,15 +257,12 @@ impl Transaction {
             } else if let Err(error) = result {
                 self.finish(Status::TxFailure, Some(error), now);
             } else if let Some(started) = progress.started {
-                self.view.sent = true;
-                let timeout = if sending.flow_control {
+                if sending.flow_control {
                     self.status(Status::Receiving);
-                    self.config.timing.n_cr()
+                    self.timer = Some((started, (completed + self.config.timing.n_cr()).min(self.overall)));
                 } else {
-                    self.status(Status::Waiting);
-                    self.config.timing.p2()
-                };
-                self.timer = Some((started, (completed + timeout).min(self.overall)));
+                    self.request_frame_sent(started, completed);
+                }
                 for frame in sending.early {
                     self.receive(frame.at, &frame.data);
                 }
@@ -214,9 +272,34 @@ impl Transaction {
         }
     }
 
-    pub fn on_send_success(&mut self, now: Instant) {
-        self.changed |= !self.view.sent;
+    fn request_frame_sent(&mut self, started: Instant, completed: Instant) {
+        if let Some(transfer) = self.request_transfer.as_mut().filter(|tx| tx.offset < self.view.requested.len()) {
+            if transfer.last_consecutive_at.is_some() || transfer.sequence != 1 {
+                transfer.last_consecutive_at = Some(completed);
+            }
+            if transfer.block_remaining == Some(0) {
+                self.status(Status::WaitingFlowControl);
+                self.timer = Some((started, (completed + FLOW_CONTROL_TIMEOUT).min(self.overall)));
+            } else {
+                transfer.next_at = Some(completed + transfer.separation);
+                self.dispatch_due(completed);
+            }
+            return;
+        }
+        self.request_transfer = None;
         self.view.sent = true;
+        if self.view.read.send_only() {
+            self.finish(Status::Sent, None, completed);
+        } else {
+            self.status(Status::Waiting);
+            self.timer = Some((started, (completed + self.config.timing.p2()).min(self.overall)));
+        }
+    }
+
+    pub fn on_send_success(&mut self, now: Instant) {
+        let complete = self.request_transfer.as_ref().is_none_or(|tx| tx.offset == self.view.requested.len());
+        self.changed |= complete && !self.view.sent;
+        self.view.sent |= complete;
         self.sync_send(now);
     }
 
@@ -239,7 +322,7 @@ impl Transaction {
         }
         let status = if deadline == self.overall {
             Status::OverallExpired
-        } else if self.assembly.is_some() {
+        } else if self.view.status == Status::WaitingFlowControl || self.reply_transfer.is_some() {
             Status::Stalled
         } else {
             Status::ResponseTimeout
@@ -252,7 +335,7 @@ impl Transaction {
     }
 
     pub fn input(&mut self, input: &Input<'_>) {
-        if input.stamp.local || input.format != FrameFormat::Classical || input.endpoint != self.config.response {
+        if input.stamp.local || input.format != self.config.format || input.endpoint != self.config.response {
             return;
         }
         let at = input.stamp.at;
@@ -280,8 +363,14 @@ impl Transaction {
         if self.timer.is_some_and(|(_, deadline)| at >= deadline) {
             return;
         }
-        let packet = isotp::parse(FrameFormat::Classical, data);
-        if self.assembly.is_some() {
+        let packet = isotp::parse(self.config.format, data);
+        if self.request_transfer.is_some() {
+            if self.view.status == Status::WaitingFlowControl && self.timer.is_some_and(|(earliest, _)| at >= earliest) {
+                self.receive_flow(at, packet);
+            }
+            return;
+        }
+        if self.reply_transfer.is_some() {
             // A new reply can interrupt the transfer before Flow Control starts.
             let interruption = match &packet {
                 _ if data.first().is_some_and(|pci| pci >> 4 == 1) => Some("A second First Frame interrupted the ISO-TP reply"),
@@ -299,12 +388,19 @@ impl Transaction {
             return;
         }
 
-        if let Some(assembly) = self.assembly.as_mut() {
+        if let Some(transfer) = self.reply_transfer.as_mut() {
             match packet {
-                Ok(Packet::Consecutive { sequence, data }) => match assembly.push(sequence, data) {
+                Ok(Packet::Consecutive { sequence, data }) => match transfer.assembly.push(sequence, data) {
                     Ok(true) => {
-                        let reply = self.assembly.take().unwrap().data;
-                        self.reply(reply, at);
+                        let transfer = self.reply_transfer.take().unwrap();
+                        if self.view.read.identifies(&transfer.assembly.data) {
+                            self.reply(transfer.assembly.data, at);
+                        } else {
+                            self.status(transfer.previous_status);
+                            self.timer = Some(transfer.response_window);
+                            self.view.reply = transfer.previous_reply;
+                            self.view.decoded = transfer.previous_decoded;
+                        }
                     }
                     Ok(false) => {
                         // An early fragment can arrive before the driver's Flow Control completion.
@@ -321,19 +417,50 @@ impl Transaction {
 
         match packet {
             Ok(Packet::Single(payload)) if self.view.read.identifies(payload) => self.reply(payload.to_vec(), at),
-            Ok(Packet::First { length, data, link_len }) if self.view.read.identifies(data) => {
-                if data.first() == Some(&0x7f) || (data.starts_with(&[0x59]) && (length - 3) % 4 != 0) {
+            Ok(Packet::First { length, data, link_len }) if self.view.read.identifies_first(data, length) => {
+                if self.view.read.is_negative(data)
+                    || (matches!(&self.view.read, Read::Dtcs { .. }) && (length - 3) % 4 != 0)
+                {
                     self.malformed_reply(data, "Invalid length announced by the matching First Frame", at);
                     return;
                 }
-                self.assembly = Some(Assembly::new(length, link_len, data));
-                self.view.reply.clear();
-                self.view.decoded = None;
+                self.reply_transfer = Some(ReplyTransfer {
+                    assembly: Assembly::new(length, link_len, data),
+                    previous_status: self.view.status,
+                    response_window: (earliest, deadline),
+                    previous_reply: mem::take(&mut self.view.reply),
+                    previous_decoded: self.view.decoded.take(),
+                });
                 self.status(Status::FlowControlQueued);
                 self.send(vec![0x30, 0, 0], true, (at + FLOW_CONTROL_TIMEOUT).min(self.overall));
             }
             Err(error) if self.view.read.identifies(error.prefix) => {
                 self.malformed_reply(error.prefix, error.reason, at);
+            }
+            _ => {}
+        }
+    }
+
+    fn receive_flow(&mut self, at: Instant, packet: Result<Packet<'_>, isotp::Invalid<'_>>) {
+        match packet {
+            Ok(Packet::Flow(Flow::Continue { block, separation })) => {
+                let transfer = self.request_transfer.as_mut().unwrap();
+                transfer.block_remaining = (block != 0).then_some(block);
+                transfer.separation = match separation {
+                    0..=0x7f => Duration::from_millis(separation.into()),
+                    0xf1..=0xf9 => Duration::from_micros(u64::from(separation - 0xf0) * 100),
+                    _ => Duration::from_millis(127),
+                };
+                transfer.next_at = Some(transfer.last_consecutive_at.map_or(at, |last| at.max(last + transfer.separation)));
+                self.status(Status::Sending);
+                self.timer = None;
+                self.dispatch_due(at);
+            }
+            Ok(Packet::Flow(Flow::Wait)) => {
+                self.timer = Some((at, (at + FLOW_CONTROL_TIMEOUT).min(self.overall)));
+            }
+            Ok(Packet::Flow(Flow::Overflow)) => {
+                self.finish(Status::TxFailure, Some("ECU reported ISO-TP Flow Control Overflow".into()), at);
             }
             _ => {}
         }
@@ -348,19 +475,19 @@ impl Transaction {
     fn reply(&mut self, reply: Vec<u8>, at: Instant) {
         self.view.reply = reply;
         match self.view.read.reply(&self.view.reply) {
-            Ok(decoded @ Decoded::Negative { code: 0x78, .. }) => {
-                self.view.decoded = Some(decoded);
+            Ok(decoded @ Some(Decoded::Negative { code: 0x78, .. })) => {
+                self.view.decoded = decoded;
                 self.status(Status::ResponsePending);
                 self.changed = true;
                 self.timer = Some((at, (at + self.config.timing.p2_star()).min(self.overall)));
             }
             Ok(decoded) => {
-                let status = if matches!(decoded, Decoded::Negative { .. }) {
+                let status = if matches!(decoded, Some(Decoded::Negative { .. })) {
                     Status::Negative
                 } else {
                     Status::Positive
                 };
-                self.view.decoded = Some(decoded);
+                self.view.decoded = decoded;
                 self.finish(status, None, at);
             }
             Err(reason) => {

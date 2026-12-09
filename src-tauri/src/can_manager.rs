@@ -585,21 +585,24 @@ impl CanManager {
         let app = app_state.app.clone();
         let interval = Duration::from_millis(FLUSH_INTERVAL_MS);
         let mut next_flush = Instant::now() + interval;
+        let mut next_wake = next_flush;
         std::thread::spawn(move || loop {
-            if dispatch_ready.recv_timeout(next_flush.saturating_duration_since(Instant::now())) == Err(RecvTimeoutError::Disconnected) {
+            if dispatch_ready.recv_timeout(next_wake.saturating_duration_since(Instant::now())) == Err(RecvTimeoutError::Disconnected) {
                 break;
             }
             let (batch, sends, uds_changed) = {
                 let Ok(mut lock) = flush_shared.lock() else { break };
                 let now = Instant::now();
-                if now >= next_flush {
+                let result = if now >= next_flush {
                     next_flush = now + interval;
                     let (sends, uds_changed) = lock.uds.tick(now);
                     let batch = std::mem::take(&mut lock.pending_events);
                     (batch, sends, uds_changed)
                 } else {
-                    (Vec::new(), lock.uds.take_dispatches(), None)
-                }
+                    (Vec::new(), lock.uds.dispatch_due(now), None)
+                };
+                next_wake = lock.uds.next_send_at().map_or(next_flush, |send_at| send_at.min(next_flush));
+                result
             };
             for send in sends {
                 send.enqueue();

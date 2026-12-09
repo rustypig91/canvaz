@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::can_communication::{ChannelTiming, FrameFormat};
 use crate::sim_generator::SignalGen;
+use crate::uds::{Endpoint, Timing};
 
 const PROJECT_VERSION: u32 = 3;
 
@@ -25,6 +26,49 @@ pub struct Project {
     pub window_size_sec: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trace_columns: Option<TraceColumnsConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uds: Option<UdsSettings>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UdsSettings {
+    targets: Vec<UdsTargetSettings>,
+    selected: i32,
+    service: String,
+    did: String,
+    mask: String,
+    custom: UdsDraft,
+    templates: Vec<UdsTemplate>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct UdsTargetSettings {
+    channel: String,
+    name: String,
+    request: Endpoint,
+    response: Endpoint,
+    format: FrameFormat,
+    #[serde(default)]
+    brs: bool,
+    #[serde(default)]
+    timing: Timing,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct UdsTemplate {
+    name: String,
+    draft: UdsDraft,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct UdsDraft {
+    sid: String,
+    subfunction: String,
+    dids: String,
+    data: String,
+    payload: String,
+    reply: String,
+    prefix: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

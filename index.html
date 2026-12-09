@@ -6,10 +6,6 @@
     <title>Rusty's Canvaz - CAN Analyzer</title>
     <link rel="stylesheet" href="/src/styles.css" />
     <link rel="stylesheet" href="/src/uds.css" />
-    <style>
-      :focus-visible { outline: none !important; }
-      :is(input, select, textarea):focus-visible { box-shadow: none !important; }
-    </style>
     <script type="module" src="/src/main.ts" defer></script>
   </head>
   <body>
@@ -254,10 +250,8 @@
           </div>
           <section id="diagnostics-uds" aria-label="Unified Diagnostic Services">
             <div class="uds-controls">
-              <section class="uds-card" aria-labelledby="uds-monitor-heading">
-                <h2 id="uds-monitor-heading">Monitor UDS traffic</h2>
-                <p>Use the tester request ID and ECU response ID from your network configuration or existing tester. Right-click a raw frame in Trace to copy its ID and format into a target.</p>
-                <p>Monitoring sends no requests or Flow Control. Bus silence, including ACK behavior, depends on the adapter and the channel’s listen-only configuration.</p>
+              <dialog id="uds-target-dialog" class="uds-card" aria-labelledby="uds-target-heading">
+                <h2 id="uds-target-heading">Add UDS target</h2>
                 <form id="uds-target-form">
                   <div class="uds-fields">
                     <label>Target name<input id="uds-name" type="text" required maxlength="100" placeholder="e.g. Powertrain ECU"></label>
@@ -273,6 +267,7 @@
                   </div>
                   <div class="uds-fields">
                     <label>Link format<select id="uds-format"><option value="classical">Classical CAN</option><option value="fd">CAN FD</option></select></label>
+                    <label class="uds-bit" id="uds-brs-field" hidden><input id="uds-brs" type="checkbox">Bit rate switching (BRS)</label>
                   </div>
                   <details id="uds-timing">
                     <summary>Advanced timing and transmit padding</summary>
@@ -284,22 +279,67 @@
                       <label>Overall<input id="uds-overall" type="number" min="1" max="120000" value="15000" required></label>
                       <label>TX padding byte (hex)<input id="uds-padding" type="text" placeholder="Off" spellcheck="false"></label>
                     </div>
-                    <p>Enter a byte to pad each request and Flow Control frame to eight bytes.</p>
+                    <p>Padding sets a minimum frame length of eight bytes and fills any unused bytes required by the CAN FD frame size.</p>
                   </details>
                   <div class="uds-actions">
-                    <button class="btn" type="submit" id="uds-save-target">Enable target</button>
-                    <button class="btn" type="button" id="uds-cancel-edit" hidden>Cancel edit</button>
+                    <button class="btn" type="submit" id="uds-save-target">Save target</button>
+                    <button class="btn" type="button" id="uds-cancel-edit">Cancel</button>
                   </div>
                 </form>
                 <p id="uds-target-error" role="status"></p>
-                <ul id="uds-targets" aria-label="Enabled UDS targets"></ul>
-              </section>
+              </dialog>
+              <dialog id="uds-request-dialog" class="uds-card" aria-labelledby="uds-request-heading">
+                <h2 id="uds-request-heading">Add custom request</h2>
+                <form id="uds-request-form">
+                  <div class="uds-fields">
+                    <label>Request name<input id="uds-template-name" type="text" maxlength="100" required></label>
+                  </div>
+                  <details id="uds-request-builder">
+                    <summary>Build request from fields</summary>
+                    <div class="uds-fields">
+                      <label>Service ID (hex)<input id="uds-custom-sid" type="text" spellcheck="false" placeholder="22"></label>
+                      <label>Subfunction (optional)<input id="uds-custom-subfunction" type="text" spellcheck="false" placeholder="01"></label>
+                      <label>DIDs (optional)<input id="uds-custom-dids" type="text" spellcheck="false" placeholder="F190 F191"></label>
+                      <label>Data bytes (optional)<input id="uds-custom-data" type="text" spellcheck="false" placeholder="AA BB"></label>
+                    </div>
+                    <button class="btn" type="button" id="uds-build-request">Copy to request</button>
+                  </details>
+                  <div class="uds-fields">
+                    <label>Request bytes (hex, service ID first)
+                      <textarea id="uds-custom-payload" rows="4" spellcheck="false" placeholder="22 F1 90" aria-describedby="uds-byte-count" required></textarea>
+                    </label>
+                  </div>
+                  <p id="uds-byte-count"></p>
+                  <div class="uds-fields">
+                    <label>Reply<select id="uds-custom-reply">
+                      <option value="standard">Standard UDS reply</option>
+                      <option value="prefix">Match a hex prefix</option>
+                      <option value="none">No reply expected</option>
+                    </select></label>
+                    <label id="uds-prefix-field" hidden>Expected reply prefix (hex)<input id="uds-custom-prefix" type="text" spellcheck="false"></label>
+                  </div>
+                  <div class="uds-actions">
+                    <button class="btn" type="submit">Save request</button>
+                    <button class="btn" type="button" id="uds-cancel-request-edit">Cancel</button>
+                  </div>
+                  <p id="uds-request-error" role="status"></p>
+                </form>
+              </dialog>
               <section class="uds-card" aria-labelledby="uds-read-heading">
-                <h2 id="uds-read-heading">Read from an ECU</h2>
-                <p>Use the ID pair exclusively during a read. UDS has no transaction ID, so another tester or a late identical reply can be mistaken for this reply. Canvaz sends each read once.</p>
+                <h2 id="uds-read-heading">Send a UDS request</h2>
+                <div class="uds-target-toolbar">
+                  <label for="uds-read-target">Target</label>
+                  <select id="uds-read-target" form="uds-read-form" required disabled>
+                    <option value="">No UDS targets yet</option>
+                  </select>
+                  <button class="btn" type="button" id="uds-add-target">Add target…</button>
+                  <button class="btn" type="button" id="uds-edit-target" disabled>Edit target…</button>
+                  <button class="btn" type="button" id="uds-remove-target" disabled>Remove target</button>
+                </div>
+                <p id="uds-target-status" role="status"></p>
+                <p id="uds-settings-error" role="status"></p>
                 <form id="uds-read-form">
                   <div class="uds-fields">
-                    <label>Target<select id="uds-read-target" required></select></label>
                     <label>Service<select id="uds-read-service">
                       <option value="did">Read data identifier (0x22)</option>
                       <option value="dtcs">Read DTCs by status mask (0x19 0x02)</option>
@@ -307,13 +347,19 @@
                     <label id="uds-did-field">DID (hex)<input id="uds-did" type="text" placeholder="e.g. F190" spellcheck="false"></label>
                     <label id="uds-mask-field" hidden>Status mask (hex)<input id="uds-mask" type="text" value="FF" spellcheck="false"></label>
                   </div>
+                  <div class="uds-actions">
+                    <button class="btn" type="button" id="uds-add-request">Add custom request…</button>
+                    <button class="btn" type="button" id="uds-edit-request" disabled>Edit request…</button>
+                    <button class="btn" type="button" id="uds-remove-request" disabled>Remove request</button>
+                  </div>
+                  <p id="uds-selected-request" class="uds-bytes"></p>
                   <details id="uds-mask-bits" hidden>
                     <summary>DTC status bits</summary>
                     <div id="uds-mask-options" class="uds-fields"></div>
                   </details>
                   <div class="uds-actions">
-                    <button class="btn" type="submit" id="uds-send" disabled>Send read</button>
-                    <button class="btn" type="button" id="uds-cancel-read" hidden>Cancel read</button>
+                    <button class="btn" type="submit" id="uds-send" disabled>Send request</button>
+                    <button class="btn" type="button" id="uds-cancel-read" hidden>Cancel request</button>
                   </div>
                 </form>
                 <p id="uds-read-eligibility"></p>

@@ -27,7 +27,7 @@ function harness(names, globals = {}) {
         appStartTime: 0, stoppedPlotWindowEnd: 0, plotPanes: [], tracePlots: new Map(), tracePlotPause: null,
         traceMode: "overwrite", tipTarget: null, traceEntryVisible: () => true, queueAppendTraceRender() {},
         setupAppendTraceViewport() {}, resetAppendTraceViewport() {}, setupTraceFrameHover() {}, updateQuickSend() {},
-        simSendFeedback: new Map(), ...globals,
+        simSendFeedback: new Map(), applyUdsSettings: async () => {}, restoreUdsTargets: async () => {}, ...globals,
     });
     mockViewLookups(context);
     vm.runInContext(code, context);
@@ -176,10 +176,10 @@ test("New Project keeps session saving and dirty tracking active for subsequent 
     const writes = [], timers = new Map();
     let nextTimer = 0, value = 0;
     let formats = ["FD · BRS"];
-    const ctx = harness(["newProject", "scheduleAutoSave"], {
+    const ctx = harness(["newProject", "scheduleAutoSave", "queueSessionSave", "flushSessionAutosave"], {
         startingCapture: null, stoppingCapture: null,
         sessionFilePath: "session.canvaz", projectPath: "old.canvaz", projectDirty: false, projectRevision: 0, restoringProject: false,
-        autoSaveTimer: null, appRunning: false, channels: new Map(), ghostChannels: [], plotPanes: [], pendingPaneSignals: [], pendingSimMessages: [], simEntries: new Map(),
+        autoSaveTimer: null, sessionSaveQueue: Promise.resolve(), appRunning: false, channels: new Map(), ghostChannels: [], plotPanes: [], pendingPaneSignals: [], pendingSimMessages: [], simEntries: new Map(),
         signalLastValues: new Map(), signalLastRaw: new Map(), signalMinValues: new Map(), signalMaxValues: new Map(),
         document: { getElementById: () => ({ innerHTML: "" }) },
         resetDiagnostics() {}, clearTrace() {}, updateWindowTitle() {}, refreshChannelList() {}, rebuildTraceColumns() {}, renderDbcTree() {},
@@ -197,7 +197,8 @@ test("New Project keeps session saving and dirty tracking active for subsequent 
     ctx.scheduleAutoSave("edit after New");
     assert.equal(ctx.projectDirty, true);
     assert.equal(timers.size, 1);
-    await [...timers.values()][0]();
+    await ctx.flushSessionAutosave();
+    assert.equal(timers.size, 0);
     assert.deepEqual(writes.map(write => write.command), ["reset_backend", "save_project"]);
     assert.equal(writes[1].path, "session.canvaz");
     assert.equal(writes[1].project.value, 2);
