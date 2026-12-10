@@ -850,8 +850,7 @@ impl CanManager {
             if changed {
                 let name = channel.display_name().to_owned();
                 lock.isotp.remove(handle);
-                lock.uds.stopped(handle);
-                lock.uds.rename_channel(handle, &name);
+                lock.uds.reassign_channel(handle, &name);
             }
         }
         Ok(resolved.iter().map(Option::is_some).collect())

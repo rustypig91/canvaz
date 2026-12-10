@@ -9323,7 +9323,7 @@ window.addEventListener("DOMContentLoaded", async () => {
         updateSimTxStatus,
     );
     await setupDiagnostics(
-        () => [...channels].filter(([, channel]) => channel.info.backend !== "none").map(([handle]) => [handle, channelName(handle)]),
+        () => [...channels.keys()].map(handle => [handle, channelName(handle)]),
         () => appRunning && !stoppingCapture,
         handleToId,
         idToHandle,

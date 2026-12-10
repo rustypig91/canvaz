@@ -38,7 +38,7 @@ pub(super) enum Status {
 pub(super) struct ResultView {
     pub id: u64,
     target: u32,
-    channel: u32,
+    pub channel: u32,
     instance: u64,
     read: Read,
     requested: Vec<u8>,

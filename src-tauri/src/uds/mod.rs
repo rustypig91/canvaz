@@ -256,6 +256,13 @@ impl Uds {
         }
     }
 
+    pub fn reassign_channel(&mut self, channel: u32, name: &str) {
+        self.stopped(channel);
+        // A retained result from the old interface would appear under the renamed target.
+        self.results.retain(|(_, result)| result.channel != channel);
+        self.rename_channel(channel, name);
+    }
+
     fn close(&mut self, channel: u32, now: Instant, detail: &'static str, status: Status) {
         if let Some(transaction) = self.transactions.get_mut(&channel) {
             transaction.finish(status, Some(detail.into()), now);

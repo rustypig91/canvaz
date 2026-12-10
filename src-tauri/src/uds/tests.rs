@@ -711,11 +711,15 @@ impl Bus {
     }
 
     fn sent(&mut self, dispatch: &Dispatch, started: Instant, ms: u64) {
+        self.sent_on(1, dispatch, started, ms);
+    }
+
+    fn sent_on(&mut self, channel: u32, dispatch: &Dispatch, started: Instant, ms: u64) {
         self.sequence += 1;
         let at = self.clock.at(ms);
         dispatch.ticket.complete(at, Ok(()));
         self.uds.frame(
-            1,
+            channel,
             &dispatch.frame,
             FrameBoundary {
                 instance: dispatch.ticket.instance,
@@ -1307,6 +1311,41 @@ fn a_full_reset_discards_uds_history_and_reads_but_a_backend_reload_retains_them
     bus.uds.clear_live(false);
     bus.input(1, live.instance, 3, &target, true, DID_REPLY);
     assert_eq!(bus.snapshot(), json!({"targets": [], "history": [], "history_pairings": [], "reads": [], "settled_read_ids": []}));
+}
+
+#[test]
+fn reassigning_a_channel_preserves_targets_and_history_but_clears_its_read_results() {
+    let mut bus = Bus::new();
+    let mut targets = Vec::new();
+    let mut reads = Vec::new();
+    for channel in [1, 2] {
+        let live = LiveChannel::new(settings(false));
+        let target = config(channel, FrameFormat::Classical, false);
+        bus.uds.open(channel, live.clone());
+        let id = bus.uds.save_target(None, target.clone(), format!("CAN {channel}")).unwrap();
+        targets.push(id);
+        reads.push(bus.uds.read(id, DID).unwrap());
+        let request = bus.uds.take_dispatches().pop().unwrap();
+        assert!(request.ticket.begin(bus.clock.at(1)));
+        bus.sent_on(channel, &request, bus.clock.at(1), 2);
+        bus.input(channel, live.instance, 3, &target, true, DID_REPLY);
+    }
+    bus.uds.tick(bus.clock.at(4));
+    bus.uds.stop_capture();
+    let stopped = bus.snapshot();
+    assert_eq!(stopped["settled_read_ids"], json!([reads[1], reads[0]]));
+    assert_eq!(stopped["history"].as_array().unwrap().len(), 4);
+
+    bus.uds.reassign_channel(1, "New CAN interface");
+    bus.uds.start_capture();
+    bus.uds.open(1, LiveChannel::new(settings(false)));
+    let reassigned = bus.snapshot();
+    assert_eq!(reassigned["targets"][0]["id"], targets[0]);
+    assert_eq!(reassigned["targets"][0]["channel_name"], "New CAN interface");
+    assert_eq!(reassigned["targets"][0]["can_read"], true);
+    assert_eq!(reassigned["history"], stopped["history"]);
+    assert_eq!(reassigned["settled_read_ids"], json!([reads[1]]));
+    assert_eq!(reassigned["reads"].as_array().unwrap().len(), 1);
 }
 
 #[test]

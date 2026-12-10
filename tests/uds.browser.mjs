@@ -66,6 +66,7 @@ try {
                     case "assign_channels":
                         for (const [handle, info] of args.assignments) {
                             channels.set(handle, info);
+                            network.reads = network.reads.filter(read => read.channel !== handle);
                             for (const target of network.targets.filter(target => target.config.channel === handle)) {
                                 target.channel_name = channelName(handle);
                             }
@@ -118,9 +119,10 @@ try {
                     }
                     case "uds_read": {
                         const id = network.nextRead++;
+                        const channel = network.targets.find(target => target.id === args.id).config.channel;
                         if (args.read.service === "did") {
                             network.reads = [{
-                                id, target: args.id, channel: 1, instance: 1, read: args.read, requested: [0x22, 0xf1, 0x90],
+                                id, target: args.id, channel, instance: 1, read: args.read, requested: [0x22, 0xf1, 0x90],
                                 status: "positive", done: true, sent: true, reply: [0x62, 0xf1, 0x90, 0x42], detail: null,
                                 decoded: { kind: "did_data", did: 0xf190, data: [0x42] },
                             }];
@@ -129,14 +131,14 @@ try {
                         if (args.read.service === "custom") {
                             const reply = args.read.payload[0] === 0x3e ? [0x7e, 0] : [0xab, 0x42];
                             network.reads = [{
-                                id, target: args.id, channel: 1, instance: 1, read: args.read, requested: args.read.payload,
+                                id, target: args.id, channel, instance: 1, read: args.read, requested: args.read.payload,
                                 status: "positive", done: true, sent: true, reply, detail: null, decoded: null,
                             }];
                             return id;
                         }
                         network.targets[0].busy = true;
                         network.reads = [{
-                            id, target: args.id, channel: 1, instance: 1, read: args.read, requested: [0x19, 2, args.read.mask],
+                            id, target: args.id, channel, instance: 1, read: args.read, requested: [0x19, 2, args.read.mask],
                             status: "response_pending", done: false, sent: true, reply: [0x7f, 0x19, 0x78], detail: null,
                             decoded: { kind: "negative", code: 0x78, name: "Response pending" },
                         }];
@@ -609,12 +611,16 @@ try {
     for (const name of ["vcan1", "vcan0"]) {
         await page.locator("#btn-app-run").click();
         await page.locator("#btn-app-run").getByText("Start", { exact: true }).waitFor();
+        await page.getByText("Reply 62 F1 90 42", { exact: true }).waitFor();
         await assignInterface(`${name} (socketcan)`);
         await page.waitForFunction(name => JSON.parse(sessionStorage.getItem("test-project")).uds.targets[0].channel === `socketcan:${name}`, name);
         await page.locator("#btn-app-run").click();
         await page.locator("#btn-app-run").getByText("Stop", { exact: true }).waitFor();
         await page.waitForFunction(() => !document.getElementById("uds-send").disabled);
         assert.equal(await targetPicker.locator("option:checked").innerText(), `CAN FD ECU · ${name}`);
+        await page.getByText("Reply 62 F1 90 42", { exact: true }).waitFor({ state: "hidden" });
+        await sendRead.click();
+        await page.getByText("Reply 62 F1 90 42", { exact: true }).waitFor();
     }
     assert.equal(await page.evaluate(() => window.testUds.calls.filter(([command]) => command === "uds_save_target").length), 1);
     await page.locator("#btn-app-run").click();
@@ -635,11 +641,21 @@ try {
     assert.equal(await targetPicker.inputValue(), "0");
     assert.equal(await sendRead.isDisabled(), true);
     assert.equal(await page.locator("#uds-settings-error").textContent(), "");
+    await editTarget.click();
+    assert.equal(await page.locator("#uds-channel option:checked").innerText(), "Unassigned");
+    await page.locator("#uds-name").fill("Offline CAN FD ECU");
+    await page.getByRole("button", { name: "Save target" }).click();
+    await page.locator("#uds-target-dialog").waitFor({ state: "hidden" });
+    await page.waitForFunction(() => {
+        const project = JSON.parse(sessionStorage.getItem("test-project"));
+        return project.uds.targets[0].name === "Offline CAN FD ECU" && project.uds.targets[0].channel === `none:${project.channels[0].name}`;
+    });
+    assert.equal(await sendRead.isDisabled(), true);
     await assignInterface("vcan0 (socketcan)");
     await page.locator("#btn-app-run").click();
     await page.locator("#btn-app-run").getByText("Stop", { exact: true }).waitFor();
     await page.waitForFunction(() => !document.getElementById("uds-send").disabled);
-    assert.deepEqual(await targetPicker.locator("option").allTextContents(), ["CAN FD ECU · vcan0"]);
+    assert.deepEqual(await targetPicker.locator("option").allTextContents(), ["Offline CAN FD ECU · vcan0"]);
     assert.equal(await targetPicker.inputValue(), "0");
     await page.getByRole("button", { name: "Remove target" }).click();
     await emptyTargets.waitFor();
