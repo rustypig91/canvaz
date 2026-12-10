@@ -38,7 +38,7 @@ pub(super) enum Status {
 pub(super) struct ResultView {
     pub id: u64,
     target: u32,
-    channel: u32,
+    pub channel: u32,
     instance: u64,
     read: Read,
     requested: Vec<u8>,
@@ -86,8 +86,9 @@ pub(super) struct Transaction {
 impl Transaction {
     pub fn new(id: u64, target: u32, config: TargetConfig, live: LiveChannel, read: Read, now: Instant) -> Self {
         let requested = read.payload();
-        let (first, offset) = isotp::initial_frame(config.format, &requested);
-        let request_transfer = (offset < requested.len()).then(|| RequestTransfer::new(offset));
+        let tx_dl = isotp::tx_data_length(config.format, config.tx_dl);
+        let (first, offset) = isotp::initial_frame(tx_dl, &requested);
+        let request_transfer = (offset < requested.len()).then(|| RequestTransfer::new(offset, tx_dl));
         let mut transaction = Self {
             overall: now + config.timing.overall(),
             view: ResultView {
@@ -170,7 +171,7 @@ impl Transaction {
             return;
         }
         let transfer = self.request_transfer.as_mut().unwrap();
-        let frame = transfer.consecutive(self.config.format, &self.view.requested);
+        let frame = transfer.consecutive(&self.view.requested);
         self.status(Status::Sending);
         self.send(frame, false, self.overall);
     }

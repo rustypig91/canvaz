@@ -18,6 +18,7 @@ fn config(channel: u32, format: FrameFormat, extended: bool) -> TargetConfig {
         channel,
         format,
         brs: false,
+        tx_dl: None,
         timing: Timing::default(),
         enabled_at: Instant::now(),
         request: Endpoint { id: 0x7e0, extended },
@@ -72,6 +73,38 @@ const DID: Read = Read::Did { did: 0xf190 };
 const DID_REPLY: &[u8] = &[4, 0x62, 0xf1, 0x90, 0x41, 0xcc, 0xcc, 0xcc];
 const DID_FIRST: &[u8] = &[0x10, 10, 0x62, 0xf1, 0x90, 0x41, 0x42, 0x43];
 const DID_LAST: &[u8] = &[0x21, 0x44, 0x45, 0x46, 0x47, 0xcc, 0xcc, 0xcc];
+
+#[test]
+fn a_uds_target_controls_outgoing_fd_frame_sizes() {
+    let mut bus = Bus::new();
+    let live = LiveChannel::new(settings(false));
+    bus.uds.open(1, live.clone());
+    let mut target = config(1, FrameFormat::Fd, false);
+    target.tx_dl = Some(10);
+    assert!(bus.uds.save_target(None, target.clone(), "CAN FD".into()).is_err());
+    target.tx_dl = Some(12);
+    target.timing.padding = Some(0xcc);
+    let id = bus.uds.save_target(None, target.clone(), "CAN FD".into()).unwrap();
+    let payload: Vec<u8> = (0..25).map(|byte| 0xb2 + byte).collect();
+    bus.uds.read(id, Read::Custom {
+        payload: payload.clone(), response_prefix: vec![0xab], send_only: false,
+    }).unwrap();
+    let first = bus.uds.take_dispatches().pop().unwrap();
+    assert_eq!(first.frame.data.len(), 12);
+    assert_eq!(&first.frame.data[2..], &payload[..10]);
+    assert!(first.ticket.begin(bus.clock.at(1)));
+    bus.sent(&first, bus.clock.at(1), 2);
+    bus.input(1, live.instance, 3, &target, true, &[0x30, 0, 0]);
+    let next = bus.uds.dispatch_due(bus.clock.at(3)).pop().unwrap();
+    assert_eq!(next.frame.data[0], 0x21);
+    assert_eq!(&next.frame.data[1..], &payload[10..21]);
+    assert!(next.ticket.begin(bus.clock.at(4)));
+    bus.sent(&next, bus.clock.at(4), 5);
+    let last = bus.uds.dispatch_due(bus.clock.at(5)).pop().unwrap();
+    assert_eq!(last.frame.data[0], 0x22);
+    assert_eq!(&last.frame.data[1..5], &payload[21..]);
+    assert_eq!(&last.frame.data[5..], &[0xcc; 3]);
+}
 
 #[test]
 fn custom_fd_request_obeys_flow_control_and_reassembles_a_proprietary_reply() {
@@ -711,11 +744,15 @@ impl Bus {
     }
 
     fn sent(&mut self, dispatch: &Dispatch, started: Instant, ms: u64) {
+        self.sent_on(1, dispatch, started, ms);
+    }
+
+    fn sent_on(&mut self, channel: u32, dispatch: &Dispatch, started: Instant, ms: u64) {
         self.sequence += 1;
         let at = self.clock.at(ms);
         dispatch.ticket.complete(at, Ok(()));
         self.uds.frame(
-            1,
+            channel,
             &dispatch.frame,
             FrameBoundary {
                 instance: dispatch.ticket.instance,
@@ -1306,7 +1343,80 @@ fn a_full_reset_discards_uds_history_and_reads_but_a_backend_reload_retains_them
 
     bus.uds.clear_live(false);
     bus.input(1, live.instance, 3, &target, true, DID_REPLY);
-    assert_eq!(bus.snapshot(), json!({"targets": [], "history": [], "reads": []}));
+    assert_eq!(bus.snapshot(), json!({"targets": [], "history": [], "history_pairings": [], "reads": [], "settled_read_ids": []}));
+}
+
+#[test]
+fn reassigning_a_channel_preserves_targets_and_history_but_clears_its_read_results() {
+    let mut bus = Bus::new();
+    let mut targets = Vec::new();
+    let mut reads = Vec::new();
+    for channel in [1, 2] {
+        let live = LiveChannel::new(settings(false));
+        let target = config(channel, FrameFormat::Classical, false);
+        bus.uds.open(channel, live.clone());
+        let id = bus.uds.save_target(None, target.clone(), format!("CAN {channel}")).unwrap();
+        targets.push(id);
+        reads.push(bus.uds.read(id, DID).unwrap());
+        let request = bus.uds.take_dispatches().pop().unwrap();
+        assert!(request.ticket.begin(bus.clock.at(1)));
+        bus.sent_on(channel, &request, bus.clock.at(1), 2);
+        bus.input(channel, live.instance, 3, &target, true, DID_REPLY);
+    }
+    bus.uds.tick(bus.clock.at(4));
+    bus.uds.stop_capture();
+    let stopped = bus.snapshot();
+    assert_eq!(stopped["settled_read_ids"], json!([reads[1], reads[0]]));
+    assert_eq!(stopped["history"].as_array().unwrap().len(), 4);
+
+    bus.uds.reassign_channel(1, "New CAN interface");
+    bus.uds.start_capture();
+    bus.uds.open(1, LiveChannel::new(settings(false)));
+    let reassigned = bus.snapshot();
+    assert_eq!(reassigned["targets"][0]["id"], targets[0]);
+    assert_eq!(reassigned["targets"][0]["channel_name"], "New CAN interface");
+    assert_eq!(reassigned["targets"][0]["can_read"], true);
+    assert_eq!(reassigned["history"], stopped["history"]);
+    assert_eq!(reassigned["settled_read_ids"], json!([reads[1]]));
+    assert_eq!(reassigned["reads"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn snapshots_send_new_payloads_and_keep_pairing_and_retention_current() {
+    let mut bus = Bus::new();
+    let live = LiveChannel::new(settings(false));
+    let target = config(1, FrameFormat::Classical, false);
+    bus.uds.open(1, live.clone());
+    let id = bus.uds.save_target(None, target.clone(), "CAN".into()).unwrap();
+    let read = bus.uds.read(id, DID).unwrap();
+    let request = bus.uds.take_dispatches().pop().unwrap();
+    assert!(request.ticket.begin(bus.clock.at(1)));
+    bus.sent(&request, bus.clock.at(1), 2);
+
+    let initial = bus.uds.snapshot_since(None, &[read]);
+    assert_eq!(initial.history[0].id, 0);
+    assert_eq!(initial.reads[0].id, read, "active reads are always included");
+    assert!(initial.settled_read_ids.is_empty());
+
+    bus.input(1, live.instance, 3, &target, true, DID_REPLY);
+    bus.uds.tick(bus.clock.at(4));
+    let update = serde_json::to_value(bus.uds.snapshot_since(Some(0), &[])).unwrap();
+    assert_eq!(update["history"].as_array().unwrap().len(), 1);
+    assert_eq!(update["history"][0]["id"], 1);
+    assert_eq!(update["history_pairings"], json!([[1, "matched"], [0, "matched"]]));
+    assert_eq!(update["reads"][0]["id"], read);
+    assert_eq!(update["settled_read_ids"], json!([read]));
+
+    let unchanged = bus.uds.snapshot_since(Some(1), &[read]);
+    assert!(unchanged.history.is_empty());
+    assert!(unchanged.reads.is_empty());
+    assert_eq!(unchanged.history_pairings.len(), 2);
+    assert_eq!(unchanged.settled_read_ids, [read]);
+
+    bus.uds.tick(bus.clock.at(300_005));
+    let expired = bus.uds.snapshot_since(Some(1), &[read]);
+    assert!(expired.history_pairings.is_empty());
+    assert!(expired.settled_read_ids.is_empty());
 }
 
 #[test]

@@ -5,7 +5,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { applyUdsSettings, clearTraceSourceFrames, getUdsSettings, resetDiagnostics, restoreUdsTargets, setupDiagnostics, type UdsSettings } from "./uds";
-import { applyIsoTpSettings, getIsoTpPeriodicSummaries, getIsoTpQuickSend, getIsoTpSettings, pauseIsoTpChannel, resumeIsoTpChannel, remapIsoTpChannel, setupIsoTp, type IsoTpQuickSendEntry, type IsoTpSettings } from "./isotp";
+import { applyIsoTpSettings, disarmIsoTpSchedules, getIsoTpPeriodicSummaries, getIsoTpQuickSend, getIsoTpSettings, pauseIsoTpChannel, resumeIsoTpChannel, remapIsoTpChannel, setupIsoTp, type IsoTpQuickSendEntry, type IsoTpSettings } from "./isotp";
 import { applyDetachedTheme, setupTabs, viewDocument, viewElement, viewElements, viewQuery } from "./tabs";
 import {
     Chart,
@@ -2745,6 +2745,7 @@ async function changeChannelAssignment(handle: number, target: ChannelInfo | nul
         for (const entry of pendingSimMessages) entry.channel = ids.get(entry.channel) ?? entry.channel;
         for (const entry of simEntries.values()) if (entry.kind === "raw" && entry.pendingChannelId) entry.pendingChannelId = ids.get(entry.pendingChannelId) ?? entry.pendingChannelId;
         remapIsoTpChannel(ids);
+        await restoreUdsTargets(ids);
         return true;
     } catch (e) {
         if (onError) onError(String(e));
@@ -5430,6 +5431,7 @@ async function finishStoppingCapture() {
     }
     stoppedPlotWindowEnd = plotWindowEnd();
     appRunning = false;
+    disarmIsoTpSchedules();
     updateSimTxStatus();
     updatePauseViewBtn();
     stopBusStatsPoll();
@@ -9321,7 +9323,7 @@ window.addEventListener("DOMContentLoaded", async () => {
         updateSimTxStatus,
     );
     await setupDiagnostics(
-        () => [...channels].filter(([, channel]) => channel.info.backend !== "none").map(([handle]) => [handle, channelName(handle)]),
+        () => [...channels.keys()].map(handle => [handle, channelName(handle)]),
         () => appRunning && !stoppingCapture,
         handleToId,
         idToHandle,

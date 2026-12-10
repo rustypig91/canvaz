@@ -1,12 +1,13 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { maxPayload, parseBytes, parseHex } from "./can-hex";
+import { setupBrsCheckbox, setupTxDlSelect } from "./isotp";
 import { viewElement, viewTabButton } from "./tabs";
 
 type LinkFormat = "classical" | "fd";
 type Endpoint = { id: number; extended: boolean };
 type Timing = { p2_ms: number; p2_star_ms: number; n_cr_ms: number; overall_ms: number; padding: number | null };
-type TargetConfig = { name: string; channel: number; request: Endpoint; response: Endpoint; format: LinkFormat; brs: boolean; timing: Timing };
+type TargetConfig = { name: string; channel: number; request: Endpoint; response: Endpoint; format: LinkFormat; brs: boolean; tx_dl?: number; timing: Timing };
 type Target = { id: number; config: TargetConfig; channel_name: string; live: boolean; can_read: boolean; busy: boolean; seen: boolean };
 type CustomRead = { service: "custom"; payload: number[]; response_prefix: number[]; send_only: boolean };
 type Read = { service: "did"; did: number } | { service: "dtcs"; mask: number } | CustomRead;
@@ -28,6 +29,7 @@ type Message = {
     detail: string | null; decoded: Decoded | null; payload: number[]; sequences: number[];
 };
 type Snapshot = { targets: Target[]; history: Message[]; reads: ReadResult[] };
+type SnapshotUpdate = Snapshot & { history_pairings: [number, Message["pairing"]][]; settled_read_ids: number[] };
 type SourceFrame = {
     sequence: number; timestamp_ms: number; direction: string; can_id: number; is_extended: boolean; format: LinkFormat; data: number[];
 };
@@ -148,6 +150,8 @@ export async function setupDiagnostics(
     settingsChanged: () => void,
 ) {
     let snapshot: Snapshot = { targets: [], history: [], reads: [] };
+    let settledReadIds: number[] = [];
+    let renderedRead: ReadResult | undefined;
     let editing: number | null = null;
     let lastRead: number | null = null;
     let selected: SavedTarget | null = null;
@@ -171,6 +175,10 @@ export async function setupDiagnostics(
     const table = el<HTMLTableSectionElement>("uds-history");
     const targetForm = el<HTMLFormElement>("uds-target-form");
     const targetDialog = el<HTMLDialogElement>("uds-target-dialog");
+    const brs = el<HTMLInputElement>("uds-brs");
+    const txDl = el<HTMLSelectElement>("uds-tx-dl");
+    const syncBrs = setupBrsCheckbox(brs);
+    const syncTxDl = setupTxDlSelect(txDl);
     const requestDialog = el<HTMLDialogElement>("uds-request-dialog");
     const requestForm = el<HTMLFormElement>("uds-request-form");
     const statusBits: HTMLInputElement[] = [];
@@ -182,7 +190,12 @@ export async function setupDiagnostics(
             if (idToHandle(saved.channel) === undefined) liveIds.delete(saved);
         }
     };
-    const syncLinkFormat = () => { el("uds-brs-field").hidden = value("uds-format") !== "fd"; };
+    const syncLinkFormat = (configured?: Pick<TargetConfig, "brs" | "tx_dl">) => {
+        const fd = value("uds-format") === "fd";
+        syncBrs(fd, false, configured?.brs);
+        syncTxDl(fd, configured ? configured.tx_dl ?? 64 : undefined);
+        txDl.disabled = !fd;
+    };
     const setEditing = (id: number | null) => {
         editing = id;
         setText("uds-target-heading", editingSaved ? "Edit UDS target" : "Add UDS target");
@@ -192,7 +205,7 @@ export async function setupDiagnostics(
         editingSaved = null;
         setEditing(null);
         targetForm.reset();
-        syncLinkFormat();
+        syncLinkFormat({ brs: false });
         el<HTMLDetailsElement>("uds-timing").open = false;
         setText("uds-target-error", "");
     };
@@ -206,6 +219,7 @@ export async function setupDiagnostics(
     resetDiagnostics = () => {
         ++projectGeneration;
         snapshot = { targets: [], history: [], reads: [] };
+        settledReadIds = [];
         lastRead = null;
         selected = null;
         savedTargets = [];
@@ -309,8 +323,7 @@ export async function setupDiagnostics(
             "uds-p2": config.timing.p2_ms, "uds-p2-star": config.timing.p2_star_ms, "uds-n-cr": config.timing.n_cr_ms,
             "uds-overall": config.timing.overall_ms, "uds-padding": config.timing.padding === null ? "" : hex(config.timing.padding),
         })) field(id).value = String(input);
-        el<HTMLInputElement>("uds-brs").checked = config.brs;
-        syncLinkFormat();
+        syncLinkFormat(config);
         setText("uds-target-error", "");
         targetDialog.showModal();
         el("uds-name").focus();
@@ -442,6 +455,8 @@ export async function setupDiagnostics(
         cancel.hidden = !result || result.done;
         cancel.dataset.transactionId = String(result?.id ?? "");
         const host = el("uds-read-result");
+        if (result === renderedRead) return;
+        renderedRead = result;
         const signature = JSON.stringify(result);
         if (signature === host.dataset.result) return;
         host.dataset.result = signature;
@@ -496,9 +511,23 @@ export async function setupDiagnostics(
     async function refreshSnapshot() {
         const generation = projectGeneration;
         try {
-            const next = await invoke<Snapshot>("uds_snapshot");
+            const next = await invoke<SnapshotUpdate>("uds_snapshot", {
+                afterHistoryId: snapshot.history[0]?.id ?? null,
+                knownSettledReads: settledReadIds,
+            });
             if (generation !== projectGeneration) return;
-            snapshot = next;
+            const messages = new Map([...snapshot.history, ...next.history].map(message => [message.id, message]));
+            const history = next.history_pairings.flatMap(([id, pairing]) => {
+                const message = messages.get(id);
+                if (!message) return [];
+                message.pairing = pairing;
+                return [message];
+            });
+            const settled = new Set(next.settled_read_ids);
+            const reads = new Map(snapshot.reads.filter(read => settled.has(read.id)).map(read => [read.id, read]));
+            for (const read of next.reads) reads.set(read.id, read);
+            snapshot = { targets: next.targets, history, reads: [...reads.values()].sort((a, b) => b.id - a.id) };
+            settledReadIds = next.settled_read_ids;
             render();
         } catch (error) {
             if (generation === projectGeneration) setText("uds-settings-error", String(error));
@@ -534,7 +563,7 @@ export async function setupDiagnostics(
         (traceTab.isConnected ? traceTab : el("tab-trace")).focus();
     });
     targetForm.addEventListener("input", () => { ++draftRevision; });
-    el("uds-format").addEventListener("change", syncLinkFormat);
+    el("uds-format").addEventListener("change", () => syncLinkFormat());
     el("uds-add-target").addEventListener("click", () => {
         resetDraft();
         refreshChannels();
@@ -581,10 +610,12 @@ export async function setupDiagnostics(
         renderTargets();
         void runAction("uds-target-error", async () => {
             const padding = value("uds-padding").trim();
+            const format = value("uds-format") === "fd" ? "fd" : "classical";
             const config: TargetConfig = {
                 name: value("uds-name"), channel: Number(value("uds-channel")), request: draftEndpoint("request"),
-                response: draftEndpoint("response"), format: value("uds-format") === "fd" ? "fd" : "classical",
-                brs: value("uds-format") === "fd" && el<HTMLInputElement>("uds-brs").checked,
+                response: draftEndpoint("response"), format,
+                brs: format === "fd" && brs.checked,
+                tx_dl: format === "fd" ? Number(value("uds-tx-dl")) : undefined,
                 timing: {
                     p2_ms: Number(value("uds-p2")), p2_star_ms: Number(value("uds-p2-star")),
                     n_cr_ms: Number(value("uds-n-cr")), overall_ms: Number(value("uds-overall")),

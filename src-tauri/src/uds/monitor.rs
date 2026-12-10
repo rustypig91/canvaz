@@ -46,7 +46,7 @@ enum ResultKind {
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Pairing {
+pub(super) enum Pairing {
     Awaiting,
     Matched,
     Suppressed,
@@ -57,7 +57,7 @@ enum Pairing {
 
 #[derive(Clone, Serialize)]
 pub(super) struct Message {
-    id: u64,
+    pub id: u64,
     target: u32,
     target_name: String,
     channel: u32,
@@ -69,7 +69,7 @@ pub(super) struct Message {
     service: Option<&'static str>,
     service_sid: Option<u8>,
     result: ResultKind,
-    pairing: Pairing,
+    pub pairing: Pairing,
     request_id: Option<u64>,
     latency_ms: Option<f64>,
     detail: Option<&'static str>,

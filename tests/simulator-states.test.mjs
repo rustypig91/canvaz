@@ -41,6 +41,7 @@ function harness(kind = "raw", invoke = async () => 42) {
         sigKeyCache: new Map(), pgnMapCache: new Map(), plotPanes: [],
         channelRecoveryTimers: new Map(), channelRecoveryTasks: new Map(), failedChannelCloses: new Map(),
         channelToggleTasks: new Map(), resumeIsoTpChannel: async () => {}, pauseIsoTpChannel: async () => {}, restoringProject: false,
+        disarmIsoTpSchedules() {},
         pendingSimMessages: [], handleToId: () => "socketcand:can://localhost/vcan0",
         restoreUdsTargets: async () => {},
         CHANNEL_RECOVERY_INTERVAL_MS: 5000,

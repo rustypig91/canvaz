@@ -29,7 +29,7 @@ function harness(names, globals = {}) {
         traceMode: "overwrite", tipTarget: null, traceEntryVisible: () => true, queueAppendTraceRender() {},
         setupAppendTraceViewport() {}, resetAppendTraceViewport() {}, setupTraceFrameHover() {}, updateQuickSend() {},
         simSendFeedback: new Map(), applyUdsSettings: async () => {}, restoreUdsTargets: async () => {},
-        applyIsoTpSettings() {}, remapIsoTpChannel() {}, getIsoTpSettings: () => undefined, ...globals,
+        applyIsoTpSettings() {}, disarmIsoTpSchedules() {}, remapIsoTpChannel() {}, getIsoTpSettings: () => undefined, ...globals,
     });
     mockViewLookups(context);
     for (const channel of context.channels?.values() ?? []) channel.config ??= {};

@@ -12,6 +12,22 @@ use crate::can_communication::{fd_len_to_dlc, CanFrame, DiagnosticTx, FrameForma
 pub(crate) const MAX_PAYLOAD: usize = 65_536;
 pub(crate) const FLOW_CONTROL_TIMEOUT: Duration = Duration::from_secs(1);
 
+pub(crate) fn tx_data_length(format: FrameFormat, configured: Option<usize>) -> usize {
+    configured.unwrap_or(if format == FrameFormat::Fd { 64 } else { 8 })
+}
+
+pub(crate) fn validate_tx_dl(format: FrameFormat, configured: Option<usize>) -> Result<(), String> {
+    let length = tx_data_length(format, configured);
+    if length == 8 || (format == FrameFormat::Fd && length > 8 && FD_LENGTHS.contains(&length)) {
+        return Ok(());
+    }
+    Err(if format == FrameFormat::Fd {
+        "CAN FD TX_DL must be 8, 12, 16, 20, 24, 32, 48, or 64 bytes"
+    } else {
+        "Classical CAN TX_DL must be 8 bytes"
+    }.into())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
 pub(crate) struct Endpoint {
     pub id: u32,
@@ -44,6 +60,7 @@ impl Dispatch {
 
 pub(crate) struct RequestTransfer {
     offset: usize,
+    tx_dl: usize,
     sequence: u8,
     block_remaining: Option<u8>,
     separation: Duration,
@@ -52,9 +69,10 @@ pub(crate) struct RequestTransfer {
 }
 
 impl RequestTransfer {
-    pub fn new(offset: usize) -> Self {
+    pub fn new(offset: usize, tx_dl: usize) -> Self {
         Self {
             offset,
+            tx_dl,
             sequence: 1,
             block_remaining: Some(0),
             separation: Duration::ZERO,
@@ -90,8 +108,8 @@ impl RequestTransfer {
         self.next_at = Some(self.last_consecutive_at.map_or(at, |last| at.max(last + self.separation)));
     }
 
-    pub fn consecutive(&mut self, format: FrameFormat, payload: &[u8]) -> Vec<u8> {
-        let capacity = if format == FrameFormat::Fd { 63 } else { 7 };
+    pub fn consecutive(&mut self, payload: &[u8]) -> Vec<u8> {
+        let capacity = self.tx_dl - 1;
         let end = (self.offset + capacity).min(payload.len());
         let mut frame = vec![0x20 | self.sequence];
         frame.extend_from_slice(&payload[self.offset..end]);
@@ -105,11 +123,13 @@ impl RequestTransfer {
     }
 }
 
-pub(crate) fn initial_frame(format: FrameFormat, payload: &[u8]) -> (Vec<u8>, usize) {
-    let link_len = if format == FrameFormat::Fd { 64 } else { 8 };
-    let single_capacity = if format == FrameFormat::Fd { 62 } else { 7 };
+fn single_frame_capacity(link_len: usize) -> usize {
+    link_len - if link_len > 8 { 2 } else { 1 }
+}
+
+pub(crate) fn initial_frame(tx_dl: usize, payload: &[u8]) -> (Vec<u8>, usize) {
     let mut frame = Vec::new();
-    if payload.len() <= single_capacity {
+    if payload.len() <= single_frame_capacity(tx_dl) {
         if payload.len() > 7 {
             frame.push(0);
         }
@@ -124,7 +144,7 @@ pub(crate) fn initial_frame(format: FrameFormat, payload: &[u8]) -> (Vec<u8>, us
         frame.extend_from_slice(&[0x10, 0]);
         frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
     }
-    let consumed = link_len - frame.len();
+    let consumed = tx_dl - frame.len();
     frame.extend_from_slice(&payload[..consumed]);
     (frame, consumed)
 }
@@ -221,8 +241,7 @@ pub(crate) fn parse(format: FrameFormat, bytes: &[u8]) -> Result<Packet<'_>, Inv
             } else {
                 (nibble << 8) | usize::from(low)
             };
-            let single_capacity = bytes.len().saturating_sub(if bytes.len() > 8 { 2 } else { 1 });
-            if bytes.len() < 8 || length <= single_capacity {
+            if bytes.len() < 8 || length <= single_frame_capacity(bytes.len()) {
                 return Err(invalid("Invalid ISO-TP First Frame length"));
             }
             Ok(Packet::First {
@@ -331,15 +350,21 @@ mod tests {
 
     #[test]
     fn encodes_and_parses_single_and_first_frames_at_length_boundaries() {
-        for (format, single_max) in [(FrameFormat::Classical, 7), (FrameFormat::Fd, 62)] {
-            for length in [1, single_max, single_max + 1, 4095, 4096, MAX_PAYLOAD] {
+        let formats = std::iter::once((FrameFormat::Classical, 8, 7)).chain(
+            FD_LENGTHS[8..].iter().map(|&tx_dl| (FrameFormat::Fd, tx_dl, if tx_dl == 8 { 7 } else { tx_dl - 2 })),
+        );
+        for (format, tx_dl, single_max) in formats {
+            assert!(validate_tx_dl(format, Some(tx_dl)).is_ok());
+            for length in [1, 7, single_max, single_max + 1, 4095, 4096, MAX_PAYLOAD] {
                 let payload = vec![0xb2; length];
-                let (mut frame, consumed) = initial_frame(format, &payload);
+                let (mut frame, consumed) = initial_frame(tx_dl, &payload);
                 pad_frame(format, &mut frame, None);
+                assert!(frame.len() <= tx_dl);
                 match parse(format, &frame).unwrap() {
                     Packet::Single(data) if length <= single_max => assert_eq!(data, payload),
-                    Packet::First { length: announced, data, .. } if length > single_max => {
+                    Packet::First { length: announced, data, link_len } if length > single_max => {
                         assert_eq!(announced, length);
+                        assert_eq!(link_len, tx_dl);
                         assert_eq!(data, &payload[..consumed]);
                         assert_eq!(frame[1] == 0 && frame[0] == 0x10, length >= 4096);
                     }

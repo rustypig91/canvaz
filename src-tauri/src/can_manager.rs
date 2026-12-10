@@ -462,6 +462,20 @@ impl ManagerShared {
         self.isotp.advance(now, |channel| uds.active_on(channel))
     }
 
+    fn register_channel_info(&mut self, handle: u32, info: ChannelInfo) {
+        let Some(channel) = self.channels.get_mut(&handle) else {
+            self.channels.insert(handle, ChannelData::new(info));
+            return;
+        };
+        let changed = channel.info.backend != info.backend || channel.info.name != info.name;
+        channel.info = info;
+        if changed {
+            let name = channel.display_name().to_owned();
+            self.isotp.remove(handle);
+            self.uds.reassign_channel(handle, &name);
+        }
+    }
+
     pub(crate) fn last_frame_sequence(&self) -> u64 {
         self.next_frame_sequence - 1
     }
@@ -779,10 +793,7 @@ impl CanManager {
             lock.index_to_handle.insert((backend_name.clone(), hw_index), handle);
             lock.handle_to_index.insert(handle, (backend_name.clone(), hw_index));
         }
-        lock.channels
-            .entry(handle)
-            .and_modify(|ch| ch.info = info.clone())
-            .or_insert_with(|| ChannelData::new(info));
+        lock.register_channel_info(handle, info);
         info!("Created {backend_name} channel {channel_name} (handle: {handle})");
         Ok(CreatedChannel {
             handle,
@@ -838,18 +849,13 @@ impl CanManager {
             }
         }
         for ((handle, info), index) in assignments.into_iter().zip(&resolved) {
-            if lock.channels.get(&handle).is_some_and(|channel| channel.info.backend != info.backend || channel.info.name != info.name) {
-                lock.isotp.remove(handle);
-                lock.uds.remove_channel(handle);
-            }
             if let Some(index) = index {
                 let key = (info.backend.clone(), *index);
                 lock.index_to_handle.insert(key.clone(), handle);
                 lock.handle_to_index.insert(handle, key);
             }
-            let channel = lock.channels.get_mut(&handle).unwrap();
-            channel.info = info;
-            channel.open_attempt = None;
+            lock.register_channel_info(handle, info);
+            lock.channels.get_mut(&handle).unwrap().open_attempt = None;
         }
         Ok(resolved.iter().map(Option::is_some).collect())
     }

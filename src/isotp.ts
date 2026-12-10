@@ -18,6 +18,7 @@ export type IsoTpSettings = {
     rx_width: string;
     format: string;
     brs: boolean;
+    tx_dl?: number;
     padding: string;
     timeout_ms: number;
     period_ms?: number;
@@ -48,6 +49,30 @@ const labels = {
 };
 
 const defaultPeriodMs = 100;
+
+export function setupTxDlSelect(select: HTMLSelectElement) {
+    const fdOptions = Array.from(select.options);
+    let fd = true;
+    let fdValue = select.value;
+    return (useFd: boolean, configured?: number) => {
+        if (fd === useFd && configured === undefined) return;
+        if (fd) fdValue = select.value;
+        if (configured !== undefined) fdValue = String(configured);
+        if (fd !== useFd) select.replaceChildren(...(useFd ? fdOptions : fdOptions.slice(0, 1)));
+        select.value = useFd ? fdValue : "8";
+        fd = useFd;
+    };
+}
+
+export function setupBrsCheckbox(checkbox: HTMLInputElement) {
+    let fdBrs = checkbox.checked;
+    checkbox.addEventListener("input", () => { fdBrs = checkbox.checked; });
+    return (fd: boolean, locked: boolean, configured?: boolean) => {
+        if (configured !== undefined) fdBrs = configured;
+        checkbox.checked = fd && fdBrs;
+        checkbox.disabled = !fd || locked;
+    };
+}
 
 function feedbackText(feedback?: Feedback) {
     if (!feedback) return "";
@@ -89,6 +114,7 @@ export let applyIsoTpSettings = (_settings?: IsoTpSettings[], _renamedChannels?:
 export let remapIsoTpChannel = (_renamedChannels: ReadonlyMap<string, string>) => {};
 export let pauseIsoTpChannel = async (_handle: number) => {};
 export let resumeIsoTpChannel = async (_handle: number) => {};
+export let disarmIsoTpSchedules = () => {};
 
 export function setupIsoTp(
     channels: () => Channel[], captureRunning: () => boolean, settingsChanged: () => void,
@@ -104,6 +130,7 @@ export function setupIsoTp(
         periodicActive: () => boolean;
         pause: () => Promise<void>;
         resume: () => Promise<void>;
+        disarm: () => void;
     }>();
     let nextKey = 0;
 
@@ -120,6 +147,8 @@ export function setupIsoTp(
         const picker = field<HTMLSelectElement>("channel");
         const name = field("name");
         const brs = field("brs");
+        const txDl = field<HTMLSelectElement>("tx_dl");
+        const syncTxDl = setupTxDlSelect(txDl);
         const timeout = field("timeout_ms");
         const period = field("period_ms");
         const payload = field<HTMLTextAreaElement>("payload");
@@ -129,8 +158,8 @@ export function setupIsoTp(
         const remove = row.querySelector<HTMLButtonElement>(".isotp-remove")!;
         const status = row.querySelector<HTMLElement>(".sim-state")!;
         const textFields = ["tx_id", "tx_width", "rx_id", "rx_width", "format", "padding", "payload"] as const;
-        const transferFields = [picker, ...textFields.map(key => field(key)), timeout];
-        const periodicFields = [...transferFields, period, brs];
+        const transferFields = [picker, ...textFields.map(key => field(key)), timeout, txDl];
+        const periodicFields = [...transferFields, period];
         let active: Send | undefined;
         let cancelling = false;
         let pending = false;
@@ -138,12 +167,15 @@ export function setupIsoTp(
         let updatingPeriodic = false;
         let resumePeriodic = false;
         let periodicOperation: Promise<void> | undefined;
+        let periodicGeneration = 0;
         let outcome: Feedback | undefined;
         let optionsSignature = "";
 
         name.value = settings.name ?? "";
         for (const key of textFields) field(key).value = settings[key];
         brs.checked = settings.brs;
+        const syncBrs = setupBrsCheckbox(brs);
+        syncTxDl(settings.format === "fd", settings.tx_dl);
         timeout.value = String(settings.timeout_ms);
         period.value = String(settings.period_ms ?? defaultPeriodMs);
         payload.id = `${key}-payload`;
@@ -183,8 +215,11 @@ export function setupIsoTp(
             const blocked = blockedReason(channels().find(item => item.id === settings.channel));
             const running = periodicId !== undefined;
             const locked = running || resumePeriodic || updatingPeriodic;
+            const fd = settings.format === "fd";
             for (const input of periodicFields) input.disabled = locked;
-            brs.disabled ||= settings.format !== "fd";
+            syncBrs(fd, locked);
+            settings.brs = brs.checked;
+            txDl.disabled ||= !fd;
             action.toggleAttribute("data-cancel-action", !!active);
             action.title = active ? "Cancel the current ISO-TP transfer" : blocked || "Send one ISO-TP message";
             action.disabled = locked || (!pending && !!blocked);
@@ -268,7 +303,9 @@ export function setupIsoTp(
             settings.channel = picker.value;
             settings.name = name.value.trim() || undefined;
             for (const key of textFields) settings[key] = field(key).value;
-            settings.brs = brs.checked;
+            const fd = settings.format === "fd";
+            syncTxDl(fd);
+            settings.tx_dl = fd ? Number(txDl.value) : undefined;
             if (timeout.validity.valid) settings.timeout_ms = timeout.valueAsNumber;
             if (period.validity.valid && Number.isSafeInteger(period.valueAsNumber)) settings.period_ms = period.valueAsNumber;
             if (!pending && periodicId === undefined && !updatingPeriodic && !isFailure(outcome)) outcome = undefined;
@@ -288,6 +325,7 @@ export function setupIsoTp(
                 tx: endpoint(settings.tx_id, settings.tx_width, "Transmit CAN ID"),
                 rx: endpoint(settings.rx_id, settings.rx_width, "Flow Control CAN ID"),
                 format: settings.format, brs: settings.format === "fd" && settings.brs,
+                tx_dl: Number(txDl.value),
                 padding: settings.padding.trim() ? parseHex(settings.padding, 255, "Padding byte") : null,
                 timeout_ms: settings.timeout_ms, payload: parseBytes(settings.payload, "Payload"),
             };
@@ -367,6 +405,7 @@ export function setupIsoTp(
             const channel = channels().find(item => item.id === settings.channel);
             if (pending || periodicId !== undefined || updatingPeriodic || !channel || blockedReason(channel)) return;
             if (!period.reportValidity() || !transferFields.every(input => input.reportValidity())) return;
+            const generation = periodicGeneration;
             updatingPeriodic = true;
             outcome = { status: "sending" };
             renderTransfer();
@@ -374,7 +413,7 @@ export function setupIsoTp(
                 const periodMs = period.valueAsNumber;
                 if (!Number.isSafeInteger(periodMs)) throw new Error("Enter a valid period of at least 10 ms.");
                 const id = await invoke<number>("isotp_start_periodic", { request: transferRequest(channel), periodMs });
-                if (!rows.has(row)) {
+                if (!rows.has(row) || generation !== periodicGeneration) {
                     await invoke("isotp_stop_periodic", { id });
                     return;
                 }
@@ -383,7 +422,9 @@ export function setupIsoTp(
                 outcome = { status: "periodic" };
                 void watchPeriodic(id);
             } catch (error) {
-                outcome = { status: "failed", detail: error instanceof Error ? error.message : String(error) };
+                if (generation === periodicGeneration) {
+                    outcome = { status: "failed", detail: error instanceof Error ? error.message : String(error) };
+                }
             } finally {
                 updatingPeriodic = false;
                 if (rows.has(row)) renderTransfer();
@@ -402,10 +443,12 @@ export function setupIsoTp(
             renderTransfer();
             try {
                 await invoke("isotp_stop_periodic", { id });
-                periodicId = undefined;
-                outcome = undefined;
+                if (periodicId === id) {
+                    periodicId = undefined;
+                    outcome = undefined;
+                }
             } catch (error) {
-                outcome = { status: "failed", detail: `Could not stop periodic transfer · ${error}` };
+                if (periodicId === id) outcome = { status: "failed", detail: `Could not stop periodic transfer · ${error}` };
             } finally {
                 updatingPeriodic = false;
                 if (rows.has(row)) renderTransfer();
@@ -419,7 +462,7 @@ export function setupIsoTp(
         async function pause() {
             await periodicOperation;
             if (periodicId === undefined) return;
-            resumePeriodic = true;
+            resumePeriodic = captureRunning();
             await stopPeriodic(true);
             if (periodicId !== undefined) throw new Error("Could not suspend periodic ISO-TP transfers");
         }
@@ -427,6 +470,15 @@ export function setupIsoTp(
         async function resume() {
             if (periodicId !== undefined) { resumePeriodic = false; renderTransfer(); }
             else if (resumePeriodic) await startPeriodic();
+        }
+
+        function disarm() {
+            ++periodicGeneration;
+            if (!resumePeriodic && periodicId === undefined && !updatingPeriodic) return;
+            resumePeriodic = false;
+            periodicId = undefined;
+            outcome = { status: "periodic_stopped" };
+            renderTransfer();
         }
 
         periodicToggle.addEventListener("click", () => {
@@ -469,7 +521,7 @@ export function setupIsoTp(
             openMenu(rect.left, rect.bottom, trigger);
         });
 
-        rows.set(row, { settings, refresh, quickSend, periodicActive: () => periodicId !== undefined, pause, resume });
+        rows.set(row, { settings, refresh, quickSend, periodicActive: () => periodicId !== undefined, pause, resume, disarm });
         container.appendChild(row);
         refresh();
         return row;
@@ -482,6 +534,7 @@ export function setupIsoTp(
     };
     pauseIsoTpChannel = async handle => { await Promise.all(channelRows(handle).map(row => row.pause())); };
     resumeIsoTpChannel = async handle => { await Promise.all(channelRows(handle).map(row => row.resume())); };
+    disarmIsoTpSchedules = () => { for (const row of rows.values()) row.disarm(); };
     getIsoTpQuickSend = () => {
         const available = new Map(channels().map(channel => [channel.id, channel]));
         return Array.from(rows.values(), ({ settings, quickSend }) => quickSend(available.get(settings.channel)));

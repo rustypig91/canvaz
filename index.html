@@ -195,9 +195,9 @@
           <template id="isotp-entry-template">
             <form class="sim-group isotp-entry" aria-label="ISO-TP frame" aria-keyshortcuts="Shift+F10" tabindex="0">
               <div class="sim-group-header toolbar">
-                <span class="sim-kind-badge kind-isotp">ISO-TP</span>
-                <select class="control sim-channel-sel" name="channel" aria-label="CAN channel" required></select>
-                <label class="toolbar-group label-muted">
+                <span class="sim-kind-badge kind-isotp" title="ISO-TP transports a message across one or more CAN frames.">ISO-TP</span>
+                <select class="control sim-channel-sel" name="channel" aria-label="CAN channel" title="Channel used to transmit the message and receive Flow Control." required></select>
+                <label class="toolbar-group label-muted" title="Time between scheduled transfers. A transfer is skipped if the channel is busy.">
                   Period <input class="sim-period small-input" name="period_ms" type="number" min="10" value="100" aria-label="Transmission period in milliseconds" required> ms
                 </label>
                 <span class="sim-state" role="status"></span>
@@ -207,22 +207,28 @@
                     <span class="isotp-cancel-label">Cancel transfer</span>
                   </button>
                   <button class="btn sim-toggle isotp-periodic" type="button">Start</button>
-                  <button class="btn btn-icon btn-danger isotp-remove" type="button" aria-label="Remove ISO-TP frame">✕</button>
+                  <button class="btn btn-icon btn-danger isotp-remove" type="button" aria-label="Remove ISO-TP frame" title="Remove this ISO-TP transmit entry">✕</button>
                 </div>
               </div>
               <div class="sim-group-body">
-                <label class="sim-raw-data-row label-muted">Name <input class="control sim-name" name="name" type="text" placeholder="Optional"></label>
+                <label class="sim-raw-data-row label-muted" title="Optional name shown in Transmit and Quick Send.">Name <input class="control sim-name" name="name" type="text" placeholder="Optional"></label>
                 <div class="sim-raw-data-row">
-                  <label class="label-muted">Transmit CAN ID (hex) <input class="sim-canid-input small-input" name="tx_id" type="text" required spellcheck="false" placeholder="7E0"></label>
-                  <label class="label-muted">Transmit ID width <select class="control" name="tx_width"><option value="11">11-bit</option><option value="29">29-bit</option></select></label>
-                  <label class="label-muted">Flow Control CAN ID (hex) <input class="sim-canid-input small-input" name="rx_id" type="text" required spellcheck="false" placeholder="7E8"></label>
-                  <label class="label-muted">Flow Control ID width <select class="control" name="rx_width"><option value="11">11-bit</option><option value="29">29-bit</option></select></label>
+                  <label class="label-muted" title="Hexadecimal CAN identifier for outgoing ISO-TP data frames.">Transmit CAN ID (hex) <input class="sim-canid-input small-input" name="tx_id" type="text" required spellcheck="false" placeholder="7E0"></label>
+                  <label class="label-muted" title="Choose an 11-bit standard or 29-bit extended CAN identifier for outgoing frames.">Transmit ID width <select class="control" name="tx_width"><option value="11">11-bit</option><option value="29">29-bit</option></select></label>
+                  <label class="label-muted" title="Hexadecimal CAN identifier the receiver uses to send Flow Control for a segmented message.">Flow Control CAN ID (hex) <input class="sim-canid-input small-input" name="rx_id" type="text" required spellcheck="false" placeholder="7E8"></label>
+                  <label class="label-muted" title="Choose the 11-bit or 29-bit CAN identifier width used by the receiver's Flow Control frames.">Flow Control ID width <select class="control" name="rx_width"><option value="11">11-bit</option><option value="29">29-bit</option></select></label>
                 </div>
                 <div class="sim-raw-data-row">
-                  <label class="label-muted">Frame <select class="control" name="format" aria-label="Link format"><option value="classical">Classical CAN</option><option value="fd">CAN FD</option></select></label>
-                  <label class="sim-ext-label label-muted"><input name="brs" type="checkbox"> BRS</label>
+                  <label class="label-muted" title="CAN frame format used for the ISO-TP transfer. Choose the format supported by the receiver.">Frame <select class="control" name="format" aria-label="Link format"><option value="classical">Classical CAN</option><option value="fd">CAN FD</option></select></label>
+                  <label class="sim-ext-label label-muted" title="Bit Rate Switching uses the configured CAN FD data bitrate during the data phase. Arbitration uses the nominal bitrate."><input name="brs" type="checkbox" disabled> BRS</label>
+                  <label class="label-muted" title="TX_DL is the maximum data length of each transmitted CAN frame, including ISO-TP header bytes. Short frames can use fewer bytes.">TX_DL (bytes)
+                    <select class="control" name="tx_dl" required>
+                      <option>8</option><option>12</option><option>16</option><option>20</option>
+                      <option>24</option><option>32</option><option>48</option><option selected>64</option>
+                    </select>
+                  </label>
                 </div>
-                <div class="sim-raw-data-row isotp-payload">
+                <div class="sim-raw-data-row isotp-payload" title="Message bytes in hexadecimal. Canvaz adds ISO-TP headers and splits the payload into CAN frames as needed.">
                   <label class="label-muted">Payload (hex)</label>
                   <div class="control isotp-payload-control">
                     <textarea name="payload" rows="2" required spellcheck="false"></textarea>
@@ -234,8 +240,8 @@
                 <details>
                   <summary class="label-muted">Timeout and padding</summary>
                   <div class="sim-raw-data-row">
-                    <label class="label-muted">Transfer timeout (ms) <input class="control small-input" name="timeout_ms" type="number" min="1" max="120000" required></label>
-                    <label class="label-muted">Padding byte (hex) <input class="control small-input" name="padding" type="text" spellcheck="false" placeholder="Optional"></label>
+                    <label class="label-muted" title="Maximum time to send the whole ISO-TP message, including waits for Flow Control.">Transfer timeout (ms) <input class="control small-input" name="timeout_ms" type="number" min="1" max="120000" required></label>
+                    <label class="label-muted" title="Optional hexadecimal fill byte. Setting it pads short transmitted frames to at least 8 bytes.">Padding byte (hex) <input class="control small-input" name="padding" type="text" spellcheck="false" placeholder="Optional"></label>
                   </div>
                 </details>
               </div>
@@ -305,30 +311,36 @@
                 <h2 id="uds-target-heading">Add UDS target</h2>
                 <form id="uds-target-form">
                   <div class="uds-fields">
-                    <label>Target name<input id="uds-name" type="text" required maxlength="100" placeholder="e.g. Powertrain ECU"></label>
-                    <label>CAN channel<select id="uds-channel" required></select></label>
+                    <label title="Name shown in the target picker and UDS history.">Target name<input id="uds-name" type="text" required maxlength="100" placeholder="e.g. Powertrain ECU"></label>
+                    <label title="Channel used to monitor UDS traffic and send diagnostic requests.">CAN channel<select id="uds-channel" required></select></label>
                   </div>
                   <div class="uds-fields uds-id-pair">
-                    <label>Tester request ID (hex)<input id="uds-request-id" type="text" required placeholder="e.g. 7E0" spellcheck="false"></label>
-                    <label>Request ID width<select id="uds-request-width"><option value="11">11-bit</option><option value="29">29-bit</option></select></label>
+                    <label title="Hexadecimal CAN identifier the tester uses for requests and Flow Control.">Tester request ID (hex)<input id="uds-request-id" type="text" required placeholder="e.g. 7E0" spellcheck="false"></label>
+                    <label title="Choose the tester's 11-bit standard or 29-bit extended CAN identifier width.">Request ID width<select id="uds-request-width"><option value="11">11-bit</option><option value="29">29-bit</option></select></label>
                   </div>
                   <div class="uds-fields uds-id-pair">
-                    <label>ECU response ID (hex)<input id="uds-response-id" type="text" required placeholder="e.g. 7E8" spellcheck="false"></label>
-                    <label>Response ID width<select id="uds-response-width"><option value="11">11-bit</option><option value="29">29-bit</option></select></label>
+                    <label title="Hexadecimal CAN identifier the ECU uses for responses and Flow Control.">ECU response ID (hex)<input id="uds-response-id" type="text" required placeholder="e.g. 7E8" spellcheck="false"></label>
+                    <label title="Choose the ECU's 11-bit standard or 29-bit extended CAN identifier width.">Response ID width<select id="uds-response-width"><option value="11">11-bit</option><option value="29">29-bit</option></select></label>
                   </div>
                   <div class="uds-fields">
-                    <label>Link format<select id="uds-format"><option value="classical">Classical CAN</option><option value="fd">CAN FD</option></select></label>
-                    <label class="uds-bit" id="uds-brs-field" hidden><input id="uds-brs" type="checkbox">Bit rate switching (BRS)</label>
+                    <label title="CAN frame format for this target's requests and responses.">Link format<select id="uds-format"><option value="classical">Classical CAN</option><option value="fd">CAN FD</option></select></label>
+                    <label class="uds-bit" title="Bit Rate Switching uses the configured CAN FD data bitrate during the data phase. Arbitration uses the nominal bitrate."><input id="uds-brs" type="checkbox" disabled>Bit rate switching (BRS)</label>
+                    <label title="TX_DL is the maximum data length of each transmitted CAN frame, including ISO-TP header bytes. Short frames can use fewer bytes.">TX_DL (bytes)
+                      <select id="uds-tx-dl" required>
+                        <option>8</option><option>12</option><option>16</option><option>20</option>
+                        <option>24</option><option>32</option><option>48</option><option selected>64</option>
+                      </select>
+                    </label>
                   </div>
                   <details id="uds-timing">
                     <summary>Advanced timing and transmit padding</summary>
                     <p>Timeouts in milliseconds (1–120000). Defaults are P2 1000, P2* 5000, N_Cr 1000, and overall 15000. Flow Control uses block size 0 and STmin 0.</p>
                     <div class="uds-fields">
-                      <label>P2<input id="uds-p2" type="number" min="1" max="120000" value="1000" required></label>
-                      <label>P2*<input id="uds-p2-star" type="number" min="1" max="120000" value="5000" required></label>
-                      <label>N_Cr<input id="uds-n-cr" type="number" min="1" max="120000" value="1000" required></label>
-                      <label>Overall<input id="uds-overall" type="number" min="1" max="120000" value="15000" required></label>
-                      <label>TX padding byte (hex)<input id="uds-padding" type="text" placeholder="Off" spellcheck="false"></label>
+                      <label title="Maximum wait for the ECU to start its response after the request is sent.">P2<input id="uds-p2" type="number" min="1" max="120000" value="1000" required></label>
+                      <label title="Maximum wait for the ECU's next response after it reports Response Pending (0x78).">P2*<input id="uds-p2-star" type="number" min="1" max="120000" value="5000" required></label>
+                      <label title="Maximum wait for the next Consecutive Frame in a segmented ECU response.">N_Cr<input id="uds-n-cr" type="number" min="1" max="120000" value="1000" required></label>
+                      <label title="Maximum time for the entire diagnostic exchange, including request transmission and response reception.">Overall<input id="uds-overall" type="number" min="1" max="120000" value="15000" required></label>
+                      <label title="Optional hexadecimal fill byte. Setting it pads short transmitted frames to at least 8 bytes.">TX padding byte (hex)<input id="uds-padding" type="text" placeholder="Off" spellcheck="false"></label>
                     </div>
                     <p>Padding sets a minimum frame length of eight bytes and fills any unused bytes required by the CAN FD frame size.</p>
                   </details>
