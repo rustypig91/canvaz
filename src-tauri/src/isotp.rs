@@ -1,8 +1,111 @@
-use crate::can_communication::{fd_len_to_dlc, FrameFormat, FD_LENGTHS};
+mod sender;
 
-pub(super) const MAX_PAYLOAD: usize = 65_536;
+pub(crate) use sender::{PeriodicResult, SendRequest, SendResult, Sender};
 
-pub(super) fn initial_frame(format: FrameFormat, payload: &[u8]) -> (Vec<u8>, usize) {
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use crate::can_communication::{fd_len_to_dlc, CanFrame, DiagnosticTx, FrameFormat, LiveChannel, FD_LENGTHS};
+
+pub(crate) const MAX_PAYLOAD: usize = 65_536;
+pub(crate) const FLOW_CONTROL_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
+pub(crate) struct Endpoint {
+    pub id: u32,
+    pub extended: bool,
+}
+
+impl Endpoint {
+    pub fn validate(self) -> Result<(), String> {
+        let max = if self.extended { 0x1fff_ffff } else { 0x7ff };
+        if self.id > max {
+            return Err("CAN ID is outside the selected 11-bit or 29-bit range".into());
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct Dispatch {
+    pub live: LiveChannel,
+    pub ticket: Arc<DiagnosticTx>,
+    pub frame: CanFrame,
+}
+
+impl Dispatch {
+    pub fn enqueue(self) {
+        if let Err(error) = self.live.enqueue_diagnostic(self.frame, self.ticket.clone()) {
+            self.ticket.complete(Instant::now(), Err(error));
+        }
+    }
+}
+
+pub(crate) struct RequestTransfer {
+    offset: usize,
+    sequence: u8,
+    block_remaining: Option<u8>,
+    separation: Duration,
+    pub next_at: Option<Instant>,
+    last_consecutive_at: Option<Instant>,
+}
+
+impl RequestTransfer {
+    pub fn new(offset: usize) -> Self {
+        Self {
+            offset,
+            sequence: 1,
+            block_remaining: Some(0),
+            separation: Duration::ZERO,
+            next_at: None,
+            last_consecutive_at: None,
+        }
+    }
+
+    pub fn complete(&self, payload: &[u8]) -> bool {
+        self.offset == payload.len()
+    }
+
+    pub fn needs_flow(&self) -> bool {
+        self.block_remaining == Some(0)
+    }
+
+    pub fn frame_sent(&mut self, completed: Instant) {
+        if self.last_consecutive_at.is_some() || self.sequence != 1 {
+            self.last_consecutive_at = Some(completed);
+        }
+        if !self.needs_flow() {
+            self.next_at = Some(completed + self.separation);
+        }
+    }
+
+    pub fn resume(&mut self, block: u8, separation: u8, at: Instant) {
+        self.block_remaining = (block != 0).then_some(block);
+        self.separation = match separation {
+            0..=0x7f => Duration::from_millis(separation.into()),
+            0xf1..=0xf9 => Duration::from_micros(u64::from(separation - 0xf0) * 100),
+            _ => Duration::from_millis(127),
+        };
+        self.next_at = Some(self.last_consecutive_at.map_or(at, |last| at.max(last + self.separation)));
+    }
+
+    pub fn consecutive(&mut self, format: FrameFormat, payload: &[u8]) -> Vec<u8> {
+        let capacity = if format == FrameFormat::Fd { 63 } else { 7 };
+        let end = (self.offset + capacity).min(payload.len());
+        let mut frame = vec![0x20 | self.sequence];
+        frame.extend_from_slice(&payload[self.offset..end]);
+        self.offset = end;
+        self.sequence = (self.sequence + 1) & 0x0f;
+        self.next_at = None;
+        if let Some(remaining) = self.block_remaining.as_mut() {
+            *remaining -= 1;
+        }
+        frame
+    }
+}
+
+pub(crate) fn initial_frame(format: FrameFormat, payload: &[u8]) -> (Vec<u8>, usize) {
     let link_len = if format == FrameFormat::Fd { 64 } else { 8 };
     let single_capacity = if format == FrameFormat::Fd { 62 } else { 7 };
     let mut frame = Vec::new();
@@ -26,7 +129,7 @@ pub(super) fn initial_frame(format: FrameFormat, payload: &[u8]) -> (Vec<u8>, us
     (frame, consumed)
 }
 
-pub(super) fn pad_frame(format: FrameFormat, frame: &mut Vec<u8>, padding: Option<u8>) {
+pub(crate) fn pad_frame(format: FrameFormat, frame: &mut Vec<u8>, padding: Option<u8>) {
     let minimum = frame.len().max(if padding.is_some() { 8 } else { 0 });
     let length = if format == FrameFormat::Fd {
         *FD_LENGTHS.iter().find(|&&length| length >= minimum).unwrap()
@@ -37,14 +140,14 @@ pub(super) fn pad_frame(format: FrameFormat, frame: &mut Vec<u8>, padding: Optio
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Flow {
+pub(crate) enum Flow {
     Continue { block: u8, separation: u8 },
     Wait,
     Overflow,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Packet<'a> {
+pub(crate) enum Packet<'a> {
     Single(&'a [u8]),
     First { length: usize, data: &'a [u8], link_len: usize },
     Consecutive { sequence: u8, data: &'a [u8] },
@@ -52,13 +155,13 @@ pub(super) enum Packet<'a> {
 }
 
 #[derive(Debug)]
-pub(super) struct Invalid<'a> {
+pub(crate) struct Invalid<'a> {
     pub reason: &'static str,
     // Available UDS prefix, even if the announced length or link frame is invalid.
     pub prefix: &'a [u8],
 }
 
-pub(super) fn parse(format: FrameFormat, bytes: &[u8]) -> Result<Packet<'_>, Invalid<'_>> {
+pub(crate) fn parse(format: FrameFormat, bytes: &[u8]) -> Result<Packet<'_>, Invalid<'_>> {
     let pci = bytes.first().copied().unwrap_or(0xff);
     let nibble = usize::from(pci & 0x0f);
     let has_escape = pci == 0 && format == FrameFormat::Fd && bytes.len() > 8;
@@ -148,7 +251,7 @@ pub(super) fn parse(format: FrameFormat, bytes: &[u8]) -> Result<Packet<'_>, Inv
     }
 }
 
-pub(super) struct Assembly {
+pub(crate) struct Assembly {
     length: usize,
     link_len: usize,
     next: u8,

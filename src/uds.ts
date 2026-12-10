@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { maxPayload, parseBytes, parseHex } from "./can-hex";
 import { viewElement, viewTabButton } from "./tabs";
 
 type LinkFormat = "classical" | "fd";
@@ -49,7 +50,6 @@ export type UdsSettings = {
     templates: Template[];
 };
 
-const maxPayload = 65_536;
 const dtcBits = [
     "Test failed", "Test failed this operation cycle", "Pending DTC", "Confirmed DTC",
     "Test not completed since last clear", "Test failed since last clear",
@@ -76,25 +76,6 @@ const dateLabel = (ms: number) => {
     const time = date.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
     return `${time}.${String(date.getMilliseconds()).padStart(3, "0")}`;
 };
-
-function parseHex(input: string, maximum: number, label: string) {
-    const text = input.trim();
-    const parsed = Number.parseInt(text.replace(/^0x/i, ""), 16);
-    if (!/^(?:0x)?[0-9a-f]+$/i.test(text) || !Number.isInteger(parsed) || parsed > maximum) {
-        throw new Error(`${label} must be a hexadecimal value from 0 to ${hex(maximum)}.`);
-    }
-    return parsed;
-}
-
-function parseBytes(input: string, label: string, allowEmpty = false) {
-    const groups = input.trim().split(/[\s,]+/).filter(Boolean).map(group => group.replace(/^0x/i, ""));
-    if ((!allowEmpty && !groups.length) || groups.some(group => !/^(?:[0-9a-f]{2})+$/i.test(group))) {
-        throw new Error(`${label} must contain complete hexadecimal bytes.`);
-    }
-    const count = groups.reduce((sum, group) => sum + group.length / 2, 0);
-    if (count > maxPayload) throw new Error(`${label} exceeds ${maxPayload.toLocaleString()} bytes.`);
-    return groups.flatMap(group => group.match(/../g)!.map(byte => Number.parseInt(byte, 16)));
-}
 
 function describeBits(mask: number) {
     return dtcBits.filter((_, bit) => mask & (1 << bit)).join(", ") || "No status bits";

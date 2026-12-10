@@ -345,7 +345,7 @@ try {
     const quickSend = page.getByRole("button", { name: "Quick Send", exact: true });
     const list = page.locator("#quick-send-list");
     const filter = page.getByRole("searchbox", { name: "Filter Quick Send entries" });
-    assert.equal(await page.locator("#quick-send-empty").textContent(), "Add a message or raw frame in Transmit.");
+    assert.equal(await page.locator("#quick-send-empty").textContent(), "Add an entry in Transmit.");
     await page.getByRole("tab", { name: "Transmit" }).click();
     await page.locator('#dbc-tree [data-message-id="288"] > summary').dblclick();
     await page.getByRole("button", { name: "+ Raw Frame", exact: true }).click();
@@ -857,20 +857,34 @@ try {
         "keyboard detachment moves focus into the detached panel");
     assert.equal(await detachedPanel.evaluate(panel => getComputedStyle(panel).outlineStyle), "none",
         "the detached panel container does not draw an outline around the window");
-    await keyboardPopup.keyboard.press("Tab");
+    const readFocusStyle = input => {
+        const style = getComputedStyle(input);
+        return { background: style.backgroundColor, border: style.borderColor, outline: style.outlineStyle, shadow: style.boxShadow };
+    };
     const detachedMaxRows = keyboardPopup.locator("#input-trace-max");
+    const idleDetachedStyle = await detachedMaxRows.evaluate(readFocusStyle);
+    await keyboardPopup.keyboard.press("Tab");
     assert.equal(await detachedMaxRows.evaluate(input => input === document.activeElement), true,
         "Tab skips the toolbar buttons in the detached panel");
-    assert.equal(await detachedMaxRows.evaluate(input => getComputedStyle(input).outlineStyle), "solid",
-        "the detached window shows the focused control");
+    const focusedDetachedStyle = await detachedMaxRows.evaluate(readFocusStyle);
+    assert.equal(focusedDetachedStyle.outline, "none");
+    assert.equal(focusedDetachedStyle.border, idleDetachedStyle.border);
+    assert.equal(focusedDetachedStyle.shadow, "none");
+    assert.notEqual(focusedDetachedStyle.background, idleDetachedStyle.background,
+        "the detached window highlights the focused input");
     await keyboardPopup.close();
     const restoredTraceTab = page.getByRole("tab", { name: "Trace", exact: true });
     await restoredTraceTab.waitFor();
     assert.equal(await page.evaluate(() => document.activeElement?.id), "view-trace",
         "closing a keyboard-detached panel restores focus to its tab");
+    const idleMainStyle = await maxRows.evaluate(readFocusStyle);
     await maxRows.focus();
-    assert.equal(await maxRows.evaluate(input => getComputedStyle(input).outlineStyle), "solid",
-        "the main window shows the focused input");
+    const focusedMainStyle = await maxRows.evaluate(readFocusStyle);
+    assert.equal(focusedMainStyle.outline, "none");
+    assert.equal(focusedMainStyle.border, idleMainStyle.border);
+    assert.equal(focusedMainStyle.shadow, "none");
+    assert.notEqual(focusedMainStyle.background, idleMainStyle.background,
+        "the main window highlights the focused input");
 
     await dragTab("Transmit", content.x + content.width - 15, content.y + content.height / 2);
     await page.getByRole("tab", { name: "Trace", exact: true }).click();

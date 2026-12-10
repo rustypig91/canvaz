@@ -1,0 +1,93 @@
+.sim-kind-badge.kind-isotp {
+  background: color-mix(in srgb, var(--reassembled-text) 17%, var(--bg2));
+  color: var(--reassembled-text);
+}
+
+.isotp-entry .sim-state { flex: 1 1 160px; }
+.isotp-entry .isotp-action { display: inline-grid; place-items: center; }
+.isotp-action > span { grid-area: 1 / 1; }
+.isotp-action:not([data-cancel-action]) .isotp-cancel-label,
+.isotp-action[data-cancel-action] .isotp-send-label { visibility: hidden; }
+.isotp-entry .isotp-action[aria-disabled="true"] { opacity: 0.55; cursor: default; }
+.quick-send-row[data-transfer-failed] .quick-send-reason {
+  color: var(--danger-text);
+}
+
+.isotp-entry .sim-raw-data-row label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.isotp-entry .isotp-payload-control {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 220px;
+  min-width: 0;
+  min-block-size: 3.5rem;
+  padding: 0;
+  overflow: hidden;
+}
+
+.isotp-payload-control:hover {
+  background: var(--bg3);
+  border-color: var(--text-muted);
+}
+
+.isotp-payload-control:has(> textarea:focus-visible) {
+  background-color: var(--focus-bg);
+}
+
+.isotp-payload-control textarea {
+  display: block;
+  flex: 1 1 auto;
+  min-block-size: 0;
+  width: 100%;
+  padding: 5px 9px 0;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  resize: none;
+  font: inherit;
+  font-family: monospace;
+  line-height: 1.4;
+}
+
+.isotp-payload-size {
+  display: block;
+  flex: none;
+  padding: 2px 29px 4px 9px;
+  font-size: 11px;
+  text-align: end;
+  font-variant-numeric: tabular-nums;
+}
+.isotp-payload-size[data-over-limit] { color: var(--danger-text); }
+
+.isotp-payload-grip {
+  position: absolute;
+  inset-inline-end: 0;
+  inset-block-end: 0;
+  inline-size: 24px;
+  block-size: 22px;
+  border: 0;
+  background: transparent;
+  cursor: ns-resize;
+  touch-action: none;
+}
+
+.isotp-payload-grip::after {
+  content: "";
+  position: absolute;
+  inset-inline-end: 3px;
+  inset-block-end: 3px;
+  inline-size: 10px;
+  block-size: 10px;
+  clip-path: polygon(100% 0, 100% 100%, 0 100%);
+  background: repeating-linear-gradient(135deg, transparent 0 2px, var(--text-muted) 2px 3px);
+}
+
+.isotp-entry summary {
+  cursor: pointer;
+  margin: 4px 14px 8px;
+}

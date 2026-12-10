@@ -153,7 +153,7 @@
           <div id="quick-send-panel" hidden>
             <input id="quick-send-filter" class="search-input" type="search" aria-label="Filter Quick Send entries" placeholder="Filter by name, ID, or channel…">
             <div id="quick-send-list"></div>
-            <p id="quick-send-empty">Add a message or raw frame in Transmit.</p>
+            <p id="quick-send-empty">Add an entry in Transmit.</p>
           </div>
         </section>
       </aside>
@@ -185,11 +185,61 @@
         <div id="tab-simulate" role="tabpanel" aria-labelledby="view-simulate" class="tab-content">
           <div id="sim-toolbar" class="toolbar">
             <button id="btn-add-raw-frame" class="btn">+ Raw Frame</button>
+            <button id="btn-add-isotp-frame" type="button" class="btn">+ ISO-TP Frame</button>
           </div>
           <div id="drop-zone-sim" class="drop-zone">
             <span>Drop a signal or message here, or double-click it in the DBC sidebar</span>
           </div>
           <div id="sim-entries"></div>
+          <template id="isotp-entry-template">
+            <form class="sim-group isotp-entry" aria-label="ISO-TP frame" aria-keyshortcuts="Shift+F10" tabindex="0">
+              <div class="sim-group-header toolbar">
+                <span class="sim-kind-badge kind-isotp">ISO-TP</span>
+                <select class="control sim-channel-sel" name="channel" aria-label="CAN channel" required></select>
+                <label class="toolbar-group label-muted">
+                  Period <input class="sim-period small-input" name="period_ms" type="number" min="10" value="100" aria-label="Transmission period in milliseconds" required> ms
+                </label>
+                <span class="sim-state" role="status"></span>
+                <div class="sim-actions">
+                  <button class="btn isotp-action" type="button">
+                    <span class="isotp-send-label">Send once</span>
+                    <span class="isotp-cancel-label">Cancel transfer</span>
+                  </button>
+                  <button class="btn sim-toggle isotp-periodic" type="button">Start</button>
+                  <button class="btn btn-icon btn-danger isotp-remove" type="button" aria-label="Remove ISO-TP frame">✕</button>
+                </div>
+              </div>
+              <div class="sim-group-body">
+                <label class="sim-raw-data-row label-muted">Name <input class="control sim-name" name="name" type="text" placeholder="Optional"></label>
+                <div class="sim-raw-data-row">
+                  <label class="label-muted">Transmit CAN ID (hex) <input class="sim-canid-input small-input" name="tx_id" type="text" required spellcheck="false" placeholder="7E0"></label>
+                  <label class="label-muted">Transmit ID width <select class="control" name="tx_width"><option value="11">11-bit</option><option value="29">29-bit</option></select></label>
+                  <label class="label-muted">Flow Control CAN ID (hex) <input class="sim-canid-input small-input" name="rx_id" type="text" required spellcheck="false" placeholder="7E8"></label>
+                  <label class="label-muted">Flow Control ID width <select class="control" name="rx_width"><option value="11">11-bit</option><option value="29">29-bit</option></select></label>
+                </div>
+                <div class="sim-raw-data-row">
+                  <label class="label-muted">Frame <select class="control" name="format" aria-label="Link format"><option value="classical">Classical CAN</option><option value="fd">CAN FD</option></select></label>
+                  <label class="sim-ext-label label-muted"><input name="brs" type="checkbox"> BRS</label>
+                </div>
+                <div class="sim-raw-data-row isotp-payload">
+                  <label class="label-muted">Payload (hex)</label>
+                  <div class="control isotp-payload-control">
+                    <textarea name="payload" rows="2" required spellcheck="false"></textarea>
+                    <output class="label-muted isotp-payload-size" aria-live="off"></output>
+                    <button class="isotp-payload-grip" type="button" aria-label="Resize payload field"
+                      title="Drag or use Up and Down to resize. Press Enter to reset."></button>
+                  </div>
+                </div>
+                <details>
+                  <summary class="label-muted">Timeout and padding</summary>
+                  <div class="sim-raw-data-row">
+                    <label class="label-muted">Transfer timeout (ms) <input class="control small-input" name="timeout_ms" type="number" min="1" max="120000" required></label>
+                    <label class="label-muted">Padding byte (hex) <input class="control small-input" name="padding" type="text" spellcheck="false" placeholder="Optional"></label>
+                  </div>
+                </details>
+              </div>
+            </form>
+          </template>
         </div>
         <!-- Trace tab -->
         <div id="tab-trace" role="tabpanel" aria-labelledby="view-trace" class="tab-content active">

@@ -36,7 +36,7 @@ function harness(kind = "raw", invoke = async () => 42) {
         startingCapture: null, startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(), stoppingCapture: null, nextChannelOpenAttempt: 0, traceMode: "overwrite",
         document: { querySelector: () => row, getElementById: id => id === "sim-tx-status" ? footer : count },
         invoke: async (command, args) => command === "finish_capture_start" ? Date.now() : invoke(command, args),
-        scheduleAutoSave() {}, updateQuickSend() {}, log() {}, channelName: () => "CAN 1", simSignalValues: () => ({}), simGenerators: () => [],
+        scheduleAutoSave() {}, updateQuickSend() {}, getIsoTpPeriodicSummaries: () => [], log() {}, channelName: () => "CAN 1", simSignalValues: () => ({}), simGenerators: () => [],
         viewPaused: false, updatePauseViewBtn() {}, clearTraceSourceFrames() {}, stopBusStatsPoll() {}, renderChannelList() {},
         sigKeyCache: new Map(), pgnMapCache: new Map(), plotPanes: [],
         channelRecoveryTimers: new Map(), channelRecoveryTasks: new Map(), failedChannelCloses: new Map(),
@@ -225,7 +225,7 @@ test("Stop cancels a Socketcand reconnect and lets capture restart before its re
     const calls = [];
     const h = harness("raw", async (command, args) => {
         calls.push(command);
-        if (command === "uds_stop_capture") return;
+        if (command === "stop_capture_protocols") return;
         if (command === "open_channel") {
             assert.equal(args.resumeCapture, true);
             assert.equal(args.openAttempt, 1);
@@ -250,7 +250,7 @@ test("Stop cancels a Socketcand reconnect and lets capture restart before its re
     const starting = h.ctx.startApp();
     assert.equal(h.timers.size, 0);
     await Promise.all([stopping, starting]);
-    assert.deepEqual(calls, ["open_channel", "uds_stop_capture", "close_channel", "start"]);
+    assert.deepEqual(calls, ["open_channel", "stop_capture_protocols", "close_channel", "start"]);
     open.resolve(null);
     await retry;
     assert.equal(h.ch.open, false);

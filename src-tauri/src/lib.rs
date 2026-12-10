@@ -15,6 +15,7 @@ mod project;
 mod sim_generator;
 mod updater;
 mod tab_windows;
+mod isotp;
 mod uds;
 #[cfg(windows)]
 mod windows_runtime;
@@ -447,7 +448,11 @@ fn uds_remove_target(id: u32, state: State<'_, TauriState>) -> Result<(), String
 
 #[tauri::command]
 fn uds_read(id: u32, read: uds::Read, state: State<'_, TauriState>) -> Result<u64, String> {
-    state.capture_state.lock().map_err(|error| error.to_string())?.uds.read(id, read)
+    let mut capture = state.capture_state.lock().map_err(|error| error.to_string())?;
+    if capture.uds.target_channel(id).is_some_and(|channel| capture.isotp.busy(channel)) {
+        return Err("An ISO-TP transfer is already active on this channel".into());
+    }
+    capture.uds.read(id, read)
 }
 
 #[tauri::command]
@@ -457,8 +462,46 @@ fn uds_cancel(id: u64, state: State<'_, TauriState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn uds_stop_capture(state: State<'_, TauriState>) -> Result<(), String> {
-    state.capture_state.lock().map_err(|error| error.to_string())?.uds.stop_capture();
+fn stop_capture_protocols(state: State<'_, TauriState>) -> Result<(), String> {
+    let mut capture = state.capture_state.lock().map_err(|error| error.to_string())?;
+    capture.isotp.stop_capture();
+    capture.uds.stop_capture();
+    Ok(())
+}
+
+#[tauri::command]
+fn isotp_send(request: isotp::SendRequest, state: State<'_, TauriState>) -> Result<u64, String> {
+    let mut capture = state.capture_state.lock().map_err(|error| error.to_string())?;
+    if capture.uds.active_on(request.channel) {
+        return Err("A diagnostic request is already active on this channel".into());
+    }
+    capture.isotp.send(request)
+}
+
+#[tauri::command]
+fn isotp_result(channel: u32, id: u64, state: State<'_, TauriState>) -> Result<Option<isotp::SendResult>, String> {
+    Ok(state.capture_state.lock().map_err(|error| error.to_string())?.isotp.result(channel, id))
+}
+
+#[tauri::command]
+fn isotp_cancel(channel: u32, id: u64, state: State<'_, TauriState>) -> Result<(), String> {
+    state.capture_state.lock().map_err(|error| error.to_string())?.isotp.cancel(channel, id);
+    Ok(())
+}
+
+#[tauri::command]
+fn isotp_start_periodic(request: isotp::SendRequest, period_ms: u64, state: State<'_, TauriState>) -> Result<u64, String> {
+    state.capture_state.lock().map_err(|error| error.to_string())?.isotp.start_periodic(request, period_ms, std::time::Instant::now())
+}
+
+#[tauri::command]
+fn isotp_periodic_result(id: u64, state: State<'_, TauriState>) -> Result<Option<isotp::PeriodicResult>, String> {
+    Ok(state.capture_state.lock().map_err(|error| error.to_string())?.isotp.periodic_result(id))
+}
+
+#[tauri::command]
+fn isotp_stop_periodic(id: u64, state: State<'_, TauriState>) -> Result<(), String> {
+    state.capture_state.lock().map_err(|error| error.to_string())?.isotp.stop_periodic(id);
     Ok(())
 }
 
@@ -806,7 +849,13 @@ pub fn run() {
             uds_remove_target,
             uds_read,
             uds_cancel,
-            uds_stop_capture,
+            stop_capture_protocols,
+            isotp_send,
+            isotp_result,
+            isotp_cancel,
+            isotp_start_periodic,
+            isotp_periodic_result,
+            isotp_stop_periodic,
             uds_trace_frames,
             get_last_frame_sequence,
             get_frames,

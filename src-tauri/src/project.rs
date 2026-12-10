@@ -3,7 +3,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::can_communication::{ChannelTiming, FrameFormat};
 use crate::sim_generator::SignalGen;
-use crate::uds::{Endpoint, Timing};
+use crate::isotp::Endpoint;
+use crate::uds::Timing;
 
 const PROJECT_VERSION: u32 = 3;
 
@@ -28,6 +29,28 @@ pub struct Project {
     pub trace_columns: Option<TraceColumnsConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uds: Option<UdsSettings>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub simulate_isotp_frames: Vec<IsoTpSettings>,
+    #[serde(default, rename = "isotp", skip_serializing)]
+    legacy_isotp: Option<IsoTpSettings>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IsoTpSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    channel: String,
+    tx_id: String,
+    tx_width: String,
+    rx_id: String,
+    rx_width: String,
+    format: String,
+    brs: bool,
+    padding: String,
+    timeout_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    period_ms: Option<u64>,
+    payload: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,6 +62,8 @@ pub struct UdsSettings {
     mask: String,
     custom: UdsDraft,
     templates: Vec<UdsTemplate>,
+    #[serde(default, rename = "iso_tp_payload", skip_serializing)]
+    legacy_iso_tp_payload: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -295,6 +320,33 @@ impl Project {
     }
 
     fn migrate(&mut self) {
+        if self.simulate_isotp_frames.is_empty() {
+            self.simulate_isotp_frames.extend(self.legacy_isotp.take());
+        }
+        if let Some(uds) = &mut self.uds {
+            if uds.service == "iso_tp" {
+                uds.service = "did".into();
+            }
+            if self.simulate_isotp_frames.is_empty() && !uds.legacy_iso_tp_payload.is_empty() {
+                let target = usize::try_from(uds.selected).ok().and_then(|index| uds.targets.get(index)).or_else(|| uds.targets.first());
+                let (tx_id, tx_width) = project_endpoint(target.map(|target| target.request));
+                let (rx_id, rx_width) = project_endpoint(target.map(|target| target.response));
+                self.simulate_isotp_frames.push(IsoTpSettings {
+                    name: None,
+                    channel: target.map_or_else(String::new, |target| target.channel.clone()),
+                    tx_id,
+                    tx_width,
+                    rx_id,
+                    rx_width,
+                    format: if target.is_some_and(|target| target.format == FrameFormat::Fd) { "fd" } else { "classical" }.into(),
+                    brs: target.is_some_and(|target| target.brs),
+                    padding: target.and_then(|target| target.timing.padding).map_or_else(String::new, |byte| format!("{byte:02X}")),
+                    timeout_ms: target.map_or_else(|| Timing::default().overall_ms, |target| target.timing.overall_ms),
+                    period_ms: None,
+                    payload: std::mem::take(&mut uds.legacy_iso_tp_payload),
+                });
+            }
+        }
         if self.version < 2 {
             // Socketcand was receive-only in v1 regardless of the saved flag.
             for channel in &mut self.channels {
@@ -324,9 +376,58 @@ impl Project {
     }
 }
 
+fn project_endpoint(endpoint: Option<Endpoint>) -> (String, String) {
+    match endpoint {
+        Some(Endpoint { id, extended }) => (format!("{id:X}"), if extended { "29" } else { "11" }.into()),
+        None => (String::new(), "11".into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migrates_the_old_iso_tp_draft_without_requiring_a_uds_target_after_load() {
+        let old = serde_json::json!({
+            "version": 3, "channels": [], "plot_panes": [],
+            "uds": {
+                "selected": 0, "service": "iso_tp", "did": "", "mask": "FF", "templates": [],
+                "custom": {"sid": "", "subfunction": "", "dids": "", "data": "", "payload": "", "reply": "standard", "prefix": ""},
+                "iso_tp_payload": "00 AA",
+                "targets": [{
+                    "channel": "socketcan:vcan0", "name": "Target", "format": "fd", "brs": true,
+                    "timing": {"overall_ms": 3000, "padding": 204},
+                    "request": {"id": 0x7e0, "extended": false}, "response": {"id": 0x7e8, "extended": true}
+                }]
+            }
+        });
+        let mut project: Project = serde_json::from_value(old).unwrap();
+        project.migrate();
+        let data = serde_json::to_value(project).unwrap();
+        assert_eq!(data["simulate_isotp_frames"][0], serde_json::json!({
+            "channel": "socketcan:vcan0", "tx_id": "7E0", "tx_width": "11", "rx_id": "7E8", "rx_width": "29",
+            "format": "fd", "brs": true, "padding": "CC", "timeout_ms": 3000, "payload": "00 AA"
+        }));
+        assert_eq!(data["uds"]["service"], "did");
+        assert!(data["uds"].get("iso_tp_payload").is_none());
+    }
+
+    #[test]
+    fn migrates_the_sender_draft_to_a_transmit_entry() {
+        let draft = serde_json::json!({
+            "channel": "socketcan:vcan0", "tx_id": "700", "tx_width": "11", "rx_id": "708", "rx_width": "11",
+            "format": "classical", "brs": false, "padding": "CC", "timeout_ms": 15000, "payload": "01 02"
+        });
+        let mut project: Project = serde_json::from_value(serde_json::json!({
+            "version": 3, "channels": [], "plot_panes": [], "isotp": draft
+        })).unwrap();
+        project.migrate();
+        project.migrate();
+        let data = serde_json::to_value(project).unwrap();
+        assert_eq!(data["simulate_isotp_frames"], serde_json::json!([draft]));
+        assert!(data.get("isotp").is_none());
+    }
 
     #[test]
     fn trace_format_filters_round_trip_and_default_for_older_projects() {

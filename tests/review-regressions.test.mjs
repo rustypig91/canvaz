@@ -27,7 +27,8 @@ function harness(names, globals = {}) {
         appStartTime: 0, stoppedPlotWindowEnd: 0, plotPanes: [], tracePlots: new Map(), tracePlotPause: null,
         traceMode: "overwrite", tipTarget: null, traceEntryVisible: () => true, queueAppendTraceRender() {},
         setupAppendTraceViewport() {}, resetAppendTraceViewport() {}, setupTraceFrameHover() {}, updateQuickSend() {},
-        simSendFeedback: new Map(), applyUdsSettings: async () => {}, restoreUdsTargets: async () => {}, ...globals,
+        simSendFeedback: new Map(), applyUdsSettings: async () => {}, restoreUdsTargets: async () => {},
+        applyIsoTpSettings() {}, remapIsoTpChannel() {}, getIsoTpSettings: () => undefined, ...globals,
     });
     mockViewLookups(context);
     vm.runInContext(code, context);
@@ -1603,7 +1604,7 @@ test("stopping capture fills in the final frames before freezing Append Trace", 
     });
 
     await ctx.finishStoppingCapture();
-    assert.deepEqual(calls, ["uds_stop_capture", "close_channel", "get_frames", "render"]);
+    assert.deepEqual(calls, ["stop_capture_protocols", "close_channel", "get_frames", "render"]);
     assert.deepEqual(Array.from(ctx.traceLocalBuffer, entry => entry.sequence), [2, 1]);
 });
 
@@ -1624,7 +1625,7 @@ for (const connected of [true, false]) test(connected
         rebindChannelPlots() {}, updateSimTxStatus() {}, updatePauseViewBtn() {}, stopBusStatsPoll() {}, renderChannelList() {},
         invoke(command, args) {
             if (command === "open_channel") return openReply.promise;
-            if (command === "uds_stop_capture") return Promise.resolve();
+            if (command === "stop_capture_protocols") return Promise.resolve();
             assert.equal(command, "close_channel");
             assert.equal(args.socketcandAttempt, 1);
             return closeReply.promise;

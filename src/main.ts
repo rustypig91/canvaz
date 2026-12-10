@@ -5,6 +5,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { applyUdsSettings, clearTraceSourceFrames, getUdsSettings, resetDiagnostics, restoreUdsTargets, setupDiagnostics, type UdsSettings } from "./uds";
+import { applyIsoTpSettings, getIsoTpPeriodicSummaries, getIsoTpQuickSend, getIsoTpSettings, remapIsoTpChannel, setupIsoTp, type IsoTpQuickSendEntry, type IsoTpSettings } from "./isotp";
 import { applyDetachedTheme, setupTabs, viewDocument, viewElement, viewElements, viewQuery } from "./tabs";
 import {
     Chart,
@@ -249,6 +250,7 @@ interface Project {
     trace_columns?: TraceColumnsConfig;
     window_size_sec?: number;
     uds?: UdsSettings;
+    simulate_isotp_frames?: IsoTpSettings[];
 }
 
 // ── Plot pane state ───────────────────────────────────────────────────────────
@@ -2734,6 +2736,7 @@ async function changeChannelAssignment(handle: number, target: ChannelInfo | nul
         for (const signals of pendingPaneSignals) for (const signal of signals) signal.channel = ids.get(signal.channel) ?? signal.channel;
         for (const entry of pendingSimMessages) entry.channel = ids.get(entry.channel) ?? entry.channel;
         for (const entry of simEntries.values()) if (entry.kind === "raw" && entry.pendingChannelId) entry.pendingChannelId = ids.get(entry.pendingChannelId) ?? entry.pendingChannelId;
+        remapIsoTpChannel(ids);
         return true;
     } catch (e) {
         if (onError) onError(String(e));
@@ -4035,11 +4038,19 @@ function simSendOnceControl(buttonClass = "sim-send-once"): string {
 
 function renderSimEntries() {
     const container = viewElement("sim-entries")!;
-    const rows = document.createDocumentFragment();
-    for (const [key, entry] of simEntries) {
-        rows.appendChild(createSimEntryEl(key, entry));
+    const remaining = new Map(simEntries);
+    for (const row of Array.from(container.children) as HTMLElement[]) {
+        const key = row.dataset.simKey;
+        if (!key) continue;
+        const entry = remaining.get(key);
+        if (entry) {
+            row.replaceWith(createSimEntryEl(key, entry));
+            remaining.delete(key);
+        } else {
+            row.remove();
+        }
     }
-    container.replaceChildren(rows);
+    for (const [key, entry] of remaining) container.appendChild(createSimEntryEl(key, entry));
     updateQuickSend();
 }
 
@@ -4060,7 +4071,7 @@ function setupQuickSend() {
     document.getElementById("quick-send-filter")!.addEventListener("input", updateQuickSend);
 }
 
-function createQuickSendRow(key: string): HTMLElement {
+function createQuickSendRow(key: string, send?: () => void): HTMLElement {
     const row = document.createElement("div");
     row.className = "quick-send-row";
     row.innerHTML = `
@@ -4070,8 +4081,13 @@ function createQuickSendRow(key: string): HTMLElement {
         </div>
         ${simSendOnceControl("btn-sm quick-send-action")}
         <div class="quick-send-reason" id="quick-send-reason-${key}"></div>`;
-    bindSimSendOnce(key, row.querySelector<HTMLButtonElement>(".quick-send-action")!,
-        row.querySelector<HTMLElement>(".send-once-feedback")!);
+    const button = row.querySelector<HTMLButtonElement>(".quick-send-action")!;
+    if (send) {
+        button.addEventListener("click", send);
+        row.querySelector(".quick-send-reason")!.setAttribute("role", "status");
+    } else {
+        bindSimSendOnce(key, button, row.querySelector<HTMLElement>(".send-once-feedback")!);
+    }
     return row;
 }
 
@@ -4130,11 +4146,11 @@ function updateQuickSend() {
     const empty = document.getElementById("quick-send-empty")!;
     const stale = new Set(quickSendRows.keys());
     let anyVisible = false;
-    const updateRow = (key: string, title: string, detail: string, search: string, reason: string) => {
+    const updateRow = (key: string, title: string, detail: string, search: string, reason: string, transfer?: IsoTpQuickSendEntry) => {
         stale.delete(key);
         let row = quickSendRows.get(key);
         if (!row) {
-            row = createQuickSendRow(key);
+            row = createQuickSendRow(key, transfer?.send);
             quickSendRows.set(key, row);
             list.appendChild(row);
         }
@@ -4145,10 +4161,12 @@ function updateQuickSend() {
         const button = row.querySelector<HTMLButtonElement>(".quick-send-action")!;
         button.setAttribute("aria-label", `Send once: ${title}, ${detail}`);
         button.disabled = !!reason;
-        button.title = reason || "Send one frame";
+        button.title = reason || (transfer ? "Send one ISO-TP message" : "Send one frame");
         const reasonEl = row.querySelector<HTMLElement>(".quick-send-reason")!;
-        reasonEl.textContent = reason;
-        if (reason) button.setAttribute("aria-describedby", reasonEl.id);
+        const status = transfer?.feedback || reason;
+        row.toggleAttribute("data-transfer-failed", transfer?.failed === true);
+        if (reasonEl.textContent !== status) reasonEl.textContent = status;
+        if (status) button.setAttribute("aria-describedby", reasonEl.id);
         else button.removeAttribute("aria-describedby");
         row.hidden = !`${title} ${detail} ${search}`.toLowerCase().includes(filter);
         anyVisible ||= !row.hidden;
@@ -4176,12 +4194,16 @@ function updateQuickSend() {
         updateRow(`pending::${index}`, title, detail, "", "DBC message unavailable");
     }
 
+    for (const entry of getIsoTpQuickSend()) {
+        updateRow(entry.key, entry.title, entry.detail, entry.search, entry.reason, entry);
+    }
+
     for (const key of stale) {
         quickSendRows.get(key)!.remove();
         quickSendRows.delete(key);
     }
     empty.hidden = anyVisible;
-    empty.textContent = quickSendRows.size ? "No matching entries." : "Add a message or raw frame in Transmit.";
+    empty.textContent = quickSendRows.size ? "No matching entries." : "Add an entry in Transmit.";
 }
 
 // ── Sim actions ───────────────────────────────────────────────────────────────
@@ -4295,7 +4317,10 @@ function updateSimTxStatus() {
     }
     updateQuickSend();
     const el = document.getElementById("sim-tx-status")!;
-    const active = [...simEntries.values()].filter(e => e.periodicHandle !== null);
+    const active = [...simEntries.values()].filter(e => e.periodicHandle !== null).map(e => e.kind === "message"
+        ? `${e.messageName} @ ${e.periodMs} ms → ${channelName(e.channel)}`
+        : `0x${e.canId.toString(16).toUpperCase()} @ ${e.periodMs} ms → ${channelName(e.channel)}`);
+    active.push(...getIsoTpPeriodicSummaries());
     if (active.length === 0) {
         el.style.display = "";  // back to the stylesheet default (none)
         delete el.dataset.tip;
@@ -4306,10 +4331,7 @@ function updateSimTxStatus() {
     // inline-flex matches the .bus-chip layout the element is styled as.
     el.style.display = "inline-flex";
     document.getElementById("sim-tx-text")!.textContent = `${active.length} periodic TX`;
-    el.dataset.tip = active.map(e => e.kind === "message"
-        ? `${e.messageName} @ ${e.periodMs} ms → ${channelName(e.channel)}`
-        : `0x${e.canId.toString(16).toUpperCase()} @ ${e.periodMs} ms → ${channelName(e.channel)}`
-    ).join("\n");
+    el.dataset.tip = active.join("\n");
 }
 
 function addSimSignal(handle: number, sig: DbcSignal) {
@@ -4661,6 +4683,7 @@ function buildProject(): Project {
         },
         window_size_sec: windowSizeSec,
         uds: getUdsSettings(),
+        simulate_isotp_frames: getIsoTpSettings(),
         trace_columns: {
             order: traceColOrder,
             hidden: [...traceColHidden],
@@ -4683,6 +4706,7 @@ async function newProject() {
         channels.clear();
         ghostChannels = [];
         resetDiagnostics();
+        applyIsoTpSettings();
 
         while (plotPanes.length) closePlotPane(plotPanes[0].id);
         pendingPaneSignals = [];
@@ -4793,6 +4817,7 @@ async function applyProject(project: Project) {
     channels.clear();
     ghostChannels = [];
     resetDiagnostics();
+    applyIsoTpSettings();
 
     const renamedIds = new Map<string, string>();
     for (const ch of project.channels) {
@@ -4870,6 +4895,7 @@ async function applyProject(project: Project) {
     }
 
     await restoreProjectEntries();
+    applyIsoTpSettings(project.simulate_isotp_frames, renamedIds);
     updateQuickSend();
 
     // Restore trace column layout
@@ -5118,6 +5144,7 @@ async function refreshHardware(startCapture = false): Promise<boolean> {
     }
     if (resolvedRawChannel) renderSimEntries();
     await restoreUdsTargets(renamedIds);
+    remapIsoTpChannel(renamedIds);
     renderChannelList();
     return true;
 }
@@ -5356,7 +5383,7 @@ async function finishStoppingCapture() {
     stopBusStatsPoll();
     for (const timer of channelRecoveryTimers.values()) clearTimeout(timer);
     channelRecoveryTimers.clear();
-    await invoke("uds_stop_capture").catch(error => log("debug", `Could not stop UDS capture: ${error}`));
+    await invoke("stop_capture_protocols").catch(error => log("debug", `Could not stop CAN protocol capture: ${error}`));
     const cancelledOpens = [];
     for (const [handle, ch] of channels) {
         const opening = ch.opening;
@@ -9151,6 +9178,16 @@ window.addEventListener("DOMContentLoaded", async () => {
 
     // Trace
     setupTrace();
+    setupIsoTp(
+        () => [...channels].filter(([, channel]) => channel.info.backend !== "none").map(([handle, channel]) => ({
+            id: handleToId(handle), handle, name: channelName(handle), open: channel.open,
+            listenOnly: channel.config.listen_only ?? false, fd: channel.config.mode === "fd",
+        })),
+        () => appRunning && !stoppingCapture,
+        () => scheduleAutoSave("ISO-TP settings"),
+        showContextMenu,
+        updateSimTxStatus,
+    );
     await setupDiagnostics(
         () => [...channels].filter(([, channel]) => channel.info.backend !== "none").map(([handle]) => [handle, channelName(handle)]),
         () => appRunning && !stoppingCapture,

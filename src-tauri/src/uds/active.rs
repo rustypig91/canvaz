@@ -1,14 +1,14 @@
 use std::mem;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use serde::Serialize;
 
-use crate::can_communication::{CanFrame, DiagnosticTx, FrameFormat, LiveChannel, TxFormat};
+use crate::can_communication::{CanFrame, DiagnosticTx, LiveChannel, TxFormat};
+use crate::isotp::{self, Assembly, Dispatch, Flow, Packet, RequestTransfer, FLOW_CONTROL_TIMEOUT};
 
 use super::decode::{Decoded, Read};
-use super::isotp::{self, Assembly, Flow, Packet};
-use super::{Input, TargetConfig, FLOW_CONTROL_TIMEOUT};
+use super::{Input, TargetConfig};
 
 const EARLY_RX_LIMIT: usize = 600;
 
@@ -61,35 +61,12 @@ struct Send {
     flow_control: bool,
 }
 
-struct RequestTransfer {
-    offset: usize,
-    sequence: u8,
-    block_remaining: Option<u8>,
-    separation: Duration,
-    next_at: Option<Instant>,
-    last_consecutive_at: Option<Instant>,
-}
-
 struct ReplyTransfer {
     assembly: Assembly,
     previous_status: Status,
     response_window: (Instant, Instant),
     previous_reply: Vec<u8>,
     previous_decoded: Option<Decoded>,
-}
-
-pub(crate) struct Dispatch {
-    pub(super) live: LiveChannel,
-    pub(super) ticket: Arc<DiagnosticTx>,
-    pub(super) frame: CanFrame,
-}
-
-impl Dispatch {
-    pub fn enqueue(self) {
-        if let Err(error) = self.live.enqueue_diagnostic(self.frame, self.ticket.clone()) {
-            self.ticket.complete(Instant::now(), Err(error));
-        }
-    }
 }
 
 pub(super) struct Transaction {
@@ -110,14 +87,7 @@ impl Transaction {
     pub fn new(id: u64, target: u32, config: TargetConfig, live: LiveChannel, read: Read, now: Instant) -> Self {
         let requested = read.payload();
         let (first, offset) = isotp::initial_frame(config.format, &requested);
-        let request_transfer = (offset < requested.len()).then_some(RequestTransfer {
-            offset,
-            sequence: 1,
-            block_remaining: Some(0),
-            separation: Duration::ZERO,
-            next_at: None,
-            last_consecutive_at: None,
-        });
+        let request_transfer = (offset < requested.len()).then(|| RequestTransfer::new(offset));
         let mut transaction = Self {
             overall: now + config.timing.overall(),
             view: ResultView {
@@ -200,16 +170,7 @@ impl Transaction {
             return;
         }
         let transfer = self.request_transfer.as_mut().unwrap();
-        let capacity = if self.config.format == FrameFormat::Fd { 63 } else { 7 };
-        let end = (transfer.offset + capacity).min(self.view.requested.len());
-        let mut frame = vec![0x20 | transfer.sequence];
-        frame.extend_from_slice(&self.view.requested[transfer.offset..end]);
-        transfer.offset = end;
-        transfer.sequence = (transfer.sequence + 1) & 0x0f;
-        transfer.next_at = None;
-        if let Some(remaining) = transfer.block_remaining.as_mut() {
-            *remaining -= 1;
-        }
+        let frame = transfer.consecutive(self.config.format, &self.view.requested);
         self.status(Status::Sending);
         self.send(frame, false, self.overall);
     }
@@ -273,15 +234,12 @@ impl Transaction {
     }
 
     fn request_frame_sent(&mut self, started: Instant, completed: Instant) {
-        if let Some(transfer) = self.request_transfer.as_mut().filter(|tx| tx.offset < self.view.requested.len()) {
-            if transfer.last_consecutive_at.is_some() || transfer.sequence != 1 {
-                transfer.last_consecutive_at = Some(completed);
-            }
-            if transfer.block_remaining == Some(0) {
+        if let Some(transfer) = self.request_transfer.as_mut().filter(|tx| !tx.complete(&self.view.requested)) {
+            transfer.frame_sent(completed);
+            if transfer.next_at.is_none() {
                 self.status(Status::WaitingFlowControl);
                 self.timer = Some((started, (completed + FLOW_CONTROL_TIMEOUT).min(self.overall)));
             } else {
-                transfer.next_at = Some(completed + transfer.separation);
                 self.dispatch_due(completed);
             }
             return;
@@ -297,7 +255,7 @@ impl Transaction {
     }
 
     pub fn on_send_success(&mut self, now: Instant) {
-        let complete = self.request_transfer.as_ref().is_none_or(|tx| tx.offset == self.view.requested.len());
+        let complete = self.request_transfer.as_ref().is_none_or(|tx| tx.complete(&self.view.requested));
         self.changed |= complete && !self.view.sent;
         self.view.sent |= complete;
         self.sync_send(now);
@@ -445,13 +403,7 @@ impl Transaction {
         match packet {
             Ok(Packet::Flow(Flow::Continue { block, separation })) => {
                 let transfer = self.request_transfer.as_mut().unwrap();
-                transfer.block_remaining = (block != 0).then_some(block);
-                transfer.separation = match separation {
-                    0..=0x7f => Duration::from_millis(separation.into()),
-                    0xf1..=0xf9 => Duration::from_micros(u64::from(separation - 0xf0) * 100),
-                    _ => Duration::from_millis(127),
-                };
-                transfer.next_at = Some(transfer.last_consecutive_at.map_or(at, |last| at.max(last + transfer.separation)));
+                transfer.resume(block, separation, at);
                 self.status(Status::Sending);
                 self.timer = None;
                 self.dispatch_due(at);

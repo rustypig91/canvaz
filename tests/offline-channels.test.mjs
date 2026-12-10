@@ -21,7 +21,9 @@ function harness(names, globals) {
     const context = vm.createContext({ pendingPaneSignals: [], pendingSimMessages: [], startingCapture: null, startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(), startupFirstFrameSequence: null, startupPreviousChannels: null, firstCaptureFrameSequence: 0, stoppingCapture: null, traceMode: "overwrite", clearTraceSourceFrames() {}, updateQuickSend() {}, ...globals });
     mockViewLookups(context);
     context.getUdsSettings = () => undefined;
+    context.getIsoTpSettings = () => undefined;
     context.restoreUdsTargets = async () => {};
+    context.remapIsoTpChannel = () => {};
     vm.runInContext(code, context);
     return context;
 }

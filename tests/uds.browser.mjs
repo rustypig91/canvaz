@@ -22,6 +22,8 @@ try {
     await page.addInitScript(() => {
         const callbacks = new Map(), listeners = new Map();
         const network = window.testUds = { targets: [], history: [], reads: [], live: false, transmit: true, calls: [], nextTarget: 1, captureCount: 0 };
+        network.periodicIsoTp = new Map();
+        network.nextSchedule = 1;
         network.emit = (event, payload) => callbacks.get(listeners.get(event))?.({ event, payload });
         network.changed = () => network.emit("uds-changed", { revision: network.calls.length });
         window.__TAURI_INTERNALS__ = {
@@ -32,7 +34,7 @@ try {
                     listeners.set(args.event, args.handler);
                     return args.handler;
                 }
-                if (command.startsWith("uds_")) network.calls.push([command, args]);
+                if (command.startsWith("uds_") || command.startsWith("isotp_")) network.calls.push([command, args]);
                 switch (command) {
                     case "get_version": return "dev";
                     case "update_channel": return "github";
@@ -118,7 +120,27 @@ try {
                         network.reads[0].done = true;
                         network.targets[0].busy = false;
                         return null;
-                    case "uds_stop_capture": network.live = false; network.changed(); return null;
+                    case "stop_capture_protocols":
+                        network.periodicIsoTp.clear();
+                        network.live = false;
+                        network.changed();
+                        return null;
+                    case "isotp_send":
+                        network.isotp = { status: "waiting_flow_control", done: false, detail: null };
+                        return 1;
+                    case "isotp_result": return network.isotp;
+                    case "isotp_cancel":
+                        network.isotp = { status: "cancelled", done: true, detail: null };
+                        return null;
+                    case "isotp_start_periodic": {
+                        const id = network.nextSchedule++;
+                        network.periodicIsoTp.set(id, {
+                            current: { status: "waiting_flow_control", done: false, detail: null }, last: null,
+                        });
+                        return id;
+                    }
+                    case "isotp_periodic_result": return network.periodicIsoTp.get(args.id) ?? null;
+                    case "isotp_stop_periodic": network.periodicIsoTp.delete(args.id); return null;
                     case "uds_trace_frames":
                         if (network.captureCount > 1) return [];
                         return [{ sequence: args.sequences[0], timestamp_ms: 100, direction: "rx",
@@ -411,7 +433,14 @@ try {
     assert.equal(await page.evaluate(() => document.activeElement.id), "uds-custom-subfunction");
     await page.keyboard.press("Shift+Tab");
     assert.equal(await page.evaluate(() => document.activeElement.id), "uds-custom-sid");
-    assert.equal(await page.locator("#uds-custom-sid").evaluate(input => getComputedStyle(input).outlineStyle), "solid");
+    const focusedSid = await page.locator("#uds-custom-sid").evaluate(input => {
+        const style = getComputedStyle(input);
+        return { outline: style.outlineStyle, background: style.backgroundColor, shadow: style.boxShadow };
+    });
+    const idleUdsField = await page.locator("#uds-custom-subfunction").evaluate(input => getComputedStyle(input).backgroundColor);
+    assert.equal(focusedSid.outline, "none");
+    assert.equal(focusedSid.shadow, "none");
+    assert.notEqual(focusedSid.background, idleUdsField);
     await page.locator("#uds-custom-data").focus();
     await page.keyboard.press("Tab");
     assert.equal(await page.evaluate(() => document.activeElement.id), "uds-build-request");
@@ -539,8 +568,213 @@ try {
     }
     assert.equal(await addRequest.isEnabled(), true);
     assert.equal(await page.evaluate(() => document.activeElement?.id), "uds-add-target");
+
+    await page.getByRole("tab", { name: "Transmit" }).click();
+    const addIsoTp = page.getByRole("button", { name: "+ ISO-TP Frame", exact: true });
+    await page.getByRole("button", { name: "+ Raw Frame", exact: true }).click();
+    await addIsoTp.click();
+    const entries = page.getByRole("form", { name: "ISO-TP frame" });
+    const isoTp = entries.first();
+    assert.equal(await page.locator("#view-simulate").getAttribute("aria-selected"), "true");
+    assert.equal(await page.getByRole("dialog", { name: "Send ISO-TP" }).count(), 0);
+    assert.equal(await page.locator("#sim-entries .sim-group").count(), 2);
+    assert.equal(await page.locator("#sim-toolbar").getByRole("button", { name: /send/i }).count(), 0);
+    const sendIsoTp = isoTp.getByRole("button", { name: "Send once", exact: true });
+    await isoTp.getByLabel("Name", { exact: true }).fill("Transport test");
+    await isoTp.getByLabel("Transmit CAN ID (hex)").fill("700");
+    await isoTp.getByLabel("Flow Control CAN ID (hex)").fill("708");
+    await page.getByRole("button", { name: "Quick Send", exact: true }).click();
+    const quickFilter = page.getByRole("searchbox", { name: "Filter Quick Send entries" });
+    const quickIsoTp = page.locator("#quick-send-list .quick-send-row").filter({ hasText: "Transport test" });
+    const quickSendIsoTp = quickIsoTp.getByRole("button", { name: /Send once: Transport test, ISO-TP · 0x700/ });
+    for (const search of ["Transport test", "0x700", "0x708", "ISO-TP"]) {
+        await quickFilter.fill(search);
+        assert.equal(await page.locator("#quick-send-list .quick-send-row:visible").count(), 1);
+        assert.equal(await quickIsoTp.isVisible(), true);
+    }
+    const payload = isoTp.getByLabel("Payload (hex)");
+    const payloadControl = isoTp.locator(".isotp-payload-control");
+    const readPayloadStyle = element => {
+        const style = getComputedStyle(element);
+        return { background: style.backgroundColor, border: style.borderColor, shadow: style.boxShadow };
+    };
+    const idlePayloadStyle = await payloadControl.evaluate(readPayloadStyle);
+    await payload.focus();
+    const focusedPayloadStyle = await payloadControl.evaluate(readPayloadStyle);
+    assert.equal(focusedPayloadStyle.border, idlePayloadStyle.border);
+    assert.equal(focusedPayloadStyle.shadow, "none");
+    assert.notEqual(focusedPayloadStyle.background, idlePayloadStyle.background);
+    const payloadSize = isoTp.locator(".isotp-payload-size");
+    const payloadLimit = await page.evaluate(() => (65_536).toLocaleString());
+    assert.equal(await payloadSize.textContent(), `0 / ${payloadLimit} bytes`);
+    const fieldBox = await payloadControl.boundingBox();
+    const textBox = await payload.boundingBox();
+    const grip = isoTp.getByRole("button", { name: "Resize payload field" });
+    const handleBox = await grip.boundingBox();
+    assert.ok(fieldBox.x + fieldBox.width - handleBox.x - handleBox.width <= 2);
+    assert.ok(fieldBox.y + fieldBox.height - handleBox.y - handleBox.height <= 2);
+    await page.mouse.move(handleBox.x + 7, handleBox.y + 7);
+    await page.mouse.down();
+    await page.mouse.move(handleBox.x - 50, handleBox.y + 39, { steps: 4 });
+    await page.mouse.up();
+    assert.ok((await payloadControl.boundingBox()).height >= fieldBox.height + 24, "Dragging the field corner resizes the field");
+    assert.ok((await payload.boundingBox()).height >= textBox.height + 24, "The textarea grows with the field");
+    const countInCorner = await payloadSize.evaluate(counter => {
+        const text = counter.previousElementSibling.getBoundingClientRect();
+        const field = counter.parentElement.getBoundingClientRect();
+        const count = counter.getBoundingClientRect();
+        return count.top >= text.bottom && field.bottom - count.bottom <= 2 && field.right - count.right <= 2
+            && getComputedStyle(counter).textAlign === "end";
+    });
+    assert.equal(countInCorner, true, "The byte count sits below the text at the field's bottom right");
+    const resizedHeight = (await payloadControl.boundingBox()).height;
+    await grip.press("ArrowUp");
+    assert.ok((await payloadControl.boundingBox()).height < resizedHeight, "Arrow keys resize the field");
+    await grip.press("Enter");
+    assert.equal((await payloadControl.boundingBox()).height, fieldBox.height, "Keyboard activation restores the default size");
+    await payload.fill("00");
+    assert.equal(await payloadSize.textContent(), `1 / ${payloadLimit} bytes`);
+    await payload.fill("0x0011, 22\n33");
+    assert.equal(await payloadSize.textContent(), `4 / ${payloadLimit} bytes`);
+    await payload.fill("A");
+    assert.equal(await payloadSize.textContent(), `— / ${payloadLimit} bytes`);
+    await sendIsoTp.click();
+    await isoTp.getByText("Transfer failed · Payload must contain complete hexadecimal bytes.", { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => window.testUds.calls.some(([cmd]) => cmd === "isotp_send")), false);
+
+    const payloadText = "00 01 02 03 04 05 06 07 08";
+    await payload.fill(payloadText);
+    assert.equal(await payloadSize.textContent(), `9 / ${payloadLimit} bytes`);
+    const idleButton = await sendIsoTp.boundingBox();
+    await sendIsoTp.evaluate(button => { button.dataset.originalAction = "true"; });
+    await sendIsoTp.click();
+    await isoTp.getByText("Waiting for Flow Control…", { exact: true }).waitFor();
+    assert.equal(await quickSendIsoTp.isDisabled(), true);
+    await quickIsoTp.getByText("Waiting for Flow Control…", { exact: true }).waitFor();
+    const cancelIsoTp = isoTp.getByRole("button", { name: "Cancel transfer" });
+    assert.equal(await cancelIsoTp.getAttribute("data-original-action"), "true");
+    const activeButton = await cancelIsoTp.boundingBox();
+    assert.equal(activeButton.x, idleButton.x, "The action stays in the same column");
+    assert.equal(activeButton.width, idleButton.width, "Send once and Cancel transfer have the same width");
+    await cancelIsoTp.click();
+    await quickIsoTp.getByText("Transfer cancelled", { exact: true }).waitFor();
+    await page.getByRole("tab", { name: "Trace", exact: true }).click();
+    await quickSendIsoTp.click();
+    await quickIsoTp.getByText("Waiting for Flow Control…", { exact: true }).waitFor();
+    await page.evaluate(() => {
+        window.testUds.isotp = { status: "failed", done: true, detail: "Timed out waiting for Flow Control" };
+    });
+    const failedText = "Transfer failed · Timed out waiting for Flow Control";
+    const quickFailure = quickIsoTp.getByText(failedText, { exact: true });
+    await quickFailure.waitFor();
+    const quickFailureStyle = await quickFailure.evaluate(element => {
+        const style = getComputedStyle(element);
+        return { color: style.color, border: style.borderInlineStartWidth, background: style.backgroundColor };
+    });
+    assert.equal(quickFailureStyle.border, "0px");
+    assert.equal(quickFailureStyle.background, "rgba(0, 0, 0, 0)");
+    assert.equal(await page.locator("#log-entries .log-error").filter({ hasText: failedText }).count(), 0);
+    await page.getByRole("tab", { name: "Transmit" }).click();
+    const transferStatus = isoTp.locator(".sim-group-header").getByRole("status");
+    assert.equal(await transferStatus.textContent(), failedText);
+    const colors = await transferStatus.evaluate(element => [
+        getComputedStyle(element).color,
+        getComputedStyle(element.closest("form").querySelector(".isotp-remove")).color,
+    ]);
+    assert.equal(colors[0], colors[1], "The header status uses the app's error color");
+    assert.equal(quickFailureStyle.color, colors[0], "Quick Send uses the same error color as Transmit");
+    await payload.fill(`${payloadText} `);
+    assert.equal(await transferStatus.textContent(), failedText, "Editing the payload keeps the previous failure visible");
+    await payload.fill(payloadText);
+    await quickSendIsoTp.click();
+    await quickIsoTp.getByText("Waiting for Flow Control…", { exact: true }).waitFor();
+    assert.equal(await transferStatus.textContent(), "Waiting for Flow Control…");
+    assert.equal(await transferStatus.getAttribute("data-state"), null);
+    await page.evaluate(() => { window.testUds.isotp = { status: "sent", done: true, detail: null }; });
+    await quickIsoTp.getByText("Sent", { exact: true }).waitFor();
+    await isoTp.getByText("Sent", { exact: true }).waitFor();
+    assert.deepEqual(await page.evaluate(() => window.testUds.calls.findLast(([cmd]) => cmd === "isotp_send")[1].request), {
+        channel: 7, tx: { id: 0x700, extended: false }, rx: { id: 0x708, extended: false },
+        format: "classical", brs: false, padding: null, timeout_ms: 15000, payload: [0, 1, 2, 3, 4, 5, 6, 7, 8],
+    });
+    const period = isoTp.getByRole("spinbutton", { name: "Transmission period in milliseconds" });
+    const startPeriodic = isoTp.getByRole("button", { name: "Start", exact: true });
+    const stopPeriodic = isoTp.getByRole("button", { name: "Stop", exact: true });
+    const periodicFooter = page.locator("#sim-tx-status");
+    assert.equal(await period.inputValue(), "100");
+    await period.fill("5");
+    await startPeriodic.click();
+    assert.equal(await page.evaluate(() => window.testUds.calls.some(([cmd]) => cmd === "isotp_start_periodic")), false);
+    await period.fill("250");
+    await startPeriodic.click();
+    await stopPeriodic.waitFor();
+    await transferStatus.getByText("Waiting for Flow Control…", { exact: true }).waitFor();
+    assert.equal(await period.isDisabled(), true);
+    assert.equal(await payload.isDisabled(), true);
+    assert.equal(await quickSendIsoTp.isDisabled(), true);
+    assert.match(await periodicFooter.getAttribute("data-tip"), /ISO-TP Transport test @ 250 ms/);
+    assert.deepEqual(await page.evaluate(() => {
+        const { calls } = window.testUds;
+        const start = calls.findLast(([cmd]) => cmd === "isotp_start_periodic")[1];
+        const { request } = calls.findLast(([cmd]) => cmd === "isotp_send")[1];
+        return { periodMs: start.periodMs, sameRequest: JSON.stringify(start.request) === JSON.stringify(request) };
+    }), { periodMs: 250, sameRequest: true });
+    await page.evaluate(() => {
+        const schedule = window.testUds.periodicIsoTp.get(1);
+        schedule.last = { status: "failed", done: true, detail: "Timed out waiting for Flow Control" };
+    });
+    await transferStatus.getByText(failedText, { exact: true }).waitFor();
+    await page.evaluate(() => {
+        window.testUds.periodicIsoTp.set(1, { current: null, last: { status: "sent", done: true, detail: null } });
+    });
+    await transferStatus.getByText("Transmitting", { exact: true }).waitFor();
+    await stopPeriodic.click();
+    await startPeriodic.waitFor();
+    await periodicFooter.waitFor({ state: "hidden" });
+    assert.equal(await period.isEnabled(), true);
+    assert.equal(await page.evaluate(() => window.testUds.periodicIsoTp.size), 0);
+
+    await startPeriodic.click();
+    await stopPeriodic.waitFor();
+    await page.locator("#btn-app-run").click();
+    await startPeriodic.waitFor();
+    await periodicFooter.waitFor({ state: "hidden" });
+    await page.locator("#btn-app-run").getByText("Start", { exact: true }).waitFor();
+    await page.locator("#btn-app-run").click();
+    await page.locator("#btn-app-run").getByText("Stop", { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => window.testUds.periodicIsoTp.size), 0, "Restarting capture leaves ISO-TP schedules stopped");
+
+    await page.waitForFunction(text => {
+        const project = JSON.parse(sessionStorage.getItem("test-project"));
+        return project.simulate_isotp_frames?.[0]?.payload === text && !project.uds?.targets.length;
+    }, payloadText);
+    await isoTp.press("Shift+F10");
+    await page.getByRole("menuitem", { name: "Duplicate" }).click();
+    assert.equal(await entries.count(), 2);
+    assert.equal(await entries.last().getByLabel("Name", { exact: true }).inputValue(), "Transport test (copy)");
+    await entries.last().getByLabel("Payload (hex)").fill("F0");
+    assert.equal(await payload.inputValue(), payloadText);
+    assert.equal(await period.inputValue(), "250");
+    assert.equal(await startPeriodic.isVisible(), true);
+    await page.waitForFunction(() => JSON.parse(sessionStorage.getItem("test-project")).simulate_isotp_frames?.[1]?.payload === "F0");
+
+    await page.reload();
+    await page.getByRole("button", { name: "Stop", exact: true }).waitFor();
+    await page.getByRole("tab", { name: "Transmit" }).click();
+    await entries.last().waitFor();
+    assert.equal(await entries.count(), 2);
+    const quickCopy = page.locator("#quick-send-list .quick-send-row").filter({ hasText: "Transport test (copy)" });
+    assert.equal(await quickCopy.count(), 1);
+    assert.equal(await payload.inputValue(), payloadText);
+    assert.equal(await isoTp.getByLabel("Transmit CAN ID (hex)").inputValue(), "700");
+    assert.equal(await entries.last().getByLabel("Payload (hex)").inputValue(), "F0");
+    assert.equal(await payloadSize.textContent(), `9 / ${payloadLimit} bytes`);
+    assert.equal(await entries.last().locator(".isotp-payload-size").textContent(), `1 / ${payloadLimit} bytes`);
+    await entries.last().getByRole("button", { name: "Remove ISO-TP frame" }).click();
+    assert.equal(await entries.count(), 1);
+    assert.equal(await quickCopy.count(), 0);
     assert.deepEqual(errors, []);
-    console.log("UDS monitoring, target and custom request dialogs, CAN FD requests, and session restore passed with mocked Tauri IPC");
+    console.log("UDS monitoring, CAN FD requests, standalone ISO-TP transmission, and session restore passed with mocked Tauri IPC");
 } finally {
     await browser?.close();
     await new Promise(resolve => server.close(resolve));
