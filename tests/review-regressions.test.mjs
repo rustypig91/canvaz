@@ -1780,6 +1780,7 @@ test("a failed local reopen keeps delayed frames from the previous connection", 
         traceMode: "overwrite", traceTabActive: true, traceRowEls: new Map(), traceSeenChannels: new Set(),
         traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(), traceSeenNoJ1939: false,
         dbcMessageFor: () => null, buildTraceRow: entry => entry,
+        renderChannelList() {},
         document: { getElementById: () => ({ appendChild: entry => rendered.push(entry.sequence) }) },
         applyTraceSort() {}, updateTraceEmptyState() {},
         invoke: command => {

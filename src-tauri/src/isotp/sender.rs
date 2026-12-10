@@ -215,7 +215,6 @@ impl Sender {
     pub fn close(&mut self, channel: u32, instance: Option<u64>) {
         if self.channels.get(&channel).is_some_and(|live| instance.is_none_or(|id| id == live.instance)) {
             self.channels.remove(&channel);
-            self.periodic.retain(|_, send| send.config.channel != channel);
             if let Some(job) = self.jobs.get_mut(&channel) {
                 job.finish(Status::Cancelled, Some("CAN channel closed".into()));
             }
@@ -245,6 +244,7 @@ impl Sender {
 
     pub fn remove(&mut self, channel: u32) {
         self.close(channel, None);
+        self.periodic.retain(|_, send| send.config.channel != channel);
         if let Some(job) = self.jobs.remove(&channel) {
             self.remember(channel, job);
         }
@@ -537,5 +537,34 @@ mod tests {
         sender.open(1, channel());
         assert!(sender.advance(at(1500), |_| false).is_empty());
         assert!(sender.next_send_at().is_none());
+    }
+
+    #[test]
+    fn periodic_schedules_survive_channel_reopen_but_not_channel_removal() {
+        let mut sender = Sender::default();
+        let original = channel();
+        let original_instance = original.instance;
+        sender.open(1, original);
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        let mut request = request();
+        request.payload = vec![0x22];
+        let id = sender.start_periodic(request, 100, now).unwrap();
+        let first = sender.advance(now, |_| false).pop().unwrap();
+        complete(&first, at(1));
+        assert!(sender.advance(at(1), |_| false).is_empty());
+
+        sender.close(1, Some(original_instance));
+        assert!(sender.periodic_result(id).is_some());
+        assert!(sender.advance(at(100), |_| false).is_empty());
+
+        let reopened = channel();
+        sender.open(1, reopened.clone());
+        assert!(sender.advance(at(199), |_| false).is_empty());
+        let resumed = sender.advance(at(200), |_| false).pop().unwrap();
+        assert_eq!(resumed.live.instance, reopened.instance);
+
+        sender.remove(1);
+        assert!(sender.periodic_result(id).is_none());
     }
 }
