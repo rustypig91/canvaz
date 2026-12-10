@@ -124,6 +124,48 @@ mod tests {
     }
 
     #[test]
+    fn resolving_a_channel_to_another_backend_discards_its_old_read() {
+        let shared = capture("old-backend", "CAN 1", 0);
+        let mut state = shared.lock().unwrap();
+        let target = enable(&mut state, "classical", 0x7e0, 0x7e8, false);
+        let live = LiveChannel::new(settings());
+        state.uds.open(1, live.clone());
+        let read = state.uds.read(target, crate::uds::Read::Did { did: 0xf190 }).unwrap();
+        let request = state.uds.take_dispatches().pop().unwrap();
+        let sent_at = Instant::now();
+        assert!(request.ticket.begin(sent_at));
+        request.ticket.complete(sent_at, Ok(()));
+        state.uds.frame(1, &request.frame, FrameBoundary {
+            at: sent_at, instance: live.instance, diagnostic: Some(read), send_started: Some(sent_at),
+        }, 1, 100, true);
+        let reply = CanFrame {
+            can_id: 0x7e8, is_extended: false, data: vec![4, 0x62, 0xf1, 0x90, 0x41],
+            metadata: FrameMetadata::default(), timestamp_ms: None, error: None,
+        };
+        state.uds.frame(1, &reply, FrameBoundary {
+            at: sent_at + Duration::from_millis(1), instance: live.instance, diagnostic: None, send_started: None,
+        }, 2, 101, false);
+        state.uds.stop_capture();
+        state.uds.clear_live(true);
+
+        let info = |backend: &str| ChannelInfo { backend: backend.into(), name: "CAN 1".into(), capabilities: None };
+        state.register_channel_info(1, info("old-backend"));
+        let before = serde_json::to_value(state.uds.snapshot()).unwrap();
+        assert_eq!(before["settled_read_ids"], json!([read]));
+        assert_eq!(before["reads"][0]["reply"], json!([0x62, 0xf1, 0x90, 0x41]));
+
+        state.register_channel_info(1, info("new-backend"));
+        state.uds.start_capture();
+        state.uds.open(1, LiveChannel::new(settings()));
+        let after = serde_json::to_value(state.uds.snapshot()).unwrap();
+        assert_eq!(after["targets"][0]["id"], target);
+        assert_eq!(after["targets"][0]["can_read"], true);
+        assert_eq!(after["reads"], json!([]));
+        assert_eq!(after["settled_read_ids"], json!([]));
+        assert_eq!(after["history"], before["history"]);
+    }
+
+    #[test]
     fn standalone_iso_tp_uses_trace_and_cancels_on_capture_stop() {
         for (format, name, first_capacity) in [(FrameFormat::Classical, "classical", 6), (FrameFormat::Fd, "fd", 62)] {
             let shared = capture("mock", "Mixed CAN", 0);
