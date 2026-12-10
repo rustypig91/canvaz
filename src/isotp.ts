@@ -50,6 +50,20 @@ const labels = {
 
 const defaultPeriodMs = 100;
 
+export function setupTxDlSelect(select: HTMLSelectElement) {
+    const fdOptions = Array.from(select.options);
+    let fd = true;
+    let fdValue = select.value;
+    return (useFd: boolean, configured?: number) => {
+        if (fd === useFd && configured === undefined) return;
+        if (fd) fdValue = select.value;
+        if (configured !== undefined) fdValue = String(configured);
+        if (fd !== useFd) select.replaceChildren(...(useFd ? fdOptions : fdOptions.slice(0, 1)));
+        select.value = useFd ? fdValue : "8";
+        fd = useFd;
+    };
+}
+
 function feedbackText(feedback?: Feedback) {
     if (!feedback) return "";
     return feedback.detail ? `${labels[feedback.status]} · ${feedback.detail}` : labels[feedback.status];
@@ -124,7 +138,7 @@ export function setupIsoTp(
         const name = field("name");
         const brs = field("brs");
         const txDl = field<HTMLSelectElement>("tx_dl");
-        const txDlLabel = txDl.closest("label")!;
+        const syncTxDl = setupTxDlSelect(txDl);
         const timeout = field("timeout_ms");
         const period = field("period_ms");
         const payload = field<HTMLTextAreaElement>("payload");
@@ -150,7 +164,7 @@ export function setupIsoTp(
         name.value = settings.name ?? "";
         for (const key of textFields) field(key).value = settings[key];
         brs.checked = settings.brs;
-        if (settings.tx_dl !== undefined) txDl.value = String(settings.tx_dl);
+        syncTxDl(settings.format === "fd", settings.tx_dl);
         timeout.value = String(settings.timeout_ms);
         period.value = String(settings.period_ms ?? defaultPeriodMs);
         payload.id = `${key}-payload`;
@@ -194,7 +208,6 @@ export function setupIsoTp(
             for (const input of periodicFields) input.disabled = locked;
             brs.disabled ||= !fd;
             txDl.disabled ||= !fd;
-            txDlLabel.hidden = !fd;
             action.toggleAttribute("data-cancel-action", !!active);
             action.title = active ? "Cancel the current ISO-TP transfer" : blocked || "Send one ISO-TP message";
             action.disabled = locked || (!pending && !!blocked);
@@ -279,7 +292,9 @@ export function setupIsoTp(
             settings.name = name.value.trim() || undefined;
             for (const key of textFields) settings[key] = field(key).value;
             settings.brs = brs.checked;
-            settings.tx_dl = settings.format === "fd" ? Number(txDl.value) : undefined;
+            const fd = settings.format === "fd";
+            syncTxDl(fd);
+            settings.tx_dl = fd ? Number(txDl.value) : undefined;
             if (timeout.validity.valid) settings.timeout_ms = timeout.valueAsNumber;
             if (period.validity.valid && Number.isSafeInteger(period.valueAsNumber)) settings.period_ms = period.valueAsNumber;
             if (!pending && periodicId === undefined && !updatingPeriodic && !isFailure(outcome)) outcome = undefined;
@@ -299,7 +314,7 @@ export function setupIsoTp(
                 tx: endpoint(settings.tx_id, settings.tx_width, "Transmit CAN ID"),
                 rx: endpoint(settings.rx_id, settings.rx_width, "Flow Control CAN ID"),
                 format: settings.format, brs: settings.format === "fd" && settings.brs,
-                tx_dl: settings.format === "fd" ? Number(txDl.value) : 8,
+                tx_dl: Number(txDl.value),
                 padding: settings.padding.trim() ? parseHex(settings.padding, 255, "Padding byte") : null,
                 timeout_ms: settings.timeout_ms, payload: parseBytes(settings.payload, "Payload"),
             };
