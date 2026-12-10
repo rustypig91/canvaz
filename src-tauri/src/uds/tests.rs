@@ -18,6 +18,7 @@ fn config(channel: u32, format: FrameFormat, extended: bool) -> TargetConfig {
         channel,
         format,
         brs: false,
+        tx_dl: None,
         timing: Timing::default(),
         enabled_at: Instant::now(),
         request: Endpoint { id: 0x7e0, extended },
@@ -72,6 +73,38 @@ const DID: Read = Read::Did { did: 0xf190 };
 const DID_REPLY: &[u8] = &[4, 0x62, 0xf1, 0x90, 0x41, 0xcc, 0xcc, 0xcc];
 const DID_FIRST: &[u8] = &[0x10, 10, 0x62, 0xf1, 0x90, 0x41, 0x42, 0x43];
 const DID_LAST: &[u8] = &[0x21, 0x44, 0x45, 0x46, 0x47, 0xcc, 0xcc, 0xcc];
+
+#[test]
+fn a_uds_target_controls_outgoing_fd_frame_sizes() {
+    let mut bus = Bus::new();
+    let live = LiveChannel::new(settings(false));
+    bus.uds.open(1, live.clone());
+    let mut target = config(1, FrameFormat::Fd, false);
+    target.tx_dl = Some(10);
+    assert!(bus.uds.save_target(None, target.clone(), "CAN FD".into()).is_err());
+    target.tx_dl = Some(12);
+    target.timing.padding = Some(0xcc);
+    let id = bus.uds.save_target(None, target.clone(), "CAN FD".into()).unwrap();
+    let payload: Vec<u8> = (0..25).map(|byte| 0xb2 + byte).collect();
+    bus.uds.read(id, Read::Custom {
+        payload: payload.clone(), response_prefix: vec![0xab], send_only: false,
+    }).unwrap();
+    let first = bus.uds.take_dispatches().pop().unwrap();
+    assert_eq!(first.frame.data.len(), 12);
+    assert_eq!(&first.frame.data[2..], &payload[..10]);
+    assert!(first.ticket.begin(bus.clock.at(1)));
+    bus.sent(&first, bus.clock.at(1), 2);
+    bus.input(1, live.instance, 3, &target, true, &[0x30, 0, 0]);
+    let next = bus.uds.dispatch_due(bus.clock.at(3)).pop().unwrap();
+    assert_eq!(next.frame.data[0], 0x21);
+    assert_eq!(&next.frame.data[1..], &payload[10..21]);
+    assert!(next.ticket.begin(bus.clock.at(4)));
+    bus.sent(&next, bus.clock.at(4), 5);
+    let last = bus.uds.dispatch_due(bus.clock.at(5)).pop().unwrap();
+    assert_eq!(last.frame.data[0], 0x22);
+    assert_eq!(&last.frame.data[1..5], &payload[21..]);
+    assert_eq!(&last.frame.data[5..], &[0xcc; 3]);
+}
 
 #[test]
 fn custom_fd_request_obeys_flow_control_and_reassembles_a_proprietary_reply() {

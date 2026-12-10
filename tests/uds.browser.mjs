@@ -458,7 +458,11 @@ try {
     assert.equal(await page.locator("#uds-channel").inputValue(), "1");
     await page.locator("#uds-request-id").fill("7E0");
     await page.locator("#uds-response-id").fill("7E8");
+    const udsTxDl = page.locator("#uds-tx-dl");
+    assert.equal(await udsTxDl.isVisible(), false);
     await page.locator("#uds-format").selectOption("fd");
+    assert.equal(await udsTxDl.inputValue(), "64");
+    await udsTxDl.selectOption("24");
     await page.getByLabel("Bit rate switching (BRS)").check();
     await page.getByRole("button", { name: "Save target" }).click();
     await page.locator("#uds-target-dialog").waitFor({ state: "hidden" });
@@ -591,6 +595,7 @@ try {
     const calls = await page.evaluate(() => window.testUds.calls);
     assert.equal(calls.find(([command]) => command === "uds_save_target")[1].config.channel, 7);
     assert.equal(calls.find(([command]) => command === "uds_save_target")[1].config.brs, true);
+    assert.equal(calls.find(([command]) => command === "uds_save_target")[1].config.tx_dl, 24);
     assert.equal(calls.some(([command]) => command === "uds_read"), false);
     await page.getByRole("button", { name: "Stop", exact: true }).click();
     await page.getByRole("button", { name: "Start", exact: true }).waitFor();
@@ -643,6 +648,7 @@ try {
     assert.equal(await page.locator("#uds-settings-error").textContent(), "");
     await editTarget.click();
     assert.equal(await page.locator("#uds-channel option:checked").innerText(), "Unassigned");
+    assert.equal(await udsTxDl.inputValue(), "24");
     await page.locator("#uds-name").fill("Offline CAN FD ECU");
     await page.getByRole("button", { name: "Save target" }).click();
     await page.locator("#uds-target-dialog").waitFor({ state: "hidden" });
@@ -682,6 +688,12 @@ try {
     await isoTp.getByLabel("Name", { exact: true }).fill("Transport test");
     await isoTp.getByLabel("Transmit CAN ID (hex)").fill("700");
     await isoTp.getByLabel("Flow Control CAN ID (hex)").fill("708");
+    const isoTpTxDl = isoTp.getByLabel("TX_DL (bytes)");
+    assert.equal(await isoTpTxDl.isVisible(), false);
+    await isoTp.getByLabel("Link format").selectOption("fd");
+    assert.equal(await isoTpTxDl.inputValue(), "64");
+    assert.deepEqual(await isoTpTxDl.locator("option").allTextContents(), ["8", "12", "16", "20", "24", "32", "48", "64"]);
+    await isoTpTxDl.selectOption("16");
     await page.getByRole("button", { name: "Quick Send", exact: true }).click();
     const quickFilter = page.getByRole("searchbox", { name: "Filter Quick Send entries" });
     const quickIsoTp = page.locator("#quick-send-list .quick-send-row").filter({ hasText: "Transport test" });
@@ -748,6 +760,7 @@ try {
     await sendIsoTp.evaluate(button => { button.dataset.originalAction = "true"; });
     await sendIsoTp.click();
     await isoTp.getByText("Waiting for Flow Control…", { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => window.testUds.calls.findLast(([cmd]) => cmd === "isotp_send")[1].request.tx_dl), 16);
     assert.equal(await quickSendIsoTp.isDisabled(), true);
     await quickIsoTp.getByText("Waiting for Flow Control…", { exact: true }).waitFor();
     const cancelIsoTp = isoTp.getByRole("button", { name: "Cancel transfer" });
@@ -794,7 +807,7 @@ try {
     await isoTp.getByText("Sent", { exact: true }).waitFor();
     assert.deepEqual(await page.evaluate(() => window.testUds.calls.findLast(([cmd]) => cmd === "isotp_send")[1].request), {
         channel: 7, tx: { id: 0x700, extended: false }, rx: { id: 0x708, extended: false },
-        format: "classical", brs: false, padding: null, timeout_ms: 15000, payload: [0, 1, 2, 3, 4, 5, 6, 7, 8],
+        format: "fd", brs: false, tx_dl: 16, padding: null, timeout_ms: 15000, payload: [0, 1, 2, 3, 4, 5, 6, 7, 8],
     });
     const period = isoTp.getByRole("spinbutton", { name: "Transmission period in milliseconds" });
     const startPeriodic = isoTp.getByRole("button", { name: "Start", exact: true });
@@ -810,6 +823,7 @@ try {
     await transferStatus.getByText("Waiting for Flow Control…", { exact: true }).waitFor();
     assert.equal(await period.isDisabled(), true);
     assert.equal(await payload.isDisabled(), true);
+    assert.equal(await isoTpTxDl.isDisabled(), true);
     assert.equal(await quickSendIsoTp.isDisabled(), true);
     assert.match(await periodicFooter.getAttribute("data-tip"), /ISO-TP Transport test @ 250 ms/);
     assert.deepEqual(await page.evaluate(() => {
@@ -903,7 +917,8 @@ try {
 
     await page.waitForFunction(text => {
         const project = JSON.parse(sessionStorage.getItem("test-project"));
-        return project.simulate_isotp_frames?.[0]?.payload === text && !project.uds?.targets.length;
+        const entry = project.simulate_isotp_frames?.[0];
+        return entry?.payload === text && entry.tx_dl === 16 && !project.uds?.targets.length;
     }, payloadText);
     await isoTp.press("Shift+F10");
     await page.getByRole("menuitem", { name: "Duplicate" }).click();
@@ -924,6 +939,8 @@ try {
     assert.equal(await quickCopy.count(), 1);
     assert.equal(await payload.inputValue(), payloadText);
     assert.equal(await isoTp.getByLabel("Transmit CAN ID (hex)").inputValue(), "700");
+    assert.equal(await isoTpTxDl.inputValue(), "16");
+    assert.equal(await entries.last().getByLabel("TX_DL (bytes)").inputValue(), "16");
     assert.equal(await entries.last().getByLabel("Payload (hex)").inputValue(), "F0");
     assert.equal(await payloadSize.textContent(), `9 / ${payloadLimit} bytes`);
     assert.equal(await entries.last().locator(".isotp-payload-size").textContent(), `1 / ${payloadLimit} bytes`);

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::can_communication::{CanFrame, DiagnosticTx, FrameBoundary, FrameFormat, LiveChannel, TxFormat};
 
-use super::{initial_frame, pad_frame, parse, Dispatch, Endpoint, Flow, Packet, RequestTransfer, FLOW_CONTROL_TIMEOUT, MAX_PAYLOAD};
+use super::{initial_frame, pad_frame, parse, tx_data_length, validate_tx_dl, Dispatch, Endpoint, Flow, Packet, RequestTransfer, FLOW_CONTROL_TIMEOUT, MAX_PAYLOAD};
 
 // Keep standalone send tickets disjoint from UDS tickets on the same driver.
 const SEND_TICKET: u64 = 1 << 63;
@@ -19,6 +19,8 @@ pub(crate) struct SendRequest {
     rx: Endpoint,
     format: FrameFormat,
     brs: bool,
+    #[serde(default)]
+    tx_dl: Option<usize>,
     padding: Option<u8>,
     timeout_ms: u64,
     payload: Vec<u8>,
@@ -176,7 +178,7 @@ impl Job {
             let detail = if deadline == self.expires { "ISO-TP transfer timed out" } else { "Timed out waiting for Flow Control" };
             self.finish(Status::Failed, Some(detail.into()));
         } else if now < self.expires && self.transfer.next_at.is_some_and(|at| at <= now) {
-            let data = self.transfer.consecutive(self.config.format, &self.config.payload);
+            let data = self.transfer.consecutive(&self.config.payload);
             self.queue(data);
         }
     }
@@ -272,6 +274,7 @@ impl Sender {
     fn validate(&self, config: &SendRequest) -> Result<LiveChannel, String> {
         config.tx.validate()?;
         config.rx.validate()?;
+        validate_tx_dl(config.format, config.tx_dl)?;
         if config.tx == config.rx {
             return Err("Use different CAN IDs for transmit and Flow Control".into());
         }
@@ -308,7 +311,8 @@ impl Sender {
         let channel = config.channel;
         self.next_id += 1;
         let id = self.next_id;
-        let (first, offset) = initial_frame(config.format, &config.payload);
+        let tx_dl = tx_data_length(config.format, config.tx_dl);
+        let (first, offset) = initial_frame(tx_dl, &config.payload);
         let mut job = Job {
             id,
             periodic,
@@ -316,7 +320,7 @@ impl Sender {
             config,
             live,
             result: SendResult { status: Status::Sending, done: false, detail: None },
-            transfer: RequestTransfer::new(offset),
+            transfer: RequestTransfer::new(offset, tx_dl),
             flow_window: None,
             ticket: None,
             early_flow: Vec::new(),
@@ -446,6 +450,7 @@ mod tests {
             rx: Endpoint { id: 0x708, extended: false },
             format: FrameFormat::Classical,
             brs: false,
+            tx_dl: None,
             padding: None,
             timeout_ms: 15_000,
             payload: (0..12).collect(),
@@ -455,6 +460,55 @@ mod tests {
     fn complete(dispatch: &Dispatch, at: Instant) {
         assert!(dispatch.ticket.begin(at));
         dispatch.ticket.complete(at, Ok(()));
+    }
+
+    #[test]
+    fn one_shot_and_periodic_fd_sends_honor_tx_dl() {
+        for periodic in [false, true] {
+            let mut sender = Sender::default();
+            let mut settings = channel().settings;
+            settings.mode = FrameFormat::Fd;
+            let live = LiveChannel::new(settings);
+            let instance = live.instance;
+            sender.open(1, live);
+
+            let mut request = request();
+            request.tx_dl = Some(16);
+            assert!(sender.send(request.clone()).is_err(), "Classical CAN requires an eight-byte TX_DL");
+            request.format = FrameFormat::Fd;
+            request.tx_dl = Some(9);
+            assert!(sender.start_periodic(request.clone(), 100, Instant::now()).is_err());
+            request.tx_dl = Some(16);
+            request.payload = (0..35).collect();
+            let now = if periodic {
+                let now = Instant::now();
+                sender.start_periodic(request.clone(), 100, now).unwrap();
+                now
+            } else {
+                sender.send(request.clone()).unwrap();
+                Instant::now()
+            };
+            let at = |ms| now + Duration::from_millis(ms);
+            let first = sender.advance(now, |_| false).pop().unwrap();
+            assert_eq!(first.frame.metadata.format, FrameFormat::Fd);
+            assert_eq!(first.frame.data.len(), 16);
+            assert_eq!(&first.frame.data[2..], &request.payload[..14]);
+            complete(&first, at(1));
+            let flow = CanFrame {
+                can_id: request.rx.id, is_extended: false, data: vec![0x30, 0, 0],
+                metadata: FrameMetadata::fd(false, false), timestamp_ms: None, error: None,
+            };
+            assert!(sender.frame(1, &flow, FrameBoundary {
+                instance, at: at(2), diagnostic: None, send_started: None,
+            }, false));
+            let next = sender.advance(at(2), |_| false).pop().unwrap();
+            assert_eq!(next.frame.data[0], 0x21);
+            assert_eq!(&next.frame.data[1..], &request.payload[14..29]);
+            complete(&next, at(3));
+            let last = sender.advance(at(3), |_| false).pop().unwrap();
+            assert_eq!(last.frame.data[0], 0x22);
+            assert_eq!(&last.frame.data[1..], &request.payload[29..]);
+        }
     }
 
     #[test]

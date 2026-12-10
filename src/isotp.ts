@@ -18,6 +18,7 @@ export type IsoTpSettings = {
     rx_width: string;
     format: string;
     brs: boolean;
+    tx_dl?: number;
     padding: string;
     timeout_ms: number;
     period_ms?: number;
@@ -122,6 +123,8 @@ export function setupIsoTp(
         const picker = field<HTMLSelectElement>("channel");
         const name = field("name");
         const brs = field("brs");
+        const txDl = field<HTMLSelectElement>("tx_dl");
+        const txDlLabel = txDl.closest("label")!;
         const timeout = field("timeout_ms");
         const period = field("period_ms");
         const payload = field<HTMLTextAreaElement>("payload");
@@ -131,7 +134,7 @@ export function setupIsoTp(
         const remove = row.querySelector<HTMLButtonElement>(".isotp-remove")!;
         const status = row.querySelector<HTMLElement>(".sim-state")!;
         const textFields = ["tx_id", "tx_width", "rx_id", "rx_width", "format", "padding", "payload"] as const;
-        const transferFields = [picker, ...textFields.map(key => field(key)), timeout];
+        const transferFields = [picker, ...textFields.map(key => field(key)), timeout, txDl];
         const periodicFields = [...transferFields, period, brs];
         let active: Send | undefined;
         let cancelling = false;
@@ -147,6 +150,7 @@ export function setupIsoTp(
         name.value = settings.name ?? "";
         for (const key of textFields) field(key).value = settings[key];
         brs.checked = settings.brs;
+        if (settings.tx_dl !== undefined) txDl.value = String(settings.tx_dl);
         timeout.value = String(settings.timeout_ms);
         period.value = String(settings.period_ms ?? defaultPeriodMs);
         payload.id = `${key}-payload`;
@@ -186,8 +190,11 @@ export function setupIsoTp(
             const blocked = blockedReason(channels().find(item => item.id === settings.channel));
             const running = periodicId !== undefined;
             const locked = running || resumePeriodic || updatingPeriodic;
+            const fd = settings.format === "fd";
             for (const input of periodicFields) input.disabled = locked;
-            brs.disabled ||= settings.format !== "fd";
+            brs.disabled ||= !fd;
+            txDl.disabled ||= !fd;
+            txDlLabel.hidden = !fd;
             action.toggleAttribute("data-cancel-action", !!active);
             action.title = active ? "Cancel the current ISO-TP transfer" : blocked || "Send one ISO-TP message";
             action.disabled = locked || (!pending && !!blocked);
@@ -272,6 +279,7 @@ export function setupIsoTp(
             settings.name = name.value.trim() || undefined;
             for (const key of textFields) settings[key] = field(key).value;
             settings.brs = brs.checked;
+            settings.tx_dl = settings.format === "fd" ? Number(txDl.value) : undefined;
             if (timeout.validity.valid) settings.timeout_ms = timeout.valueAsNumber;
             if (period.validity.valid && Number.isSafeInteger(period.valueAsNumber)) settings.period_ms = period.valueAsNumber;
             if (!pending && periodicId === undefined && !updatingPeriodic && !isFailure(outcome)) outcome = undefined;
@@ -291,6 +299,7 @@ export function setupIsoTp(
                 tx: endpoint(settings.tx_id, settings.tx_width, "Transmit CAN ID"),
                 rx: endpoint(settings.rx_id, settings.rx_width, "Flow Control CAN ID"),
                 format: settings.format, brs: settings.format === "fd" && settings.brs,
+                tx_dl: settings.format === "fd" ? Number(txDl.value) : 8,
                 padding: settings.padding.trim() ? parseHex(settings.padding, 255, "Padding byte") : null,
                 timeout_ms: settings.timeout_ms, payload: parseBytes(settings.payload, "Payload"),
             };

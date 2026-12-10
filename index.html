@@ -221,6 +221,12 @@
                 <div class="sim-raw-data-row">
                   <label class="label-muted">Frame <select class="control" name="format" aria-label="Link format"><option value="classical">Classical CAN</option><option value="fd">CAN FD</option></select></label>
                   <label class="sim-ext-label label-muted"><input name="brs" type="checkbox"> BRS</label>
+                  <label class="label-muted" hidden>TX_DL (bytes)
+                    <select class="control" name="tx_dl" required>
+                      <option>8</option><option>12</option><option>16</option><option>20</option>
+                      <option>24</option><option>32</option><option>48</option><option selected>64</option>
+                    </select>
+                  </label>
                 </div>
                 <div class="sim-raw-data-row isotp-payload">
                   <label class="label-muted">Payload (hex)</label>
@@ -319,6 +325,12 @@
                   <div class="uds-fields">
                     <label>Link format<select id="uds-format"><option value="classical">Classical CAN</option><option value="fd">CAN FD</option></select></label>
                     <label class="uds-bit" id="uds-brs-field" hidden><input id="uds-brs" type="checkbox">Bit rate switching (BRS)</label>
+                    <label id="uds-tx-dl-field" hidden>TX_DL (bytes)
+                      <select id="uds-tx-dl" required>
+                        <option>8</option><option>12</option><option>16</option><option>20</option>
+                        <option>24</option><option>32</option><option>48</option><option selected>64</option>
+                      </select>
+                    </label>
                   </div>
                   <details id="uds-timing">
                     <summary>Advanced timing and transmit padding</summary>

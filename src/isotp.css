@@ -13,7 +13,7 @@
   color: var(--danger-text);
 }
 
-.isotp-entry .sim-raw-data-row label {
+.isotp-entry .sim-raw-data-row label:not([hidden]) {
   display: flex;
   align-items: center;
   gap: 5px;

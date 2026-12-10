@@ -46,6 +46,8 @@ pub struct IsoTpSettings {
     rx_width: String,
     format: String,
     brs: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tx_dl: Option<usize>,
     padding: String,
     timeout_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -75,6 +77,8 @@ struct UdsTargetSettings {
     format: FrameFormat,
     #[serde(default)]
     brs: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tx_dl: Option<usize>,
     #[serde(default)]
     timing: Timing,
 }
@@ -347,6 +351,7 @@ impl Project {
                     rx_width,
                     format: if target.is_some_and(|target| target.format == FrameFormat::Fd) { "fd" } else { "classical" }.into(),
                     brs: target.is_some_and(|target| target.brs),
+                    tx_dl: target.and_then(|target| target.tx_dl),
                     padding: target.and_then(|target| target.timing.padding).map_or_else(String::new, |byte| format!("{byte:02X}")),
                     timeout_ms: target.map_or_else(|| Timing::default().overall_ms, |target| target.timing.overall_ms),
                     period_ms: None,
@@ -434,6 +439,28 @@ mod tests {
         let data = serde_json::to_value(project).unwrap();
         assert_eq!(data["simulate_isotp_frames"], serde_json::json!([draft]));
         assert!(data.get("isotp").is_none());
+    }
+
+    #[test]
+    fn projects_round_trip_iso_tp_and_uds_tx_dl() {
+        let project: Project = serde_json::from_value(serde_json::json!({
+            "version": 3, "channels": [], "plot_panes": [],
+            "simulate_isotp_frames": [{
+                "channel": "socketcan:vcan0", "tx_id": "700", "tx_width": "11", "rx_id": "708", "rx_width": "11",
+                "format": "fd", "brs": false, "tx_dl": 16, "padding": "", "timeout_ms": 15000, "payload": "01 02"
+            }],
+            "uds": {
+                "selected": 0, "service": "did", "did": "", "mask": "FF", "templates": [],
+                "custom": {"sid": "", "subfunction": "", "dids": "", "data": "", "payload": "", "reply": "standard", "prefix": ""},
+                "targets": [{
+                    "channel": "socketcan:vcan0", "name": "Target", "format": "fd", "tx_dl": 24,
+                    "request": {"id": 0x7e0, "extended": false}, "response": {"id": 0x7e8, "extended": false}
+                }]
+            }
+        })).unwrap();
+        let data = serde_json::to_value(project).unwrap();
+        assert_eq!(data["simulate_isotp_frames"][0]["tx_dl"], 16);
+        assert_eq!(data["uds"]["targets"][0]["tx_dl"], 24);
     }
 
     #[test]

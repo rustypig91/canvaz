@@ -6,7 +6,7 @@ import { viewElement, viewTabButton } from "./tabs";
 type LinkFormat = "classical" | "fd";
 type Endpoint = { id: number; extended: boolean };
 type Timing = { p2_ms: number; p2_star_ms: number; n_cr_ms: number; overall_ms: number; padding: number | null };
-type TargetConfig = { name: string; channel: number; request: Endpoint; response: Endpoint; format: LinkFormat; brs: boolean; timing: Timing };
+type TargetConfig = { name: string; channel: number; request: Endpoint; response: Endpoint; format: LinkFormat; brs: boolean; tx_dl?: number; timing: Timing };
 type Target = { id: number; config: TargetConfig; channel_name: string; live: boolean; can_read: boolean; busy: boolean; seen: boolean };
 type CustomRead = { service: "custom"; payload: number[]; response_prefix: number[]; send_only: boolean };
 type Read = { service: "did"; did: number } | { service: "dtcs"; mask: number } | CustomRead;
@@ -185,7 +185,12 @@ export async function setupDiagnostics(
             if (idToHandle(saved.channel) === undefined) liveIds.delete(saved);
         }
     };
-    const syncLinkFormat = () => { el("uds-brs-field").hidden = value("uds-format") !== "fd"; };
+    const syncLinkFormat = () => {
+        const fd = value("uds-format") === "fd";
+        el("uds-brs-field").hidden = !fd;
+        el("uds-tx-dl-field").hidden = !fd;
+        field("uds-tx-dl").disabled = !fd;
+    };
     const setEditing = (id: number | null) => {
         editing = id;
         setText("uds-target-heading", editingSaved ? "Edit UDS target" : "Add UDS target");
@@ -308,6 +313,7 @@ export async function setupDiagnostics(
         refreshChannels();
         for (const [id, input] of Object.entries({
             "uds-name": config.name, "uds-channel": idToHandle(config.channel) ?? "", "uds-format": config.format,
+            "uds-tx-dl": config.tx_dl ?? 64,
             "uds-request-id": hex(config.request.id, 3), "uds-response-id": hex(config.response.id, 3),
             "uds-request-width": config.request.extended ? 29 : 11, "uds-response-width": config.response.extended ? 29 : 11,
             "uds-p2": config.timing.p2_ms, "uds-p2-star": config.timing.p2_star_ms, "uds-n-cr": config.timing.n_cr_ms,
@@ -601,10 +607,12 @@ export async function setupDiagnostics(
         renderTargets();
         void runAction("uds-target-error", async () => {
             const padding = value("uds-padding").trim();
+            const format = value("uds-format") === "fd" ? "fd" : "classical";
             const config: TargetConfig = {
                 name: value("uds-name"), channel: Number(value("uds-channel")), request: draftEndpoint("request"),
-                response: draftEndpoint("response"), format: value("uds-format") === "fd" ? "fd" : "classical",
-                brs: value("uds-format") === "fd" && el<HTMLInputElement>("uds-brs").checked,
+                response: draftEndpoint("response"), format,
+                brs: format === "fd" && el<HTMLInputElement>("uds-brs").checked,
+                tx_dl: format === "fd" ? Number(value("uds-tx-dl")) : undefined,
                 timing: {
                     p2_ms: Number(value("uds-p2")), p2_star_ms: Number(value("uds-p2-star")),
                     n_cr_ms: Number(value("uds-n-cr")), overall_ms: Number(value("uds-overall")),

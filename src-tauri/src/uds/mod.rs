@@ -79,6 +79,8 @@ pub(crate) struct TargetConfig {
     format: FrameFormat,
     #[serde(default)]
     brs: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tx_dl: Option<usize>,
     #[serde(default)]
     timing: Timing,
     #[serde(skip, default = "Instant::now")]
@@ -282,6 +284,7 @@ impl Uds {
         }
         config.request.validate()?;
         config.response.validate()?;
+        crate::isotp::validate_tx_dl(config.format, config.tx_dl)?;
         if config.brs && config.format != FrameFormat::Fd {
             return Err("Bit rate switching requires CAN FD".into());
         }
