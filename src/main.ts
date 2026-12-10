@@ -2477,7 +2477,7 @@ async function loadChannelDbc(handle: number): Promise<void> {
     pgnMapCache.delete(handle);
     if (!ch.config.dbc_path) { ch.dbc = null; return; }
     try {
-        ch.dbc = await invoke<ParsedDbc>("parse_dbc", { path: ch.config.dbc_path });
+        ch.dbc = await invoke<ParsedDbc>("parse_dbc", { channelHandle: handle, path: ch.config.dbc_path });
     } catch (e) {
         ch.dbc = null;
         log("error", `Failed to parse DBC: ${e}`);
@@ -2939,16 +2939,26 @@ async function saveChannelDialog() {
 
 let ctxMenu: HTMLElement | null = null;
 
-function showContextMenu(x: number, y: number, items: { label: string; danger?: boolean; action: () => void }[],
-    doc = document, trigger?: HTMLElement) {
+interface ContextMenuItem {
+    label: string;
+    danger?: boolean;
+    disabledReason?: string;
+    action: () => void;
+}
+
+function showContextMenu(x: number, y: number, items: ContextMenuItem[], doc = document, trigger?: HTMLElement) {
     if (ctxMenu) ctxMenu.remove();
-    const menu = document.createElement("div");
+    const menu = doc.createElement("div");
     menu.className = "ctx-menu";
     if (trigger) menu.setAttribute("role", "menu");
     for (const item of items) {
-        const btn = document.createElement("button");
+        const btn = doc.createElement("button");
         btn.className = "ctx-menu-item" + (item.danger ? " danger" : "");
         btn.textContent = item.label;
+        if (item.disabledReason) {
+            btn.disabled = true;
+            btn.title = item.disabledReason;
+        }
         if (trigger) btn.setAttribute("role", "menuitem");
         btn.addEventListener("click", () => { ctxMenu = null; menu.remove(); item.action(); });
         menu.appendChild(btn);
@@ -2958,15 +2968,27 @@ function showContextMenu(x: number, y: number, items: { label: string; danger?: 
     doc.body.appendChild(menu);
     ctxMenu = menu;
 
-    // Flip if overflowing viewport
-    const rect = menu.getBoundingClientRect();
-    if (rect.right > doc.defaultView!.innerWidth) menu.style.left = `${x - rect.width}px`;
-    if (rect.bottom > doc.defaultView!.innerHeight) menu.style.top = `${y - rect.height}px`;
+    const { width, height } = menu.getBoundingClientRect();
+    const { innerWidth, innerHeight } = doc.defaultView!;
+    const left = x + width > innerWidth ? x - width : x;
+    const top = y + height > innerHeight ? y - height : y;
+    menu.style.left = `${Math.max(0, Math.min(left, innerWidth - width))}px`;
+    menu.style.top = `${Math.max(0, Math.min(top, innerHeight - height))}px`;
     if (trigger) {
+        const enabledItems = [...menu.querySelectorAll<HTMLButtonElement>("button:enabled")];
         menu.addEventListener("keydown", event => {
-            if (event.key !== "Escape") return;
-            event.preventDefault();
-            event.stopPropagation();
+            if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                event.preventDefault();
+                const index = enabledItems.findIndex(item => item === doc.activeElement);
+                const step = event.key === "ArrowDown" ? 1 : -1;
+                enabledItems[(index + step + enabledItems.length) % enabledItems.length]?.focus();
+                return;
+            }
+            if (event.key !== "Escape" && event.key !== "Tab") return;
+            if (event.key === "Escape") {
+                event.preventDefault();
+                event.stopPropagation();
+            }
             ctxMenu = null;
             trigger.focus();
             menu.remove();
@@ -2978,7 +3000,7 @@ function showContextMenu(x: number, y: number, items: { label: string; danger?: 
             ctxMenu = null;
             menu.remove();
         });
-        menu.querySelector("button")?.focus();
+        enabledItems[0]?.focus();
     }
 }
 
@@ -3030,9 +3052,10 @@ function setupViewInteractions(doc: Document) {
     doc.addEventListener("click", () => { if (ctxMenu) { ctxMenu.remove(); ctxMenu = null; } });
     doc.addEventListener("keydown", (e) => { if (e.key === "Escape" && ctxMenu) { ctxMenu.remove(); ctxMenu = null; } });
     const textFields = "textarea, input:not([type]), input:is([type=text], [type=search], [type=number], [type=password], [type=email], [type=tel], [type=url])";
-    const nonTextStops = `:is(a[href], area[href], button, select, summary, input, iframe, audio[controls], video[controls], [contenteditable]:not([contenteditable=false]), [tabindex]):not(:is(${textFields}))`;
+    const tabStops = `${textFields}, .sim-group`;
+    const nonTextStops = `:is(a[href], area[href], button, select, summary, input, iframe, audio[controls], video[controls], [contenteditable]:not([contenteditable=false]), [tabindex]):not(:is(${tabStops}))`;
     const removeTabStop = (element: Element) => {
-        if (element.closest("#tab-diagnostics")) return;
+        if (element.closest("#tab-diagnostics, #dialog-confirm")) return;
         if (element.getAttribute("tabindex") !== "-1") element.setAttribute("tabindex", "-1");
     };
     doc.querySelectorAll(nonTextStops).forEach(removeTabStop);
@@ -3056,12 +3079,12 @@ function setupViewInteractions(doc: Document) {
         attributeFilter: ["tabindex", "href", "controls", "contenteditable"],
     });
 
-    function tabToTextField(backward: boolean) {
+    function focusNextTabStop(backward: boolean) {
         const active = doc.activeElement;
         const modals = doc.querySelectorAll("dialog:modal");
         const scope = active?.closest("dialog:modal") ?? modals[modals.length - 1] ?? doc;
-        const fields = Array.from(scope.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(textFields)).filter(field =>
-            field.tabIndex >= 0 && !field.readOnly && !field.matches(":disabled") && !field.closest("[inert]")
+        const fields = Array.from(scope.querySelectorAll<HTMLElement>(tabStops)).filter(field =>
+            field.tabIndex >= 0 && !field.matches("[readonly], :disabled") && !field.closest("[inert]")
             && field.getClientRects().length > 0 && field.checkVisibility?.() !== false
             && doc.defaultView!.getComputedStyle(field).visibility === "visible",
         );
@@ -3075,10 +3098,10 @@ function setupViewInteractions(doc: Document) {
     doc.defaultView!.addEventListener("keydown", event => {
         if (event.defaultPrevented || event.isComposing) return;
         if ((event.key === "Tab" || event.code === "Tab") && !event.altKey && !event.ctrlKey && !event.metaKey) {
-            if (doc.activeElement?.closest("#tab-diagnostics, #view-diagnostics[aria-selected=true]")
+            if (doc.activeElement?.closest("#tab-diagnostics, #view-diagnostics[aria-selected=true], #dialog-confirm")
                 || doc.querySelector("#tab-diagnostics dialog:modal")) return;
             event.preventDefault();
-            tabToTextField(event.shiftKey);
+            focusNextTabStop(event.shiftKey);
             return;
         }
         if (!/^(Arrow(Up|Down|Left|Right)|Home|End|PageUp|PageDown)$/.test(event.key)) return;
@@ -3545,6 +3568,7 @@ interface SimRawEntry {
 type SimEntry = SimMessageEntry | SimRawEntry;
 
 const simEntries = new Map<string, SimEntry>();
+const convertingSimMessages = new WeakSet<SimMessageEntry>();
 const quickSendRows = new Map<string, HTMLElement>();
 interface SimSendFeedback {
     pending: boolean;
@@ -3603,6 +3627,10 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
     const el = document.createElement("div");
     el.className = "sim-group";
     el.dataset.simKey = key;
+    el.tabIndex = 0;
+    el.setAttribute("role", "group");
+    el.setAttribute("aria-label", "Transmit entry");
+    el.setAttribute("aria-keyshortcuts", "Shift+F10");
 
     if (entry.kind === "message") {
         const idHex = "0x" + (entry.messageId & 0x1FFFFFFF).toString(16).toUpperCase().padStart(3, "0");
@@ -3633,7 +3661,6 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
         <div class="sim-actions">
           ${simSendOnceControl()}
           <button class="btn sim-toggle">Start</button>
-          <button type="button" class="btn sim-duplicate" title="Copy this entry and open the copy for editing">Duplicate</button>
           <button class="btn btn-icon btn-danger sim-remove" aria-label="Remove simulation entry">✕</button>
         </div>
       </div>
@@ -3815,7 +3842,6 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
         <div class="sim-actions">
           ${simSendOnceControl()}
           <button class="btn sim-toggle">Start</button>
-          <button type="button" class="btn sim-duplicate" title="Copy this entry and open the copy for editing">Duplicate</button>
           <button class="btn btn-icon btn-danger sim-remove" aria-label="Remove simulation entry">✕</button>
         </div>
       </div>
@@ -3951,10 +3977,44 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
             entry.running || entry.periodicHandle !== null ? await stopSim(key) : await startSim(key);
         } catch { /* stopSim retains the handle and displays the error for retry. */ }
     });
-    el.querySelector(".sim-duplicate")!.addEventListener("click", () => { duplicateSimEntry(entry); });
-    el.querySelector(".sim-remove")!.addEventListener("click", async () => {
+    const remove = async () => {
+        if (simEntries.get(key) !== entry || entry.pendingStarts || entry.pendingStops) return;
         try { await removeSimEntry(key); }
         catch { /* Keep the entry visible when backend removal fails. */ }
+    };
+    el.querySelector(".sim-remove")!.addEventListener("click", remove);
+    const openMenu = (x: number, y: number, trigger: HTMLElement) => {
+        const items: ContextMenuItem[] = [{
+            label: "Duplicate",
+            action: () => { if (simEntries.get(key) === entry) duplicateSimEntry(entry); },
+        }];
+        if (entry.kind === "message") {
+            items.push({
+                label: "Convert to Raw",
+                disabledReason: convertingSimMessages.has(entry) ? "Converting to raw…" : simConversionError(entry),
+                action: () => {
+                    if (simEntries.get(key) !== entry) return;
+                    trigger.focus();
+                    void convertSimMessage(key, entry, el.ownerDocument);
+                },
+            });
+        }
+        items.push({
+            label: "Remove", danger: true, action: remove,
+            disabledReason: entry.pendingStarts || entry.pendingStops ? "Transmission update in progress" : undefined,
+        });
+        showContextMenu(x, y, items, el.ownerDocument, trigger);
+    };
+    el.addEventListener("contextmenu", event => {
+        event.preventDefault();
+        openMenu(event.clientX, event.clientY, el);
+    });
+    el.addEventListener("keydown", event => {
+        if (event.key !== "ContextMenu" && !(event.key === "F10" && event.shiftKey)) return;
+        event.preventDefault();
+        const trigger = event.target as HTMLElement;
+        const rect = (trigger === el ? el.querySelector(".sim-group-header")! : trigger).getBoundingClientRect();
+        openMenu(rect.left, rect.bottom, trigger);
     });
     updateSimEntryStatus(el, entry);
     return el;
@@ -4145,6 +4205,15 @@ function canRegisterSim(entry: SimEntry): boolean {
     return appRunning && !!channel?.open && !channel.config.listen_only && !simFormatError(entry, channel.config.mode);
 }
 
+function simConversionError(entry: SimMessageEntry): string {
+    if (entry.running || entry.periodicHandle !== null || entry.pendingStarts || entry.pendingStops) {
+        return "Stop periodic transmission before converting to raw";
+    }
+    const channel = channels.get(entry.channel);
+    if (!channel?.dbc) return "Load the DBC before converting to raw";
+    return simFormatError(entry, "fd");
+}
+
 // Use the same confirmed registration as the footer, including while removal is pending.
 function simEntryStatus(entry: SimEntry) {
     const ch = channels.get(entry.channel);
@@ -4292,6 +4361,58 @@ function addRawFrame() {
     scheduleAutoSave("sim raw entry added");
 }
 
+function simMessageCommand(entry: SimMessageEntry) {
+    return {
+        format: entry.format, brs: entry.brs, channel_handle: entry.channel, message_id: entry.messageId,
+        signal_values: simSignalValues(entry), generators: simGenerators(entry),
+    };
+}
+
+async function convertSimMessage(key: string, entry: SimMessageEntry, owner: Document) {
+    if (convertingSimMessages.has(entry) || simConversionError(entry)) return;
+    if (!await showConfirm(
+        "Convert this message to a raw frame? This is irreversible. The signal settings and generators will be replaced with fixed bytes.",
+        "Yes", "No", owner,
+    )) return;
+    if (simEntries.get(key) !== entry || convertingSimMessages.has(entry) || simConversionError(entry)) return;
+
+    const channel = channels.get(entry.channel)!;
+    const dbcRevision = channel.dbc!.revision;
+    const cmd = simMessageCommand(entry);
+    const encodedSettings = JSON.stringify(cmd);
+    convertingSimMessages.add(entry);
+    try {
+        const frame = await invoke<{
+            can_id: number; is_extended: boolean; format: FrameFormat; brs: boolean; data: number[];
+        }>("encode_message", { cmd, dbcRevision });
+        if (simEntries.get(key) !== entry) return;
+        if (simConversionError(entry) || channels.get(entry.channel) !== channel || channel.dbc?.revision !== dbcRevision
+            || JSON.stringify(simMessageCommand(entry)) !== encodedSettings) {
+            log("warn", "Transmit settings changed during conversion. Try converting again.");
+            return;
+        }
+
+        const raw: SimRawEntry = {
+            kind: "raw", name: entry.name ?? entry.messageName, channel: entry.channel,
+            canId: frame.can_id, isExtended: frame.is_extended, format: frame.format, brs: frame.brs,
+            dlc: frame.data.length,
+            data: Array.from({ length: frame.format === "fd" ? 64 : 8 }, (_, i) => frame.data[i] ?? 0),
+            periodMs: entry.periodMs, running: false, periodicHandle: null,
+        };
+        simEntries.set(key, raw);
+        const replacement = createSimEntryEl(key, raw);
+        viewQuery(`[data-sim-key="${key}"]`)?.replaceWith(replacement);
+        replacement.querySelector<HTMLInputElement>(".sim-canid-input")!.focus();
+        updateQuickSend();
+        updateSignalHighlights();
+        scheduleAutoSave("sim message converted to raw");
+    } catch (e) {
+        log("error", `Could not convert message to raw: ${e}`);
+    } finally {
+        convertingSimMessages.delete(entry);
+    }
+}
+
 function duplicateSimEntry(entry: SimEntry) {
     const { running, periodicHandle, operation, pendingStarts, pendingStops, txError, ...config } = entry;
     const key = config.kind === "message" ? `msg::${++msgEntryCounter}` : `raw::${++rawEntryCounter}`;
@@ -4338,7 +4459,7 @@ async function sendSimOnce(key: string): Promise<string> {
     }
     try {
         if (entry.kind === "message") {
-            await invoke("send_message", { cmd: { format: entry.format, brs: entry.brs, channel_handle: entry.channel, message_id: entry.messageId, signal_values: simSignalValues(entry), generators: simGenerators(entry) } });
+            await invoke("send_message", { cmd: simMessageCommand(entry) });
         } else {
             await invoke("send_frame", { cmd: { format: entry.format, brs: entry.brs, channel_handle: entry.channel, can_id: entry.canId, data: entry.data.slice(0, entry.dlc), is_extended: entry.isExtended } });
         }
@@ -5285,26 +5406,31 @@ async function finishStoppingCapture() {
     log("info", "Stopped");
 }
 
-function showConfirm(message: string, actionLabel: string): Promise<boolean> {
+function showConfirm(message: string, actionLabel: string, cancelLabel = "Cancel", owner = document): Promise<boolean> {
     return new Promise((resolve) => {
-        const dialog = document.getElementById("dialog-confirm") as HTMLDialogElement;
+        const mainDialog = document.getElementById("dialog-confirm") as HTMLDialogElement;
         // Global shortcuts can request another confirmation while this one is open.
         // Keep the visible prompt tied to exactly one pending action.
-        if (dialog.open) {
+        if (mainDialog.open || (owner !== document && owner.getElementById("dialog-confirm"))) {
             resolve(false);
             return;
         }
-        document.getElementById("dialog-confirm-msg")!.textContent = message;
+        const detached = owner !== document;
+        const dialog = detached ? owner.body.appendChild(mainDialog.cloneNode(true) as HTMLDialogElement) : mainDialog;
+        owner.getElementById("dialog-confirm-msg")!.textContent = message;
 
-        const ok = document.getElementById("btn-confirm-ok")!;
-        const cancel = document.getElementById("btn-confirm-cancel")!;
+        const ok = owner.getElementById("btn-confirm-ok")!;
+        const cancel = owner.getElementById("btn-confirm-cancel")!;
         ok.textContent = actionLabel;
+        cancel.textContent = cancelLabel;
 
         const done = (result: boolean) => {
             ok.removeEventListener("click", onOk);
             cancel.removeEventListener("click", onCancel);
             dialog.removeEventListener("cancel", onCancel);
+            if (detached) owner.defaultView?.removeEventListener("pagehide", onCancel);
             dialog.close();
+            if (detached) dialog.remove();
             resolve(result);
         };
         const onOk = () => done(true);
@@ -5316,6 +5442,7 @@ function showConfirm(message: string, actionLabel: string): Promise<boolean> {
         ok.addEventListener("click", onOk);
         cancel.addEventListener("click", onCancel);
         dialog.addEventListener("cancel", onCancel); // Escape key
+        if (detached) owner.defaultView?.addEventListener("pagehide", onCancel);
         dialog.showModal();
         cancel.focus();
     });

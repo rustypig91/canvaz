@@ -225,8 +225,10 @@ fn reload_backends(start_capture: Option<bool>, state: State<'_, TauriState>) ->
 /// Parse a DBC file from disk. Lets the frontend show a channel's signal tree
 /// before the channel is opened.
 #[tauri::command]
-fn parse_dbc(path: String) -> Result<ParsedDbc, String> {
-    ParsedDbc::new(&path)
+fn parse_dbc(channel_handle: u32, path: String, state: State<'_, TauriState>) -> Result<ParsedDbc, String> {
+    let dbc = Arc::new(ParsedDbc::new(&path)?);
+    state.capture_state.lock().map_err(|e| e.to_string())?.set_editor_dbc(channel_handle, Some(Arc::clone(&dbc)))?;
+    Ok((*dbc).clone())
 }
 
 // ── Send commands ─────────────────────────────────────────────────────────────
@@ -251,6 +253,30 @@ fn send_message(cmd: SendMessageCmd, state: State<'_, TauriState>) -> Result<(),
         .lock()
         .map_err(|e| e.to_string())?
         .send_message(cmd.channel_handle, cmd.message_id, &cmd.signal_values, &cmd.generators, cmd.tx)
+}
+
+#[derive(Serialize)]
+struct EncodedMessage {
+    can_id: u32,
+    is_extended: bool,
+    format: FrameFormat,
+    brs: bool,
+    data: Vec<u8>,
+}
+
+#[tauri::command]
+fn encode_message(cmd: SendMessageCmd, dbc_revision: u32, state: State<'_, TauriState>) -> Result<EncodedMessage, String> {
+    // Opening hardware can hold the manager lock while waiting for the password dialog.
+    let frame = can_manager::ManagerShared::encode_message_once(
+        &state.capture_state, cmd.channel_handle, cmd.message_id, &cmd.signal_values, &cmd.generators, cmd.tx, Some(dbc_revision),
+    )?;
+    Ok(EncodedMessage {
+        can_id: frame.can_id,
+        is_extended: frame.is_extended,
+        format: frame.metadata.format,
+        brs: frame.metadata.brs,
+        data: frame.data,
+    })
 }
 
 #[derive(Deserialize)]
@@ -767,6 +793,7 @@ pub fn run() {
             parse_dbc,
             created_channels,
             send_message,
+            encode_message,
             send_frame,
             add_periodic_frame,
             add_periodic_message,

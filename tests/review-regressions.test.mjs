@@ -8,7 +8,7 @@ import ts from "typescript";
 const source = ts.createSourceFile("main.ts", readFileSync(new URL("../src/main.ts", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
 function harness(names, globals = {}) {
     names = [...new Set([...names, "defaultSimFormat", "restoreSimMessageTransmission", "simFormatControls", "simFormatError", "canRegisterSim"])];
-    if (names.includes("sendSimOnce")) names.push("simEntryStatus");
+    if (names.includes("sendSimOnce")) names.push("simEntryStatus", "simMessageCommand");
     if (names.includes("createSimEntryEl")) names.push("simNameField", "simSendOnceControl", "bindSimSendOnce");
     if (names.includes("onCanFrameBatch")) names.push("applyTraceEntries", "appendTraceEntries");
     if (names.includes("finishStoppingCapture") && !names.includes("plotWindowEnd")) names.push("plotWindowEnd");
@@ -290,6 +290,7 @@ test("raw frame edits and DBC period edits schedule persistence while stopped", 
         dataset = {};
         listeners = new Map();
         children = new Map();
+        setAttribute() {}
         addEventListener(type, fn) { this.listeners.set(type, fn); }
         querySelector(selector) {
             if (!this.children.has(selector)) this.children.set(selector, new Element());
@@ -433,6 +434,7 @@ test("switching a raw FD frame to Classical CAN requires an explicit length whil
         dataset = {};
         handlers = new Map();
         children = new Map();
+        setAttribute() {}
         addEventListener(event, callback) { this.handlers.set(event, callback); }
         querySelector(selector) {
             if (!this.children.has(selector)) this.children.set(selector, new Element());
