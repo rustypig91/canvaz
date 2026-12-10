@@ -380,8 +380,8 @@ export async function setupDiagnostics(
             && (!filter.result || message.result === filter.result || message.pairing === filter.result),
         );
         const empty = el("uds-history-empty");
-        empty.hidden = visible.length > 0;
-        empty.textContent = snapshot.history.length ? "No messages match these filters." : "No UDS messages captured yet.";
+        if (empty) empty.hidden = visible.length > 0;
+        setText("uds-history-empty", snapshot.history.length ? "No messages match these filters." : "No UDS messages captured yet.");
         const visibleIds = new Set(visible.map(entry => String(entry.id)));
         const rows = new Map<string, HTMLTableRowElement>();
         for (const row of Array.from(table.rows)) {
@@ -650,27 +650,25 @@ export async function setupDiagnostics(
         const custom = service === "custom" || service.startsWith("template:");
         el<HTMLButtonElement>("uds-edit-request").disabled = !custom;
         el<HTMLButtonElement>("uds-remove-request").disabled = !custom;
-        const preview = el("uds-selected-request");
-        preview.textContent = "";
+        setText("uds-selected-request", "");
         if (custom) {
             try {
                 const payload = parseBytes((selectedTemplate()?.draft ?? unnamedDraft).payload, "Request");
                 const limit = 16;
-                preview.textContent = `${payload.length.toLocaleString()} bytes · ${bytes(payload.slice(0, limit))}${payload.length > limit ? " …" : ""}`;
+                setText("uds-selected-request", `${payload.length.toLocaleString()} bytes · ${bytes(payload.slice(0, limit))}${payload.length > limit ? " …" : ""}`);
             } catch (error) {
-                preview.textContent = (error as Error).message;
+                setText("uds-selected-request", (error as Error).message);
             }
         }
     }
 
     function renderCustom() {
         el("uds-prefix-field").hidden = value("uds-custom-reply") !== "prefix";
-        const output = el("uds-byte-count");
         try {
             const count = parseBytes(value("uds-custom-payload"), "Request", true).length;
-            output.textContent = `${count.toLocaleString()} of ${maxPayload.toLocaleString()} bytes`;
+            setText("uds-byte-count", `${count.toLocaleString()} of ${maxPayload.toLocaleString()} bytes`);
         } catch (error) {
-            output.textContent = (error as Error).message;
+            setText("uds-byte-count", (error as Error).message);
         }
     }
 

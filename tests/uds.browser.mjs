@@ -192,9 +192,18 @@ try {
     await page.getByText("Request ID must be a hexadecimal value", { exact: false }).waitFor();
     await page.locator("#uds-request-id").fill("7E0");
     await page.locator("#uds-name").fill("Initial ECU");
-    await page.evaluate(() => { window.testUds.holdSave = true; });
+    await page.evaluate(() => {
+        window.testUds.holdSave = true;
+        document.getElementById("uds-target-error")?.remove();
+    });
     await page.getByRole("button", { name: "Save target" }).click();
     await page.waitForFunction(() => window.testUds.releaseSave);
+    await page.evaluate(() => {
+        const error = document.createElement("p");
+        error.id = "uds-target-error";
+        error.setAttribute("role", "status");
+        document.getElementById("uds-target-dialog")?.append(error);
+    });
     await page.locator("#uds-name").fill("Example ECU");
     await page.evaluate(() => {
         window.testUds.holdSave = false;
