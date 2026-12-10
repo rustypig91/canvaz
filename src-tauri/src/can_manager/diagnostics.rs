@@ -18,9 +18,6 @@ pub(crate) struct TraceSourceFrame {
 impl ManagerShared {
     pub(crate) fn save_uds_target(&mut self, id: Option<u32>, config: TargetConfig) -> Result<u32, String> {
         let channel = self.channels.get(&config.channel).ok_or("CAN channel is no longer configured")?;
-        if channel.info.backend == "none" {
-            return Err("Assign a CAN interface before enabling a UDS target".into());
-        }
         self.uds.save_target(id, config, channel.display_name().to_owned())
     }
 
@@ -98,6 +95,22 @@ mod tests {
 
     fn snapshot(shared: &Arc<Mutex<ManagerShared>>) -> Value {
         serde_json::to_value(shared.lock().unwrap().uds.snapshot()).unwrap()
+    }
+
+    #[test]
+    fn a_saved_uds_target_can_be_restored_on_an_unassigned_channel() {
+        let shared = capture("none", "saved-channel-id", 0);
+        let target = {
+            let mut state = shared.lock().unwrap();
+            state.index_to_handle.clear();
+            enable(&mut state, "classical", 0x7e0, 0x7e8, false)
+        };
+
+        let state = snapshot(&shared);
+        assert_eq!(state["targets"][0]["id"], target);
+        assert_eq!(state["targets"][0]["channel_name"], "Unassigned");
+        assert_eq!(state["targets"][0]["live"], false);
+        assert_eq!(state["targets"][0]["can_read"], false);
     }
 
     fn settings() -> ChannelSettings {

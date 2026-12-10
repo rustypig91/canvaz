@@ -22,6 +22,11 @@ try {
     await page.addInitScript(() => {
         const callbacks = new Map(), listeners = new Map();
         const network = window.testUds = { targets: [], history: [], reads: [], live: false, transmit: true, calls: [], nextTarget: 1, captureCount: 0 };
+        const channels = new Map();
+        const channelName = handle => {
+            const info = channels.get(handle);
+            return info?.backend === "none" ? "Unassigned" : info?.name;
+        };
         network.nextRead = 1;
         network.periodicIsoTp = new Map();
         network.nextSchedule = 1;
@@ -45,25 +50,32 @@ try {
                         { channels: [{ name: "vcan0", backend: "socketcan", dbc_path: null }], plot_panes: [] };
                     case "save_project": sessionStorage.setItem("test-project", JSON.stringify(args.project)); return null;
                     case "reset_backend":
+                        channels.clear();
                         network.targets = [];
                         network.history = [];
                         network.reads = [];
                         network.live = false;
                         return null;
-                    case "create_channel": return { handle: Number(sessionStorage.getItem("test-handle") ?? 1),
-                        backend: sessionStorage.getItem("test-backend") ?? "socketcan", available: true };
+                    case "create_channel": {
+                        const handle = Number(sessionStorage.getItem("test-handle") ?? 1);
+                        const backend = args.backendName === "none" ? "none" : sessionStorage.getItem("test-backend") ?? "socketcan";
+                        channels.set(handle, { name: args.channelName, backend });
+                        return { handle, backend, available: backend !== "none" };
+                    }
                     case "list_can_interfaces": return ["vcan0", "vcan1"].map(name => ({ backend: "socketcan", name }));
                     case "assign_channels":
                         for (const [handle, info] of args.assignments) {
+                            channels.set(handle, info);
                             for (const target of network.targets.filter(target => target.config.channel === handle)) {
-                                target.channel_name = info.name;
+                                target.channel_name = channelName(handle);
                             }
                         }
-                        return args.assignments.map(() => true);
+                        return args.assignments.map(([, info]) => info.backend !== "none");
                     case "reload_backends": {
                         const handle = Number(sessionStorage.getItem("test-handle") ?? 1);
+                        const backend = channels.get(handle)?.backend === "none" ? "none" : sessionStorage.getItem("test-backend") ?? "socketcan";
                         return { remapped: [{ old_handle: handle, new_handle: handle,
-                            backend: sessionStorage.getItem("test-backend") ?? "socketcan", available: true }], first_frame_sequence: 1 };
+                            backend, available: backend !== "none" }], first_frame_sequence: 1 };
                     }
                     case "open_channel": network.live = true; return null;
                     case "close_channel":
@@ -98,7 +110,7 @@ try {
                                 && previous[side].extended === config[side].extended);
                         const id = sameEndpoints ? args.id : network.nextTarget++;
                         network.targets = network.targets.filter(target => target.id !== args.id);
-                        network.targets.push({ id, config: args.config, channel_name: "vcan0", busy: false, seen: false });
+                        network.targets.push({ id, config, channel_name: channelName(config.channel), busy: false, seen: false });
                         if (network.holdSave) {
                             await new Promise(resolve => { network.releaseSave = resolve; });
                         }
@@ -161,7 +173,14 @@ try {
                         }
                         return id;
                     }
-                    case "isotp_periodic_result": return network.periodicIsoTp.get(args.id) ?? null;
+                    case "isotp_periodic_result": {
+                        const result = network.periodicIsoTp.get(args.id) ?? null;
+                        if (network.holdPeriodicResult) {
+                            network.holdPeriodicResult = false;
+                            await new Promise(resolve => { network.releasePeriodicResult = resolve; });
+                        }
+                        return result;
+                    }
                     case "isotp_stop_periodic": network.periodicIsoTp.delete(args.id); return null;
                     case "uds_trace_frames":
                         if (network.captureCount > 1) return [];
@@ -581,13 +600,16 @@ try {
     await page.getByText("Reply 62 F1 90 42", { exact: true }).waitFor();
     assert.equal(await page.evaluate(() => window.testUds.calls.filter(([command]) => command === "uds_save_target").length), 1);
     await page.waitForFunction(() => JSON.parse(sessionStorage.getItem("test-project")).uds.targets[0].channel === "socketcan:vcan0");
+    const assignInterface = async label => {
+        await page.locator(".btn-edit-ch").click();
+        await page.locator("#select-iface").selectOption({ label });
+        await page.locator("#btn-channel-apply").click();
+        await page.locator("#dialog-channel").waitFor({ state: "hidden" });
+    };
     for (const name of ["vcan1", "vcan0"]) {
         await page.locator("#btn-app-run").click();
         await page.locator("#btn-app-run").getByText("Start", { exact: true }).waitFor();
-        await page.locator(".btn-edit-ch").click();
-        await page.locator("#select-iface").selectOption({ label: `${name} (socketcan)` });
-        await page.locator("#btn-channel-apply").click();
-        await page.locator("#dialog-channel").waitFor({ state: "hidden" });
+        await assignInterface(`${name} (socketcan)`);
         await page.waitForFunction(name => JSON.parse(sessionStorage.getItem("test-project")).uds.targets[0].channel === `socketcan:${name}`, name);
         await page.locator("#btn-app-run").click();
         await page.locator("#btn-app-run").getByText("Stop", { exact: true }).waitFor();
@@ -595,14 +617,28 @@ try {
         assert.equal(await targetPicker.locator("option:checked").innerText(), `CAN FD ECU · ${name}`);
     }
     assert.equal(await page.evaluate(() => window.testUds.calls.filter(([command]) => command === "uds_save_target").length), 1);
+    await page.locator("#btn-app-run").click();
+    await page.locator("#btn-app-run").getByText("Start", { exact: true }).waitFor();
+    await assignInterface("No hardware channel");
+    await page.waitForFunction(() => {
+        const project = JSON.parse(sessionStorage.getItem("test-project"));
+        return project.channels[0].backend === "none" && project.uds.targets[0].channel === `none:${project.channels[0].name}`;
+    });
     await page.evaluate(() => {
         const project = JSON.parse(sessionStorage.getItem("test-project"));
         project.uds.selected = -1;
         sessionStorage.setItem("test-project", JSON.stringify(project));
     });
     await page.reload();
-    await page.getByRole("button", { name: "Stop", exact: true }).waitFor();
     await page.getByRole("tab", { name: "Diagnostics" }).click();
+    await targetPicker.locator("option", { hasText: "CAN FD ECU · Unassigned" }).waitFor({ state: "attached" });
+    assert.equal(await targetPicker.inputValue(), "0");
+    assert.equal(await sendRead.isDisabled(), true);
+    assert.equal(await page.locator("#uds-settings-error").textContent(), "");
+    await assignInterface("vcan0 (socketcan)");
+    await page.locator("#btn-app-run").click();
+    await page.locator("#btn-app-run").getByText("Stop", { exact: true }).waitFor();
+    await page.waitForFunction(() => !document.getElementById("uds-send").disabled);
     assert.deepEqual(await targetPicker.locator("option").allTextContents(), ["CAN FD ECU · vcan0"]);
     assert.equal(await targetPicker.inputValue(), "0");
     await page.getByRole("button", { name: "Remove target" }).click();
@@ -811,15 +847,32 @@ try {
     await page.waitForFunction(() => !document.querySelector(".btn-toggle-ch").matches(':disabled, [aria-disabled="true"]'));
     assert.equal(await page.evaluate(() => window.testUds.periodicIsoTp.size), 0, "A disarmed schedule stays stopped on enable");
 
+    await page.evaluate(() => { window.testUds.holdPeriodicResult = true; });
     await startPeriodic.click();
     await stopPeriodic.waitFor();
+    await page.waitForFunction(() => window.testUds.releasePeriodicResult);
     await page.locator("#btn-app-run").click();
-    await startPeriodic.waitFor();
-    await periodicFooter.waitFor({ state: "hidden" });
     await page.locator("#btn-app-run").getByText("Start", { exact: true }).waitFor();
+    assert.equal(await startPeriodic.isVisible(), true, "Stop clears the schedule even while its status poll is in flight");
+    assert.equal(await periodicFooter.isVisible(), false);
+    await page.evaluate(() => window.testUds.releasePeriodicResult());
     await page.locator("#btn-app-run").click();
     await page.locator("#btn-app-run").getByText("Stop", { exact: true }).waitFor();
     assert.equal(await page.evaluate(() => window.testUds.periodicIsoTp.size), 0, "Restarting capture leaves ISO-TP schedules stopped");
+
+    await page.evaluate(() => { window.testUds.holdPeriodicStart = true; });
+    await startPeriodic.click();
+    await page.waitForFunction(() => window.testUds.releasePeriodicStart && !window.testUds.holdPeriodicStart);
+    const delayedSchedule = await page.evaluate(() => window.testUds.nextSchedule - 1);
+    await page.locator("#btn-app-run").click();
+    await page.locator("#btn-app-run").getByText("Start", { exact: true }).waitFor();
+    await page.locator("#btn-app-run").click();
+    await page.locator("#btn-app-run").getByText("Stop", { exact: true }).waitFor();
+    await page.evaluate(() => window.testUds.releasePeriodicStart());
+    await page.waitForFunction(() => !document.querySelector(".isotp-periodic").disabled);
+    assert.deepEqual(await page.evaluate(id => window.testUds.calls.filter(([command, args]) =>
+        ["isotp_periodic_result", "isotp_stop_periodic"].includes(command) && args.id === id), delayedSchedule),
+    [["isotp_stop_periodic", { id: delayedSchedule }]], "A late registration is discarded before polling it");
 
     await startPeriodic.click();
     await stopPeriodic.waitFor();

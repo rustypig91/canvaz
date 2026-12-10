@@ -140,6 +140,7 @@ export function setupIsoTp(
         let updatingPeriodic = false;
         let resumePeriodic = false;
         let periodicOperation: Promise<void> | undefined;
+        let periodicGeneration = 0;
         let outcome: Feedback | undefined;
         let optionsSignature = "";
 
@@ -369,6 +370,7 @@ export function setupIsoTp(
             const channel = channels().find(item => item.id === settings.channel);
             if (pending || periodicId !== undefined || updatingPeriodic || !channel || blockedReason(channel)) return;
             if (!period.reportValidity() || !transferFields.every(input => input.reportValidity())) return;
+            const generation = periodicGeneration;
             updatingPeriodic = true;
             outcome = { status: "sending" };
             renderTransfer();
@@ -376,7 +378,7 @@ export function setupIsoTp(
                 const periodMs = period.valueAsNumber;
                 if (!Number.isSafeInteger(periodMs)) throw new Error("Enter a valid period of at least 10 ms.");
                 const id = await invoke<number>("isotp_start_periodic", { request: transferRequest(channel), periodMs });
-                if (!rows.has(row)) {
+                if (!rows.has(row) || generation !== periodicGeneration) {
                     await invoke("isotp_stop_periodic", { id });
                     return;
                 }
@@ -385,7 +387,9 @@ export function setupIsoTp(
                 outcome = { status: "periodic" };
                 void watchPeriodic(id);
             } catch (error) {
-                outcome = { status: "failed", detail: error instanceof Error ? error.message : String(error) };
+                if (generation === periodicGeneration) {
+                    outcome = { status: "failed", detail: error instanceof Error ? error.message : String(error) };
+                }
             } finally {
                 updatingPeriodic = false;
                 if (rows.has(row)) renderTransfer();
@@ -404,10 +408,12 @@ export function setupIsoTp(
             renderTransfer();
             try {
                 await invoke("isotp_stop_periodic", { id });
-                periodicId = undefined;
-                outcome = undefined;
+                if (periodicId === id) {
+                    periodicId = undefined;
+                    outcome = undefined;
+                }
             } catch (error) {
-                outcome = { status: "failed", detail: `Could not stop periodic transfer · ${error}` };
+                if (periodicId === id) outcome = { status: "failed", detail: `Could not stop periodic transfer · ${error}` };
             } finally {
                 updatingPeriodic = false;
                 if (rows.has(row)) renderTransfer();
@@ -421,7 +427,7 @@ export function setupIsoTp(
         async function pause() {
             await periodicOperation;
             if (periodicId === undefined) return;
-            resumePeriodic = true;
+            resumePeriodic = captureRunning();
             await stopPeriodic(true);
             if (periodicId !== undefined) throw new Error("Could not suspend periodic ISO-TP transfers");
         }
@@ -432,8 +438,11 @@ export function setupIsoTp(
         }
 
         function disarm() {
-            if (!resumePeriodic) return;
+            ++periodicGeneration;
+            if (!resumePeriodic && periodicId === undefined && !updatingPeriodic) return;
             resumePeriodic = false;
+            periodicId = undefined;
+            outcome = { status: "periodic_stopped" };
             renderTransfer();
         }
 

@@ -145,7 +145,7 @@ try {
                 }
                 if (command === "finish_capture_start") return window.captureStart = Date.now() - 25_000;
                 if (command === "get_signal_history") return window.capturedSamples ?? [];
-                if (command === "uds_snapshot") return { targets: [], history: [], reads: [] };
+                if (command === "uds_snapshot") return { targets: [], history: [], history_pairings: [], reads: [], settled_read_ids: [] };
                 if (["get_logs", "get_frames", "get_bus_stats"].includes(command)) return [];
                 if (command === "get_version") return "dev";
                 if (command === "update_channel") return "github";
