@@ -5,6 +5,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { applyUdsSettings, clearTraceSourceFrames, getUdsSettings, resetDiagnostics, restoreUdsTargets, setupDiagnostics, type UdsSettings } from "./uds";
+import { applyIsoTpSettings, getIsoTpPeriodicSummaries, getIsoTpQuickSend, getIsoTpSettings, pauseIsoTpChannel, resumeIsoTpChannel, remapIsoTpChannel, setupIsoTp, type IsoTpQuickSendEntry, type IsoTpSettings } from "./isotp";
 import { applyDetachedTheme, setupTabs, viewDocument, viewElement, viewElements, viewQuery } from "./tabs";
 import {
     Chart,
@@ -173,9 +174,10 @@ interface PhaseTiming { sample_point?: number; sjw?: number; }
 interface BitTiming { bitrate: number; brp: number; tseg1: number; tseg2: number; sjw: number; }
 interface CalculatedTiming { clock_hz: number; nominal: BitTiming; data: BitTiming | null; }
 interface ChannelTiming { nominal?: PhaseTiming; data?: PhaseTiming; calculated?: CalculatedTiming; }
-interface ChannelConfig { name: string; display_name?: string | null; backend: string; dbc_path: string | null; bitrate: number | null; mode?: FrameFormat; data_bitrate?: number | null; timing?: ChannelTiming; protocol: string | null; listen_only: boolean; }
+interface ChannelConfig { name: string; display_name?: string | null; enabled?: boolean; backend: string; dbc_path: string | null; bitrate: number | null; mode?: FrameFormat; data_bitrate?: number | null; timing?: ChannelTiming; protocol: string | null; listen_only: boolean; }
 // Everything the app tracks about one channel, keyed by its u32 handle in `channels`.
 interface Channel {
+    toggling?: boolean;
     opening?: { failed: boolean; stopping?: boolean; attempt: number; frames: CanFrameEvent[]; finished: Promise<void> };
     openAttempt?: number;
     firstOpenAttempt?: number;
@@ -249,6 +251,7 @@ interface Project {
     trace_columns?: TraceColumnsConfig;
     window_size_sec?: number;
     uds?: UdsSettings;
+    simulate_isotp_frames?: IsoTpSettings[];
 }
 
 // ── Plot pane state ───────────────────────────────────────────────────────────
@@ -509,6 +512,7 @@ let pendingSimMessages: SimMessageConfig[] = [];
 // Missing hardware uses ordinary channels with available=false.
 interface GhostChannel { config: ChannelConfig; error: string; }
 let ghostChannels: GhostChannel[] = [];
+let selectedGhost: GhostChannel | null = null;
 
 // Middle-mouse pan state. X panning applies to every pane (they share the time
 // axis); Y panning applies only to the pane the drag started on, and commits a
@@ -2526,7 +2530,7 @@ async function registerChannel(config: ChannelConfig): Promise<RegisterResult> {
 // demotes retry failures to debug.
 async function openChannelByHandle(handle: number, resumeCapture = false): Promise<boolean> {
     const ch = channels.get(handle);
-    if (!ch || ch.opening) return false;
+    if (!ch || ch.config.enabled === false || ch.opening) return false;
     let completeOpening!: () => void;
     const finished = new Promise<void>(resolve => { completeOpening = resolve; });
     const opening: NonNullable<Channel["opening"]> = {
@@ -2576,7 +2580,7 @@ async function openChannelByHandle(handle: number, resumeCapture = false): Promi
         pgnMapCache.delete(handle);
         ch.openAttempt = opening.attempt;
         if (ch.dbc && !startupPending) rebindChannelPlots(handle, ch.dbc, freshCapture);
-        if (!opening.failed && !opening.stopping) {
+        if (!opening.failed && !opening.stopping && channels.get(handle)?.config.enabled !== false) {
             ch.open = true;
             ch.error = null;
         }
@@ -2587,7 +2591,8 @@ async function openChannelByHandle(handle: number, resumeCapture = false): Promi
             log("warn", "Cancelled — sudo password required.");
         } else {
             log(resumeCapture ? "debug" : "error", `Channel error: ${msg}`);
-            if (!resumeCapture) { ch.error = msg; renderChannelList(); }
+            ch.error = msg;
+            renderChannelList();
         }
         return false;
     } finally {
@@ -2614,7 +2619,7 @@ const CHANNEL_RECOVERY_INTERVAL_MS = 5000;
 
 async function onChannelError(ev: ChannelErrorEvent) {
     const ch = channels.get(ev.channel_handle);
-    if (!ch || (!appRunning && !startingCapture)) return;
+    if (!ch || ch.config.enabled === false || (!appRunning && !startingCapture)) return;
     if (ev.open_attempt !== undefined && ev.open_attempt !== (ch.opening?.attempt ?? ch.openAttempt)) return;
     const name = channelName(ev.channel_handle);
     if (!ev.fatal) {
@@ -2647,14 +2652,17 @@ async function onChannelError(ev: ChannelErrorEvent) {
     if (appRunning) scheduleChannelRecovery(ev.channel_handle);
 }
 
-async function closeFailedChannel(handle: number, socketcandAttempt?: number) {
+async function closeFailedChannel(handle: number, socketcandAttempt?: number, throwOnError = false) {
     await Promise.all([...simEntries.values()]
         .filter(entry => entry.channel === handle)
         .map(entry => entry.operation?.catch(() => {})));
     // The RX thread is gone but the hardware handle is still registered as
     // open; close it so the next open starts from a clean state.
     try { await invoke("close_channel", { channelHandle: handle, socketcandAttempt }); }
-    catch (e) { log("debug", `Close after channel error failed: ${e}`); }
+    catch (e) {
+        if (throwOnError) throw e;
+        log("debug", `Close after channel error failed: ${e}`);
+    }
     // The channel's backend periodics died with the hardware handle; clear the
     // stale registrations, otherwise recovery's startSim() bails on its
     // "already registered" guard and the entries never resume sending (and the
@@ -2670,6 +2678,7 @@ async function closeFailedChannel(handle: number, socketcandAttempt?: number) {
 }
 
 function scheduleChannelRecovery(handle: number) {
+    if (channels.get(handle)?.config.enabled === false) return;
     if (channelRecoveryTimers.has(handle) || channelRecoveryTasks.has(handle)) return;
     channelRecoveryTimers.set(handle, setTimeout(() => {
         channelRecoveryTimers.delete(handle);
@@ -2688,7 +2697,7 @@ async function attemptChannelRecovery(handle: number, resumeCapture: boolean) {
         if (channelRecoveryTasks.get(handle) === task) {
             channelRecoveryTasks.delete(handle);
             const ch = channels.get(handle);
-            if (appRunning && ch && !ch.open) scheduleChannelRecovery(handle);
+            if (appRunning && ch && ch.config.enabled !== false && !ch.open) scheduleChannelRecovery(handle);
         }
     }
 }
@@ -2696,7 +2705,7 @@ async function attemptChannelRecovery(handle: number, resumeCapture: boolean) {
 async function recoverChannel(handle: number, resumeCapture: boolean) {
     await failedChannelCloses.get(handle);
     const ch = channels.get(handle);
-    if (!appRunning || !ch || ch.open) return;
+    if (!appRunning || !ch || ch.config.enabled === false || ch.open) return;
     if (!await openChannelByHandle(handle, resumeCapture) || !ch.open || !appRunning) return;
     if (resumeCapture) log("info", `Channel ${channelName(handle)} recovered`);
     renderChannelList();
@@ -2709,6 +2718,7 @@ async function recoverChannel(handle: number, resumeCapture: boolean) {
     for (const [key, entry] of simEntries) {
         if (entry.channel === handle && entry.running) await startSim(key);
     }
+    await resumeIsoTpChannel(handle);
 }
 
 // Unique persisted identities keep unassigned channels distinct across project reloads.
@@ -2734,6 +2744,7 @@ async function changeChannelAssignment(handle: number, target: ChannelInfo | nul
         for (const signals of pendingPaneSignals) for (const signal of signals) signal.channel = ids.get(signal.channel) ?? signal.channel;
         for (const entry of pendingSimMessages) entry.channel = ids.get(entry.channel) ?? entry.channel;
         for (const entry of simEntries.values()) if (entry.kind === "raw" && entry.pendingChannelId) entry.pendingChannelId = ids.get(entry.pendingChannelId) ?? entry.pendingChannelId;
+        remapIsoTpChannel(ids);
         return true;
     } catch (e) {
         if (onError) onError(String(e));
@@ -3287,6 +3298,7 @@ function showRangeFilterMenu(
 // ── Channel management ────────────────────────────────────────────────────────
 
 function selectChannel(handle: number | null) {
+    selectedGhost = null;
     selectedChannel = handle;
     renderChannelList();
     renderDbcTree((document.getElementById("signal-search") as HTMLInputElement).value);
@@ -3296,7 +3308,7 @@ function refreshChannelList() {
     const firstHandle = channels.size ? channels.keys().next().value as number : null;
     if (selectedChannel !== null && !channels.has(selectedChannel)) {
         selectChannel(firstHandle);
-    } else if (selectedChannel === null && firstHandle !== null) {
+    } else if (selectedChannel === null && !selectedGhost && firstHandle !== null) {
         selectChannel(firstHandle);
     }
     renderChannelList();
@@ -3307,10 +3319,18 @@ async function renderChannelList() {
     updateSimTxStatus();
     updateTraceEmptyState();
     const list = document.getElementById("channel-list")!;
+    const removeButton = document.getElementById("btn-remove-channel") as HTMLButtonElement | null;
+    if (removeButton) {
+        const selected = selectedChannel === null ? null : channels.get(selectedChannel);
+        removeButton.disabled = restoringProject || (!selected && !selectedGhost) || !!selected?.toggling;
+        removeButton.title = selected ? `Remove ${channelName(selectedChannel!)}`
+            : selectedGhost ? `Remove ${selectedGhost.config.display_name || selectedGhost.config.name}` : "Remove selected channel";
+        removeButton.setAttribute("aria-label", removeButton.title);
+    }
     const focused = document.activeElement as HTMLElement | null;
     const focusedChannel = focused?.closest<HTMLElement>("[data-channel-handle]")?.dataset.channelHandle;
     const focusedControl = focused?.classList.contains("ch-name") ? ".ch-name"
-        : focused?.classList.contains("btn-edit-ch") ? ".btn-edit-ch" : ".btn-close-ch";
+        : focused?.classList.contains("btn-edit-ch") ? ".btn-edit-ch" : ".btn-toggle-ch";
 
     list.innerHTML = "";
     for (const [h, ch] of channels) {
@@ -3326,24 +3346,25 @@ async function renderChannelList() {
             ? `${ch.config.display_name ? `${escapeHtml(ch.config.display_name)} ` : ""}<span class="ch-unassigned">Unassigned</span>`
             : `${escapeHtml(name)}<span class="ch-backend label-muted"> ${escapeHtml(backend)}</span>`;
         const isSelected = h === selectedChannel;
+        const enabled = ch.config.enabled !== false;
         const virtual = backend === "socketcan" && (ch.info.capabilities?.external_timing ?? hwName.startsWith("vcan"));
         const bitrateLabel = backend === "socketcand" ? "—" : virtual ? "vcan" : (bitrate ? `${(bitrate / 1000).toFixed(0)}k` : "—");
         const modeLabel = ch.config.mode === "fd" ? " · FD" : "";
         const protoLabel = ch.config.protocol === "j1939" ? " · J1939" : "";
         const listenOnlyLabel = ch.config.listen_only ? ` · <span title="Listen-only — send &amp; simulate disabled">${backend === "socketcand" || virtual ? "receive-only" : "silent"}</span>` : "";
         const item = document.createElement("div");
-        item.className = `channel-item${isSelected ? " selected" : ""}`;
+        item.className = `channel-item${isSelected ? " selected" : ""}${enabled ? "" : " channel-disabled"}`;
         item.dataset.channelHandle = String(h);
         item.innerHTML = `
-      <span class="dot${ch.open ? "" : ch.error || (!ch.available && ch.info.backend !== "none") ? " error" : " closed"}"${ch.error ? ` title="${escapeHtml(ch.error)}"` : !ch.available ? ` title="${ch.info.backend === "none" ? "No hardware channel assigned" : "Disconnected"}"` : ""}></span>
+      <span class="dot${!enabled ? " closed" : ch.open ? "" : ch.error || (!ch.available && ch.info.backend !== "none") ? " error" : " closed"}"${!enabled ? ' title="Channel disabled"' : ch.error ? ` title="${escapeHtml(ch.error)}"` : !ch.available ? ` title="${ch.info.backend === "none" ? "No hardware channel assigned" : "Disconnected"}"` : ""}></span>
       <button type="button" class="ch-name" aria-pressed="${isSelected}" title="${escapeHtml(channelLabel)}" aria-label="${escapeHtml(channelLabel)}">${nameMarkup}</button>
       <span class="ch-dbc"${dbcPath ? ` title="${escapeHtml(dbcPath)}"` : ""}>${dbcPath ? escapeHtml(dbcPath.replace(/.*[/\\]/, "")) : "No DBC"}</span>
-      <span class="ch-baud label-muted">${bitrateLabel}${modeLabel}${protoLabel}${listenOnlyLabel}</span>
-      <button class="btn-edit-ch btn btn-sm" type="button" aria-label="Configure ${escapeHtml(name)}">Edit</button>
-      <button class="btn btn-sm btn-icon btn-danger btn-close-ch" aria-label="Remove channel" title="Remove channel">×</button>
+      <span class="ch-baud label-muted">${enabled ? `${bitrateLabel}${modeLabel}${protoLabel}${listenOnlyLabel}` : "Disabled"}</span>
+      <button class="btn-edit-ch btn btn-sm" type="button" aria-label="Configure ${escapeHtml(name)}"${ch.toggling ? " disabled" : ""}>Edit</button>
+      <button type="button" class="btn-toggle-ch" role="switch" aria-checked="${enabled}" aria-disabled="${!!ch.toggling}" aria-label="${enabled ? "Disable" : "Enable"} ${escapeHtml(name)}" title="${enabled ? "Disable" : "Enable"} channel"${restoringProject ? " disabled" : ""}></button>
     `;
         item.addEventListener("click", (e) => {
-            if ((e.target as HTMLElement).closest(".btn-close-ch, .btn-edit-ch")) return;
+            if ((e.target as HTMLElement).closest(".btn-toggle-ch, .btn-edit-ch")) return;
             selectChannel(h);
         });
         item.querySelector(".btn-edit-ch")!.addEventListener("click", async () => {
@@ -3354,25 +3375,31 @@ async function renderChannelList() {
             e.preventDefault();
             showContextMenu(e.clientX, e.clientY, [
                 {
-                    label: "Configure…", action: async () => {
+                    label: "Configure…", disabledReason: ch.toggling ? "Channel update in progress" : undefined, action: async () => {
                         if (!await confirmAndStop(`Stop live capture to configure "${name}"?`, "Stop & configure channel")) return;
                         openChannelDialog("edit", h);
                     }
                 },
                 {
+                    label: enabled ? "Disable channel" : "Enable channel", action: () => setChannelEnabled(h, !enabled),
+                    disabledReason: ch.toggling ? "Channel update in progress" : undefined,
+                },
+                {
                     label: "Remove Channel", danger: true, action: () => removeChannel(h, name)
                 },
-            ]);
+            ], document, item.querySelector<HTMLElement>(".ch-name")!);
         });
-        item.querySelector(".btn-close-ch")!.addEventListener("click", async (e) => {
+        item.querySelector(".btn-toggle-ch")!.addEventListener("click", async (e) => {
             e.stopPropagation();
-            await removeChannel(h, name);
+            await setChannelEnabled(h, !enabled);
         });
         list.appendChild(item);
     }
 
     for (const ghost of ghostChannels) {
         const { config, error } = ghost;
+        const enabled = config.enabled !== false;
+        const isSelected = selectedGhost === ghost;
         const dbcPath = config.dbc_path;
         const bitrate = config.bitrate;
         const ghostName = config.display_name || config.name;
@@ -3381,21 +3408,37 @@ async function renderChannelList() {
         const protoLabel = config.protocol === "j1939" ? " · J1939" : "";
         const listenOnlyLabel = config.listen_only ? ` · <span title="Listen-only — send &amp; simulate disabled">${config.backend === "socketcand" ? "receive-only" : "silent"}</span>` : "";
         const item = document.createElement("div");
-        item.className = "channel-item";
+        item.className = `channel-item${isSelected ? " selected" : ""}${enabled ? "" : " channel-disabled"}`;
+        item.dataset.channelHandle = `ghost:${ghostChannels.indexOf(ghost)}`;
         item.innerHTML = `
-      <span class="dot error" title="${escapeHtml(error)}"></span>
-      <span class="ch-name" title="${escapeHtml(ghostName === config.name ? ghostName : `${ghostName} (${config.name})`)}">${escapeHtml(ghostName)}<span class="ch-backend label-muted"> ${escapeHtml(config.backend)}</span></span>
+      <span class="dot ${enabled ? "error" : "closed"}" title="${enabled ? escapeHtml(error) : "Channel disabled"}"></span>
+      <button type="button" class="ch-name" aria-pressed="${isSelected}" title="${escapeHtml(ghostName === config.name ? ghostName : `${ghostName} (${config.name})`)}">${escapeHtml(ghostName)}<span class="ch-backend label-muted"> ${escapeHtml(config.backend)}</span></button>
       <span class="ch-dbc"${dbcPath ? ` title="${escapeHtml(dbcPath)}"` : ""}>${dbcPath ? escapeHtml(dbcPath.replace(/.*[/\\]/, "")) : "No DBC"}</span>
-      <span class="ch-baud label-muted">${bitrateLabel}${modeLabel}${protoLabel}${listenOnlyLabel}</span>
-      <button class="btn btn-sm btn-icon btn-danger btn-close-ch" title="Remove channel" aria-label="Remove channel">×</button>
+      <span class="ch-baud label-muted">${enabled ? `${bitrateLabel}${modeLabel}${protoLabel}${listenOnlyLabel}` : "Disabled"}</span>
+      <button type="button" class="btn-toggle-ch" role="switch" aria-checked="${enabled}" aria-label="${enabled ? "Disable" : "Enable"} ${escapeHtml(ghostName)}" title="${enabled ? "Disable" : "Enable"} channel"${restoringProject ? " disabled" : ""}></button>
     `;
-        item.querySelector(".btn-close-ch")!.addEventListener("click", (e) => {
-            e.stopPropagation();
+        const toggle = () => {
             if (restoringProject) return;
-            ghostChannels.splice(ghostChannels.indexOf(ghost), 1);
+            config.enabled = !enabled;
             renderChannelList();
-            rebuildTraceColumns();
-            scheduleAutoSave("ghost channel removed");
+            scheduleAutoSave("channel enabled state");
+        };
+        item.addEventListener("click", e => {
+            if ((e.target as HTMLElement).closest(".btn-toggle-ch")) return;
+            selectChannel(null);
+            selectedGhost = ghost;
+            renderChannelList();
+        });
+        item.addEventListener("contextmenu", e => {
+            e.preventDefault();
+            showContextMenu(e.clientX, e.clientY, [
+                { label: enabled ? "Disable channel" : "Enable channel", action: toggle },
+                { label: "Remove Channel", danger: true, action: () => removeGhostChannel(ghost) },
+            ], document, item.querySelector<HTMLElement>(".ch-name")!);
+        });
+        item.querySelector(".btn-toggle-ch")!.addEventListener("click", (e) => {
+            e.stopPropagation();
+            toggle();
         });
         list.appendChild(item);
     }
@@ -4035,11 +4078,19 @@ function simSendOnceControl(buttonClass = "sim-send-once"): string {
 
 function renderSimEntries() {
     const container = viewElement("sim-entries")!;
-    const rows = document.createDocumentFragment();
-    for (const [key, entry] of simEntries) {
-        rows.appendChild(createSimEntryEl(key, entry));
+    const remaining = new Map(simEntries);
+    for (const row of Array.from(container.children) as HTMLElement[]) {
+        const key = row.dataset.simKey;
+        if (!key) continue;
+        const entry = remaining.get(key);
+        if (entry) {
+            row.replaceWith(createSimEntryEl(key, entry));
+            remaining.delete(key);
+        } else {
+            row.remove();
+        }
     }
-    container.replaceChildren(rows);
+    for (const [key, entry] of remaining) container.appendChild(createSimEntryEl(key, entry));
     updateQuickSend();
 }
 
@@ -4060,7 +4111,7 @@ function setupQuickSend() {
     document.getElementById("quick-send-filter")!.addEventListener("input", updateQuickSend);
 }
 
-function createQuickSendRow(key: string): HTMLElement {
+function createQuickSendRow(key: string, send?: () => void): HTMLElement {
     const row = document.createElement("div");
     row.className = "quick-send-row";
     row.innerHTML = `
@@ -4070,8 +4121,13 @@ function createQuickSendRow(key: string): HTMLElement {
         </div>
         ${simSendOnceControl("btn-sm quick-send-action")}
         <div class="quick-send-reason" id="quick-send-reason-${key}"></div>`;
-    bindSimSendOnce(key, row.querySelector<HTMLButtonElement>(".quick-send-action")!,
-        row.querySelector<HTMLElement>(".send-once-feedback")!);
+    const button = row.querySelector<HTMLButtonElement>(".quick-send-action")!;
+    if (send) {
+        button.addEventListener("click", send);
+        row.querySelector(".quick-send-reason")!.setAttribute("role", "status");
+    } else {
+        bindSimSendOnce(key, button, row.querySelector<HTMLElement>(".send-once-feedback")!);
+    }
     return row;
 }
 
@@ -4130,11 +4186,11 @@ function updateQuickSend() {
     const empty = document.getElementById("quick-send-empty")!;
     const stale = new Set(quickSendRows.keys());
     let anyVisible = false;
-    const updateRow = (key: string, title: string, detail: string, search: string, reason: string) => {
+    const updateRow = (key: string, title: string, detail: string, search: string, reason: string, transfer?: IsoTpQuickSendEntry) => {
         stale.delete(key);
         let row = quickSendRows.get(key);
         if (!row) {
-            row = createQuickSendRow(key);
+            row = createQuickSendRow(key, transfer?.send);
             quickSendRows.set(key, row);
             list.appendChild(row);
         }
@@ -4145,10 +4201,12 @@ function updateQuickSend() {
         const button = row.querySelector<HTMLButtonElement>(".quick-send-action")!;
         button.setAttribute("aria-label", `Send once: ${title}, ${detail}`);
         button.disabled = !!reason;
-        button.title = reason || "Send one frame";
+        button.title = reason || (transfer ? "Send one ISO-TP message" : "Send one frame");
         const reasonEl = row.querySelector<HTMLElement>(".quick-send-reason")!;
-        reasonEl.textContent = reason;
-        if (reason) button.setAttribute("aria-describedby", reasonEl.id);
+        const status = transfer?.feedback || reason;
+        row.toggleAttribute("data-transfer-failed", transfer?.failed === true);
+        if (reasonEl.textContent !== status) reasonEl.textContent = status;
+        if (status) button.setAttribute("aria-describedby", reasonEl.id);
         else button.removeAttribute("aria-describedby");
         row.hidden = !`${title} ${detail} ${search}`.toLowerCase().includes(filter);
         anyVisible ||= !row.hidden;
@@ -4176,12 +4234,16 @@ function updateQuickSend() {
         updateRow(`pending::${index}`, title, detail, "", "DBC message unavailable");
     }
 
+    for (const entry of getIsoTpQuickSend()) {
+        updateRow(entry.key, entry.title, entry.detail, entry.search, entry.reason, entry);
+    }
+
     for (const key of stale) {
         quickSendRows.get(key)!.remove();
         quickSendRows.delete(key);
     }
     empty.hidden = anyVisible;
-    empty.textContent = quickSendRows.size ? "No matching entries." : "Add a message or raw frame in Transmit.";
+    empty.textContent = quickSendRows.size ? "No matching entries." : "Add an entry in Transmit.";
 }
 
 // ── Sim actions ───────────────────────────────────────────────────────────────
@@ -4202,7 +4264,7 @@ function simFormatError(entry: SimEntry, channelMode?: FrameFormat): string {
 
 function canRegisterSim(entry: SimEntry): boolean {
     const channel = channels.get(entry.channel);
-    return appRunning && !!channel?.open && !channel.config.listen_only && !simFormatError(entry, channel.config.mode);
+    return appRunning && !!channel?.open && channel.config.enabled !== false && !channel.config.listen_only && !simFormatError(entry, channel.config.mode);
 }
 
 function simConversionError(entry: SimMessageEntry): string {
@@ -4218,8 +4280,9 @@ function simConversionError(entry: SimMessageEntry): string {
 function simEntryStatus(entry: SimEntry) {
     const ch = channels.get(entry.channel);
     const active = entry.periodicHandle !== null;
-    const busy = !!(entry.pendingStarts || entry.pendingStops);
-    const unavailable = !ch || ch.available === false ? "Channel disconnected; reconnect it and start capture"
+    const busy = !!(entry.pendingStarts || entry.pendingStops || ch?.toggling);
+    const unavailable = ch?.config.enabled === false ? "Channel disabled"
+        : !ch || ch.available === false ? "Channel disconnected; reconnect it and start capture"
         : ch.config.listen_only ? "Channel is listen-only; sending is disabled"
         : ch.error && !ch.open ? `Channel unavailable: ${ch.error}` : "";
     const formatError = simFormatError(entry, ch?.config.mode);
@@ -4236,7 +4299,7 @@ function simEntryStatus(entry: SimEntry) {
         label = "Starting";
         detail = "Registration pending";
     } else if (unavailable) {
-        label = ch?.config.listen_only ? "Listen-only" : "Disconnected";
+        label = ch?.config.enabled === false ? "Disabled" : ch?.config.listen_only ? "Listen-only" : "Disconnected";
         detail = `${unavailable}${entry.running ? "; armed" : ""}`;
     } else if (formatError) {
         label = "Error";
@@ -4295,7 +4358,10 @@ function updateSimTxStatus() {
     }
     updateQuickSend();
     const el = document.getElementById("sim-tx-status")!;
-    const active = [...simEntries.values()].filter(e => e.periodicHandle !== null);
+    const active = [...simEntries.values()].filter(e => e.periodicHandle !== null).map(e => e.kind === "message"
+        ? `${e.messageName} @ ${e.periodMs} ms → ${channelName(e.channel)}`
+        : `0x${e.canId.toString(16).toUpperCase()} @ ${e.periodMs} ms → ${channelName(e.channel)}`);
+    active.push(...getIsoTpPeriodicSummaries());
     if (active.length === 0) {
         el.style.display = "";  // back to the stylesheet default (none)
         delete el.dataset.tip;
@@ -4306,10 +4372,7 @@ function updateSimTxStatus() {
     // inline-flex matches the .bus-chip layout the element is styled as.
     el.style.display = "inline-flex";
     document.getElementById("sim-tx-text")!.textContent = `${active.length} periodic TX`;
-    el.dataset.tip = active.map(e => e.kind === "message"
-        ? `${e.messageName} @ ${e.periodMs} ms → ${channelName(e.channel)}`
-        : `0x${e.canId.toString(16).toUpperCase()} @ ${e.periodMs} ms → ${channelName(e.channel)}`
-    ).join("\n");
+    el.dataset.tip = active.join("\n");
 }
 
 function addSimSignal(handle: number, sig: DbcSignal) {
@@ -4601,6 +4664,7 @@ function buildProject(): Project {
                 timing: ch.config.timing,
                 protocol: ch.config.protocol,
                 listen_only: ch.config.listen_only,
+                enabled: ch.config.enabled !== false,
             })),
             ...ghostChannels.map(g => ({
                 name: g.config.name,
@@ -4613,6 +4677,7 @@ function buildProject(): Project {
                 timing: g.config.timing,
                 protocol: g.config.protocol,
                 listen_only: g.config.listen_only,
+                enabled: g.config.enabled !== false,
             })),
         ],
         plot_panes: plotPanes.map((pane, index) => ({
@@ -4661,6 +4726,7 @@ function buildProject(): Project {
         },
         window_size_sec: windowSizeSec,
         uds: getUdsSettings(),
+        simulate_isotp_frames: getIsoTpSettings(),
         trace_columns: {
             order: traceColOrder,
             hidden: [...traceColHidden],
@@ -4682,7 +4748,9 @@ async function newProject() {
         await invoke("reset_backend");
         channels.clear();
         ghostChannels = [];
+        selectedGhost = null;
         resetDiagnostics();
+        applyIsoTpSettings();
 
         while (plotPanes.length) closePlotPane(plotPanes[0].id);
         pendingPaneSignals = [];
@@ -4792,13 +4860,15 @@ async function applyProject(project: Project) {
 
     channels.clear();
     ghostChannels = [];
+    selectedGhost = null;
     resetDiagnostics();
+    applyIsoTpSettings();
 
     const renamedIds = new Map<string, string>();
     for (const ch of project.channels) {
         const backend = ch.backend ?? "socketcan";
         const bitrate = ch.bitrate ?? null;
-        const config: ChannelConfig = { name: ch.name, display_name: ch.display_name ?? null, backend, dbc_path: ch.dbc_path ?? null, bitrate, mode: ch.mode ?? "classical", data_bitrate: ch.data_bitrate ?? null, timing: ch.timing, protocol: ch.protocol ?? null, listen_only: ch.listen_only ?? false };
+        const config: ChannelConfig = { name: ch.name, display_name: ch.display_name ?? null, enabled: ch.enabled !== false, backend, dbc_path: ch.dbc_path ?? null, bitrate, mode: ch.mode ?? "classical", data_bitrate: ch.data_bitrate ?? null, timing: ch.timing, protocol: ch.protocol ?? null, listen_only: ch.listen_only ?? false };
         // Any failure keeps the saved config as a ghost — including a name that
         // currently resolves to an already-added channel (a duplicate ghost
         // recovers under its own backend once that hardware appears, since
@@ -4870,6 +4940,7 @@ async function applyProject(project: Project) {
     }
 
     await restoreProjectEntries();
+    applyIsoTpSettings(project.simulate_isotp_frames, renamedIds);
     updateQuickSend();
 
     // Restore trace column layout
@@ -5103,6 +5174,7 @@ async function refreshHardware(startCapture = false): Promise<boolean> {
         const res = await registerChannel(ghost.config);
         if (res.handle !== undefined) {
             recovered.push(ghost);
+            if (selectedGhost === ghost) { selectedGhost = null; selectedChannel = res.handle; }
             if (backend !== ghost.config.backend) renamedIds.set(`${backend}:${name}`, `${ghost.config.backend}:${name}`);
         } else ghost.error = res.error!; // stays as ghost
     }
@@ -5118,6 +5190,7 @@ async function refreshHardware(startCapture = false): Promise<boolean> {
     }
     if (resolvedRawChannel) renderSimEntries();
     await restoreUdsTargets(renamedIds);
+    remapIsoTpChannel(renamedIds);
     renderChannelList();
     return true;
 }
@@ -5127,12 +5200,13 @@ async function openConfiguredChannels(reportMissing: boolean): Promise<boolean> 
     if (!await refreshHardware(true)) return false;
     if (reportMissing) {
         for (const ghost of ghostChannels) {
+            if (ghost.config.enabled === false) continue;
             log("error", `Cannot start channel ${ghost.config.name}: ${ghost.error}`);
         }
     }
     let opened = false;
     for (const [handle, ch] of channels) {
-        if (ch.info.backend === "none") continue;
+        if (ch.config.enabled === false || ch.info.backend === "none") continue;
         if (!ch.available) {
             if (reportMissing) log("error", `Cannot start channel ${ch.config.display_name || ch.info.name}: interface not found`);
             continue;
@@ -5148,6 +5222,7 @@ async function openConfiguredChannels(reportMissing: boolean): Promise<boolean> 
 }
 
 async function startApp(reportMissing = true) {
+    if (channelToggleTasks.size) await Promise.all(channelToggleTasks.values());
     if (stoppingCapture) await stoppingCapture;
     if (startingCapture) return startingCapture;
     if (appRunning) return;
@@ -5315,12 +5390,15 @@ async function finishStartingCapture(reportMissing: boolean) {
     for (const [key, entry] of simEntries) {
         if (entry.running) await startSim(key);
     }
+    for (const [handle, ch] of channels) {
+        if (ch.open) await resumeIsoTpChannel(handle);
+    }
 
     updateSimTxStatus();
     startScrollLoop();
     startBusStatsPoll();
     for (const [handle, ch] of channels) {
-        if (ch.info.backend === "socketcand" && ch.available && !ch.open) void attemptChannelRecovery(handle, false);
+        if (ch.config.enabled !== false && ch.info.backend === "socketcand" && ch.available && !ch.open) void attemptChannelRecovery(handle, false);
     }
 
     const btn = document.getElementById("btn-app-run")!;
@@ -5331,6 +5409,7 @@ async function finishStartingCapture(reportMissing: boolean) {
 }
 
 async function stopApp() {
+    if (channelToggleTasks.size) await Promise.all(channelToggleTasks.values());
     if (startingCapture) await startingCapture;
     if (stoppingCapture) return stoppingCapture;
     if (!appRunning) return;
@@ -5356,7 +5435,7 @@ async function finishStoppingCapture() {
     stopBusStatsPoll();
     for (const timer of channelRecoveryTimers.values()) clearTimeout(timer);
     channelRecoveryTimers.clear();
-    await invoke("uds_stop_capture").catch(error => log("debug", `Could not stop UDS capture: ${error}`));
+    await invoke("stop_capture_protocols").catch(error => log("debug", `Could not stop CAN protocol capture: ${error}`));
     const cancelledOpens = [];
     for (const [handle, ch] of channels) {
         const opening = ch.opening;
@@ -5460,6 +5539,11 @@ async function confirmAndStop(prompt: string, actionLabel: string): Promise<bool
 }
 
 async function removeChannel(handle: number, name: string) {
+    if (channels.get(handle)?.toggling) return;
+    if (restoringProject) return;
+    if (startingCapture) await startingCapture;
+    if (stoppingCapture) await stoppingCapture;
+    if (!appRunning && !await showConfirm(`Remove "${name}"? Its channel configuration will be deleted.`, "Remove channel")) return;
     if (!await confirmAndStop(`Stop live capture and remove "${name}"?`, "Stop & remove channel")) return;
     try {
         await invoke("remove_channel", { channelHandle: handle });
@@ -5472,6 +5556,72 @@ async function removeChannel(handle: number, name: string) {
     renderChannelList();
     rebuildTraceColumns();
     scheduleAutoSave("channel removed");
+}
+
+async function removeGhostChannel(ghost: GhostChannel) {
+    if (restoringProject) return;
+    if (!await showConfirm(`Remove "${ghost.config.display_name || ghost.config.name}"? Its channel configuration will be deleted.`, "Remove channel")) return;
+    const index = ghostChannels.indexOf(ghost);
+    if (index < 0) return;
+    ghostChannels.splice(index, 1);
+    if (selectedGhost === ghost) selectedGhost = null;
+    refreshChannelList();
+    rebuildTraceColumns();
+    scheduleAutoSave("ghost channel removed");
+}
+
+const channelToggleTasks = new Map<number, Promise<void>>();
+
+async function setChannelEnabled(handle: number, enabled: boolean) {
+    if (restoringProject) return;
+    if (startingCapture) await startingCapture;
+    if (stoppingCapture) await stoppingCapture;
+    const ch = channels.get(handle);
+    if (!ch || ch.toggling || (ch.config.enabled !== false) === enabled) return;
+    const task = finishChannelToggle(handle, ch, enabled);
+    channelToggleTasks.set(handle, task);
+    try { await task; }
+    finally { channelToggleTasks.delete(handle); }
+}
+
+async function finishChannelToggle(handle: number, ch: Channel, enabled: boolean) {
+    ch.toggling = true;
+    const wasOpen = ch.open;
+    const opening = ch.opening;
+    if (!enabled && opening) opening.stopping = true;
+    ch.config.enabled = enabled;
+    if (!enabled) ch.open = false; // Block sends and reconnects before draining operations.
+    const timer = channelRecoveryTimers.get(handle);
+    if (timer) clearTimeout(timer);
+    channelRecoveryTimers.delete(handle);
+    renderChannelList();
+    try {
+        if (!enabled) {
+            await pauseIsoTpChannel(handle);
+            if (opening) {
+                if (ch.info.backend === "socketcand") {
+                    await invoke("close_channel", { channelHandle: handle, socketcandAttempt: opening.attempt });
+                }
+                await opening.finished;
+            }
+            await channelRecoveryTasks.get(handle);
+            await failedChannelCloses.get(handle);
+            if (wasOpen || opening) await closeFailedChannel(handle, undefined, true);
+            ch.error = null;
+        } else if (appRunning && ch.info.backend !== "none") {
+            await attemptChannelRecovery(handle, true);
+        }
+        scheduleAutoSave("channel enabled state");
+    } catch (error) {
+        ch.config.enabled = !enabled;
+        ch.open = wasOpen;
+        log("error", `Could not ${enabled ? "enable" : "disable"} ${channelName(handle)}: ${error}`);
+        if (ch.open) await resumeIsoTpChannel(handle);
+        else if (appRunning && ch.config.enabled !== false) scheduleChannelRecovery(handle);
+    } finally {
+        ch.toggling = false;
+        renderChannelList();
+    }
 }
 
 async function exportCsv() {
@@ -6438,9 +6588,10 @@ function updateTraceEmptyState() {
 
     const configured = [...channels.values()];
     const details = configured.flatMap(ch => {
+        if (ch.config.enabled === false) return [];
         const error = ch.error || (!ch.available ? "Interface not found" : "");
         return error ? [`${ch.config.display_name || ch.info.name}: ${error}`] : [];
-    }).concat(ghostChannels.map(g => `${g.config.display_name || g.config.name}: ${g.error}`));
+    }).concat(ghostChannels.filter(g => g.config.enabled !== false).map(g => `${g.config.display_name || g.config.name}: ${g.error}`));
     let title: string, description: string, action = "", target = "";
     if ((rows.length > 0 || traceLocalBuffer.length > 0) && anyFilterActive() && !viewPaused) {
         title = "All frames are hidden by filters";
@@ -6450,9 +6601,12 @@ function updateTraceEmptyState() {
         title = "No channels configured";
         description = "Add a CAN channel to begin capturing traffic.";
         action = "Add channel"; target = "btn-add-channel";
+    } else if (configured.every(ch => ch.config.enabled === false) && ghostChannels.every(g => g.config.enabled === false)) {
+        title = "All channels disabled";
+        description = "Enable a channel using its switch to capture CAN traffic.";
     } else if (!configured.some(ch => ch.open) && (details.length > 0 || appRunning)) {
         title = "Channels disconnected or unable to start";
-        if (appRunning && configured.some(ch => ch.info?.backend === "socketcand" && ch.available)) {
+        if (appRunning && configured.some(ch => ch.config.enabled !== false && ch.info?.backend === "socketcand" && ch.available)) {
             description = "Capture is retrying the Socketcand connection.";
         } else {
             description = "Check the hardware connection and channel settings, then reload hardware and start capture.";
@@ -8992,6 +9146,10 @@ window.addEventListener("DOMContentLoaded", async () => {
         if (!await confirmAndStop("Stop live capture to add a channel?", "Stop & add channel")) return;
         openChannelDialog("add");
     });
+    document.getElementById("btn-remove-channel")!.addEventListener("click", async () => {
+        if (selectedGhost) removeGhostChannel(selectedGhost);
+        else if (selectedChannel !== null) await removeChannel(selectedChannel, channelName(selectedChannel));
+    });
     document.getElementById("btn-reload-backends")!.addEventListener("click", async () => {
         if (!await confirmAndStop("Stop live capture to reload CAN backends?", "Stop & reload backends")) return;
         await refreshHardware();
@@ -9151,6 +9309,17 @@ window.addEventListener("DOMContentLoaded", async () => {
 
     // Trace
     setupTrace();
+    setupIsoTp(
+        () => [...channels].filter(([, channel]) => channel.info.backend !== "none").map(([handle, channel]) => ({
+            id: handleToId(handle), handle, name: channelName(handle), open: channel.open,
+            listenOnly: channel.config.listen_only ?? false, fd: channel.config.mode === "fd",
+            enabled: channel.config.enabled !== false,
+        })),
+        () => appRunning && !stoppingCapture,
+        () => scheduleAutoSave("ISO-TP settings"),
+        showContextMenu,
+        updateSimTxStatus,
+    );
     await setupDiagnostics(
         () => [...channels].filter(([, channel]) => channel.info.backend !== "none").map(([handle]) => [handle, channelName(handle)]),
         () => appRunning && !stoppingCapture,

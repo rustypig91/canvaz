@@ -59,6 +59,7 @@ pub(super) fn channel_opened(backend: String, shared: Arc<Mutex<ManagerShared>>)
     move |index, live| {
         let Ok(mut shared) = shared.lock() else { return };
         if let Some(&handle) = shared.index_to_handle.get(&(backend.clone(), index)) {
+            shared.isotp.open(handle, live.clone());
             shared.uds.open(handle, live);
         }
     }
@@ -106,6 +107,88 @@ mod tests {
             data_bitrate: Some(2_000_000),
             timing: Default::default(),
             listen_only: false,
+        }
+    }
+
+    #[test]
+    fn standalone_iso_tp_uses_trace_and_cancels_on_capture_stop() {
+        for (format, name, first_capacity) in [(FrameFormat::Classical, "classical", 6), (FrameFormat::Fd, "fd", 62)] {
+            let shared = capture("mock", "Mixed CAN", 0);
+            let opened = channel_opened("mock".into(), shared.clone());
+            let tx = make_frame_callback("mock".into(), shared.clone(), "tx");
+            let rx = make_frame_callback("mock".into(), shared.clone(), "rx");
+            let live = LiveChannel::new(settings());
+            opened(0, live.clone());
+            let payload = vec![0x22; first_capacity + 2];
+            let request = |payload: &[u8]| serde_json::from_value(json!({
+                "channel": 1, "tx": {"id": 0x7e0, "extended": false}, "rx": {"id": 0x7e8, "extended": false},
+                "format": name, "brs": false, "padding": 0xcc, "timeout_ms": 15000, "payload": payload
+            })).unwrap();
+            let start = || shared.lock().unwrap().isotp.send(request(&payload)).unwrap();
+            let dispatch = || shared.lock().unwrap().advance_isotp(Instant::now());
+            let status = |id| serde_json::to_value(shared.lock().unwrap().isotp.result(1, id)).unwrap()["status"].clone();
+            let send = |frame: crate::isotp::Dispatch| {
+                let at = Instant::now();
+                assert!(frame.ticket.begin(at));
+                frame.ticket.complete(at, Ok(()));
+                tx(0, frame.frame, FrameBoundary {
+                    instance: frame.ticket.instance, at, diagnostic: Some(frame.ticket.transaction), send_started: Some(at),
+                });
+            };
+            let flow = |instance, can_id| rx(0, CanFrame {
+                can_id, is_extended: false, data: vec![0x30, 0, 0],
+                metadata: FrameMetadata { format, ..Default::default() }, timestamp_ms: None, error: None,
+            }, FrameBoundary { instance, at: Instant::now(), diagnostic: None, send_started: None });
+
+            let id = start();
+            let first = dispatch().pop().unwrap();
+            assert_eq!(first.frame.metadata.format, format);
+            assert_eq!(first.frame.data, [&[0x10, payload.len() as u8], &payload[..first_capacity]].concat());
+            send(first);
+            assert_eq!(status(id), "waiting_flow_control");
+            flow(live.instance, 0x7e9);
+            assert!(dispatch().is_empty());
+            flow(live.instance, 0x7e8);
+            let last = dispatch().pop().unwrap();
+            assert_eq!(last.frame.data, [0x21, 0x22, 0x22, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc]);
+            send(last);
+            assert_eq!(status(id), "sent");
+            assert_eq!(shared.lock().unwrap().get_frames(Some(1), 10).len(), 4);
+
+            // Standalone traffic stays out of UDS history even for a configured pair.
+            enable(&mut shared.lock().unwrap(), name, 0x7e0, 0x7e8, false);
+            let cancelled = start();
+            send(dispatch().pop().unwrap());
+            assert_eq!(status(cancelled), "waiting_flow_control");
+            {
+                let mut shared = shared.lock().unwrap();
+                shared.isotp.stop_capture();
+                shared.uds.stop_capture();
+            }
+            assert_eq!(status(cancelled), "cancelled");
+            assert!(shared.lock().unwrap().isotp.send(request(&payload)).is_err());
+            {
+                let mut shared = shared.lock().unwrap();
+                shared.isotp.start_capture();
+                shared.uds.start_capture();
+            }
+            let reopened = LiveChannel::new(settings());
+            opened(0, reopened.clone());
+            let resumed = start();
+            send(dispatch().pop().unwrap());
+            flow(live.instance, 0x7e8);
+            assert!(dispatch().is_empty());
+            flow(reopened.instance, 0x7e8);
+            send(dispatch().pop().unwrap());
+            assert_eq!(status(resumed), "sent");
+
+            let single = shared.lock().unwrap().isotp.send(request(&[0x22])).unwrap();
+            assert_eq!(status(resumed), "sent");
+            let frame = dispatch().pop().unwrap();
+            assert_eq!(frame.frame.data, [1, 0x22, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc]);
+            send(frame);
+            assert_eq!(status(single), "sent");
+            assert_eq!(snapshot(&shared)["history"], json!([]));
         }
     }
 

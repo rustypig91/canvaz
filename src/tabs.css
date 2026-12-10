@@ -23,7 +23,7 @@
 .tab-divider { background: var(--border); touch-action: none; user-select: none; }
 .tab-divider[aria-orientation="vertical"] { cursor: col-resize; }
 .tab-divider[aria-orientation="horizontal"] { cursor: row-resize; }
-.tab-divider:hover, .tab-divider:active, .tab-divider:focus-visible { background: var(--accent); }
+.tab-divider:hover, .tab-divider:active { background: var(--accent); }
 .workspace-tabs {
     display: flex;
     flex-wrap: wrap;

@@ -8,7 +8,7 @@ import ts from "typescript";
 const source = ts.createSourceFile("main.ts", readFileSync(new URL("../src/main.ts", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
 const names = ["simEntryStatus", "simFormatError", "canRegisterSim", "updateSimEntryStatus", "updateSimTxStatus", "queueSimOperation",
     "startSim", "stopSim", "openConfiguredChannels", "startApp", "finishStartingCapture", "stopApp", "finishStoppingCapture", "plotWindowEnd",
-    "onChannelError", "closeFailedChannel", "openChannelByHandle", "rebindChannelPlots",
+    "onChannelError", "closeFailedChannel", "openChannelByHandle", "rebindChannelPlots", "setChannelEnabled", "finishChannelToggle",
     "scheduleChannelRecovery", "attemptChannelRecovery", "recoverChannel", "reconcileSimMessages", "restoreProjectEntries", "simMessageSettings", "defaultSimFormat", "restoreSimMessageTransmission"];
 const declarations = source.statements.filter(n => (ts.isFunctionDeclaration(n) && names.includes(n.name?.text))
     || (ts.isVariableStatement(n) && n.declarationList.declarations.some(d => d.name.getText(source) === "FD_LENGTHS")));
@@ -36,10 +36,11 @@ function harness(kind = "raw", invoke = async () => 42) {
         startingCapture: null, startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(), stoppingCapture: null, nextChannelOpenAttempt: 0, traceMode: "overwrite",
         document: { querySelector: () => row, getElementById: id => id === "sim-tx-status" ? footer : count },
         invoke: async (command, args) => command === "finish_capture_start" ? Date.now() : invoke(command, args),
-        scheduleAutoSave() {}, updateQuickSend() {}, log() {}, channelName: () => "CAN 1", simSignalValues: () => ({}), simGenerators: () => [],
+        scheduleAutoSave() {}, updateQuickSend() {}, getIsoTpPeriodicSummaries: () => [], log() {}, channelName: () => "CAN 1", simSignalValues: () => ({}), simGenerators: () => [],
         viewPaused: false, updatePauseViewBtn() {}, clearTraceSourceFrames() {}, stopBusStatsPoll() {}, renderChannelList() {},
         sigKeyCache: new Map(), pgnMapCache: new Map(), plotPanes: [],
         channelRecoveryTimers: new Map(), channelRecoveryTasks: new Map(), failedChannelCloses: new Map(),
+        channelToggleTasks: new Map(), resumeIsoTpChannel: async () => {}, pauseIsoTpChannel: async () => {}, restoringProject: false,
         pendingSimMessages: [], handleToId: () => "socketcand:can://localhost/vcan0",
         restoreUdsTargets: async () => {},
         CHANNEL_RECOVERY_INTERVAL_MS: 5000,
@@ -57,6 +58,126 @@ function deferred() {
     const promise = new Promise(yes => { resolve = yes; });
     return { promise, resolve };
 }
+for (const kind of ["raw", "message"]) {
+    test(`${kind}: disable drains a pending registration, retains history and resumes armed TX`, async () => {
+        const registering = deferred(), entered = deferred();
+        const calls = [];
+        const h = harness(kind, async (command, args) => {
+            calls.push([command, args]);
+            if (command.startsWith("add_periodic")) { entered.resolve(); return registering.promise; }
+            if (command === "open_channel") return null;
+        });
+        const other = { config: {}, info: { backend: "socketcan", name: "can1" }, open: true };
+        // Message reconciliation has separate coverage; keep its definition stable in this lifecycle test.
+        h.ctx.reconcileSimMessages = () => {};
+        h.ctx.channels.set(2, other);
+        const retainedDbcs = h.ch.captureDbcs = new Map([[1, { revision: 1 }]]);
+        const starting = h.ctx.startSim("entry");
+        await entered.promise;
+        const disabling = h.ctx.setChannelEnabled(1, false);
+        await Promise.resolve();
+        assert.equal(h.ch.open, false);
+        assert.equal(h.entry.running, true);
+        assert.equal(calls.filter(([cmd]) => cmd === "close_channel").length, 0);
+        registering.resolve(42);
+        await Promise.all([starting, disabling]);
+        assert.equal(h.entry.periodicHandle, null);
+        assert.match(h.state(), /^Disabled.*armed/);
+        assert.equal(h.ctx.appRunning, true);
+        assert.equal(other.open, true);
+        assert.equal(h.ch.captureDbcs, retainedDbcs);
+        assert.equal(h.ch.captureDbcs.size, 1);
+        h.ch.openedInCapture = true;
+        await h.ctx.setChannelEnabled(1, true);
+        assert.equal(h.ch.open, true);
+        assert.equal(h.entry.periodicHandle, 42);
+        assert.equal(h.entry.running, true);
+        assert.equal(h.ch.captureDbcs.size, 1);
+        assert.equal(h.timers.size, 0);
+        assert.deepEqual(calls.filter(([cmd]) => cmd === "open_channel").map(([, args]) => args.resumeCapture), [true]);
+        assert.equal(calls.filter(([cmd]) => cmd.startsWith("add_periodic")).length, 2);
+    });
+}
+
+test("disabling a Socketcand channel cancels its pending open and suppresses retries", async () => {
+    const opening = deferred(), entered = deferred();
+    const calls = [];
+    const h = harness("raw", async (command, args) => {
+        calls.push([command, args]);
+        if (command === "open_channel") { entered.resolve(); return opening.promise; }
+        if (command === "close_channel") { opening.resolve(null); return true; }
+        assert.fail(`Unexpected command ${command}`);
+    });
+    h.ch.open = false;
+    h.entry.running = true;
+    const recovery = h.ctx.attemptChannelRecovery(1, true);
+    await entered.promise;
+    await h.ctx.setChannelEnabled(1, false);
+    await recovery;
+    assert.equal(h.ch.open, false);
+    assert.equal(h.ch.config.enabled, false);
+    assert.equal(h.entry.running, true);
+    assert.equal(h.entry.periodicHandle, null);
+    assert.equal(h.timers.size, 0);
+    assert.equal(calls.filter(([cmd]) => cmd === "open_channel").length, 1);
+    assert.equal(calls.find(([cmd]) => cmd === "close_channel")[1].socketcandAttempt, 1);
+});
+
+test("closed offline and unassigned channels can be disabled without opening or closing hardware", async () => {
+    for (const backend of ["kvaser", "none"]) {
+        const h = harness("raw", command => assert.fail(`Unexpected hardware call: ${command}`));
+        h.ctx.appRunning = false;
+        h.ch.info.backend = backend;
+        h.ch.open = false;
+        h.ch.available = false;
+        await h.ctx.setChannelEnabled(1, false);
+        assert.equal(h.ch.config.enabled, false);
+        await h.ctx.setChannelEnabled(1, true);
+        assert.equal(h.ch.config.enabled, true);
+        assert.equal(h.ch.open, false);
+    }
+});
+
+test("disable still closes hardware when its open completes while ISO-TP is being suspended", async () => {
+    const opening = deferred(), entered = deferred(), suspending = deferred(), suspended = deferred();
+    const calls = [];
+    const h = harness("raw", async (command, args) => {
+        calls.push([command, args]);
+        if (command === "open_channel") { entered.resolve(); return opening.promise; }
+        assert.equal(command, "close_channel");
+        return true;
+    });
+    h.ch.open = false;
+    h.ctx.pauseIsoTpChannel = async () => { suspending.resolve(); await suspended.promise; };
+    const recovery = h.ctx.attemptChannelRecovery(1, true);
+    await entered.promise;
+    const disabling = h.ctx.setChannelEnabled(1, false);
+    await suspending.promise;
+    opening.resolve(null);
+    await recovery;
+    assert.equal(h.ch.opening, undefined);
+    suspended.resolve();
+    await disabling;
+    assert.ok(calls.some(([command]) => command === "close_channel"));
+    assert.equal(h.ch.open, false);
+    assert.equal(h.ch.config.enabled, false);
+    assert.equal(h.timers.size, 0);
+});
+
+test("enabling a channel that cannot open reports its error and schedules recovery", async () => {
+    const h = harness("raw", command => {
+        assert.equal(command, "open_channel");
+        throw new Error("Adapter unavailable");
+    });
+    h.ch.config.enabled = false;
+    h.ch.open = false;
+    await h.ctx.setChannelEnabled(1, true);
+    assert.equal(h.ch.config.enabled, true);
+    assert.equal(h.ch.open, false);
+    assert.match(h.ch.error, /Adapter unavailable/);
+    assert.equal(h.timers.size, 1);
+});
+
 for (const kind of ["raw", "message"]) {
     test(`${kind}: armed entries can be disarmed without implying active TX`, async () => {
         const h = harness(kind, () => assert.fail("Stopped capture must not register a transmission"));
@@ -225,7 +346,7 @@ test("Stop cancels a Socketcand reconnect and lets capture restart before its re
     const calls = [];
     const h = harness("raw", async (command, args) => {
         calls.push(command);
-        if (command === "uds_stop_capture") return;
+        if (command === "stop_capture_protocols") return;
         if (command === "open_channel") {
             assert.equal(args.resumeCapture, true);
             assert.equal(args.openAttempt, 1);
@@ -250,7 +371,7 @@ test("Stop cancels a Socketcand reconnect and lets capture restart before its re
     const starting = h.ctx.startApp();
     assert.equal(h.timers.size, 0);
     await Promise.all([stopping, starting]);
-    assert.deepEqual(calls, ["open_channel", "uds_stop_capture", "close_channel", "start"]);
+    assert.deepEqual(calls, ["open_channel", "stop_capture_protocols", "close_channel", "start"]);
     open.resolve(null);
     await retry;
     assert.equal(h.ch.open, false);

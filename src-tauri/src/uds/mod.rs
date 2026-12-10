@@ -1,6 +1,5 @@
 mod active;
 mod decode;
-mod isotp;
 mod monitor;
 #[cfg(test)]
 mod tests;
@@ -14,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::can_communication::{CanFrame, DiagnosticTx, FrameBoundary, FrameFormat, LiveChannel};
 
-pub(crate) use active::Dispatch;
+use crate::isotp::{Dispatch, Endpoint};
 use active::{ResultView, Status, Transaction};
 pub(crate) use decode::Read;
 pub(crate) use monitor::MAX_SOURCE_FRAMES;
@@ -24,23 +23,6 @@ const TARGET_LIMIT: usize = 32;
 const RESULT_LIMIT: usize = 64;
 const RESULT_AGE: Duration = Duration::from_secs(300);
 const MAX_TIMING_MS: u64 = 120_000;
-const FLOW_CONTROL_TIMEOUT: Duration = Duration::from_secs(1);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
-pub(crate) struct Endpoint {
-    id: u32,
-    extended: bool,
-}
-
-impl Endpoint {
-    fn validate(self) -> Result<(), String> {
-        let max = if self.extended { 0x1fff_ffff } else { 0x7ff };
-        if self.id > max {
-            return Err("CAN ID is outside the selected 11-bit or 29-bit range".into());
-        }
-        Ok(())
-    }
-}
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(default)]
@@ -48,8 +30,8 @@ pub(crate) struct Timing {
     p2_ms: u64,
     p2_star_ms: u64,
     n_cr_ms: u64,
-    overall_ms: u64,
-    padding: Option<u8>,
+    pub(crate) overall_ms: u64,
+    pub(crate) padding: Option<u8>,
 }
 
 impl Default for Timing {
@@ -337,6 +319,14 @@ impl Uds {
         }
         self.collect_finished();
         self.monitor.remove(id, now, "UDS target disabled");
+    }
+
+    pub fn target_channel(&self, id: u32) -> Option<u32> {
+        self.monitor.targets.get(&id).map(|target| target.config.channel)
+    }
+
+    pub fn active_on(&self, channel: u32) -> bool {
+        self.transactions.contains_key(&channel)
     }
 
     pub fn read(&mut self, id: u32, read: Read) -> Result<u64, String> {

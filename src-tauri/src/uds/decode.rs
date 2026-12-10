@@ -82,10 +82,10 @@ impl Read {
 
     pub(super) fn validate(&self) -> Result<(), String> {
         if let Self::Custom { payload, response_prefix, .. } = self {
-            if payload.is_empty() || payload.len() > super::isotp::MAX_PAYLOAD {
+            if payload.is_empty() || payload.len() > crate::isotp::MAX_PAYLOAD {
                 return Err("Enter a UDS request of 1–65536 bytes, including the service ID".into());
             }
-            if response_prefix.len() > super::isotp::MAX_PAYLOAD {
+            if response_prefix.len() > crate::isotp::MAX_PAYLOAD {
                 return Err("Response prefix exceeds 65536 bytes".into());
             }
         }

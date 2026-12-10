@@ -11,12 +11,13 @@ Store builds use [separate settings and session data](docs/store-data.md).
 - **Trace** — live frame table with frame format and flags, with filtering by channel, CAN ID, message name, byte length, direction, cycle time, and data bytes
 - **Diagnostics → UDS** — monitor live ISO-TP conversations and test standard or OEM services without a DBC
 - **Plot** — real-time signal plots with zoom, multi-signal panes, and drag-and-drop from the DBC browser
-- **Transmit** — send DBC-defined messages or raw frames once or on a configurable interval
+- **Transmit** — send DBC-defined messages or raw frames once or on a configurable interval, or send an ISO-TP payload
 - **DBC browser** — load a DBC file per channel, browse messages and signals, see live decoded values (including value-table enums) and min/max
 - **J1939** — per-channel protocol mode adding PGN / priority / SA / DA columns to the trace and passive transport-protocol reassembly (BAM and RTS/CTS)
 - **Project files** — save and restore your channel, plot, and simulator configuration (`.canvaz`)
 - **Session restore** — last working state is restored automatically on startup
 - **Offline channels** — missing interfaces appear red (disconnected), while DBC browsing, plots, and simulator configuration remain editable. Click *Start* to rescan and run available channels; channels that cannot start report an error without blocking the others. Use *Reload backends* to refresh their status.
+- **Enable/disable channels** — use each channel’s switch or right-click menu to suspend its capture and transmissions without removing its settings or captured data. Other channels keep running. Periodic transmissions stay armed and resume when the channel is enabled again; use **Disarm** to cancel them. The enabled state is saved in the project. To remove a channel, select it and use **−** beside **+**, then confirm removal.
 - **System resources** — built-in dialog showing the app's CPU and memory usage
 
 ## Appearance
@@ -140,6 +141,22 @@ Mixed Classical CAN and FD RX/TX also passed on both virtual MTUs through
 [Socketcand 0.6.1 development revision `343fad6`](https://github.com/linux-can/socketcand/commit/343fad6ff62fb3dd1275c4e33a08dc382c987020).
 The localhost tests cover the legacy handshake and mixed periodic transmission.
 Physical SocketCAN, Kvaser CANlib, and PCAN-Basic adapter testing remains pending.
+
+## Send an ISO-TP payload
+
+1. Choose **Transmit → + ISO-TP Frame** to add an editable entry to the list.
+2. Select the channel and choose Classical CAN or CAN FD. Enter the transmit CAN ID,
+   the CAN ID the receiver uses for Flow Control, and 1–65,536 hexadecimal payload
+   bytes. Both IDs support 11-bit or 29-bit addressing.
+3. Start capture on a writable channel, then choose **Send once** in Transmit or **Quick Send**.
+   Canvaz adds the ISO-TP headers, segments the payload when needed, and follows
+   the receiver's Flow Control. Check the underlying CAN frames in **Trace**.
+   ISO-TP entries are saved with the project.
+
+For repeated transfers, set **Period** and select **Start** on the ISO-TP entry.
+Canvaz skips a scheduled send when its channel is busy with an ISO-TP or UDS
+transfer. **Stop** cancels the entry’s transfer and ends its schedule. Stopping
+capture also ends the schedule. The period is saved with the project.
 
 ## UDS diagnostics without a DBC
 

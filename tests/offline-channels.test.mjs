@@ -18,10 +18,13 @@ function harness(names, globals) {
     const code = ts.transpileModule([...constants, ...functions].map(n => n.getText(source)).join("\n"), {
         compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
     }).outputText;
-    const context = vm.createContext({ pendingPaneSignals: [], pendingSimMessages: [], startingCapture: null, startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(), startupFirstFrameSequence: null, startupPreviousChannels: null, firstCaptureFrameSequence: 0, stoppingCapture: null, traceMode: "overwrite", clearTraceSourceFrames() {}, updateQuickSend() {}, ...globals });
+    const context = vm.createContext({ restoringProject: false, selectedGhost: null, channelToggleTasks: new Map(), pendingPaneSignals: [], pendingSimMessages: [], startingCapture: null, startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(), startupFirstFrameSequence: null, startupPreviousChannels: null, firstCaptureFrameSequence: 0, stoppingCapture: null, traceMode: "overwrite", clearTraceSourceFrames() {}, updateQuickSend() {}, ...globals });
     mockViewLookups(context);
     context.getUdsSettings = () => undefined;
+    context.getIsoTpSettings = () => undefined;
+    context.resumeIsoTpChannel = async () => {};
     context.restoreUdsTargets = async () => {};
+    context.remapIsoTpChannel = () => {};
     vm.runInContext(code, context);
     return context;
 }
@@ -37,7 +40,7 @@ test("channel list renders DBC filenames and offline errors as text", async () =
         selectedChannel: 7, channelName: () => channelConfig.name,
         updateSimTxStatus() {}, updateTraceEmptyState() {},
         document: {
-            getElementById: () => ({ appendChild: row => rows.push(row.innerHTML) }),
+            getElementById: id => id === "btn-remove-channel" ? null : ({ appendChild: row => rows.push(row.innerHTML) }),
             createElement: () => ({ ...control, dataset: {}, querySelector: () => control }),
         },
     });
@@ -77,7 +80,7 @@ test("Start reports missing interfaces and continues past failures to open other
     const attempted = [], errors = [];
     const ctx = harness(["openConfiguredChannels"], {
         channels: new Map([[1, { available: false, config: {}, info: { name: "Missing" } }],
-            [2, { available: true, info: {} }], [3, { available: true, info: {} }], [4, { available: false, info: { backend: "none" } }]]),
+            [2, { available: true, info: {}, config: {} }], [3, { available: true, info: {}, config: {} }], [4, { available: false, info: { backend: "none" }, config: {} }]]),
         ghostChannels: [], refreshHardware: async () => true, renderChannelList: () => {},
         openChannelByHandle: async handle => { attempted.push(handle); return handle === 3; },
         log: (level, message) => errors.push({ level, message }),

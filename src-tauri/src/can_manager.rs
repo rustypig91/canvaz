@@ -439,6 +439,7 @@ pub(crate) struct ManagerShared {
     next_frame_sequence: u64,
     recorder: recording::Recorder,
     pub(crate) uds: crate::uds::Uds,
+    pub(crate) isotp: crate::isotp::Sender,
 }
 
 impl ManagerShared {
@@ -452,7 +453,13 @@ impl ManagerShared {
             next_frame_sequence: 1,
             recorder: recording::Recorder::default(),
             uds: crate::uds::Uds::default(),
+            isotp: crate::isotp::Sender::default(),
         }
+    }
+
+    fn advance_isotp(&mut self, now: Instant) -> Vec<crate::isotp::Dispatch> {
+        let uds = &self.uds;
+        self.isotp.advance(now, |channel| uds.active_on(channel))
     }
 
     pub(crate) fn last_frame_sequence(&self) -> u64 {
@@ -625,7 +632,8 @@ impl CanManager {
     pub fn new(app_state: Arc<AppState>) -> Self {
         let (wake_dispatcher, dispatch_ready) = sync_channel(1);
         let mut state = ManagerShared::new();
-        state.uds.set_dispatch_wake(wake_dispatcher);
+        state.uds.set_dispatch_wake(wake_dispatcher.clone());
+        state.isotp.set_wake(wake_dispatcher);
         let shared = Arc::new(Mutex::new(state));
 
         // Flusher: drain buffered frame events into one batched webview event per
@@ -643,7 +651,7 @@ impl CanManager {
             let (batch, sends, uds_changed) = {
                 let Ok(mut lock) = flush_shared.lock() else { break };
                 let now = Instant::now();
-                let result = if now >= next_flush {
+                let (batch, mut sends, uds_changed) = if now >= next_flush {
                     next_flush = now + interval;
                     let (sends, uds_changed) = lock.uds.tick(now);
                     let batch = std::mem::take(&mut lock.pending_events);
@@ -651,8 +659,9 @@ impl CanManager {
                 } else {
                     (Vec::new(), lock.uds.dispatch_due(now), None)
                 };
-                next_wake = lock.uds.next_send_at().map_or(next_flush, |send_at| send_at.min(next_flush));
-                result
+                sends.extend(lock.advance_isotp(now));
+                next_wake = lock.uds.next_send_at().into_iter().chain(lock.isotp.next_send_at()).fold(next_flush, Instant::min);
+                (batch, sends, uds_changed)
             };
             for send in sends {
                 send.enqueue();
@@ -830,6 +839,7 @@ impl CanManager {
         }
         for ((handle, info), index) in assignments.into_iter().zip(&resolved) {
             if lock.channels.get(&handle).is_some_and(|channel| channel.info.backend != info.backend || channel.info.name != info.name) {
+                lock.isotp.remove(handle);
                 lock.uds.remove_channel(handle);
             }
             if let Some(index) = index {
@@ -851,6 +861,7 @@ impl CanManager {
             lock.channels
                 .remove(&handle)
                 .ok_or_else(|| format!("channel handle {handle} not found"))?;
+            lock.isotp.remove(handle);
             lock.uds.remove_channel(handle);
             self.cancelled_socketcand.remove(&handle);
             return Ok(());
@@ -880,6 +891,7 @@ impl CanManager {
         lock.index_to_handle.remove(&(backend_name.clone(), hw_index));
         lock.handle_to_index.remove(&handle);
         lock.channels.remove(&handle);
+        lock.isotp.remove(handle);
         lock.uds.remove_channel(handle);
         if let Some(opening) = self.opening_socketcand.remove(&handle) {
             opening.connection.cancel();
@@ -1025,7 +1037,11 @@ impl CanManager {
         if socketcand_attempt.is_some() && !can.is_open(hw_index) {
             return Ok(false);
         }
-        self.shared.lock().map_err(|e| e.to_string())?.uds.stopped(handle);
+        {
+            let mut shared = self.shared.lock().map_err(|e| e.to_string())?;
+            shared.isotp.close(handle, None);
+            shared.uds.stopped(handle);
+        }
         can.close(hw_index).map(|()| true)
     }
 
@@ -1051,6 +1067,7 @@ impl CanManager {
         }
         let indices: Vec<(String, u8)> = match self.shared.lock() {
             Ok(mut lock) => {
+                lock.isotp.close_all(keep_history);
                 lock.uds.clear_live(keep_history);
                 lock.handle_to_index.values().cloned().collect()
             }
@@ -1097,6 +1114,7 @@ impl CanManager {
         let first_frame_sequence = {
             let mut lock = self.shared.lock().map_err(|_| "Lock poisoned".to_string())?;
             start_capture.then(|| {
+                lock.isotp.start_capture();
                 lock.uds.start_capture();
                 // Collect startup traffic separately until the restart commits.
                 for channel in lock.channels.values_mut() {
@@ -1482,7 +1500,10 @@ fn make_frame_callback(
         };
 
         let sequence = lock.next_frame_sequence;
-        lock.uds.frame(handle, &raw, boundary, sequence, ts, direction == "tx");
+        let local = direction == "tx";
+        if !lock.isotp.frame(handle, &raw, boundary, local) {
+            lock.uds.frame(handle, &raw, boundary, sequence, ts, local);
+        }
 
         // J1939: feed transport-protocol frames to the reassembler. A completed
         // transfer yields a synthetic frame (announced PGN as id, data longer
@@ -1528,6 +1549,7 @@ fn make_error_callback(backend: String, shared: Arc<Mutex<ManagerShared>>, app: 
             let Ok(mut lock) = shared.lock() else { return };
             let Some(&handle) = lock.index_to_handle.get(&(backend.clone(), hw_index)) else { return };
             if fatal {
+                lock.isotp.close(handle, Some(instance));
                 lock.uds.disconnected(handle, instance);
             }
             let attempt = lock.channels.get(&handle).and_then(|ch| ch.open_attempt);

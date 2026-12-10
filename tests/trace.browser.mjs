@@ -143,6 +143,16 @@ try {
     await page.getByRole("button", { name: "Stop", exact: true }).waitFor();
     await page.evaluate(() => window.addFrames(9998));
     await waitForFrame(9998);
+    const retainedFrame = await frame(9998).innerText();
+    await page.getByRole("switch", { name: "Disable vcan0", exact: true }).click();
+    await page.waitForFunction(() => document.querySelector(".btn-toggle-ch").getAttribute("aria-disabled") === "false");
+    assert.equal(await frame(9998).innerText(), retainedFrame, "Disable retains the captured Trace row");
+    assert.equal(await run.textContent(), "Stop");
+    const enableChannel = page.getByRole("switch", { name: "Enable vcan0", exact: true });
+    assert.equal(await enableChannel.evaluate(button => button === document.activeElement), true, "The switch retains keyboard focus after disabling");
+    await enableChannel.press("Space");
+    await page.waitForFunction(() => document.querySelector(".btn-toggle-ch").getAttribute("aria-disabled") === "false");
+    assert.equal(await frame(9998).innerText(), retainedFrame, "Enable resumes capture without clearing Trace");
     const latestPointer = await pointerOnFormat(9998);
     const latestHover = await rowAtPointer(latestPointer);
     assert.equal(latestHover.sequence, 9998);
@@ -345,7 +355,7 @@ try {
     const quickSend = page.getByRole("button", { name: "Quick Send", exact: true });
     const list = page.locator("#quick-send-list");
     const filter = page.getByRole("searchbox", { name: "Filter Quick Send entries" });
-    assert.equal(await page.locator("#quick-send-empty").textContent(), "Add a message or raw frame in Transmit.");
+    assert.equal(await page.locator("#quick-send-empty").textContent(), "Add an entry in Transmit.");
     await page.getByRole("tab", { name: "Transmit" }).click();
     await page.locator('#dbc-tree [data-message-id="288"] > summary').dblclick();
     await page.getByRole("button", { name: "+ Raw Frame", exact: true }).click();
@@ -857,20 +867,34 @@ try {
         "keyboard detachment moves focus into the detached panel");
     assert.equal(await detachedPanel.evaluate(panel => getComputedStyle(panel).outlineStyle), "none",
         "the detached panel container does not draw an outline around the window");
-    await keyboardPopup.keyboard.press("Tab");
+    const readFocusStyle = input => {
+        const style = getComputedStyle(input);
+        return { background: style.backgroundColor, border: style.borderColor, outline: style.outlineStyle, shadow: style.boxShadow };
+    };
     const detachedMaxRows = keyboardPopup.locator("#input-trace-max");
+    const idleDetachedStyle = await detachedMaxRows.evaluate(readFocusStyle);
+    await keyboardPopup.keyboard.press("Tab");
     assert.equal(await detachedMaxRows.evaluate(input => input === document.activeElement), true,
         "Tab skips the toolbar buttons in the detached panel");
-    assert.equal(await detachedMaxRows.evaluate(input => getComputedStyle(input).outlineStyle), "solid",
-        "the detached window shows the focused control");
+    const focusedDetachedStyle = await detachedMaxRows.evaluate(readFocusStyle);
+    assert.equal(focusedDetachedStyle.outline, "none");
+    assert.equal(focusedDetachedStyle.border, idleDetachedStyle.border);
+    assert.equal(focusedDetachedStyle.shadow, "none");
+    assert.notEqual(focusedDetachedStyle.background, idleDetachedStyle.background,
+        "the detached window highlights the focused input");
     await keyboardPopup.close();
     const restoredTraceTab = page.getByRole("tab", { name: "Trace", exact: true });
     await restoredTraceTab.waitFor();
     assert.equal(await page.evaluate(() => document.activeElement?.id), "view-trace",
         "closing a keyboard-detached panel restores focus to its tab");
+    const idleMainStyle = await maxRows.evaluate(readFocusStyle);
     await maxRows.focus();
-    assert.equal(await maxRows.evaluate(input => getComputedStyle(input).outlineStyle), "solid",
-        "the main window shows the focused input");
+    const focusedMainStyle = await maxRows.evaluate(readFocusStyle);
+    assert.equal(focusedMainStyle.outline, "none");
+    assert.equal(focusedMainStyle.border, idleMainStyle.border);
+    assert.equal(focusedMainStyle.shadow, "none");
+    assert.notEqual(focusedMainStyle.background, idleMainStyle.background,
+        "the main window highlights the focused input");
 
     await dragTab("Transmit", content.x + content.width - 15, content.y + content.height / 2);
     await page.getByRole("tab", { name: "Trace", exact: true }).click();

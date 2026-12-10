@@ -6,8 +6,8 @@ use serde::Serialize;
 use crate::can_communication::FrameFormat;
 
 use super::decode::{self, Decoded, Read};
-use super::isotp::{self, Assembly, Flow, Packet};
-use super::{Endpoint, Input, Stamp, TargetConfig, FLOW_CONTROL_TIMEOUT};
+use crate::isotp::{self, Assembly, Flow, Packet, FLOW_CONTROL_TIMEOUT};
+use super::{Endpoint, Input, Stamp, TargetConfig};
 
 const HISTORY_LIMIT: usize = 256;
 const HISTORY_AGE: Duration = Duration::from_secs(300);
