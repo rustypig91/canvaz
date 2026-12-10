@@ -110,7 +110,7 @@ try {
                             ...frame, signals: frame.signals.length ? [{ name: "Speed", value: frame.signals[0], raw: frame.signals[1] }] : [],
                         }));
                     case "get_logs": case "get_signal_history": case "get_bus_stats": return [];
-                    case "uds_snapshot": return { targets: [], history: [], reads: [] };
+                    case "uds_snapshot": return { targets: [], history: [], history_pairings: [], reads: [], settled_read_ids: [] };
                     default: return null;
                 }
             },

@@ -1306,7 +1306,45 @@ fn a_full_reset_discards_uds_history_and_reads_but_a_backend_reload_retains_them
 
     bus.uds.clear_live(false);
     bus.input(1, live.instance, 3, &target, true, DID_REPLY);
-    assert_eq!(bus.snapshot(), json!({"targets": [], "history": [], "reads": []}));
+    assert_eq!(bus.snapshot(), json!({"targets": [], "history": [], "history_pairings": [], "reads": [], "settled_read_ids": []}));
+}
+
+#[test]
+fn snapshots_send_new_payloads_and_keep_pairing_and_retention_current() {
+    let mut bus = Bus::new();
+    let live = LiveChannel::new(settings(false));
+    let target = config(1, FrameFormat::Classical, false);
+    bus.uds.open(1, live.clone());
+    let id = bus.uds.save_target(None, target.clone(), "CAN".into()).unwrap();
+    let read = bus.uds.read(id, DID).unwrap();
+    let request = bus.uds.take_dispatches().pop().unwrap();
+    assert!(request.ticket.begin(bus.clock.at(1)));
+    bus.sent(&request, bus.clock.at(1), 2);
+
+    let initial = bus.uds.snapshot_since(None, &[read]);
+    assert_eq!(initial.history[0].id, 0);
+    assert_eq!(initial.reads[0].id, read, "active reads are always included");
+    assert!(initial.settled_read_ids.is_empty());
+
+    bus.input(1, live.instance, 3, &target, true, DID_REPLY);
+    bus.uds.tick(bus.clock.at(4));
+    let update = serde_json::to_value(bus.uds.snapshot_since(Some(0), &[])).unwrap();
+    assert_eq!(update["history"].as_array().unwrap().len(), 1);
+    assert_eq!(update["history"][0]["id"], 1);
+    assert_eq!(update["history_pairings"], json!([[1, "matched"], [0, "matched"]]));
+    assert_eq!(update["reads"][0]["id"], read);
+    assert_eq!(update["settled_read_ids"], json!([read]));
+
+    let unchanged = bus.uds.snapshot_since(Some(1), &[read]);
+    assert!(unchanged.history.is_empty());
+    assert!(unchanged.reads.is_empty());
+    assert_eq!(unchanged.history_pairings.len(), 2);
+    assert_eq!(unchanged.settled_read_ids, [read]);
+
+    bus.uds.tick(bus.clock.at(300_005));
+    let expired = bus.uds.snapshot_since(Some(1), &[read]);
+    assert!(expired.history_pairings.is_empty());
+    assert!(expired.settled_read_ids.is_empty());
 }
 
 #[test]

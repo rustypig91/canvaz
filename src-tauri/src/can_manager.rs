@@ -838,18 +838,21 @@ impl CanManager {
             }
         }
         for ((handle, info), index) in assignments.into_iter().zip(&resolved) {
-            if lock.channels.get(&handle).is_some_and(|channel| channel.info.backend != info.backend || channel.info.name != info.name) {
-                lock.isotp.remove(handle);
-                lock.uds.remove_channel(handle);
-            }
             if let Some(index) = index {
                 let key = (info.backend.clone(), *index);
                 lock.index_to_handle.insert(key.clone(), handle);
                 lock.handle_to_index.insert(handle, key);
             }
             let channel = lock.channels.get_mut(&handle).unwrap();
+            let changed = channel.info.backend != info.backend || channel.info.name != info.name;
             channel.info = info;
             channel.open_attempt = None;
+            if changed {
+                let name = channel.display_name().to_owned();
+                lock.isotp.remove(handle);
+                lock.uds.stopped(handle);
+                lock.uds.rename_channel(handle, &name);
+            }
         }
         Ok(resolved.iter().map(Option::is_some).collect())
     }

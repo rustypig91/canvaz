@@ -431,8 +431,8 @@ fn finish_capture_start(state: State<'_, TauriState>) -> Result<u64, String> {
 }
 
 #[tauri::command]
-fn uds_snapshot(state: State<'_, TauriState>) -> Result<uds::Snapshot, String> {
-    Ok(state.capture_state.lock().map_err(|error| error.to_string())?.uds.snapshot())
+fn uds_snapshot(after_history_id: Option<u64>, known_settled_reads: Vec<u64>, state: State<'_, TauriState>) -> Result<uds::Snapshot, String> {
+    Ok(state.capture_state.lock().map_err(|error| error.to_string())?.uds.snapshot_since(after_history_id, &known_settled_reads))
 }
 
 #[tauri::command]

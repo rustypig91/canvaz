@@ -22,6 +22,7 @@ try {
     await page.addInitScript(() => {
         const callbacks = new Map(), listeners = new Map();
         const network = window.testUds = { targets: [], history: [], reads: [], live: false, transmit: true, calls: [], nextTarget: 1, captureCount: 0 };
+        network.nextRead = 1;
         network.periodicIsoTp = new Map();
         network.nextSchedule = 1;
         network.emit = (event, payload) => callbacks.get(listeners.get(event))?.({ event, payload });
@@ -51,6 +52,14 @@ try {
                         return null;
                     case "create_channel": return { handle: Number(sessionStorage.getItem("test-handle") ?? 1),
                         backend: sessionStorage.getItem("test-backend") ?? "socketcan", available: true };
+                    case "list_can_interfaces": return ["vcan0", "vcan1"].map(name => ({ backend: "socketcan", name }));
+                    case "assign_channels":
+                        for (const [handle, info] of args.assignments) {
+                            for (const target of network.targets.filter(target => target.config.channel === handle)) {
+                                target.channel_name = info.name;
+                            }
+                        }
+                        return args.assignments.map(() => true);
                     case "reload_backends": {
                         const handle = Number(sessionStorage.getItem("test-handle") ?? 1);
                         return { remapped: [{ old_handle: handle, new_handle: handle,
@@ -67,10 +76,13 @@ try {
                         return Date.now() - 1000;
                     case "get_logs": case "get_signal_history": case "get_frames": case "get_bus_stats": return [];
                     case "uds_snapshot": {
-                        const snapshot = {
+                        const snapshot = structuredClone({
                             targets: network.targets.map(target => ({ ...target, live: network.live, can_read: network.transmit && network.live })),
-                            history: network.history, reads: network.reads,
-                        };
+                            history: network.history.filter(message => args?.afterHistoryId == null || message.id > args.afterHistoryId),
+                            history_pairings: network.history.map(message => [message.id, message.pairing]),
+                            reads: network.reads.filter(read => !read.done || !args?.knownSettledReads?.includes(read.id)),
+                            settled_read_ids: network.reads.filter(read => read.done).map(read => read.id),
+                        });
                         if (network.holdSnapshot) {
                             network.holdSnapshot = false;
                             await new Promise(resolve => { network.releaseSnapshot = resolve; });
@@ -93,29 +105,30 @@ try {
                         return id;
                     }
                     case "uds_read": {
+                        const id = network.nextRead++;
                         if (args.read.service === "did") {
                             network.reads = [{
-                                id: 11, target: args.id, channel: 1, instance: 1, read: args.read, requested: [0x22, 0xf1, 0x90],
+                                id, target: args.id, channel: 1, instance: 1, read: args.read, requested: [0x22, 0xf1, 0x90],
                                 status: "positive", done: true, sent: true, reply: [0x62, 0xf1, 0x90, 0x42], detail: null,
                                 decoded: { kind: "did_data", did: 0xf190, data: [0x42] },
                             }];
-                            return 11;
+                            return id;
                         }
                         if (args.read.service === "custom") {
                             const reply = args.read.payload[0] === 0x3e ? [0x7e, 0] : [0xab, 0x42];
                             network.reads = [{
-                                id: 13, target: args.id, channel: 1, instance: 1, read: args.read, requested: args.read.payload,
+                                id, target: args.id, channel: 1, instance: 1, read: args.read, requested: args.read.payload,
                                 status: "positive", done: true, sent: true, reply, detail: null, decoded: null,
                             }];
-                            return 13;
+                            return id;
                         }
                         network.targets[0].busy = true;
                         network.reads = [{
-                            id: 12, target: args.id, channel: 1, instance: 1, read: args.read, requested: [0x19, 2, args.read.mask],
+                            id, target: args.id, channel: 1, instance: 1, read: args.read, requested: [0x19, 2, args.read.mask],
                             status: "response_pending", done: false, sent: true, reply: [0x7f, 0x19, 0x78], detail: null,
                             decoded: { kind: "negative", code: 0x78, name: "Response pending" },
                         }];
-                        return 12;
+                        return id;
                     }
                     case "uds_remove_target":
                         network.targets = network.targets.filter(target => target.id !== args.id);
@@ -275,6 +288,8 @@ try {
         window.testUds.changed();
     });
     await page.locator("#uds-history").getByText("Pairing uncertain", { exact: false }).waitFor();
+    assert.equal(await page.evaluate(() => window.testUds.calls.findLast(([command]) => command === "uds_snapshot")[1]?.afterHistoryId), 8);
+    await page.locator("#uds-history").getByText("62 F1 90 42", { exact: false }).waitFor();
     assert.equal(await sourceButton.getAttribute("data-retained"), "true");
     await page.mouse.up();
     await page.getByText("1 expired from Trace", { exact: false }).waitFor();
@@ -566,6 +581,20 @@ try {
     await page.getByText("Reply 62 F1 90 42", { exact: true }).waitFor();
     assert.equal(await page.evaluate(() => window.testUds.calls.filter(([command]) => command === "uds_save_target").length), 1);
     await page.waitForFunction(() => JSON.parse(sessionStorage.getItem("test-project")).uds.targets[0].channel === "socketcan:vcan0");
+    for (const name of ["vcan1", "vcan0"]) {
+        await page.locator("#btn-app-run").click();
+        await page.locator("#btn-app-run").getByText("Start", { exact: true }).waitFor();
+        await page.locator(".btn-edit-ch").click();
+        await page.locator("#select-iface").selectOption({ label: `${name} (socketcan)` });
+        await page.locator("#btn-channel-apply").click();
+        await page.locator("#dialog-channel").waitFor({ state: "hidden" });
+        await page.waitForFunction(name => JSON.parse(sessionStorage.getItem("test-project")).uds.targets[0].channel === `socketcan:${name}`, name);
+        await page.locator("#btn-app-run").click();
+        await page.locator("#btn-app-run").getByText("Stop", { exact: true }).waitFor();
+        await page.waitForFunction(() => !document.getElementById("uds-send").disabled);
+        assert.equal(await targetPicker.locator("option:checked").innerText(), `CAN FD ECU · ${name}`);
+    }
+    assert.equal(await page.evaluate(() => window.testUds.calls.filter(([command]) => command === "uds_save_target").length), 1);
     await page.evaluate(() => {
         const project = JSON.parse(sessionStorage.getItem("test-project"));
         project.uds.selected = -1;
@@ -791,6 +820,17 @@ try {
     await page.locator("#btn-app-run").click();
     await page.locator("#btn-app-run").getByText("Stop", { exact: true }).waitFor();
     assert.equal(await page.evaluate(() => window.testUds.periodicIsoTp.size), 0, "Restarting capture leaves ISO-TP schedules stopped");
+
+    await startPeriodic.click();
+    await stopPeriodic.waitFor();
+    await page.getByRole("switch", { name: "Disable vcan0", exact: true }).click();
+    await isoTp.getByRole("button", { name: "Disarm", exact: true }).waitFor();
+    await page.locator("#btn-app-run").click();
+    await page.locator("#btn-app-run").getByText("Start", { exact: true }).waitFor();
+    await page.getByRole("switch", { name: "Enable vcan0", exact: true }).click();
+    await page.locator("#btn-app-run").click();
+    await page.locator("#btn-app-run").getByText("Stop", { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => window.testUds.periodicIsoTp.size), 0, "Stopping capture also disarms suspended schedules");
 
     await page.waitForFunction(text => {
         const project = JSON.parse(sessionStorage.getItem("test-project"));

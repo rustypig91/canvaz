@@ -28,6 +28,7 @@ type Message = {
     detail: string | null; decoded: Decoded | null; payload: number[]; sequences: number[];
 };
 type Snapshot = { targets: Target[]; history: Message[]; reads: ReadResult[] };
+type SnapshotUpdate = Snapshot & { history_pairings: [number, Message["pairing"]][]; settled_read_ids: number[] };
 type SourceFrame = {
     sequence: number; timestamp_ms: number; direction: string; can_id: number; is_extended: boolean; format: LinkFormat; data: number[];
 };
@@ -148,6 +149,8 @@ export async function setupDiagnostics(
     settingsChanged: () => void,
 ) {
     let snapshot: Snapshot = { targets: [], history: [], reads: [] };
+    let settledReadIds: number[] = [];
+    let renderedRead: ReadResult | undefined;
     let editing: number | null = null;
     let lastRead: number | null = null;
     let selected: SavedTarget | null = null;
@@ -206,6 +209,7 @@ export async function setupDiagnostics(
     resetDiagnostics = () => {
         ++projectGeneration;
         snapshot = { targets: [], history: [], reads: [] };
+        settledReadIds = [];
         lastRead = null;
         selected = null;
         savedTargets = [];
@@ -442,6 +446,8 @@ export async function setupDiagnostics(
         cancel.hidden = !result || result.done;
         cancel.dataset.transactionId = String(result?.id ?? "");
         const host = el("uds-read-result");
+        if (result === renderedRead) return;
+        renderedRead = result;
         const signature = JSON.stringify(result);
         if (signature === host.dataset.result) return;
         host.dataset.result = signature;
@@ -496,9 +502,23 @@ export async function setupDiagnostics(
     async function refreshSnapshot() {
         const generation = projectGeneration;
         try {
-            const next = await invoke<Snapshot>("uds_snapshot");
+            const next = await invoke<SnapshotUpdate>("uds_snapshot", {
+                afterHistoryId: snapshot.history[0]?.id ?? null,
+                knownSettledReads: settledReadIds,
+            });
             if (generation !== projectGeneration) return;
-            snapshot = next;
+            const messages = new Map([...snapshot.history, ...next.history].map(message => [message.id, message]));
+            const history = next.history_pairings.flatMap(([id, pairing]) => {
+                const message = messages.get(id);
+                if (!message) return [];
+                message.pairing = pairing;
+                return [message];
+            });
+            const settled = new Set(next.settled_read_ids);
+            const reads = new Map(snapshot.reads.filter(read => settled.has(read.id)).map(read => [read.id, read]));
+            for (const read of next.reads) reads.set(read.id, read);
+            snapshot = { targets: next.targets, history, reads: [...reads.values()].sort((a, b) => b.id - a.id) };
+            settledReadIds = next.settled_read_ids;
             render();
         } catch (error) {
             if (generation === projectGeneration) setText("uds-settings-error", String(error));

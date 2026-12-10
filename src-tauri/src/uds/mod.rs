@@ -17,7 +17,7 @@ use crate::isotp::{Dispatch, Endpoint};
 use active::{ResultView, Status, Transaction};
 pub(crate) use decode::Read;
 pub(crate) use monitor::MAX_SOURCE_FRAMES;
-use monitor::{Message, Monitor, Target};
+use monitor::{Message, Monitor, Pairing, Target};
 
 const TARGET_LIMIT: usize = 32;
 const RESULT_LIMIT: usize = 64;
@@ -139,7 +139,9 @@ struct TargetView {
 pub(crate) struct Snapshot {
     targets: Vec<TargetView>,
     history: Vec<Message>,
+    history_pairings: Vec<(u64, Pairing)>,
     reads: Vec<ResultView>,
+    settled_read_ids: Vec<u64>,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -565,7 +567,12 @@ impl Uds {
         (dispatches, changed.then_some(Changed { revision: self.revision }))
     }
 
+    #[cfg(test)]
     pub fn snapshot(&self) -> Snapshot {
+        self.snapshot_since(None, &[])
+    }
+
+    pub fn snapshot_since(&self, after_history_id: Option<u64>, known_settled_reads: &[u64]) -> Snapshot {
         let targets = self
             .monitor
             .targets
@@ -586,12 +593,18 @@ impl Uds {
             })
             .collect();
         let mut reads: Vec<_> = self.transactions.values().map(|tx| tx.view.clone()).collect();
-        reads.extend(self.results.iter().map(|(_, view)| view.clone()));
+        reads.extend(self.results.iter().filter(|(_, view)| !known_settled_reads.contains(&view.id))
+            .map(|(_, view)| view.clone()));
         reads.sort_unstable_by_key(|view| std::cmp::Reverse(view.id));
         Snapshot {
             targets,
-            history: self.monitor.history.iter().cloned().collect(),
+            // Only pairing can change after a message is recorded. Keep the retained
+            // IDs and pairing current without cloning payloads the client already has.
+            history: self.monitor.history.iter().take_while(|message| after_history_id.is_none_or(|id| message.id > id))
+                .cloned().collect(),
+            history_pairings: self.monitor.history.iter().map(|message| (message.id, message.pairing)).collect(),
             reads,
+            settled_read_ids: self.results.iter().map(|(_, view)| view.id).collect(),
         }
     }
 }

@@ -89,6 +89,7 @@ export let applyIsoTpSettings = (_settings?: IsoTpSettings[], _renamedChannels?:
 export let remapIsoTpChannel = (_renamedChannels: ReadonlyMap<string, string>) => {};
 export let pauseIsoTpChannel = async (_handle: number) => {};
 export let resumeIsoTpChannel = async (_handle: number) => {};
+export let disarmIsoTpSchedules = () => {};
 
 export function setupIsoTp(
     channels: () => Channel[], captureRunning: () => boolean, settingsChanged: () => void,
@@ -104,6 +105,7 @@ export function setupIsoTp(
         periodicActive: () => boolean;
         pause: () => Promise<void>;
         resume: () => Promise<void>;
+        disarm: () => void;
     }>();
     let nextKey = 0;
 
@@ -429,6 +431,12 @@ export function setupIsoTp(
             else if (resumePeriodic) await startPeriodic();
         }
 
+        function disarm() {
+            if (!resumePeriodic) return;
+            resumePeriodic = false;
+            renderTransfer();
+        }
+
         periodicToggle.addEventListener("click", () => {
             if (resumePeriodic) void stopPeriodic();
             else if (periodicId === undefined) void startPeriodic();
@@ -469,7 +477,7 @@ export function setupIsoTp(
             openMenu(rect.left, rect.bottom, trigger);
         });
 
-        rows.set(row, { settings, refresh, quickSend, periodicActive: () => periodicId !== undefined, pause, resume });
+        rows.set(row, { settings, refresh, quickSend, periodicActive: () => periodicId !== undefined, pause, resume, disarm });
         container.appendChild(row);
         refresh();
         return row;
@@ -482,6 +490,7 @@ export function setupIsoTp(
     };
     pauseIsoTpChannel = async handle => { await Promise.all(channelRows(handle).map(row => row.pause())); };
     resumeIsoTpChannel = async handle => { await Promise.all(channelRows(handle).map(row => row.resume())); };
+    disarmIsoTpSchedules = () => { for (const row of rows.values()) row.disarm(); };
     getIsoTpQuickSend = () => {
         const available = new Map(channels().map(channel => [channel.id, channel]));
         return Array.from(rows.values(), ({ settings, quickSend }) => quickSend(available.get(settings.channel)));
