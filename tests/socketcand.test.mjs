@@ -657,6 +657,11 @@ test("removing a Socketcand channel keeps it configured until backend removal su
     const name = "can://localhost/vcan0";
     h.context.channels.set(7, { info: { backend: "socketcand", name } });
     h.context.confirmAndStop = async () => true;
+    h.context.showConfirm = async () => true;
+    h.context.restoringProject = false;
+    h.context.startingCapture = null;
+    h.context.stoppingCapture = null;
+    h.context.appRunning = false;
     h.context.log = () => {};
     h.context.renderChannelList = () => {};
     let fail = true;

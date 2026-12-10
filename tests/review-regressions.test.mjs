@@ -20,6 +20,7 @@ function harness(names, globals = {}) {
         compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
     }).outputText;
     const context = vm.createContext({
+        channelToggleTasks: new Map(), selectedGhost: null, resumeIsoTpChannel: async () => {},
         log() {}, clearTraceSourceFrames() {}, firstCaptureFrameSequence: 0, startupFirstFrameSequence: null, startupPreviousChannels: null,
         channelDialogGeneration: 0,
         nextChannelOpenAttempt: 0, traceAppendRenderPending: false, tracePendingAppend: [], traceSeenNoMsg: false,
@@ -31,6 +32,7 @@ function harness(names, globals = {}) {
         applyIsoTpSettings() {}, remapIsoTpChannel() {}, getIsoTpSettings: () => undefined, ...globals,
     });
     mockViewLookups(context);
+    for (const channel of context.channels?.values() ?? []) channel.config ??= {};
     vm.runInContext(code, context);
     return context;
 }

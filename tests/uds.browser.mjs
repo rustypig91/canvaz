@@ -57,6 +57,11 @@ try {
                             backend: sessionStorage.getItem("test-backend") ?? "socketcan", available: true }], first_frame_sequence: 1 };
                     }
                     case "open_channel": network.live = true; return null;
+                    case "close_channel":
+                        network.periodicIsoTp.clear();
+                        network.live = false;
+                        network.changed();
+                        return true;
                     case "finish_capture_start":
                         network.captureCount++;
                         return Date.now() - 1000;
@@ -137,6 +142,10 @@ try {
                         network.periodicIsoTp.set(id, {
                             current: { status: "waiting_flow_control", done: false, detail: null }, last: null,
                         });
+                        if (network.holdPeriodicStart) {
+                            network.holdPeriodicStart = false;
+                            await new Promise(resolve => { network.releasePeriodicStart = resolve; });
+                        }
                         return id;
                     }
                     case "isotp_periodic_result": return network.periodicIsoTp.get(args.id) ?? null;
@@ -728,11 +737,41 @@ try {
         window.testUds.periodicIsoTp.set(1, { current: null, last: { status: "sent", done: true, detail: null } });
     });
     await transferStatus.getByText("Transmitting", { exact: true }).waitFor();
+    await page.getByRole("switch", { name: "Disable vcan0", exact: true }).click();
+    await page.getByRole("switch", { name: "Enable vcan0", exact: true }).waitFor({ state: "visible" });
+    await isoTp.getByRole("button", { name: "Disarm", exact: true }).waitFor();
+    await transferStatus.getByText("Channel disabled. · armed", { exact: true }).waitFor();
+    await periodicFooter.waitFor({ state: "hidden" });
+    assert.equal(await page.evaluate(() => window.testUds.periodicIsoTp.size), 0);
+    assert.equal(await quickSendIsoTp.isDisabled(), true);
+    assert.equal(await page.locator("#btn-app-run").textContent(), "Stop", "Disabling a channel leaves capture running");
+    await page.getByRole("switch", { name: "Enable vcan0", exact: true }).click();
+    await stopPeriodic.waitFor();
+    await periodicFooter.waitFor({ state: "visible" });
+    assert.equal(await page.evaluate(() => window.testUds.periodicIsoTp.size), 1, "Enabling resumes the armed ISO-TP schedule");
+    assert.deepEqual(await page.evaluate(() => {
+        const starts = window.testUds.calls.filter(([cmd]) => cmd === "isotp_start_periodic");
+        return starts.at(-1)[1];
+    }), await page.evaluate(() => window.testUds.calls.find(([cmd]) => cmd === "isotp_start_periodic")[1]));
     await stopPeriodic.click();
     await startPeriodic.waitFor();
     await periodicFooter.waitFor({ state: "hidden" });
     assert.equal(await period.isEnabled(), true);
     assert.equal(await page.evaluate(() => window.testUds.periodicIsoTp.size), 0);
+
+    await page.evaluate(() => { window.testUds.holdPeriodicStart = true; });
+    await startPeriodic.click();
+    await page.waitForFunction(() => typeof window.testUds.releasePeriodicStart === "function");
+    await page.getByRole("switch", { name: "Disable vcan0", exact: true }).click();
+    await page.evaluate(() => window.testUds.releasePeriodicStart());
+    await isoTp.getByRole("button", { name: "Disarm", exact: true }).waitFor();
+    await periodicFooter.waitFor({ state: "hidden" });
+    assert.equal(await page.evaluate(() => window.testUds.periodicIsoTp.size), 0, "Disable drains a pending ISO-TP registration");
+    await isoTp.getByRole("button", { name: "Disarm", exact: true }).click();
+    await page.locator(".ch-name").click({ button: "right" });
+    await page.getByRole("menuitem", { name: "Enable channel", exact: true }).click();
+    await page.waitForFunction(() => !document.querySelector(".btn-toggle-ch").matches(':disabled, [aria-disabled="true"]'));
+    assert.equal(await page.evaluate(() => window.testUds.periodicIsoTp.size), 0, "A disarmed schedule stays stopped on enable");
 
     await startPeriodic.click();
     await stopPeriodic.waitFor();
@@ -773,6 +812,30 @@ try {
     await entries.last().getByRole("button", { name: "Remove ISO-TP frame" }).click();
     assert.equal(await entries.count(), 1);
     assert.equal(await quickCopy.count(), 0);
+    await page.getByRole("switch", { name: "Disable vcan0", exact: true }).click();
+    await page.waitForFunction(() => JSON.parse(sessionStorage.getItem("test-project")).channels[0].enabled === false);
+    await page.reload();
+    await page.getByRole("switch", { name: "Enable vcan0", exact: true }).waitFor();
+    assert.equal(await page.getByRole("switch").getAttribute("aria-checked"), "false");
+    assert.equal(await page.locator("#btn-app-run").textContent(), "Start", "Reopening a disabled project does not start capture");
+    assert.equal(await page.locator("#channel-list .ch-baud").textContent(), "Disabled");
+    await page.locator("#btn-remove-channel").click();
+    await page.getByRole("dialog").getByRole("button", { name: "Cancel", exact: true }).click();
+    assert.equal(await page.locator(".channel-item").count(), 1);
+    await page.locator(".ch-name").click({ button: "right" });
+    await page.getByRole("menuitem", { name: "Enable channel", exact: true }).click();
+    await page.locator("#btn-app-run").click();
+    await page.locator("#btn-app-run").getByText("Stop", { exact: true }).waitFor();
+    await page.locator("#btn-remove-channel").click();
+    await page.getByRole("dialog").getByRole("button", { name: "Stop & remove channel", exact: true }).waitFor();
+    await page.getByRole("dialog").getByRole("button", { name: "Cancel", exact: true }).click();
+    assert.equal(await page.locator("#btn-app-run").textContent(), "Stop");
+    await page.locator("#btn-app-run").click();
+    await page.locator("#btn-app-run").getByText("Start", { exact: true }).waitFor();
+    await page.locator("#btn-remove-channel").click();
+    await page.getByRole("dialog").getByRole("button", { name: "Remove channel", exact: true }).click();
+    await page.locator(".channel-item").waitFor({ state: "detached" });
+    assert.equal(await page.locator("#btn-remove-channel").isDisabled(), true);
     assert.deepEqual(errors, []);
     console.log("UDS monitoring, CAN FD requests, standalone ISO-TP transmission, and session restore passed with mocked Tauri IPC");
 } finally {

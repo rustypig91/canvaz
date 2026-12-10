@@ -3,7 +3,7 @@ import { countBytes, maxPayload, parseBytes, parseHex } from "./can-hex";
 import { viewElement } from "./tabs";
 import "./isotp.css";
 
-type Channel = { id: string; handle: number; name: string; open: boolean; listenOnly: boolean; fd: boolean };
+type Channel = { id: string; handle: number; name: string; open: boolean; listenOnly: boolean; fd: boolean; enabled: boolean };
 type Send = { channel: number; id: number };
 type Result = { status: "sending" | "waiting_flow_control" | "sent" | "failed" | "cancelled"; done: boolean; detail: string | null };
 type PeriodicResult = { current: Result | null; last: Result | null };
@@ -87,6 +87,8 @@ export let getIsoTpQuickSend: () => IsoTpQuickSendEntry[] = () => [];
 export let getIsoTpPeriodicSummaries: () => string[] = () => [];
 export let applyIsoTpSettings = (_settings?: IsoTpSettings[], _renamedChannels?: ReadonlyMap<string, string>) => {};
 export let remapIsoTpChannel = (_renamedChannels: ReadonlyMap<string, string>) => {};
+export let pauseIsoTpChannel = async (_handle: number) => {};
+export let resumeIsoTpChannel = async (_handle: number) => {};
 
 export function setupIsoTp(
     channels: () => Channel[], captureRunning: () => boolean, settingsChanged: () => void,
@@ -100,6 +102,8 @@ export function setupIsoTp(
         refresh: () => void;
         quickSend: (channel: Channel | undefined) => IsoTpQuickSendEntry;
         periodicActive: () => boolean;
+        pause: () => Promise<void>;
+        resume: () => Promise<void>;
     }>();
     let nextKey = 0;
 
@@ -132,6 +136,8 @@ export function setupIsoTp(
         let pending = false;
         let periodicId: number | undefined;
         let updatingPeriodic = false;
+        let resumePeriodic = false;
+        let periodicOperation: Promise<void> | undefined;
         let outcome: Feedback | undefined;
         let optionsSignature = "";
 
@@ -166,6 +172,7 @@ export function setupIsoTp(
 
         function blockedReason(channel: Channel | undefined) {
             if (!channel) return "Choose a CAN channel.";
+            if (!channel.enabled) return "Channel disabled.";
             if (!captureRunning() || !channel.open) return "Start capture on the selected channel.";
             if (channel.listenOnly) return "This channel is listen-only.";
             if (settings.format === "fd" && !channel.fd) return "Choose a CAN FD channel or select Classical CAN.";
@@ -175,7 +182,7 @@ export function setupIsoTp(
         function render() {
             const blocked = blockedReason(channels().find(item => item.id === settings.channel));
             const running = periodicId !== undefined;
-            const locked = running || updatingPeriodic;
+            const locked = running || resumePeriodic || updatingPeriodic;
             for (const input of periodicFields) input.disabled = locked;
             brs.disabled ||= settings.format !== "fd";
             action.toggleAttribute("data-cancel-action", !!active);
@@ -183,16 +190,16 @@ export function setupIsoTp(
             action.disabled = locked || (!pending && !!blocked);
             if (pending && (!active || cancelling)) action.setAttribute("aria-disabled", "true");
             else action.removeAttribute("aria-disabled");
-            periodicToggle.textContent = running ? "Stop" : "Start";
+            periodicToggle.textContent = running ? "Stop" : resumePeriodic ? "Disarm" : "Start";
             periodicToggle.classList.toggle("running", running);
             periodicToggle.classList.toggle("btn-primary", !running);
-            periodicToggle.disabled = updatingPeriodic || (!running && (pending || !!blocked));
-            periodicToggle.title = running ? "Stop periodic ISO-TP transfers" : blocked || "Start periodic ISO-TP transfers";
+            periodicToggle.disabled = updatingPeriodic || (!running && !resumePeriodic && (pending || !!blocked));
+            periodicToggle.title = running ? "Stop periodic ISO-TP transfers" : resumePeriodic ? "Cancel armed periodic ISO-TP transfers" : blocked || "Start periodic ISO-TP transfers";
             remove.disabled = pending || updatingPeriodic;
             if (isFailure(outcome)) status.dataset.state = "error";
             else if (running) status.dataset.state = "transmitting";
             else delete status.dataset.state;
-            const message = feedbackText(outcome) || blocked;
+            const message = resumePeriodic ? `${blocked || "Waiting to resume periodic transfers."} · armed` : feedbackText(outcome) || blocked;
             if (status.textContent !== message) status.textContent = message;
         }
 
@@ -356,7 +363,7 @@ export function setupIsoTp(
             }
         }
 
-        async function startPeriodic() {
+        async function doStartPeriodic() {
             const channel = channels().find(item => item.id === settings.channel);
             if (pending || periodicId !== undefined || updatingPeriodic || !channel || blockedReason(channel)) return;
             if (!period.reportValidity() || !transferFields.every(input => input.reportValidity())) return;
@@ -372,6 +379,7 @@ export function setupIsoTp(
                     return;
                 }
                 periodicId = id;
+                resumePeriodic = false;
                 outcome = { status: "periodic" };
                 void watchPeriodic(id);
             } catch (error) {
@@ -382,9 +390,14 @@ export function setupIsoTp(
             }
         }
 
-        async function stopPeriodic() {
+        function startPeriodic() {
+            return periodicOperation = doStartPeriodic();
+        }
+
+        async function doStopPeriodic(preserveArmed = false) {
+            if (!preserveArmed) resumePeriodic = false;
             const id = periodicId;
-            if (id === undefined || updatingPeriodic) return;
+            if (id === undefined || updatingPeriodic) { renderTransfer(); return; }
             updatingPeriodic = true;
             renderTransfer();
             try {
@@ -399,8 +412,26 @@ export function setupIsoTp(
             }
         }
 
+        function stopPeriodic(preserveArmed = false) {
+            return periodicOperation = doStopPeriodic(preserveArmed);
+        }
+
+        async function pause() {
+            await periodicOperation;
+            if (periodicId === undefined) return;
+            resumePeriodic = true;
+            await stopPeriodic(true);
+            if (periodicId !== undefined) throw new Error("Could not suspend periodic ISO-TP transfers");
+        }
+
+        async function resume() {
+            if (periodicId !== undefined) { resumePeriodic = false; renderTransfer(); }
+            else if (resumePeriodic) await startPeriodic();
+        }
+
         periodicToggle.addEventListener("click", () => {
-            if (periodicId === undefined) void startPeriodic();
+            if (resumePeriodic) void stopPeriodic();
+            else if (periodicId === undefined) void startPeriodic();
             else void stopPeriodic();
         });
 
@@ -438,13 +469,19 @@ export function setupIsoTp(
             openMenu(rect.left, rect.bottom, trigger);
         });
 
-        rows.set(row, { settings, refresh, quickSend, periodicActive: () => periodicId !== undefined });
+        rows.set(row, { settings, refresh, quickSend, periodicActive: () => periodicId !== undefined, pause, resume });
         container.appendChild(row);
         refresh();
         return row;
     }
 
     getIsoTpSettings = () => Array.from(rows.values(), ({ settings }) => ({ ...settings }));
+    const channelRows = (handle: number) => {
+        const id = channels().find(channel => channel.handle === handle)?.id;
+        return Array.from(rows.values()).filter(row => row.settings.channel === id);
+    };
+    pauseIsoTpChannel = async handle => { await Promise.all(channelRows(handle).map(row => row.pause())); };
+    resumeIsoTpChannel = async handle => { await Promise.all(channelRows(handle).map(row => row.resume())); };
     getIsoTpQuickSend = () => {
         const available = new Map(channels().map(channel => [channel.id, channel]));
         return Array.from(rows.values(), ({ settings, quickSend }) => quickSend(available.get(settings.channel)));

@@ -121,6 +121,13 @@ pub struct ChannelConfig {
     /// Disable sending locally and request silent mode on supported hardware.
     #[serde(default, skip_serializing_if = "is_false")]
     pub listen_only: bool,
+    /// Whether this channel participates in live capture. Older projects enable all channels.
+    #[serde(default = "default_channel_enabled")]
+    pub enabled: bool,
+}
+
+fn default_channel_enabled() -> bool {
+    true
 }
 
 fn default_bitrate() -> Option<u32> {
@@ -550,6 +557,21 @@ mod tests {
         assert_eq!(reopened.simulate_raw_frames[0].name.as_deref(), Some("Wake up"));
         assert_eq!(reopened.simulate_raw_frames[1].name, None);
         assert_eq!(serde_json::to_value(&reopened).unwrap(), serde_json::to_value(&project).unwrap());
+    }
+
+    #[test]
+    fn channel_enabled_defaults_true_and_round_trips_disabled() {
+        let legacy: ChannelConfig = serde_json::from_value(serde_json::json!({"name": "can0"})).unwrap();
+        assert!(legacy.enabled);
+        let project: Project = serde_json::from_value(serde_json::json!({
+            "version": PROJECT_VERSION, "channels": [{"name": "can0", "enabled": false}, {"name": "can1"}], "plot_panes": []
+        })).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("disabled.canvaz");
+        project.save(path.to_str().unwrap()).unwrap();
+        let loaded = Project::load(path.to_str().unwrap()).unwrap();
+        assert!(!loaded.channels[0].enabled);
+        assert!(loaded.channels[1].enabled);
     }
 
     #[test]

@@ -477,7 +477,7 @@ try {
         await page.setViewportSize({ width, height });
         const channelActionsFit = await page.locator(".channel-item").evaluate(row => {
             const rowRight = row.getBoundingClientRect().right;
-            return [".ch-name", ".btn-edit-ch", ".btn-close-ch"].every(selector => {
+            return [".ch-name", ".btn-edit-ch", ".btn-toggle-ch"].every(selector => {
                 const { width, right } = row.querySelector(selector).getBoundingClientRect();
                 return width > 0 && right <= rowRight;
             });

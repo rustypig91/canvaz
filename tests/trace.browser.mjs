@@ -143,6 +143,16 @@ try {
     await page.getByRole("button", { name: "Stop", exact: true }).waitFor();
     await page.evaluate(() => window.addFrames(9998));
     await waitForFrame(9998);
+    const retainedFrame = await frame(9998).innerText();
+    await page.getByRole("switch", { name: "Disable vcan0", exact: true }).click();
+    await page.waitForFunction(() => document.querySelector(".btn-toggle-ch").getAttribute("aria-disabled") === "false");
+    assert.equal(await frame(9998).innerText(), retainedFrame, "Disable retains the captured Trace row");
+    assert.equal(await run.textContent(), "Stop");
+    const enableChannel = page.getByRole("switch", { name: "Enable vcan0", exact: true });
+    assert.equal(await enableChannel.evaluate(button => button === document.activeElement), true, "The switch retains keyboard focus after disabling");
+    await enableChannel.press("Space");
+    await page.waitForFunction(() => document.querySelector(".btn-toggle-ch").getAttribute("aria-disabled") === "false");
+    assert.equal(await frame(9998).innerText(), retainedFrame, "Enable resumes capture without clearing Trace");
     const latestPointer = await pointerOnFormat(9998);
     const latestHover = await rowAtPointer(latestPointer);
     assert.equal(latestHover.sequence, 9998);

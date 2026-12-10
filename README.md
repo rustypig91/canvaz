@@ -17,6 +17,7 @@ Store builds use [separate settings and session data](docs/store-data.md).
 - **Project files** — save and restore your channel, plot, and simulator configuration (`.canvaz`)
 - **Session restore** — last working state is restored automatically on startup
 - **Offline channels** — missing interfaces appear red (disconnected), while DBC browsing, plots, and simulator configuration remain editable. Click *Start* to rescan and run available channels; channels that cannot start report an error without blocking the others. Use *Reload backends* to refresh their status.
+- **Enable/disable channels** — use each channel’s switch or right-click menu to suspend its capture and transmissions without removing its settings or captured data. Other channels keep running. Periodic transmissions stay armed and resume when the channel is enabled again; use **Disarm** to cancel them. The enabled state is saved in the project. To remove a channel, select it and use **−** beside **+**, then confirm removal.
 - **System resources** — built-in dialog showing the app's CPU and memory usage
 
 ## Appearance

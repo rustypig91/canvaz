@@ -1878,6 +1878,28 @@ label:has(> input:is([type="checkbox"], [type="radio"]):focus-visible) {
   cursor: pointer;
 }
 #channel-list { container-type: inline-size; }
+.channel-disabled .ch-name, .channel-disabled .ch-dbc { color: var(--text-muted); }
+.btn-toggle-ch {
+  flex-shrink: 0;
+  width: 28px;
+  height: 16px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg3);
+  cursor: pointer;
+}
+.btn-toggle-ch::before {
+  content: "";
+  display: block;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--text-muted);
+}
+.btn-toggle-ch[aria-checked="true"] { background: var(--accent-fill); border-color: var(--accent-fill); }
+.btn-toggle-ch[aria-checked="true"]::before { transform: translateX(12px); background: white; }
+.btn-toggle-ch:disabled, .btn-toggle-ch[aria-disabled="true"] { opacity: 0.55; cursor: default; }
 .channel-item .ch-name { min-width: 3ch; }
 .channel-item .ch-baud { min-width: 0; flex-shrink: 1; overflow-wrap: anywhere; }
 @container (max-width: 260px) {
