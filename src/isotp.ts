@@ -64,6 +64,16 @@ export function setupTxDlSelect(select: HTMLSelectElement) {
     };
 }
 
+export function setupBrsCheckbox(checkbox: HTMLInputElement) {
+    let fdBrs = checkbox.checked;
+    checkbox.addEventListener("input", () => { fdBrs = checkbox.checked; });
+    return (fd: boolean, locked: boolean, configured?: boolean) => {
+        if (configured !== undefined) fdBrs = configured;
+        checkbox.checked = fd && fdBrs;
+        checkbox.disabled = !fd || locked;
+    };
+}
+
 function feedbackText(feedback?: Feedback) {
     if (!feedback) return "";
     return feedback.detail ? `${labels[feedback.status]} · ${feedback.detail}` : labels[feedback.status];
@@ -149,7 +159,7 @@ export function setupIsoTp(
         const status = row.querySelector<HTMLElement>(".sim-state")!;
         const textFields = ["tx_id", "tx_width", "rx_id", "rx_width", "format", "padding", "payload"] as const;
         const transferFields = [picker, ...textFields.map(key => field(key)), timeout, txDl];
-        const periodicFields = [...transferFields, period, brs];
+        const periodicFields = [...transferFields, period];
         let active: Send | undefined;
         let cancelling = false;
         let pending = false;
@@ -164,6 +174,7 @@ export function setupIsoTp(
         name.value = settings.name ?? "";
         for (const key of textFields) field(key).value = settings[key];
         brs.checked = settings.brs;
+        const syncBrs = setupBrsCheckbox(brs);
         syncTxDl(settings.format === "fd", settings.tx_dl);
         timeout.value = String(settings.timeout_ms);
         period.value = String(settings.period_ms ?? defaultPeriodMs);
@@ -206,7 +217,8 @@ export function setupIsoTp(
             const locked = running || resumePeriodic || updatingPeriodic;
             const fd = settings.format === "fd";
             for (const input of periodicFields) input.disabled = locked;
-            brs.disabled ||= !fd;
+            syncBrs(fd, locked);
+            settings.brs = brs.checked;
             txDl.disabled ||= !fd;
             action.toggleAttribute("data-cancel-action", !!active);
             action.title = active ? "Cancel the current ISO-TP transfer" : blocked || "Send one ISO-TP message";
@@ -291,7 +303,6 @@ export function setupIsoTp(
             settings.channel = picker.value;
             settings.name = name.value.trim() || undefined;
             for (const key of textFields) settings[key] = field(key).value;
-            settings.brs = brs.checked;
             const fd = settings.format === "fd";
             syncTxDl(fd);
             settings.tx_dl = fd ? Number(txDl.value) : undefined;

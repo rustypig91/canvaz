@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { maxPayload, parseBytes, parseHex } from "./can-hex";
-import { setupTxDlSelect } from "./isotp";
+import { setupBrsCheckbox, setupTxDlSelect } from "./isotp";
 import { viewElement, viewTabButton } from "./tabs";
 
 type LinkFormat = "classical" | "fd";
@@ -175,7 +175,9 @@ export async function setupDiagnostics(
     const table = el<HTMLTableSectionElement>("uds-history");
     const targetForm = el<HTMLFormElement>("uds-target-form");
     const targetDialog = el<HTMLDialogElement>("uds-target-dialog");
+    const brs = el<HTMLInputElement>("uds-brs");
     const txDl = el<HTMLSelectElement>("uds-tx-dl");
+    const syncBrs = setupBrsCheckbox(brs);
     const syncTxDl = setupTxDlSelect(txDl);
     const requestDialog = el<HTMLDialogElement>("uds-request-dialog");
     const requestForm = el<HTMLFormElement>("uds-request-form");
@@ -188,10 +190,10 @@ export async function setupDiagnostics(
             if (idToHandle(saved.channel) === undefined) liveIds.delete(saved);
         }
     };
-    const syncLinkFormat = (configuredTxDl?: number) => {
+    const syncLinkFormat = (configured?: Pick<TargetConfig, "brs" | "tx_dl">) => {
         const fd = value("uds-format") === "fd";
-        el("uds-brs-field").hidden = !fd;
-        syncTxDl(fd, configuredTxDl);
+        syncBrs(fd, false, configured?.brs);
+        syncTxDl(fd, configured ? configured.tx_dl ?? 64 : undefined);
         txDl.disabled = !fd;
     };
     const setEditing = (id: number | null) => {
@@ -203,7 +205,7 @@ export async function setupDiagnostics(
         editingSaved = null;
         setEditing(null);
         targetForm.reset();
-        syncLinkFormat(64);
+        syncLinkFormat({ brs: false });
         el<HTMLDetailsElement>("uds-timing").open = false;
         setText("uds-target-error", "");
     };
@@ -321,8 +323,7 @@ export async function setupDiagnostics(
             "uds-p2": config.timing.p2_ms, "uds-p2-star": config.timing.p2_star_ms, "uds-n-cr": config.timing.n_cr_ms,
             "uds-overall": config.timing.overall_ms, "uds-padding": config.timing.padding === null ? "" : hex(config.timing.padding),
         })) field(id).value = String(input);
-        el<HTMLInputElement>("uds-brs").checked = config.brs;
-        syncLinkFormat(config.tx_dl ?? 64);
+        syncLinkFormat(config);
         setText("uds-target-error", "");
         targetDialog.showModal();
         el("uds-name").focus();
@@ -613,7 +614,7 @@ export async function setupDiagnostics(
             const config: TargetConfig = {
                 name: value("uds-name"), channel: Number(value("uds-channel")), request: draftEndpoint("request"),
                 response: draftEndpoint("response"), format,
-                brs: format === "fd" && el<HTMLInputElement>("uds-brs").checked,
+                brs: format === "fd" && brs.checked,
                 tx_dl: format === "fd" ? Number(value("uds-tx-dl")) : undefined,
                 timing: {
                     p2_ms: Number(value("uds-p2")), p2_star_ms: Number(value("uds-p2-star")),
