@@ -65,6 +65,10 @@ const labels: Record<string, string> = {
     waiting_flow_control: "Waiting for ECU Flow Control", sent: "Sent",
 };
 const el = <T extends HTMLElement = HTMLElement>(id: string) => viewElement(id) as T;
+const setText = (id: string, text: string) => {
+    const element = viewElement(id);
+    if (element) element.textContent = text;
+};
 const field = (id: string) => el<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(id);
 const value = (id: string) => field(id).value;
 const hex = (n: number, width = 2) => n.toString(16).toUpperCase().padStart(width, "0");
@@ -181,7 +185,7 @@ export async function setupDiagnostics(
     const syncLinkFormat = () => { el("uds-brs-field").hidden = value("uds-format") !== "fd"; };
     const setEditing = (id: number | null) => {
         editing = id;
-        el("uds-target-heading").textContent = editingSaved ? "Edit UDS target" : "Add UDS target";
+        setText("uds-target-heading", editingSaved ? "Edit UDS target" : "Add UDS target");
     };
     const resetDraft = () => {
         ++draftGeneration;
@@ -190,12 +194,12 @@ export async function setupDiagnostics(
         targetForm.reset();
         syncLinkFormat();
         el<HTMLDetailsElement>("uds-timing").open = false;
-        el("uds-target-error").textContent = "";
+        setText("uds-target-error", "");
     };
     clearTraceSourceFrames = () => {
         ++traceSelection;
         el("trace-uds-source").hidden = true;
-        el("trace-uds-status").textContent = "";
+        setText("trace-uds-status", "");
         el("trace-uds-rows").replaceChildren();
     };
 
@@ -218,9 +222,9 @@ export async function setupDiagnostics(
         resetDraft();
         el<HTMLFormElement>("uds-read-form").reset();
         renderReadService("did");
-        el("uds-target-error").textContent = "";
-        el("uds-settings-error").textContent = "";
-        el("uds-read-error").textContent = "";
+        setText("uds-target-error", "");
+        setText("uds-settings-error", "");
+        setText("uds-read-error", "");
         for (const filter of filters) field(`uds-filter-${filter}`).value = "";
         clearTraceSourceFrames();
         render();
@@ -280,7 +284,7 @@ export async function setupDiagnostics(
                 const id = await invoke<number>("uds_save_target", { id: null, config: { ...saved, channel } });
                 if (generation === projectGeneration) liveIds.set(saved, id);
             } catch (error) {
-                if (generation === projectGeneration) el("uds-settings-error").textContent = `${saved.name} · ${error}`;
+                if (generation === projectGeneration) setText("uds-settings-error", `${saved.name} · ${error}`);
             } finally {
                 restoring.delete(saved);
             }
@@ -307,7 +311,7 @@ export async function setupDiagnostics(
         })) field(id).value = String(input);
         el<HTMLInputElement>("uds-brs").checked = config.brs;
         syncLinkFormat();
-        el("uds-target-error").textContent = "";
+        setText("uds-target-error", "");
         targetDialog.showModal();
         el("uds-name").focus();
     }
@@ -326,10 +330,10 @@ export async function setupDiagnostics(
         el<HTMLButtonElement>("uds-edit-target").disabled = !selected || updating;
         el<HTMLButtonElement>("uds-remove-target").disabled = !selected || updating;
         el<HTMLButtonElement>("uds-save-target").disabled = saving;
-        el("uds-target-status").textContent = selected
+        setText("uds-target-status", selected
             ? `${idLabel(selected.request)} → ${idLabel(selected.response)} · ${formatLabel(selected.format)} · ${
                 !target?.live ? "Waiting for a compatible live channel" : target.seen ? "Observing traffic" : "Waiting for traffic on these IDs"
-            }` : "";
+            }` : "");
     }
 
     async function showInTrace(message: Message) {
@@ -337,18 +341,18 @@ export async function setupDiagnostics(
         viewTabButton("trace").click();
         el("trace-uds-source").hidden = false;
         el("trace-uds-heading").focus();
-        el("trace-uds-status").textContent = "Looking up captured frames…";
+        setText("trace-uds-status", "Looking up captured frames…");
         const rows = el<HTMLTableSectionElement>("trace-uds-rows");
         rows.replaceChildren();
         try {
             const frames = await invoke<SourceFrame[]>("uds_trace_frames", { channel: message.channel, sequences: message.sequences });
             if (traceSelection !== selection) return;
             const expired = message.sequences.length - frames.length;
-            el("trace-uds-status").textContent = [
+            setText("trace-uds-status", [
                 message.channel_name,
                 frames.length ? `${frames.length} retained` : "",
                 expired ? `${expired} expired from Trace` : "",
-            ].filter(Boolean).join(" · ");
+            ].filter(Boolean).join(" · "));
             for (const frame of frames) {
                 const row = rows.insertRow();
                 row.dataset.sequence = String(frame.sequence);
@@ -360,7 +364,7 @@ export async function setupDiagnostics(
                 cell(row, bytes(frame.data), "uds-bytes");
             }
         } catch (error) {
-            if (traceSelection === selection) el("trace-uds-status").textContent = String(error);
+            if (traceSelection === selection) setText("trace-uds-status", String(error));
         }
     }
 
@@ -432,7 +436,7 @@ export async function setupDiagnostics(
             else if (!target.can_read) eligibility = "This channel is listen-only.";
             else if (target.busy && (!result || result.done || result.target !== id)) eligibility = "This channel or endpoint pair is busy.";
         } else if (selected) eligibility = "Assign a CAN channel to this target.";
-        el("uds-read-eligibility").textContent = eligibility;
+        setText("uds-read-eligibility", eligibility);
         el<HTMLButtonElement>("uds-send").disabled = !target || !!eligibility || target.busy || sending;
         const cancel = el<HTMLButtonElement>("uds-cancel-read");
         cancel.hidden = !result || result.done;
@@ -497,7 +501,7 @@ export async function setupDiagnostics(
             snapshot = next;
             render();
         } catch (error) {
-            if (generation === projectGeneration) el("uds-settings-error").textContent = String(error);
+            if (generation === projectGeneration) setText("uds-settings-error", String(error));
         }
     }
 
@@ -511,12 +515,12 @@ export async function setupDiagnostics(
 
     async function runAction(statusId: string, action: (generation: number) => Promise<void>) {
         const generation = projectGeneration;
-        el(statusId).textContent = "";
+        setText(statusId, "");
         try {
             await action(generation);
             if (generation === projectGeneration) await refresh();
         } catch (error) {
-            if (generation === projectGeneration) el(statusId).textContent = String(error);
+            if (generation === projectGeneration) setText(statusId, String(error));
         }
     }
 
@@ -680,11 +684,11 @@ export async function setupDiagnostics(
     }
 
     function editRequest(action: () => void) {
-        el("uds-request-error").textContent = "";
+        setText("uds-request-error", "");
         try {
             action();
         } catch (error) {
-            el("uds-request-error").textContent = (error as Error).message;
+            setText("uds-request-error", (error as Error).message);
         }
     }
 
@@ -693,8 +697,8 @@ export async function setupDiagnostics(
         const draft = template?.draft ?? unnamedDraft;
         applyDraft(draft);
         field("uds-template-name").value = template?.name ?? "";
-        el("uds-request-heading").textContent = template ? "Edit custom request" : "Add custom request";
-        el("uds-request-error").textContent = "";
+        setText("uds-request-heading", template ? "Edit custom request" : "Add custom request");
+        setText("uds-request-error", "");
         el<HTMLDetailsElement>("uds-request-builder").open = false;
         renderCustom();
         requestDialog.showModal();
@@ -752,7 +756,7 @@ export async function setupDiagnostics(
             }
             requestDialog.close();
             editingRequest = null;
-            el("uds-read-error").textContent = "";
+            setText("uds-read-error", "");
             renderReadService(`template:${name}`);
             el("uds-read-service").focus();
             settingsChanged();
@@ -767,7 +771,7 @@ export async function setupDiagnostics(
         settingsChanged();
     });
     el("uds-read-service").addEventListener("change", () => {
-        el("uds-read-error").textContent = "";
+        setText("uds-read-error", "");
         renderReadService();
         settingsChanged();
     });
