@@ -46,6 +46,9 @@ try {
             return popup;
         };
         const start = Date.now() - 15000;
+        const historyFrame = frame => ({
+            ...frame, signals: frame.signals.length ? [{ name: "Speed", value: frame.signals[0], raw: frame.signals[1] }] : [],
+        });
         window.addFrames = (count, { id: forcedCanId, value: forcedValue } = {}) => {
             const batch = Array.from({ length: count }, () => {
                 sequence++;
@@ -106,9 +109,26 @@ try {
                     case "get_last_frame_sequence": return sequence;
                     case "get_frames":
                         window.traceHistoryLoads++;
-                        return history.slice(-args.limit).map(frame => ({
-                            ...frame, signals: frame.signals.length ? [{ name: "Speed", value: frame.signals[0], raw: frame.signals[1] }] : [],
-                        }));
+                        return history.slice(-args.limit).map(historyFrame);
+                    case "trace_history_page": {
+                        const { first_sequence, before_sequence, limit, filter } = args.query;
+                        const candidates = history.filter(frame => frame.sequence >= first_sequence
+                            && (before_sequence == null || frame.sequence < before_sequence)).reverse();
+                        const frames = [];
+                        let scanned = 0;
+                        while (scanned < Math.min(candidates.length, 64) && frames.length < limit) {
+                            const frame = candidates[scanned++];
+                            if (!filter.can_ids || filter.can_ids.includes(frame.can_id)) frames.push(historyFrame(frame));
+                        }
+                        if (window.holdMatchingHistory && filter.can_ids?.includes(288)) {
+                            window.holdMatchingHistory = false;
+                            await new Promise(resolve => { window.releaseMatchingHistory = resolve; });
+                        }
+                        return {
+                            frames, latest_sequence: candidates[0]?.sequence ?? null,
+                            next_before_sequence: scanned < candidates.length ? candidates[scanned - 1].sequence : null,
+                        };
+                    }
                     case "get_logs": case "get_signal_history": case "get_bus_stats": return [];
                     case "uds_snapshot": return { targets: [], history: [], history_pairings: [], reads: [], settled_read_ids: [] };
                     default: return null;
@@ -1036,6 +1056,52 @@ try {
         const saved = JSON.parse(sessionStorage.getItem("/mock/last-session.canvaz"));
         return saved?.simulate_raw_frames.every(frame => frame.name !== "Conversion check");
     });
+
+    await page.getByRole("tab", { name: "Trace", exact: true }).click();
+    await page.getByRole("button", { name: "All frames", exact: true }).click();
+    await page.locator("#btn-clear-trace").click();
+    await page.getByText("Waiting for traffic", { exact: true }).waitFor();
+    await maxRows.fill("100");
+    await maxRows.press("Tab");
+    const oldMatch = await page.evaluate(() => window.addFrames(1, { id: 288 }));
+    const newestNonMatch = await page.evaluate(() => window.addFrames(140, { id: 289 }));
+    await waitForFrame(newestNonMatch);
+    await scrollTo(1);
+    await waitForFrame(newestNonMatch - 99);
+    assert.equal(await frame(oldMatch).count(), 0, "the older match is outside the unfiltered limit");
+    await scrollTo(0);
+    await page.evaluate(() => { window.holdMatchingHistory = true; });
+    await page.locator('th[data-col="canId"] .trace-filter-button').click();
+    await page.getByRole("button", { name: "None", exact: true }).click();
+    await page.getByRole("checkbox", { name: "120h", exact: true }).check();
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => window.releaseMatchingHistory !== undefined);
+    await page.getByText("Searching retained frames", { exact: true }).waitFor();
+    const liveMatch = await page.evaluate(() => window.addFrames(1, { id: 288 }));
+    await waitForFrame(liveMatch);
+    await page.evaluate(() => window.releaseMatchingHistory());
+    await waitForFrame(oldMatch);
+    await page.evaluate(() => window.addFrames(140, { id: 289 }));
+    await settle();
+    assert.deepEqual(await frames.evaluateAll(rows => rows.map(row => Number(row.dataset.sequence))), [liveMatch, oldMatch]);
+    const newestMatch = await page.evaluate(() => window.addFrames(110, { id: 288 }));
+    await waitForFrame(newestMatch);
+    await scrollTo(1);
+    await waitForFrame(newestMatch - 99);
+    assert.equal(await frames.last().getAttribute("data-sequence"), String(newestMatch - 99));
+    assert.equal(await frame(oldMatch).count(), 0, "only new matches consume the row budget");
+    await page.evaluate(() => window.addFrames(140, { id: 289 }));
+    await run.click();
+    await run.getByText("Start", { exact: true }).waitFor();
+    await page.getByRole("tab", { name: "Transmit", exact: true }).click();
+    await page.getByRole("tab", { name: "Trace", exact: true }).click();
+    await scrollTo(0);
+    await waitForFrame(newestMatch);
+    await run.click();
+    await run.getByText("Stop", { exact: true }).waitFor();
+    const matchAfterRestart = await page.evaluate(() => window.addFrames(1, { id: 288 }));
+    await waitForFrame(matchAfterRestart);
+    assert.deepEqual(await frames.evaluateAll(rows => rows.map(row => Number(row.dataset.sequence))), [matchAfterRestart]);
 
     assert.deepEqual(errors, []);
     console.log("Quick Send, drag feedback, split resizing, context-menu detach, detached view state, and layout reset passed.");

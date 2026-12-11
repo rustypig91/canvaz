@@ -27,6 +27,7 @@ function harness(names, globals = {}) {
         lastTraceSequence: 0, clearedTraceSequence: 0, pendingTraceClear: null, viewPaused: false, signalLastSequences: new Map(),
         appStartTime: 0, stoppedPlotWindowEnd: 0, plotPanes: [], tracePlots: new Map(), tracePlotPause: null,
         traceMode: "overwrite", tipTarget: null, traceEntryVisible: () => true, queueAppendTraceRender() {},
+        traceLocalBuffer: [], traceHistorySearchGeneration: null, traceHistoryFilter: () => null, refreshAppendTrace() {},
         setupAppendTraceViewport() {}, resetAppendTraceViewport() {}, setupTraceFrameHover() {}, updateQuickSend() {},
         simSendFeedback: new Map(), applyUdsSettings: async () => {}, restoreUdsTargets: async () => {},
         applyIsoTpSettings() {}, disarmIsoTpSchedules() {}, remapIsoTpChannel() {}, getIsoTpSettings: () => undefined, ...globals,
@@ -1179,6 +1180,37 @@ test("Trace history keeps exact cycle times when a same-ID frame arrives after t
     assert.deepEqual(Array.from(ctx.traceLocalBuffer, frame => [frame.sequence, frame.cycleTimeMs]), [
         [4, 14], [3, 6], [2, 10], [1, null],
     ]);
+});
+
+test("A superseded Trace filter search cannot restore rows or schedule another history page", async () => {
+    const previousPage = deferred();
+    const frame = (sequence, canId) => ({
+        sequence, can_id: canId, channel_handle: 1, direction: "rx",
+        timestamp_ms: 100, dlc: 1, data: [sequence], signals: [],
+    });
+    const calls = [];
+    const ctx = harness(["loadTraceFrames", "searchTraceHistory"], {
+        firstCaptureFrameSequence: 4, clearedTraceSequence: 5, startupFirstFrameSequence: 20,
+        traceLoadGeneration: 0, traceMaxRows: 2, channels: new Map(),
+        traceSeenChannels: new Set(), traceSeenCanIds: new Set(), traceSeenMsgNames: new Set(),
+        traceSeenNoJ1939: false,
+        dbcMessageFor: () => null, interleaveFrameSignals: () => [], updateTraceEmptyState() {},
+        traceHistoryFilter: () => ({ can_ids: [1] }),
+        invoke(command, { query }) {
+            assert.equal(command, "trace_history_page");
+            calls.push([query.first_sequence, query.before_sequence, query.filter.can_ids[0]]);
+            return query.filter.can_ids[0] === 1 ? previousPage.promise
+                : Promise.resolve({ frames: [frame(11, 2)], latest_sequence: 12, next_before_sequence: null });
+        },
+    });
+    const previous = ctx.loadTraceFrames();
+    ctx.traceHistoryFilter = () => ({ can_ids: [2] });
+    assert.equal(await ctx.loadTraceFrames(), true);
+    previousPage.resolve({ frames: [frame(15, 1)], latest_sequence: 15, next_before_sequence: 15 });
+    assert.equal(await previous, false);
+    assert.deepEqual(calls, [[6, 20, 1], [6, 20, 2]]);
+    assert.deepEqual(Array.from(ctx.traceLocalBuffer, entry => entry.sequence), [11]);
+    assert.equal(ctx.lastTraceSequence, 12);
 });
 
 test("Append Trace retains paused frames after backend history expires", async () => {

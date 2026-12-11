@@ -2,6 +2,8 @@
 mod demo;
 mod recording;
 mod diagnostics;
+mod trace_history;
+pub(crate) use trace_history::{TraceHistoryPage, TraceHistoryQuery};
 pub(crate) use diagnostics::TraceSourceFrame;
 pub use recording::RecordingStatus;
 
@@ -230,6 +232,39 @@ struct StoredFrame {
     signals: Vec<StoredSignal>,
 }
 
+impl StoredFrame {
+    fn to_frame_info(&self, handle: u32) -> FrameInfo {
+        FrameInfo {
+            sequence: self.sequence,
+            channel_handle: handle,
+            can_id: self.can_id,
+            is_extended: self.is_extended,
+            metadata: self.metadata,
+            dlc: self.data.len() as u16,
+            j1939: self.j1939,
+            reassembled: self.reassembled,
+            error: self.error.clone(),
+            data: self.data.clone(),
+            timestamp_ms: self.timestamp_ms,
+            cycle_time_ms: self.cycle_time_ms,
+            direction: self.direction,
+            message_name: self.message_name.clone(),
+            dbc_message_id: self.dbc_msg_id,
+            dbc_revision: self.dbc_revision,
+            signals: self
+                .signals
+                .iter()
+                .map(|s| FrameSignal {
+                    name: s.name.clone(),
+                    value: s.value,
+                    raw: s.raw,
+                    unit: s.unit.clone(),
+                })
+                .collect(),
+        }
+    }
+}
+
 // ── Per-channel data ──────────────────────────────────────────────────────────
 
 /// Cumulative traffic counters plus the latest backend status report. Reset
@@ -375,34 +410,7 @@ impl ChannelData {
         self.frames
             .iter()
             .skip(skip)
-            .map(|f| FrameInfo {
-                sequence: f.sequence,
-                channel_handle: handle,
-                can_id: f.can_id,
-                is_extended: f.is_extended,
-                metadata: f.metadata,
-                dlc: f.data.len() as u16,
-                j1939: f.j1939,
-                reassembled: f.reassembled,
-                error: f.error.clone(),
-                data: f.data.clone(),
-                timestamp_ms: f.timestamp_ms,
-                cycle_time_ms: f.cycle_time_ms,
-                direction: f.direction,
-                message_name: f.message_name.clone(),
-                dbc_message_id: f.dbc_msg_id,
-                dbc_revision: f.dbc_revision,
-                signals: f
-                    .signals
-                    .iter()
-                    .map(|s| FrameSignal {
-                        name: s.name.clone(),
-                        value: s.value,
-                        raw: s.raw,
-                        unit: s.unit.clone(),
-                    })
-                    .collect(),
-            })
+            .map(|frame| frame.to_frame_info(handle))
             .collect()
     }
 

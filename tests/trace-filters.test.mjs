@@ -6,7 +6,7 @@ import vm from "node:vm";
 import ts from "typescript";
 
 const source = ts.createSourceFile("main.ts", readFileSync(new URL("../src/main.ts", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
-const names = ["traceFilterCriteria", "clearAllFilters", "parseByte", "setupTraceHeaders", "traceRowVisible", "traceFormatLabel", "restoreTraceFilters", "buildProject"];
+const names = ["traceFilterCriteria", "traceHistoryFilter", "clearAllFilters", "parseByte", "setupTraceHeaders", "traceRowVisible", "traceFormatLabel", "restoreTraceFilters", "buildProject"];
 const code = ts.transpileModule(source.statements.filter(n => ts.isFunctionDeclaration(n) && names.includes(n.name?.text)).map(n => n.getText(source)).join("\n"), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
 function harness() {
     const context = vm.createContext({
@@ -17,7 +17,7 @@ function harness() {
         traceFilterBroadcast: null, traceFilterDlcMin: null, traceFilterDlcMax: null,
         traceFilterCycleMin: null, traceFilterCycleMax: null, traceFilterData: Array(64).fill(null),
         channelName: h => `Channel ${h}`, fmtId: n => n.toString(16), fmtPgn: String, fmtJ1939Addr: n => n.toString(16),
-        syncFilteredHeaders() {}, applyTraceFilter() {},
+        syncFilteredHeaders() {}, applyTraceFilter() {}, refreshAppendTrace() {}, viewPaused: false,
         getUdsSettings: () => undefined,
         getIsoTpSettings: () => undefined,
         document: { getElementById: () => null },
@@ -57,6 +57,23 @@ test("clear all removes every criterion and preserves byte count", () => {
     h.clearAllFilters();
     assert.equal(h.traceFilterCriteria().length, 0);
     assert.equal(h.traceFilterData.length, 64);
+});
+
+test("History backfill sends only enabled criteria, including zero and empty selections", () => {
+    const h = harness();
+    h.traceFilterCanIds = new Set([0x123]);
+    h.traceFilterFormats = new Set();
+    h.traceFilterBroadcast = false;
+    h.traceFilterDlcMin = 0;
+    h.traceFilterData[0] = 0;
+    h.traceFilterData[63] = 255;
+    h.traceDisabledFilters.add("canId");
+    h.traceDisabledFilters.add("data-0");
+    assert.deepEqual(JSON.parse(JSON.stringify(h.traceHistoryFilter())), {
+        formats: [], broadcast: false, dlc_min: 0, data: [[63, 255]],
+    });
+    h.traceFiltersBypassed = true;
+    assert.equal(h.traceHistoryFilter(), null);
 });
 
 test("data byte filters distinguish decimal and hexadecimal and reject partial values", () => {
@@ -162,6 +179,7 @@ for (const mode of ["append", "overwrite"]) {
             traceAppendVisible: [], traceAppendOffsets: [0], traceAppendExpanded: new Map(),
             updateTraceAppendOffsets() {},
             renderAppendTraceViewport() { tbody.rows = Array.from(h.traceAppendVisible, entry => rows[entries.indexOf(entry)]); },
+            refreshAppendTrace() { h.traceLocalBuffer = entries.filter(h.traceEntryVisible); },
             document: { getElementById: id => id === "trace-container" ? { scrollTop: 0 } : tbody },
             scheduleAutoSave() {}, updateTraceEmptyState() {},
             traceFilterFormats: new Set(["FD · BRS", "J1939 TP"]), traceFilterDir: new Set(["rx"]),

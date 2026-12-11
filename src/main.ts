@@ -5375,6 +5375,7 @@ async function finishStartingCapture(reportMissing: boolean) {
     clearTrace();
     if (initialFrames.length > 0) onCanFrameBatch(initialFrames);
     if (startupEarlierFrames.size > 0) {
+        if (traceMode === "append") void refreshAppendTrace();
         // The Trace row limit can drop startup frames that existing plots still need.
         const overflowChannels = new Set([...startupEarlierFrames.values()].map(frame => frame.channel_handle));
         await Promise.all(plotPanes.map(async pane => {
@@ -6602,7 +6603,12 @@ function updateTraceEmptyState() {
         return error ? [`${ch.config.display_name || ch.info.name}: ${error}`] : [];
     }).concat(ghostChannels.filter(g => g.config.enabled !== false).map(g => `${g.config.display_name || g.config.name}: ${g.error}`));
     let title: string, description: string, action = "", target = "";
-    if ((rows.length > 0 || traceLocalBuffer.length > 0) && !traceFiltersBypassed && !viewPaused
+    const hasCapturedFrames = lastTraceSequence >= firstCaptureFrameSequence && lastTraceSequence > clearedTraceSequence;
+    if (traceMode === "append" && traceHistorySearchGeneration !== null && !viewPaused) {
+        title = "Searching retained frames";
+        description = "Trace is looking for frames that match the current filters.";
+    } else if ((rows.length > 0 || traceLocalBuffer.length > 0 || (traceMode === "append" && hasCapturedFrames))
+        && !traceFiltersBypassed && !viewPaused
         && traceFilterCriteria().some(criterion => !traceDisabledFilters.has(criterion.key))) {
         title = "All frames are hidden by filters";
         description = "Turn off filters to see captured frames and keep your selections.";
@@ -6653,6 +6659,12 @@ function applyTraceFilter({ save = true, preserveScroll = false } = {}) {
     syncFilteredHeaders();
     if (save) scheduleAutoSave("trace filter changed");
     if (traceMode === "append") {
+        if (viewPaused) {
+            tracePendingAppend = tracePendingAppend.filter(traceEntryVisible);
+        } else {
+            traceLocalBuffer = traceLocalBuffer.filter(traceEntryVisible);
+            void refreshAppendTrace();
+        }
         renderAppendTrace(preserveScroll);
         return;
     }
@@ -7148,7 +7160,7 @@ function applyTraceEntries(entries: TraceEntry[]) {
             const displayed = Number(traceRowEls.get(key)?.dataset?.sequence ?? -1);
             const queued = updates.get(key)?.sequence ?? -1;
             if (entry.sequence > Math.max(displayed, queued)) updates.set(key, entry);
-        } else {
+        } else if (traceEntryVisible(entry)) {
             appendEntries.push(entry);
         }
     }
@@ -7406,6 +7418,7 @@ function trimTraceRows() {
 }
 
 let traceLoadGeneration = 0;
+let traceHistorySearchGeneration: number | null = null;
 let lastTraceSequence = 0;
 let clearedTraceSequence = 0;
 let pendingTraceClear: TraceEntry[] | null = null;
@@ -7432,10 +7445,74 @@ async function clearCapturedTrace() {
     }
 }
 
+function traceHistoryFilter() {
+    if (traceFiltersBypassed) return null;
+    const active = (key: string) => !traceDisabledFilters.has(key);
+    const selection = <T,>(key: string, values: Set<T> | null) => active(key) && values !== null ? [...values] : undefined;
+    const data = traceFilterData.flatMap((value, index) =>
+        value !== null && active(`data-${index}`) ? [[index, value]] : []);
+    const filter = {
+        channels: selection("channel", traceFilterChannels),
+        can_ids: selection("canId", traceFilterCanIds),
+        msg_names: selection("msg", traceFilterMsgNames),
+        dir: selection("dir", traceFilterDir),
+        formats: selection("format", traceFilterFormats),
+        pgns: selection("pgn", traceFilterPgns),
+        prios: selection("prio", traceFilterPrios),
+        sas: selection("sa", traceFilterSas),
+        das: selection("da", traceFilterDas),
+        broadcast: active("broadcast") ? traceFilterBroadcast ?? undefined : undefined,
+        dlc_min: active("dlc-min") ? traceFilterDlcMin ?? undefined : undefined,
+        dlc_max: active("dlc-max") ? traceFilterDlcMax ?? undefined : undefined,
+        cycle_min: active("cycle-min") ? traceFilterCycleMin ?? undefined : undefined,
+        cycle_max: active("cycle-max") ? traceFilterCycleMax ?? undefined : undefined,
+        data: data.length > 0 ? data : undefined,
+    };
+    return Object.values(filter).some(value => value !== undefined) ? filter : null;
+}
+
+async function searchTraceHistory(filter: NonNullable<ReturnType<typeof traceHistoryFilter>>, generation: number) {
+    const firstSequence = Math.max(firstCaptureFrameSequence, clearedTraceSequence + 1);
+    let beforeSequence = startupFirstFrameSequence;
+    const history: FrameInfo[] = [];
+    traceHistorySearchGeneration = generation;
+    updateTraceEmptyState();
+    try {
+        while (history.length < traceMaxRows) {
+            const page = await invoke<{
+                frames: FrameInfo[];
+                latest_sequence: number | null;
+                next_before_sequence: number | null;
+            }>("trace_history_page", { query: {
+                first_sequence: firstSequence,
+                before_sequence: beforeSequence,
+                limit: traceMaxRows - history.length,
+                filter,
+            } });
+            if (generation !== traceLoadGeneration || viewPaused) return [];
+            lastTraceSequence = Math.max(lastTraceSequence, page.latest_sequence ?? 0);
+            history.push(...page.frames);
+            beforeSequence = page.next_before_sequence;
+            if (beforeSequence === null || (traceLocalBuffer.length >= traceMaxRows
+                && traceLocalBuffer[traceLocalBuffer.length - 1].sequence >= beforeSequence)) break;
+        }
+        return history;
+    } finally {
+        if (traceHistorySearchGeneration === generation) {
+            traceHistorySearchGeneration = null;
+            updateTraceEmptyState();
+        }
+    }
+}
+
 async function loadTraceFrames() {
     if (pendingTraceClear) return false;
     const generation = ++traceLoadGeneration;
-    const history = await invoke<FrameInfo[]>("get_frames", { handle: null, limit: traceMaxRows });
+    traceHistorySearchGeneration = null;
+    const filter = traceHistoryFilter();
+    const history = filter
+        ? await searchTraceHistory(filter, generation)
+        : await invoke<FrameInfo[]>("get_frames", { handle: null, limit: traceMaxRows });
     // A clear or newer load supersedes this response, including project switches.
     if (generation !== traceLoadGeneration || viewPaused) return false;
     // Keep the stopped capture visible until the pending startup commits.
@@ -7478,7 +7555,7 @@ async function loadTraceFrames() {
             traceSeenNoJ1939 = true;
         }
         const msg = dbcMessageFor(f.channel_handle, f.can_id, f.is_extended, f.dbc_message_id, f.dbc_revision);
-        entriesBySequence.set(f.sequence, {
+        const entry: TraceEntry = {
             sequence: f.sequence,
             channelHandle: f.channel_handle,
             canId: f.can_id,
@@ -7500,7 +7577,8 @@ async function loadTraceFrames() {
             // get_frames returns named signals; flatten to the interleaved
             // [value, raw] layout used everywhere else (same DBC order).
             signals: interleaveFrameSignals(f, msg),
-        });
+        };
+        if (traceEntryVisible(entry)) entriesBySequence.set(f.sequence, entry);
     }
     const entries = [...entriesBySequence.values()].sort((a, b) => b.sequence - a.sequence).slice(0, traceMaxRows);
     if (entries.length === traceLocalBuffer.length && entries.every((entry, index) => entry === traceLocalBuffer[index])) return false;
@@ -7522,6 +7600,7 @@ async function refreshAppendTrace() {
 function clearTrace() {
     pendingTraceClear = null;
     ++traceLoadGeneration;
+    traceHistorySearchGeneration = null;
     traceAppendRenderPending = false;
     const tbody = viewElement("trace-tbody") as HTMLTableSectionElement;
     if (tipTarget && tbody.contains(tipTarget)) hideTooltip();
@@ -8736,6 +8815,7 @@ function resumeFromPause() {
         applyTraceSort();
         updateTraceEmptyState();
     } else {
+        traceLocalBuffer = traceLocalBuffer.filter(traceEntryVisible);
         if (tracePendingAppend.length > 0) {
             const pending = tracePendingAppend.reverse();
             tracePendingAppend = [];

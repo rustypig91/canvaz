@@ -550,6 +550,14 @@ async fn get_frames(handle: Option<u32>, limit: Option<usize>, state: State<'_, 
 }
 
 #[tauri::command]
+async fn trace_history_page(query: can_manager::TraceHistoryQuery, state: State<'_, TauriState>) -> Result<can_manager::TraceHistoryPage, String> {
+    let capture = Arc::clone(&state.capture_state);
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(capture.lock().map_err(|error| error.to_string())?.trace_history_page(query))
+    }).await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 async fn get_signal_history(
     handle: u32,
     message_id: u32,
@@ -878,6 +886,7 @@ pub fn run() {
             uds_trace_frames,
             get_last_frame_sequence,
             get_frames,
+            trace_history_page,
             get_signal_history,
             get_bus_stats,
             set_window_ms,
