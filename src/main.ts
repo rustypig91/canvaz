@@ -7679,7 +7679,7 @@ function renderTraceFilterSummary(criteria: TraceFilterCriterion[]) {
         toggle.className = "trace-filter-chip-toggle";
         toggle.textContent = criterion.text;
         toggle.setAttribute("aria-pressed", String(enabled));
-        toggle.title = enabled ? "Turn off this filter" : "Turn on this filter";
+        toggle.title = `${criterion.text}\n${enabled ? "Turn off this filter" : "Turn on this filter"}`;
         toggle.addEventListener("click", () => {
             if (enabled) traceDisabledFilters.add(criterion.key);
             else traceDisabledFilters.delete(criterion.key);

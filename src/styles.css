@@ -1358,7 +1358,8 @@ body.resizing {
 #trace-filter-summary > .toolbar-group { flex-shrink: 0; }
 #trace-filter-summary > #btn-clear-filters { margin-inline-start: auto; }
 .trace-filter-chip {
-  display: inline-flex; flex: 0 0 auto; max-width: 100%; min-height: var(--control-height-compact);
+  display: inline-flex; flex: 0 0 auto; inline-size: max-content; max-width: 100%;
+  min-height: var(--control-height-compact);
   border: 1px solid var(--accent); border-radius: var(--control-radius);
   background: color-mix(in srgb, var(--accent) 15%, var(--bg2));
   color: var(--accent-text);
@@ -1373,7 +1374,7 @@ body.resizing {
 }
 .trace-filter-chip > .trace-filter-chip-toggle {
   min-width: 0; padding: 3px 7px; text-align: left; font-size: 12px;
-  white-space: normal; overflow-wrap: anywhere;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .trace-filter-chip > .trace-filter-chip-remove {
   flex: 0 0 24px; padding: 0; font-size: 15px;

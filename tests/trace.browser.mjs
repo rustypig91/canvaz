@@ -1144,6 +1144,40 @@ try {
     await waitForFrame(matchAfterRestart);
     assert.deepEqual(await frames.evaluateAll(rows => rows.map(row => Number(row.dataset.sequence))), [matchAfterRestart]);
 
+    await page.evaluate(() => {
+        window.addFrames(1, { id: 0x7e5 });
+        window.addFrames(1, { id: 0x7ed });
+    });
+    await idHeader.locator("button").click();
+    await page.getByRole("button", { name: "None", exact: true }).click();
+    await page.getByRole("checkbox", { name: "7E5h", exact: true }).check();
+    await page.getByRole("checkbox", { name: "7EDh", exact: true }).check();
+    await page.keyboard.press("Escape");
+    const multiIdLabel = filterChip.getByRole("button", { name: "CAN ID: 7E5h, 7EDh", exact: true });
+    const multiIdLayout = await multiIdLabel.evaluate(async label => {
+        await document.fonts.ready;
+        const chip = label.parentElement;
+        const range = label.ownerDocument.createRange();
+        range.selectNodeContents(label);
+        const lineCount = () => new Set(Array.from(range.getClientRects(), rect => rect.top)).size;
+        const fullLabel = lineCount() === 1 && label.scrollWidth <= label.clientWidth;
+        const originalCap = chip.style.maxInlineSize;
+        try {
+            chip.style.maxInlineSize = `${Math.floor(chip.getBoundingClientRect().width) - 24}px`;
+            const remove = chip.querySelector(".trace-filter-chip-remove");
+            return {
+                fullLabel,
+                narrowLineCount: lineCount(),
+                clipsLabel: label.scrollWidth > label.clientWidth,
+                removeFits: remove.getBoundingClientRect().right <= chip.getBoundingClientRect().right,
+            };
+        } finally {
+            chip.style.maxInlineSize = originalCap;
+        }
+    });
+    assert.deepEqual(multiIdLayout, { fullLabel: true, narrowLineCount: 1, clipsLabel: true, removeFits: true });
+    assert.match(await multiIdLabel.getAttribute("title"), /CAN ID: 7E5h, 7EDh/);
+
     assert.deepEqual(errors, []);
     console.log("Quick Send, drag feedback, split resizing, context-menu detach, detached view state, and layout reset passed.");
 } finally {
