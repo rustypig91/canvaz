@@ -464,10 +464,10 @@
                 <details id="j1939-tester">
                   <summary>Tester settings</summary>
                   <div class="j1939-tester-fields">
-                    <label data-tip="Source address Canvaz claims when you send a request. F9 is a preferred address for an off-board service tool.">Tester address (hex)
+                    <label data-tip="Source address Canvaz uses to send the request. F9 is a preferred address for an off-board service tool.">Tester address (hex)
                       <input id="j1939-source" value="F9" maxlength="4" spellcheck="false" autocomplete="off">
                     </label>
-                    <label data-tip="Leave blank to use Canvaz’s development tester identity. Enter an assigned J1939 NAME for production networks.">Tester NAME (hex, optional)
+                    <label data-tip="Leave blank to send from the tester address directly. Enter an assigned J1939 NAME to claim the address first.">Tester NAME (hex, optional)
                       <input id="j1939-name" placeholder="e.g. 0011223344556677" maxlength="18" spellcheck="false" autocomplete="off">
                     </label>
                   </div>

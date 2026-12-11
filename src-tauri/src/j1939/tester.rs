@@ -35,7 +35,7 @@ pub(crate) struct Request {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Address {
     source: u8,
-    name: u64,
+    name: Option<u64>,
 }
 
 #[derive(Clone, Serialize)]
@@ -118,22 +118,36 @@ impl Tester {
         if source >= NULL || target >= NULL || source == target {
             return Err("Use different tester and ECU addresses in the range 00–FD.".into());
         }
-        let name = name.trim().trim_start_matches("0x").trim_start_matches("0X");
-        let name = u64::from_str_radix(name, 16)
-            .ok()
-            .filter(|value| name.len() == 16 && *value != 0 && *value != u64::MAX)
-            .ok_or("Enter the tester’s 64-bit J1939 NAME in hexadecimal.")?;
+        let name = match name.trim() {
+            "" => None,
+            entered => {
+                let hex = entered.trim_start_matches("0x").trim_start_matches("0X");
+                Some(
+                    u64::from_str_radix(hex, 16)
+                        .ok()
+                        .filter(|value| hex.len() == 16 && *value != 0 && *value != u64::MAX)
+                        .ok_or("Enter a 16-digit hexadecimal tester NAME or leave the field blank.")?,
+                )
+            }
+        };
         let address = Address { source, name };
-        let phase = if self.address == Some(address) {
-            Phase::Reply(self.send_request(address, target, kind, now))
-        } else {
-            if self.address.is_some() {
+        let same_binding = self.address == Some(address);
+        if !same_binding {
+            if name.is_some() && self.address.is_some_and(|current| current.name.is_some()) {
                 return Err("Restart capture before changing the tester identity on this channel.".into());
             }
             if self.occupied.contains(&source) {
                 return Err("That tester address is already in use on this channel.".into());
             }
+            if name.is_none() {
+                // Discard any queued Address Claimed response from the old binding.
+                self.cancel_sends();
+            }
             self.address = Some(address);
+        }
+        let phase = if same_binding || name.is_none() {
+            Phase::Reply(self.send_request(address, target, kind, now))
+        } else {
             let frame = build_id(6, PGN_REQUEST, GLOBAL, NULL);
             let payload = PGN_ADDRESS_CLAIM.to_le_bytes()[..3].to_vec();
             Phase::Probe(self.send(frame, payload, now + QUEUE_TIMEOUT))
@@ -198,10 +212,10 @@ impl Tester {
         ticket
     }
 
-    fn send_claim(&mut self, address: Address, now: Instant) -> Arc<DiagnosticTx> {
+    fn send_claim(&mut self, source: u8, name: u64, now: Instant) -> Arc<DiagnosticTx> {
         self.send(
-            build_id(6, PGN_ADDRESS_CLAIM, GLOBAL, address.source),
-            address.name.to_le_bytes().to_vec(),
+            build_id(6, PGN_ADDRESS_CLAIM, GLOBAL, source),
+            name.to_le_bytes().to_vec(),
             now + QUEUE_TIMEOUT,
         )
     }
@@ -215,7 +229,7 @@ impl Tester {
     }
 
     fn send_control(&mut self, target: u8, kind: ReportKind, fields: [u8; 5], now: Instant) -> Arc<DiagnosticTx> {
-        let source = self.address.expect("owned tester address").source;
+        let source = self.address.expect("diagnostic transport requires a tester address").source;
         let mut data = fields.to_vec();
         data.extend_from_slice(&kind.pgn().to_le_bytes()[..3]);
         self.send(build_id(7, PGN_TP_CM, target, source), data, now + Duration::from_millis(200))
@@ -278,7 +292,7 @@ impl Tester {
                     self.address = None;
                     self.finish("That tester address is already in use", None);
                 } else {
-                    let ticket = self.send_claim(address, now);
+                    let ticket = self.send_claim(address.source, address.name.expect("a NAME was supplied for the probe"), now);
                     self.change_phase(Phase::Claim(ticket), "Claiming tester address…");
                 }
             }
@@ -311,14 +325,16 @@ impl Tester {
     }
 
     pub fn observe(&mut self, id: J1939Info, data: &[u8], now: Instant) {
-        if id.sa < NULL {
+        let probing = self.pending.as_ref().is_some_and(|p| matches!(p.phase, Phase::Probe(_)));
+        // Some adapters can report the tester's sends back as RX traffic.
+        if id.sa < NULL && (probing || self.address.is_none_or(|address| id.sa != address.source)) {
             self.occupied.insert(id.sa);
         }
         let Some(address) = self.address else { return };
         if id.pgn == PGN_ADDRESS_CLAIM && id.da == GLOBAL && id.sa < NULL && data.len() == 8 {
-            let same_name = data == address.name.to_le_bytes();
-            let probing = self.pending.as_ref().is_some_and(|p| matches!(p.phase, Phase::Probe(_)));
+            let same_name = address.name.is_some_and(|name| data == name.to_le_bytes());
             let conflict = if id.sa == address.source && (probing || !same_name) {
+                self.occupied.insert(id.sa);
                 Some("Another device claimed the tester address")
             } else if id.sa != address.source && same_name {
                 Some("The tester NAME is already in use")
@@ -339,7 +355,9 @@ impl Tester {
                     .as_ref()
                     .is_some_and(|p| matches!(p.phase, Phase::Probe(_) | Phase::Claim(_)))
             {
-                self.send_claim(address, now);
+                if let Some(name) = address.name {
+                    self.send_claim(address.source, name, now);
+                }
             }
             return;
         }
@@ -540,6 +558,63 @@ mod tests {
         let request_at = claim_at + CLAIM_WAIT;
         sent(tester, request_at, 0x18EA21F9, &kind.pgn().to_le_bytes()[..3]);
         request_at
+    }
+
+    #[test]
+    fn blank_name_sends_a_diagnostic_request_without_claiming_an_address() {
+        for kind in [ReportKind::Dm1, ReportKind::Dm2] {
+            let mut tester = tester(false);
+            let now = Instant::now();
+            let mut request = request(kind);
+            request.name.clear();
+            tester.request(request, now).unwrap();
+            sent(&mut tester, now, 0x18EA21F9, &kind.pgn().to_le_bytes()[..3]);
+            let later = now + Duration::from_millis(10);
+            tester.observe(decode_id(0x18EAFF18), &[0, 0xEE, 0], later);
+            assert!(
+                tester.tick(later).is_empty(),
+                "direct requests do not participate in address claiming"
+            );
+            tester.report(kind, 0x21, None, true, later);
+            assert!(tester.tick(later + RESPONSE_TIMEOUT).is_empty());
+            assert_eq!(
+                tester.view().unwrap().message,
+                if kind == ReportKind::Dm1 {
+                    "DM1 received after request"
+                } else {
+                    "DM2 received"
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn clearing_the_name_stops_address_claim_replies_and_keeps_direct_transport() {
+        let mut tester = tester(false);
+        let now = start(&mut tester, ReportKind::Dm1, Instant::now());
+        assert!(tester.tick(now + RESPONSE_TIMEOUT).is_empty());
+        let now = now + RESPONSE_TIMEOUT + Duration::from_millis(1);
+        tester.observe(decode_id(0x18EAFF18), &[0, 0xEE, 0], now);
+        let mut request = request(ReportKind::Dm1);
+        request.name.clear();
+        tester.request(request, now).unwrap();
+        sent(&mut tester, now, 0x18EA21F9, &[0xCA, 0xFE, 0]);
+
+        let later = now + Duration::from_millis(10);
+        tester.observe(decode_id(0x18EAFF18), &[0, 0xEE, 0], later);
+        tester.observe(decode_id(0x1CECF921), &[16, 10, 0, 2, 2, 0xCA, 0xFE, 0], later);
+        sent(&mut tester, later, 0x1CEC21F9, &[17, 2, 1, 0xFF, 0xFF, 0xCA, 0xFE, 0]);
+    }
+
+    #[test]
+    fn direct_requests_reject_an_address_already_seen_on_the_bus() {
+        let mut tester = tester(false);
+        let now = Instant::now();
+        tester.observe(decode_id(0x18FECAF9), &[0, 255, 0, 0, 0, 0, 255, 255], now);
+        let mut request = request(ReportKind::Dm1);
+        request.name.clear();
+        assert!(tester.request(request, now).is_err());
+        assert!(tester.tick(now).is_empty());
     }
 
     #[test]

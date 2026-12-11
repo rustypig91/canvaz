@@ -173,13 +173,12 @@ the legacy SAE all-ones empty encoding. Stopping capture keeps reports available
 inspection. Reopening a channel starts a new monitoring session.
 
 To request a report, select the channel and choose or enter an ECU address in hexadecimal.
-Select **Request DM1** or **Request DM2** to send one request. Canvaz checks and
-claims the tester address on the first request. The default address is `F9`.
-When **Tester NAME** is blank, Canvaz generates and saves a development identity
-with manufacturer code `0`. Use **Tester settings** to enter an assigned NAME
-for production networks or to choose a different source address. Restart capture
-to change an already claimed tester identity. Listen-only channels can monitor
-reports. A broadcast DM1 received after a request may be the ECU’s periodic update.
+Select **Request DM1** or **Request DM2** to send one request. With **Tester NAME**
+blank, Canvaz sends directly from the tester address, which defaults to `F9`.
+Use an address available to your tester. Enter an assigned NAME in **Tester settings**
+if the network requires address claiming. Restart capture to replace an already
+claimed NAME with another assigned NAME. Listen-only channels can monitor reports.
+A broadcast DM1 received after a request may be the ECU’s periodic update.
 
 ## UDS diagnostics without a DBC
 

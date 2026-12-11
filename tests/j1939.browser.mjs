@@ -129,8 +129,7 @@ try {
     await page.getByRole("button", { name: "Request DM2" }).click();
     await page.getByText(/ECU 0x25.*DM2 received/).waitFor();
     const [automatic] = await page.evaluate(() => window.j1939Test.calls);
-    assert.match(automatic.name, /^0000810000[01][0-9A-F]{5}$/);
-    assert.deepEqual(automatic, { channel: 1, kind: "dm2", source: 249, target: 37, name: automatic.name });
+    assert.deepEqual(automatic, { channel: 1, kind: "dm2", source: 249, target: 37, name: "" });
     await page.getByRole("button", { name: "Request DM1" }).click();
     await page.getByText(/ECU 0x25.*DM1 received/).waitFor();
     assert.deepEqual(await page.evaluate(() => window.j1939Test.calls),
@@ -144,7 +143,7 @@ try {
     await page.getByLabel("ECU address (hex)").fill("25");
     await page.getByText("Tester settings", { exact: true }).click();
     const tester = page.getByLabel("Tester NAME (hex, optional)");
-    assert.equal(await tester.inputValue(), "", "The generated identity stays separate from the optional override");
+    assert.equal(await tester.inputValue(), "", "Direct requests leave the optional NAME blank");
     await tester.fill("invalid");
     await page.getByRole("button", { name: "Request DM2" }).click();
     await page.getByText("Enter a 16-digit hexadecimal tester NAME or leave the field blank.").waitFor();
