@@ -124,6 +124,7 @@ jobs:
           npx playwright install --with-deps --only-shell chromium
           node tests/trace.browser.mjs
           node tests/uds.browser.mjs
+          node tests/j1939.browser.mjs
 
       # Stage all installable packages before compiling the demo variant.
       # Never bundle or distribute the demo binary.

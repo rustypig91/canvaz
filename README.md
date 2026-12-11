@@ -13,7 +13,7 @@ Store builds use [separate settings and session data](docs/store-data.md).
 - **Plot** — real-time signal plots with zoom, multi-signal panes, and drag-and-drop from the DBC browser
 - **Transmit** — send DBC-defined messages or raw frames once or on a configurable interval, or send an ISO-TP payload
 - **DBC browser** — load a DBC file per channel, browse messages and signals, see live decoded values (including value-table enums) and min/max
-- **J1939** — per-channel protocol mode adding PGN / priority / SA / DA columns to the trace and passive transport-protocol reassembly (BAM and RTS/CTS)
+- **J1939** — PGN / priority / SA / DA in Trace, Classical CAN transport reassembly, and live DM1 and DM2 diagnostics without a DBC
 - **Project files** — save and restore your channel, plot, and simulator configuration (`.canvaz`)
 - **Session restore** — last working state is restored automatically on startup
 - **Offline channels** — missing interfaces appear red (disconnected), while DBC browsing, plots, and simulator configuration remain editable. Click *Start* to rescan and run available channels; channels that cannot start report an error without blocking the others. Use *Reload backends* to refresh their status.
@@ -158,10 +158,31 @@ Canvaz skips a scheduled send when its channel is busy with an ISO-TP or UDS
 transfer. **Stop** cancels the entry’s transfer and ends its schedule. Stopping
 capture also ends the schedule. The period is saved with the project.
 
+## J1939 fault reports without a DBC
+
+Set the channel protocol to **SAE J1939**, start capture, and open **Diagnostics → J1939**.
+**Active faults (DM1)** follows periodic reports. **Previously active faults (DM2)** shows
+the latest history report received from each ECU, including replies seen while monitoring
+another tester. Expand an ECU to see lamp states and fault codes. **Show in Trace** opens
+the retained source frame, including a reassembled transport message when applicable.
+
+The footer action counts faults from fresh DM1 reports. It opens the active fault list and
+flags gaps in coverage. A DM1 becomes stale five seconds after reception. Stale reports
+stay visible as last reported. A valid empty report clears that ECU’s list, including
+the legacy SAE all-ones empty encoding. Stopping capture keeps reports available for
+inspection. Reopening a channel starts a new monitoring session.
+
+To request a report, select the channel and choose or enter an ECU address in hexadecimal.
+In **Tester settings**, enter an available source address and your tester’s assigned
+64-bit J1939 NAME in hexadecimal. Canvaz checks and claims the tester address on the
+first request. Restart capture to change an already claimed tester identity. Select
+**Request DM1** or **Request DM2** to send one request. Listen-only channels can monitor
+reports. A broadcast DM1 received after a request may be the ECU’s periodic update.
+
 ## UDS diagnostics without a DBC
 
 1. Add your CAN channel, leave the DBC field empty, and start capture. Open
-   **Diagnostics** next to Trace and select **Add target…**. Give the target a
+   **Diagnostics → UDS** next to Trace and select **Add target…**. Give the target a
    name and select its channel, link format, tester request ID, and ECU
    response ID. The tester sends on the request ID. The ECU sends on the
    response ID. Obtain the pair from your network configuration or existing tester.

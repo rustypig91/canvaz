@@ -466,7 +466,23 @@ fn stop_capture_protocols(state: State<'_, TauriState>) -> Result<(), String> {
     let mut capture = state.capture_state.lock().map_err(|error| error.to_string())?;
     capture.isotp.stop_capture();
     capture.uds.stop_capture();
+    capture.stop_j1939();
     Ok(())
+}
+
+#[tauri::command]
+fn j1939_snapshot(state: State<'_, TauriState>) -> Result<Vec<j1939::ChannelSnapshot>, String> {
+    Ok(state.capture_state.lock().map_err(|error| error.to_string())?.j1939_snapshot())
+}
+
+#[tauri::command]
+fn j1939_request(request: j1939::Request, state: State<'_, TauriState>) -> Result<(), String> {
+    state.capture_state.lock().map_err(|error| error.to_string())?.j1939_request(request)
+}
+
+#[tauri::command]
+fn j1939_trace_frame(channel: u32, sequence: u64, state: State<'_, TauriState>) -> Result<Option<can_manager::TraceSourceFrame>, String> {
+    Ok(state.capture_state.lock().map_err(|error| error.to_string())?.j1939_trace_frame(channel, sequence))
 }
 
 #[tauri::command]
@@ -850,6 +866,9 @@ pub fn run() {
             uds_read,
             uds_cancel,
             stop_capture_protocols,
+            j1939_snapshot,
+            j1939_request,
+            j1939_trace_frame,
             isotp_send,
             isotp_result,
             isotp_cancel,

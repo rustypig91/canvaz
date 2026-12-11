@@ -4,7 +4,8 @@ import { open as dialogOpen, save as dialogSave } from "@tauri-apps/plugin-dialo
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { applyUdsSettings, clearTraceSourceFrames, getUdsSettings, resetDiagnostics, restoreUdsTargets, setupDiagnostics, type UdsSettings } from "./uds";
+import { applyUdsSettings, clearTraceSourceFrames, getUdsSettings, resetDiagnostics, restoreUdsTargets, setupDiagnostics, type SourceFrame, type UdsSettings } from "./uds";
+import { setupJ1939 } from "./j1939";
 import { applyIsoTpSettings, disarmIsoTpSchedules, getIsoTpPeriodicSummaries, getIsoTpQuickSend, getIsoTpSettings, pauseIsoTpChannel, resumeIsoTpChannel, remapIsoTpChannel, setupIsoTp, type IsoTpQuickSendEntry, type IsoTpSettings } from "./isotp";
 import { applyDetachedTheme, setupTabs, viewDocument, viewElement, viewElements, viewQuery } from "./tabs";
 import {
@@ -3064,7 +3065,7 @@ function setupViewInteractions(doc: Document) {
     doc.addEventListener("click", () => { if (ctxMenu) { ctxMenu.remove(); ctxMenu = null; } });
     doc.addEventListener("keydown", (e) => { if (e.key === "Escape" && ctxMenu) { ctxMenu.remove(); ctxMenu = null; } });
     const textFields = "textarea, input:not([type]), input:is([type=text], [type=search], [type=number], [type=password], [type=email], [type=tel], [type=url])";
-    const tabStops = `${textFields}, .sim-group`;
+    const tabStops = `${textFields}, .sim-group, #j1939-footer-action`;
     const nonTextStops = `:is(a[href], area[href], button, select, summary, input, iframe, audio[controls], video[controls], [contenteditable]:not([contenteditable=false]), [tabindex]):not(:is(${tabStops}))`;
     const removeTabStop = (element: Element) => {
         if (element.closest("#tab-diagnostics, #dialog-confirm")) return;
@@ -9328,6 +9329,16 @@ window.addEventListener("DOMContentLoaded", async () => {
         handleToId,
         idToHandle,
         () => scheduleAutoSave("UDS settings"),
+    );
+    setupJ1939(
+        () => [...channels].filter(([, channel]) => channel.config.protocol === "j1939" && channel.config.enabled !== false)
+            .map(([handle]) => ({ handle, id: handleToId(handle), name: channelName(handle) })),
+        () => appRunning && !stoppingCapture,
+        async (channel, sequence) => {
+            if (sequence <= clearedTraceSequence || sequence < firstCaptureFrameSequence) return null;
+            const frame = await invoke<SourceFrame | null>("j1939_trace_frame", { channel, sequence });
+            return sequence > clearedTraceSequence && sequence >= firstCaptureFrameSequence ? frame : null;
+        },
     );
 
     // Events — the backend batches frames and emits one event per ~33 ms tick.

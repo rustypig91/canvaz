@@ -281,6 +281,7 @@ struct ChannelData {
     protocol: Protocol,
     open_attempt: Option<u32>,
     tp: TpReassembler,
+    j1939: j1939::Monitor,
     /// Set by the last `open_channel` call. When true, TX entry points refuse
     /// to send so the bus stays undisturbed rather than the frame silently
     /// getting dropped by the hardware's silent/listen-only mode.
@@ -306,6 +307,8 @@ impl ChannelData {
     }
 
     fn begin_capture(&mut self) {
+        self.j1939.close(None, "Capture restarted");
+        self.j1939 = j1939::Monitor::default();
         self.prepare_capture(false);
         self.startup_frames = Some(VecDeque::new());
     }
@@ -330,6 +333,7 @@ impl ChannelData {
             protocol: Protocol::None,
             open_attempt: None,
             tp: TpReassembler::default(),
+            j1939: j1939::Monitor::default(),
             listen_only: false,
             bitrate: 0,
             stats: ChannelStats::default(),
@@ -440,6 +444,7 @@ pub(crate) struct ManagerShared {
     recorder: recording::Recorder,
     pub(crate) uds: crate::uds::Uds,
     pub(crate) isotp: crate::isotp::Sender,
+    j1939_suspended: bool,
 }
 
 impl ManagerShared {
@@ -454,6 +459,7 @@ impl ManagerShared {
             recorder: recording::Recorder::default(),
             uds: crate::uds::Uds::default(),
             isotp: crate::isotp::Sender::default(),
+            j1939_suspended: false,
         }
     }
 
@@ -471,6 +477,8 @@ impl ManagerShared {
         channel.info = info;
         if changed {
             let name = channel.display_name().to_owned();
+            channel.j1939.close(None, "Channel reassigned");
+            channel.j1939 = j1939::Monitor::default();
             self.isotp.remove(handle);
             self.uds.reassign_channel(handle, &name);
         }
@@ -674,6 +682,9 @@ impl CanManager {
                     (Vec::new(), lock.uds.dispatch_due(now), None)
                 };
                 sends.extend(lock.advance_isotp(now));
+                for channel in lock.channels.values_mut() {
+                    sends.extend(channel.j1939.tick(now));
+                }
                 next_wake = lock.uds.next_send_at().into_iter().chain(lock.isotp.next_send_at()).fold(next_flush, Instant::min);
                 (batch, sends, uds_changed)
             };
@@ -1047,6 +1058,9 @@ impl CanManager {
             let mut shared = self.shared.lock().map_err(|e| e.to_string())?;
             shared.isotp.close(handle, None);
             shared.uds.stopped(handle);
+            if let Some(channel) = shared.channels.get_mut(&handle) {
+                channel.j1939.close(None, "Channel closed");
+            }
         }
         can.close(hw_index).map(|()| true)
     }
@@ -1075,6 +1089,7 @@ impl CanManager {
             Ok(mut lock) => {
                 lock.isotp.close_all(keep_history);
                 lock.uds.clear_live(keep_history);
+                lock.stop_j1939();
                 lock.handle_to_index.values().cloned().collect()
             }
             Err(_) => return,
@@ -1122,6 +1137,7 @@ impl CanManager {
             start_capture.then(|| {
                 lock.isotp.start_capture();
                 lock.uds.start_capture();
+                lock.j1939_suspended = false;
                 // Collect startup traffic separately until the restart commits.
                 for channel in lock.channels.values_mut() {
                     channel.begin_capture();
@@ -1515,18 +1531,27 @@ fn make_frame_callback(
         // transfer yields a synthetic frame (announced PGN as id, data longer
         // than 8 bytes) ingested right after the raw frame that completed it.
         // Error frames have no identifier and are never J1939 traffic.
-        let mut completed: Option<CanFrame> = None;
-        if protocol == Protocol::J1939 && raw.metadata.format == FrameFormat::Classical && raw.is_extended && raw.error.is_none() {
+        let mut completed = None;
+        if protocol == Protocol::J1939 && j1939::is_classical_j1939(&raw) {
             let pgn = j1939::decode_id(raw.can_id).pgn;
-            if pgn == j1939::PGN_TP_CM || pgn == j1939::PGN_TP_DT {
-                if let Some(ch) = lock.channels.get_mut(&handle) {
-                    completed = ch.tp.handle_frame(&raw, ts);
+            if let Some(ch) = lock.channels.get_mut(&handle).filter(|channel| channel.j1939.is_current(boundary.instance)) {
+                if !local {
+                    ch.j1939.observe(&raw, None, boundary, sequence, ts);
+                }
+                if pgn == j1939::PGN_TP_CM || pgn == j1939::PGN_TP_DT {
+                    completed = ch.tp.handle_frame(&raw, boundary.at);
                 }
             }
         }
 
         ingest_frame(&mut lock, handle, protocol, dbc.as_deref(), raw, ts, direction, false);
-        if let Some(frame) = completed {
+        if let Some(j1939::CompletedTransfer { frame, destination }) = completed {
+            let sequence = lock.next_frame_sequence;
+            if !local {
+                if let Some(ch) = lock.channels.get_mut(&handle) {
+                    ch.j1939.observe(&frame, Some(destination), boundary, sequence, ts);
+                }
+            }
             ingest_frame(&mut lock, handle, protocol, dbc.as_deref(), frame, ts, direction, true);
         }
     }
@@ -1557,6 +1582,9 @@ fn make_error_callback(backend: String, shared: Arc<Mutex<ManagerShared>>, app: 
             if fatal {
                 lock.isotp.close(handle, Some(instance));
                 lock.uds.disconnected(handle, instance);
+                if let Some(channel) = lock.channels.get_mut(&handle) {
+                    channel.j1939.close(Some(instance), "Channel disconnected");
+                }
             }
             let attempt = lock.channels.get(&handle).and_then(|ch| ch.open_attempt);
             (handle, attempt)

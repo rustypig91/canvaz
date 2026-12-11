@@ -6,6 +6,7 @@
     <title>Rusty's Canvaz - CAN Analyzer</title>
     <link rel="stylesheet" href="/src/styles.css" />
     <link rel="stylesheet" href="/src/uds.css" />
+    <link rel="stylesheet" href="/src/j1939.css" />
     <script type="module" src="/src/main.ts" defer></script>
   </head>
   <body>
@@ -302,8 +303,9 @@
           </div>
         </div>
         <div id="tab-diagnostics" role="tabpanel" aria-labelledby="view-diagnostics" class="tab-content">
-          <div class="toolbar" aria-label="Diagnostic views">
-            <button type="button" class="btn active" aria-pressed="true" aria-controls="diagnostics-uds">UDS</button>
+          <div class="toolbar" role="group" aria-label="Diagnostic views">
+            <button type="button" id="diagnostics-show-uds" class="btn active" aria-pressed="true" aria-controls="diagnostics-uds">UDS</button>
+            <button type="button" id="diagnostics-show-j1939" class="btn" aria-pressed="false" aria-controls="diagnostics-j1939">J1939</button>
           </div>
           <section id="diagnostics-uds" aria-label="Unified Diagnostic Services">
             <div class="uds-controls">
@@ -452,6 +454,41 @@
               </div>
             </section>
           </section>
+          <section id="diagnostics-j1939" aria-label="J1939 diagnostics" hidden>
+            <div class="j1939-workspace">
+              <div class="j1939-controls">
+                <div class="j1939-reports" role="group" aria-label="Fault reports">
+                  <button type="button" id="j1939-dm1" class="btn active" aria-pressed="true">Active faults (DM1)</button>
+                  <button type="button" id="j1939-dm2" class="btn" aria-pressed="false">Previously active faults (DM2)</button>
+                </div>
+                <details id="j1939-tester">
+                  <summary>Tester settings</summary>
+                  <div class="j1939-tester-fields">
+                    <label data-tip="Source address Canvaz claims when you send a request. F9 is a preferred address for an off-board service tool.">Tester address (hex)
+                      <input id="j1939-source" value="F9" maxlength="4" spellcheck="false" autocomplete="off">
+                    </label>
+                    <label data-tip="The unique 64-bit J1939 identity assigned to your tester, entered as hexadecimal.">Tester NAME (hex)
+                      <input id="j1939-name" placeholder="16 hex digits" maxlength="18" spellcheck="false" autocomplete="off">
+                    </label>
+                  </div>
+                </details>
+                <div class="j1939-request">
+                  <label>Channel<select id="j1939-channel"></select></label>
+                  <label data-tip="Choose a reporting ECU or enter a source address from 00 to FD.">ECU address (hex)
+                    <input id="j1939-target" list="j1939-targets" placeholder="00" maxlength="4" spellcheck="false" autocomplete="off">
+                    <datalist id="j1939-targets"></datalist>
+                  </label>
+                  <div class="j1939-request-actions">
+                    <span id="j1939-dm1-action"><button type="button" id="j1939-request-dm1" class="btn">Request DM1</button></span>
+                    <span id="j1939-dm2-action"><button type="button" id="j1939-request-dm2" class="btn">Request DM2</button></span>
+                  </div>
+                </div>
+                <p id="j1939-status" role="status" hidden></p>
+              </div>
+              <div id="j1939-groups" aria-label="Reports by channel"></div>
+              <p id="j1939-empty" class="j1939-empty">Set a channel’s protocol to SAE J1939 to monitor fault reports.</p>
+            </div>
+          </section>
         </div>
       </main>
 
@@ -476,6 +513,12 @@
          when the simulator is actively transmitting on the bus -->
     <footer id="footer">
       <span id="bus-stats"></span>
+      <span id="j1939-footer" hidden>
+        <button type="button" id="j1939-footer-action" class="bus-chip" aria-describedby="j1939-footer-tip">
+          <span class="bus-state" aria-hidden="true"></span><span id="j1939-footer-text"></span>
+        </button>
+        <span id="j1939-footer-tip" role="tooltip"></span>
+      </span>
       <span id="sim-tx-status" class="bus-chip"><span class="bus-state"></span><span id="sim-tx-text"></span></span>
     </footer>
 
