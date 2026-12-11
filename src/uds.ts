@@ -137,6 +137,7 @@ function options(id: string, items: Iterable<[string, string]>, placeholder?: st
 }
 
 export let resetDiagnostics = () => {};
+export let updateUdsCaptureState = () => {};
 export let clearTraceSourceFrames = () => {};
 export let showTraceSourceFrames = async (
     _heading: string, _channel: string, _count: number, _load: () => Promise<SourceFrame[]>, _selectExact = false,
@@ -559,6 +560,11 @@ export async function setupDiagnostics(
         }, 120);
     }
 
+    updateUdsCaptureState = () => {
+        if (!captureRunning()) renderRead();
+        else if (panel.classList.contains("active")) void refresh();
+    };
+
     async function runAction(statusId: string, action: (generation: number) => Promise<void>) {
         const generation = projectGeneration;
         setText(statusId, "");
@@ -880,6 +886,5 @@ export async function setupDiagnostics(
     }
     const channelChanges = new MutationObserver(scheduleRefresh);
     channelChanges.observe(el("channel-list"), { childList: true });
-    channelChanges.observe(el("btn-app-run"), { childList: true, attributes: true });
     await listen<{ revision: number }>("uds-changed", scheduleRefresh);
 }

@@ -21,7 +21,7 @@ function harness(names, globals = {}) {
     }).outputText;
     const context = vm.createContext({
         channelToggleTasks: new Map(), selectedGhost: null, resumeIsoTpChannel: async () => {},
-        log() {}, clearTraceSourceFrames() {}, firstCaptureFrameSequence: 0, startupFirstFrameSequence: null, startupPreviousChannels: null,
+        log() {}, clearTraceSourceFrames() {}, updateUdsCaptureState() {}, firstCaptureFrameSequence: 0, startupFirstFrameSequence: null, startupPreviousChannels: null,
         channelDialogGeneration: 0,
         nextChannelOpenAttempt: 0, traceAppendRenderPending: false, tracePendingAppend: [], traceSeenNoMsg: false,
         lastTraceSequence: 0, clearedTraceSequence: 0, pendingTraceClear: null, viewPaused: false, signalLastSequences: new Map(),

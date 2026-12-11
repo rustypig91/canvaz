@@ -4,7 +4,7 @@ import { open as dialogOpen, save as dialogSave } from "@tauri-apps/plugin-dialo
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { applyUdsSettings, clearTraceSourceFrames, getUdsSettings, resetDiagnostics, restoreUdsTargets, setupDiagnostics, type SourceFrame, type UdsSettings } from "./uds";
+import { applyUdsSettings, clearTraceSourceFrames, getUdsSettings, resetDiagnostics, restoreUdsTargets, setupDiagnostics, updateUdsCaptureState, type SourceFrame, type UdsSettings } from "./uds";
 import { setupJ1939 } from "./j1939";
 import { applyIsoTpSettings, disarmIsoTpSchedules, getIsoTpPeriodicSummaries, getIsoTpQuickSend, getIsoTpSettings, pauseIsoTpChannel, resumeIsoTpChannel, remapIsoTpChannel, setupIsoTp, type IsoTpQuickSendEntry, type IsoTpSettings } from "./isotp";
 import { applyDetachedTheme, setupTabs, viewDocument, viewElement, viewElements, viewQuery } from "./tabs";
@@ -5321,6 +5321,7 @@ async function finishStartingCapture(reportMissing: boolean) {
     firstCaptureFrameSequence = startupFirstFrameSequence ?? firstCaptureFrameSequence;
     startupFirstFrameSequence = null;
     appRunning = true;
+    updateUdsCaptureState();
     for (const [handle, ch] of channels) {
         ch.captureDbcs?.clear();
         if (!ch.openedInCapture || !ch.dbc) continue;
@@ -5429,6 +5430,7 @@ async function finishStoppingCapture() {
     }
     stoppedPlotWindowEnd = plotWindowEnd();
     appRunning = false;
+    updateUdsCaptureState();
     disarmIsoTpSchedules();
     updateSimTxStatus();
     updatePauseViewBtn();
