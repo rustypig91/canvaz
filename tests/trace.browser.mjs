@@ -246,14 +246,35 @@ try {
     const disableAllFilters = page.getByRole("button", { name: "Disable all", exact: true });
     const filterChip = page.locator('[data-criterion="canId"]');
     const canIdFilter = filterChip.getByRole("button", { name: "CAN ID: None", exact: true });
-    const fullViewport = page.viewportSize();
-    await page.setViewportSize({ width: 490, height: 560 });
-    assert.equal(await filterChip.evaluate(chip => {
-        const bounds = chip.getBoundingClientRect();
-        const actions = document.querySelector("#btn-disable-trace-filters").getBoundingClientRect();
-        return bounds.left >= actions.right && bounds.top < actions.bottom && bounds.bottom > actions.top;
-    }), true, "a short CAN ID chip shares the bulk actions' row in a narrow window");
-    await page.setViewportSize(fullViewport);
+    const chipLayout = await filterChip.evaluate(async chip => {
+        await document.fonts.ready;
+        const toolbar = chip.closest("#trace-filter-summary");
+        const actions = toolbar.querySelector(".toolbar-group");
+        const style = getComputedStyle(toolbar);
+        const { width, height } = chip.getBoundingClientRect();
+        const requiredWidth = actions.getBoundingClientRect().width + width + parseFloat(style.columnGap)
+            + parseFloat(style.paddingInlineStart) + parseFloat(style.paddingInlineEnd)
+            + parseFloat(style.borderInlineStartWidth) + parseFloat(style.borderInlineEndWidth);
+        const originalWidth = toolbar.style.inlineSize;
+        try {
+            // Exercise both sides of the wrap threshold with the runner's fonts.
+            toolbar.style.inlineSize = `${Math.ceil(requiredWidth) + 2}px`;
+            const beside = chip.getBoundingClientRect();
+            const actionBounds = actions.getBoundingClientRect();
+            toolbar.style.inlineSize = `${Math.floor(requiredWidth) - 2}px`;
+            const wrapped = chip.getBoundingClientRect();
+            return {
+                usesAvailableSpace: beside.left >= actionBounds.right && beside.top < actionBounds.bottom
+                    && beside.bottom > actionBounds.top,
+                wrapsIntact: wrapped.top >= actions.getBoundingClientRect().bottom
+                    && wrapped.width === width && wrapped.height === height,
+            };
+        } finally {
+            toolbar.style.inlineSize = originalWidth;
+        }
+    });
+    assert.equal(chipLayout.usesAvailableSpace, true, "a short chip shares the row when there is room");
+    assert.equal(chipLayout.wrapsIntact, true, "a short chip moves intact to the next row when space runs out");
     await canIdFilter.click();
     assert.equal(await canIdFilter.getAttribute("aria-pressed"), "false");
     await waitForFrame(10000);
