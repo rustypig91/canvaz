@@ -3065,7 +3065,8 @@ function setupViewInteractions(doc: Document) {
     doc.addEventListener("click", () => { if (ctxMenu) { ctxMenu.remove(); ctxMenu = null; } });
     doc.addEventListener("keydown", (e) => { if (e.key === "Escape" && ctxMenu) { ctxMenu.remove(); ctxMenu = null; } });
     const textFields = "textarea, input:not([type]), input:is([type=text], [type=search], [type=number], [type=password], [type=email], [type=tel], [type=url])";
-    const tabStops = `${textFields}, .sim-group, #j1939-footer-action`;
+    const tabStops = `${textFields}, .sim-group, #j1939-footer-action,
+        #btn-toggle-trace-filters, #btn-clear-filters, .trace-filter-chip > button, #trace-empty-action`;
     const nonTextStops = `:is(a[href], area[href], button, select, summary, input, iframe, audio[controls], video[controls], [contenteditable]:not([contenteditable=false]), [tabindex]):not(:is(${tabStops}))`;
     const removeTabStop = (element: Element) => {
         if (element.closest("#tab-diagnostics, #dialog-confirm")) return;
@@ -4963,31 +4964,25 @@ async function applyProject(project: Project) {
 }
 
 function syncFilteredHeaders() {
-    if (traceFiltersBypassed && !hasTraceFilterCriteria()) traceFiltersBypassed = false;
-    const th = (k: string) => viewQuery<HTMLElement>(`#trace-table thead th[data-col="${k}"]`);
-    th("channel")?.classList.toggle("th-filtered", traceFilterChannels !== null);
-    th("canId")?.classList.toggle("th-filtered", traceFilterCanIds !== null);
-    th("msg")?.classList.toggle("th-filtered", traceFilterMsgNames !== null);
-    th("dir")?.classList.toggle("th-filtered", traceFilterDir !== null);
-    th("format")?.classList.toggle("th-filtered", traceFilterFormats !== null);
-    th("pgn")?.classList.toggle("th-filtered", traceFilterPgns !== null || traceFilterBroadcast !== null);
-    th("prio")?.classList.toggle("th-filtered", traceFilterPrios !== null);
-    th("sa")?.classList.toggle("th-filtered", traceFilterSas !== null);
-    th("da")?.classList.toggle("th-filtered", traceFilterDas !== null);
-    th("dlc")?.classList.toggle("th-filtered", traceFilterDlcMin !== null || traceFilterDlcMax !== null);
-    th("cycle")?.classList.toggle("th-filtered", traceFilterCycleMin !== null || traceFilterCycleMax !== null);
-    th("data")?.classList.toggle("th-filtered", traceFilterData.some(v => v !== null));
+    const criteria = traceFilterCriteria();
+    if (criteria.length === 0) traceFiltersBypassed = false;
+    for (const key of traceDisabledFilters) {
+        if (!criteria.some(criterion => criterion.key === key)) traceDisabledFilters.delete(key);
+    }
     for (const def of TRACE_COL_DEFS) {
-        const header = th(def.key);
-        const button = header?.querySelector<HTMLButtonElement>(".trace-filter-button");
+        const header = viewQuery<HTMLElement>(`#trace-table thead th[data-col="${def.key}"]`);
+        if (!header) continue;
+        const button = header.querySelector<HTMLButtonElement>(".trace-filter-button");
         if (!button) continue;
-        const configured = header!.classList.contains("th-filtered");
-        header!.classList.toggle("th-filter-bypassed", configured && traceFiltersBypassed);
-        const status = traceFiltersBypassed ? "off" : "active";
+        const configured = criteria.some(criterion => criterion.column === def.key);
+        const active = !traceFiltersBypassed
+            && criteria.some(criterion => criterion.column === def.key && !traceDisabledFilters.has(criterion.key));
+        header.classList.toggle("th-filtered", active);
+        const status = active ? "active" : "off";
         button.setAttribute("aria-label", `Filter ${def.label}: ${configured ? status : "not filtered"}`);
         button.title = `Filter ${def.label}${configured ? ` (${status})` : ""}`;
     }
-    renderTraceFilterSummary();
+    renderTraceFilterSummary(criteria);
 }
 
 function restoreTraceFilters(f: TraceFiltersConfig) {
@@ -4996,6 +4991,7 @@ function restoreTraceFilters(f: TraceFiltersConfig) {
         ctxMenu = null;
     }
     traceFiltersBypassed = false;
+    traceDisabledFilters.clear();
     // Channels are persisted as stable "backend:name" ids; map back to handles
     // (channels are already created by this point in applyProject).
     traceFilterChannels = f.channels
@@ -6484,6 +6480,7 @@ const traceSeenSas = new Set<number>();
 const traceSeenDas = new Set<number>();
 let traceSeenNoJ1939 = false;
 let traceFiltersBypassed = false;
+const traceDisabledFilters = new Set<string>();
 let traceFilterChannels: Set<number> | null = null;
 let traceFilterCanIds: Set<number> | null = null;
 let traceFilterMsgNames: Set<string> | null = null;
@@ -6560,26 +6557,30 @@ function parseByte(s: string): number | null {
 
 function traceRowVisible(channelHandle: number, canId: number, bytes: number[], dir: string, cycleMs: number | null, dlc: number, msgName: string | null = null, j1939: J1939Info | null = null, frame?: Pick<TraceEntry, "format" | "brs" | "esi" | "reassembled" | "direction">): boolean {
     if (traceFiltersBypassed) return true;
-    if (traceFilterChannels !== null && !traceFilterChannels.has(channelHandle)) return false;
-    if (traceFilterCanIds !== null && !traceFilterCanIds.has(canId)) return false;
-    if (traceFilterDir !== null && !traceFilterDir.has(dir)) return false;
-    if (traceFilterFormats !== null && (!frame || !traceFilterFormats.has(traceFormatLabel(frame)[0]))) return false;
-    if (traceFilterMsgNames !== null && !traceFilterMsgNames.has(msgName ?? "")) return false;
+    if (traceFilterChannels !== null && !traceDisabledFilters.has("channel") && !traceFilterChannels.has(channelHandle)) return false;
+    if (traceFilterCanIds !== null && !traceDisabledFilters.has("canId") && !traceFilterCanIds.has(canId)) return false;
+    if (traceFilterDir !== null && !traceDisabledFilters.has("dir") && !traceFilterDir.has(dir)) return false;
+    if (traceFilterFormats !== null && !traceDisabledFilters.has("format")
+        && (!frame || !traceFilterFormats.has(traceFormatLabel(frame)[0]))) return false;
+    if (traceFilterMsgNames !== null && !traceDisabledFilters.has("msg") && !traceFilterMsgNames.has(msgName ?? "")) return false;
     // J1939 filters: frames without J1939 info match the -1 "(non-J1939)" key.
-    if (traceFilterPgns !== null && !traceFilterPgns.has(j1939 ? j1939.pgn : -1)) return false;
-    if (traceFilterPrios !== null && !traceFilterPrios.has(j1939 ? j1939.priority : -1)) return false;
-    if (traceFilterSas !== null && !traceFilterSas.has(j1939 ? j1939.sa : -1)) return false;
-    if (traceFilterDas !== null && !traceFilterDas.has(j1939 ? j1939.da : -1)) return false;
-    if (traceFilterBroadcast !== null && (!j1939 || j1939IsBroadcast(j1939.pgn) !== traceFilterBroadcast)) return false;
+    if (traceFilterPgns !== null && !traceDisabledFilters.has("pgn") && !traceFilterPgns.has(j1939 ? j1939.pgn : -1)) return false;
+    if (traceFilterPrios !== null && !traceDisabledFilters.has("prio") && !traceFilterPrios.has(j1939 ? j1939.priority : -1)) return false;
+    if (traceFilterSas !== null && !traceDisabledFilters.has("sa") && !traceFilterSas.has(j1939 ? j1939.sa : -1)) return false;
+    if (traceFilterDas !== null && !traceDisabledFilters.has("da") && !traceFilterDas.has(j1939 ? j1939.da : -1)) return false;
+    if (traceFilterBroadcast !== null && !traceDisabledFilters.has("broadcast")
+        && (!j1939 || j1939IsBroadcast(j1939.pgn) !== traceFilterBroadcast)) return false;
     for (let i = 0; i < traceFilterData.length; i++) {
         const expected = traceFilterData[i];
         if (expected === null) continue;
-        if (bytes[i] !== expected) return false;
+        if (bytes[i] !== expected && !traceDisabledFilters.has(`data-${i}`)) return false;
     }
-    if (traceFilterDlcMin !== null && dlc < traceFilterDlcMin) return false;
-    if (traceFilterDlcMax !== null && dlc > traceFilterDlcMax) return false;
-    if (traceFilterCycleMin !== null && (cycleMs === null || cycleMs < traceFilterCycleMin)) return false;
-    if (traceFilterCycleMax !== null && (cycleMs === null || cycleMs > traceFilterCycleMax)) return false;
+    if (traceFilterDlcMin !== null && !traceDisabledFilters.has("dlc-min") && dlc < traceFilterDlcMin) return false;
+    if (traceFilterDlcMax !== null && !traceDisabledFilters.has("dlc-max") && dlc > traceFilterDlcMax) return false;
+    if (traceFilterCycleMin !== null && !traceDisabledFilters.has("cycle-min")
+        && (cycleMs === null || cycleMs < traceFilterCycleMin)) return false;
+    if (traceFilterCycleMax !== null && !traceDisabledFilters.has("cycle-max")
+        && (cycleMs === null || cycleMs > traceFilterCycleMax)) return false;
     return true;
 }
 
@@ -6601,7 +6602,8 @@ function updateTraceEmptyState() {
         return error ? [`${ch.config.display_name || ch.info.name}: ${error}`] : [];
     }).concat(ghostChannels.filter(g => g.config.enabled !== false).map(g => `${g.config.display_name || g.config.name}: ${g.error}`));
     let title: string, description: string, action = "", target = "";
-    if ((rows.length > 0 || traceLocalBuffer.length > 0) && !traceFiltersBypassed && hasTraceFilterCriteria() && !viewPaused) {
+    if ((rows.length > 0 || traceLocalBuffer.length > 0) && !traceFiltersBypassed && !viewPaused
+        && traceFilterCriteria().some(criterion => !traceDisabledFilters.has(criterion.key))) {
         title = "All frames are hidden by filters";
         description = "Turn off filters to see captured frames and keep your selections.";
         action = "Turn off filters"; target = "btn-toggle-trace-filters";
@@ -7551,29 +7553,12 @@ function refreshTraceFormat() {
     }
 }
 
-function hasTraceFilterCriteria(): boolean {
-    return traceFilterChannels !== null
-        || traceFilterCanIds !== null
-        || traceFilterMsgNames !== null
-        || traceFilterDir !== null
-        || traceFilterFormats !== null
-        || traceFilterPgns !== null
-        || traceFilterPrios !== null
-        || traceFilterSas !== null
-        || traceFilterDas !== null
-        || traceFilterBroadcast !== null
-        || traceFilterDlcMin !== null
-        || traceFilterDlcMax !== null
-        || traceFilterCycleMin !== null
-        || traceFilterCycleMax !== null
-        || traceFilterData.some(v => v !== null);
-}
+type TraceFilterCriterion = { column: string; key: string; text: string; clear: () => void };
 
-function traceFilterCriteria(): { key: string; text: string; clear: () => void }[] {
-    const criteria: { key: string; text: string; clear: () => void }[] = [];
-    const emptySelection = traceFiltersBypassed ? "None" : "None (all frames hidden)";
+function traceFilterCriteria(): TraceFilterCriterion[] {
+    const criteria: TraceFilterCriterion[] = [];
     const addSet = <T,>(key: string, label: string, values: Set<T> | null, format: (v: T) => string, clear: () => void) => {
-        if (values !== null) criteria.push({ key, text: `${label}: ${values.size ? [...values].map(format).join(", ") : emptySelection}`, clear });
+        if (values !== null) criteria.push({ column: key, key, text: `${label}: ${values.size ? [...values].map(format).join(", ") : "None"}`, clear });
     };
     addSet("channel", "Channel", traceFilterChannels, channelName, () => { traceFilterChannels = null; });
     addSet("canId", "CAN ID", traceFilterCanIds, id => fmtId(id, id > 0x7FF), () => { traceFilterCanIds = null; });
@@ -7585,25 +7570,24 @@ function traceFilterCriteria(): { key: string; text: string; clear: () => void }
     addSet("prio", "Priority", traceFilterPrios, j1939(String), () => { traceFilterPrios = null; });
     addSet("sa", "Source", traceFilterSas, j1939(fmtJ1939Addr), () => { traceFilterSas = null; });
     addSet("da", "Destination", traceFilterDas, j1939(v => v === 255 ? "All (FFh)" : fmtJ1939Addr(v)), () => { traceFilterDas = null; });
-    if (traceFilterBroadcast !== null) criteria.push({ key: "broadcast", text: `PGN type: ${traceFilterBroadcast ? "Broadcast" : "Destination-specific"}`, clear: () => { traceFilterBroadcast = null; } });
-    for (const [key, label, value, clear] of [
-        ["dlc-min", "Bytes ≥", traceFilterDlcMin, () => { traceFilterDlcMin = null; }],
-        ["dlc-max", "Bytes ≤", traceFilterDlcMax, () => { traceFilterDlcMax = null; }],
-        ["cycle-min", "Cycle (ms) ≥", traceFilterCycleMin, () => { traceFilterCycleMin = null; }],
-        ["cycle-max", "Cycle (ms) ≤", traceFilterCycleMax, () => { traceFilterCycleMax = null; }],
+    if (traceFilterBroadcast !== null) criteria.push({ column: "pgn", key: "broadcast", text: `PGN type: ${traceFilterBroadcast ? "Broadcast" : "Destination-specific"}`, clear: () => { traceFilterBroadcast = null; } });
+    for (const [column, key, label, value, clear] of [
+        ["dlc", "dlc-min", "Bytes ≥", traceFilterDlcMin, () => { traceFilterDlcMin = null; }],
+        ["dlc", "dlc-max", "Bytes ≤", traceFilterDlcMax, () => { traceFilterDlcMax = null; }],
+        ["cycle", "cycle-min", "Cycle (ms) ≥", traceFilterCycleMin, () => { traceFilterCycleMin = null; }],
+        ["cycle", "cycle-max", "Cycle (ms) ≤", traceFilterCycleMax, () => { traceFilterCycleMax = null; }],
     ] as const) {
-        if (value !== null) criteria.push({ key, text: `${label} ${value}`, clear });
+        if (value !== null) criteria.push({ column, key, text: `${label} ${value}`, clear });
     }
     traceFilterData.forEach((value, i) => {
-        if (value !== null) criteria.push({ key: `data-${i}`, text: `Data byte ${i + 1}: 0x${value.toString(16).toUpperCase().padStart(2, "0")}`, clear: () => { traceFilterData[i] = null; } });
+        if (value !== null) criteria.push({ column: "data", key: `data-${i}`, text: `Data byte ${i + 1}: 0x${value.toString(16).toUpperCase().padStart(2, "0")}`, clear: () => { traceFilterData[i] = null; } });
     });
     return criteria;
 }
 
-function renderTraceFilterSummary() {
+function renderTraceFilterSummary(criteria: TraceFilterCriterion[]) {
     const summary = viewElement("trace-filter-summary");
     if (!summary) return;
-    const criteria = traceFilterCriteria();
     summary.hidden = criteria.length === 0;
     summary.classList.toggle("trace-filters-bypassed", traceFiltersBypassed);
     const toggle = viewElement("btn-toggle-trace-filters")!;
@@ -7612,22 +7596,42 @@ function renderTraceFilterSummary() {
     toggle.textContent = traceFiltersBypassed ? "Filters off" : "Filters on";
     const list = viewElement("trace-filter-criteria")!;
     list.replaceChildren();
-    for (const criterion of criteria) {
-        const button = document.createElement("button");
-        button.type = "button";
-        button.className = "trace-filter-chip";
-        button.dataset.criterion = criterion.key;
-        button.textContent = `${criterion.text} ×`;
-        button.setAttribute("aria-label", `Clear ${criterion.text}`);
-        button.addEventListener("click", () => {
-            const index = criteria.indexOf(criterion);
+    const doc = list.ownerDocument;
+    for (const [index, criterion] of criteria.entries()) {
+        const enabled = !traceDisabledFilters.has(criterion.key);
+        const chip = doc.createElement("div");
+        chip.className = "trace-filter-chip";
+        chip.classList.toggle("trace-filter-chip-off", !enabled);
+        chip.dataset.criterion = criterion.key;
+
+        const toggle = doc.createElement("button");
+        toggle.type = "button";
+        toggle.className = "trace-filter-chip-toggle";
+        toggle.textContent = criterion.text;
+        toggle.setAttribute("aria-pressed", String(enabled));
+        toggle.title = enabled ? "Turn off this filter" : "Turn on this filter";
+        toggle.addEventListener("click", () => {
+            if (enabled) traceDisabledFilters.add(criterion.key);
+            else traceDisabledFilters.delete(criterion.key);
+            applyTraceFilter({ save: false, preserveScroll: true });
+            list.querySelectorAll<HTMLButtonElement>(".trace-filter-chip-toggle")[index]?.focus();
+        });
+
+        const remove = doc.createElement("button");
+        remove.type = "button";
+        remove.className = "trace-filter-chip-remove";
+        remove.textContent = "×";
+        remove.setAttribute("aria-label", `Remove ${criterion.text}`);
+        remove.title = "Remove this filter";
+        remove.addEventListener("click", () => {
             ctxMenu?.remove(); ctxMenu = null;
             criterion.clear();
             applyTraceFilter();
-            const remaining = list.querySelectorAll<HTMLButtonElement>("button");
+            const remaining = list.querySelectorAll<HTMLButtonElement>(".trace-filter-chip-toggle");
             (remaining[Math.min(index, remaining.length - 1)] ?? viewQuery<HTMLButtonElement>(".trace-filter-button"))?.focus();
         });
-        list.appendChild(button);
+        chip.append(toggle, remove);
+        list.appendChild(chip);
     }
 }
 
@@ -7924,7 +7928,7 @@ function setupTraceHeaders() {
                 const items = [...traceSeenMsgNames].sort().map(n => ({ label: n, key: n }));
                 if (traceSeenNoMsg) items.push({ label: "(no message)", key: "" });
                 showFilterMenu(e.clientX, e.clientY, items, traceFilterMsgNames, (active) => {
-                    traceFilterMsgNames = active; syncFilteredHeaders(); applyTraceFilter();
+                    traceFilterMsgNames = active; applyTraceFilter();
                 });
             });
         } else if (key === "channel") {
@@ -7935,7 +7939,7 @@ function setupTraceHeaders() {
                     traceFilterChannels !== null ? new Set([...traceFilterChannels].map(String)) : null,
                     (active) => {
                         traceFilterChannels = active !== null ? new Set([...active].map(Number)) : null;
-                        syncFilteredHeaders(); applyTraceFilter();
+                        applyTraceFilter();
                     });
             });
         } else if (key === "canId") {
@@ -7946,7 +7950,7 @@ function setupTraceHeaders() {
                     traceFilterCanIds !== null ? new Set([...traceFilterCanIds].map(String)) : null,
                     (active) => {
                         traceFilterCanIds = active !== null ? new Set([...active].map(Number)) : null;
-                        syncFilteredHeaders(); applyTraceFilter();
+                        applyTraceFilter();
                     });
             });
         } else if (key === "pgn") {
@@ -7966,7 +7970,7 @@ function setupTraceHeaders() {
                         traceFilterBroadcast = value;
                         bRow.querySelectorAll<HTMLButtonElement>(".data-fmt-btn").forEach(b => b.classList.remove("active"));
                         btn.classList.add("active");
-                        syncFilteredHeaders(); applyTraceFilter();
+                        applyTraceFilter();
                     });
                     bRow.appendChild(btn);
                 }
@@ -7974,7 +7978,7 @@ function setupTraceHeaders() {
                     traceFilterPgns !== null ? new Set([...traceFilterPgns].map(String)) : null,
                     (active) => {
                         traceFilterPgns = active !== null ? new Set([...active].map(Number)) : null;
-                        syncFilteredHeaders(); applyTraceFilter();
+                        applyTraceFilter();
                     }, bRow);
             });
         } else if (key === "prio" || key === "sa" || key === "da") {
@@ -8002,7 +8006,7 @@ function setupTraceHeaders() {
                     current !== null ? new Set([...current].map(String)) : null,
                     (active) => {
                         cfg.set(active !== null ? new Set([...active].map(Number)) : null);
-                        syncFilteredHeaders(); applyTraceFilter();
+                        applyTraceFilter();
                     });
             });
         } else if (key === "data") {
@@ -8059,7 +8063,7 @@ function setupTraceHeaders() {
                             const val = parseByte(inp.value);
                             traceFilterData[idx] = val;
                             inp.classList.toggle("data-filter-invalid", inp.value.trim() !== "" && val === null);
-                            syncFilteredHeaders(); applyTraceFilter();
+                            applyTraceFilter();
                         });
                         cell.append(lbl, inp); grid.appendChild(cell); inputs.push(inp);
                     }
@@ -8074,7 +8078,6 @@ function setupTraceHeaders() {
                     traceFilterData = Array.from({ length: n }, (_, i) => traceFilterData[i] ?? null);
                     buildGrid();
                     positionTraceMenu(menu, e.clientX, e.clientY);
-                    syncFilteredHeaders();
                     applyTraceFilter();
                     scheduleAutoSave("trace data filter length changed");
                 });
@@ -8087,7 +8090,7 @@ function setupTraceHeaders() {
                 clearBtn.addEventListener("click", () => {
                     traceFilterData.fill(null);
                     inputs.forEach(inp => { inp.value = ""; inp.classList.remove("data-filter-invalid"); });
-                    syncFilteredHeaders(); applyTraceFilter();
+                    applyTraceFilter();
                 });
                 menu.appendChild(clearBtn);
                 viewDocument("trace").body.appendChild(menu); ctxMenu = menu;
@@ -8098,7 +8101,7 @@ function setupTraceHeaders() {
                 e.preventDefault();
                 showFilterMenu(e.clientX, e.clientY,
                     [{ label: "RX", key: "rx" }, { label: "TX", key: "tx" }, { label: "ERR", key: "err" }],
-                    traceFilterDir, (active) => { traceFilterDir = active; syncFilteredHeaders(); applyTraceFilter(); });
+                    traceFilterDir, (active) => { traceFilterDir = active; applyTraceFilter(); });
             });
         } else if (key === "format") {
             onFilterOpen((e) => {
@@ -8106,21 +8109,21 @@ function setupTraceHeaders() {
                 const items = ["Classical CAN", "FD", "FD · BRS", "FD · ESI", "FD · BRS · ESI", "J1939 TP", "Error"]
                     .map(label => ({ label, key: label }));
                 showFilterMenu(e.clientX, e.clientY, items, traceFilterFormats, (active) => {
-                    traceFilterFormats = active; syncFilteredHeaders(); applyTraceFilter();
+                    traceFilterFormats = active; applyTraceFilter();
                 });
             });
         } else if (key === "dlc") {
             onFilterOpen((e) => {
                 e.preventDefault();
                 showRangeFilterMenu(e.clientX, e.clientY, "Bytes", traceFilterDlcMin, traceFilterDlcMax, (mn, mx) => {
-                    traceFilterDlcMin = mn; traceFilterDlcMax = mx; syncFilteredHeaders(); applyTraceFilter();
+                    traceFilterDlcMin = mn; traceFilterDlcMax = mx; applyTraceFilter();
                 });
             });
         } else if (key === "cycle") {
             onFilterOpen((e) => {
                 e.preventDefault();
                 showRangeFilterMenu(e.clientX, e.clientY, "Cycle (ms)", traceFilterCycleMin, traceFilterCycleMax, (mn, mx) => {
-                    traceFilterCycleMin = mn; traceFilterCycleMax = mx; syncFilteredHeaders(); applyTraceFilter();
+                    traceFilterCycleMin = mn; traceFilterCycleMax = mx; applyTraceFilter();
                 });
             });
         }

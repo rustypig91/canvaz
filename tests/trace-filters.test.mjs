@@ -6,11 +6,11 @@ import vm from "node:vm";
 import ts from "typescript";
 
 const source = ts.createSourceFile("main.ts", readFileSync(new URL("../src/main.ts", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
-const names = ["traceFilterCriteria", "hasTraceFilterCriteria", "clearAllFilters", "parseByte", "setupTraceHeaders", "traceRowVisible", "traceFormatLabel", "restoreTraceFilters", "buildProject"];
+const names = ["traceFilterCriteria", "clearAllFilters", "parseByte", "setupTraceHeaders", "traceRowVisible", "traceFormatLabel", "restoreTraceFilters", "buildProject"];
 const code = ts.transpileModule(source.statements.filter(n => ts.isFunctionDeclaration(n) && names.includes(n.name?.text)).map(n => n.getText(source)).join("\n"), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
 function harness() {
     const context = vm.createContext({
-        ctxMenu: null, traceMenuAnchors: new WeakMap(), traceFiltersBypassed: false,
+        ctxMenu: null, traceMenuAnchors: new WeakMap(), traceFiltersBypassed: false, traceDisabledFilters: new Set(),
         traceFilterChannels: null, traceFilterCanIds: null, traceFilterMsgNames: null, traceFilterDir: null,
         traceFilterFormats: null,
         traceFilterPgns: null, traceFilterPrios: null, traceFilterSas: null, traceFilterDas: null,
@@ -38,7 +38,7 @@ test("summaries include empty selections, unnamed messages, J1939 and each range
     const criteria = h.traceFilterCriteria();
     assert.equal(criteria.length, 15);
     const texts = Object.fromEntries(criteria.map(c => [c.key, c.text]));
-    assert.equal(texts.canId, "CAN ID: None (all frames hidden)");
+    assert.equal(texts.canId, "CAN ID: None");
     assert.equal(texts.msg, "Message: (no message), <Engine>");
     assert.equal(texts.pgn, "PGN: (non-J1939), 61444");
     assert.equal(texts.broadcast, "PGN type: Destination-specific");
@@ -48,7 +48,6 @@ test("summaries include empty selections, unnamed messages, J1939 and each range
         criterion.clear();
         assert.equal(h.traceFilterCriteria().length, before - 1, criterion.key);
     }
-    assert.equal(h.hasTraceFilterCriteria(), false);
 });
 
 test("clear all removes every criterion and preserves byte count", () => {
@@ -58,7 +57,6 @@ test("clear all removes every criterion and preserves byte count", () => {
     h.clearAllFilters();
     assert.equal(h.traceFilterCriteria().length, 0);
     assert.equal(h.traceFilterData.length, 64);
-    assert.equal(h.hasTraceFilterCriteria(), false);
 });
 
 test("data byte filters distinguish decimal and hexadecimal and reject partial values", () => {
@@ -91,11 +89,10 @@ test("Format selections match the displayed labels, combine with other filters a
     for (const [label] of formatFrames) {
         h.traceFilterFormats = new Set([label]);
         assert.deepEqual(formatFrames.filter(([, frame]) => visible(frame)).map(([name]) => name), [label]);
-        assert.equal(h.hasTraceFilterCriteria(), true);
         const criterion = h.traceFilterCriteria().find(c => c.key === "format");
         assert.equal(criterion.text, `Format: ${label}`);
         criterion.clear();
-        assert.equal(h.hasTraceFilterCriteria(), false);
+        assert.equal(h.traceFilterCriteria().length, 0);
         assert.ok(formatFrames.every(([, frame]) => visible(frame)));
     }
     h.traceFilterFormats = new Set(["Classical CAN", "FD"]);
@@ -105,7 +102,7 @@ test("Format selections match the displayed labels, combine with other filters a
     h.traceFilterDir = null;
     h.traceFilterFormats = new Set();
     assert.ok(formatFrames.every(([, frame]) => !visible(frame)));
-    assert.equal(h.traceFilterCriteria()[0].text, "Format: None (all frames hidden)");
+    assert.equal(h.traceFilterCriteria()[0].text, "Format: None");
 });
 
 test("Format selections survive project save and restore, including empty selections and older projects", () => {
@@ -127,8 +124,10 @@ test("Format selections survive project save and restore, including empty select
         assert.deepEqual(h.traceFilterFormats === null ? null : [...h.traceFilterFormats], selection);
     }
     h.traceFiltersBypassed = true;
+    h.traceDisabledFilters.add("format");
     h.restoreTraceFilters({ formats: ["FD"], data_format: "ascii", max_rows: 4200 });
     assert.equal(h.traceFiltersBypassed, false);
+    assert.equal(h.traceDisabledFilters.size, 0);
     assert.equal(h.traceDataFormat, "ascii");
     assert.equal(rowLimit.value, "4200");
     let menuRemoved = false;
@@ -169,10 +168,16 @@ for (const mode of ["append", "overwrite"]) {
         });
         h.applyTraceFilter();
         assert.deepEqual(tbody.rows.filter(row => row.style.display !== "none"), [rows[2], rows[5]]);
+        h.traceDisabledFilters.add("format");
+        h.applyTraceFilter({ save: false });
+        assert.deepEqual(tbody.rows.filter(row => row.style.display !== "none"), rows.slice(0, -1));
         h.traceFiltersBypassed = true;
         h.applyTraceFilter({ save: false });
         assert.deepEqual(tbody.rows.filter(row => row.style.display !== "none"), rows);
         h.traceFiltersBypassed = false;
+        h.applyTraceFilter({ save: false });
+        assert.deepEqual(tbody.rows.filter(row => row.style.display !== "none"), rows.slice(0, -1));
+        h.traceDisabledFilters.delete("format");
         h.applyTraceFilter({ save: false });
         assert.deepEqual(tbody.rows.filter(row => row.style.display !== "none"), [rows[2], rows[5]]);
         h.clearAllFilters();
@@ -220,7 +225,7 @@ for (const mode of ["append", "overwrite"]) {
         const criterion = h.traceFilterCriteria()[0];
         criterion.clear();
         h.applyTraceFilter();
-        assert.equal(h.hasTraceFilterCriteria(), false);
+        assert.equal(h.traceFilterCriteria().length, 0);
         assert.equal(controlsUpdated, 1);
         assert.equal(saves, 1);
         assert.equal(emptyStateUpdated, 1);

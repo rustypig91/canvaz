@@ -1337,7 +1337,7 @@ body.resizing {
 }
 #trace-table > thead th { cursor: pointer; user-select: none; }
 #trace-table > thead th:hover { color: var(--text); }
-#trace-table > thead th.th-filtered:not(.th-filter-bypassed) { color: var(--accent-text); }
+#trace-table > thead th.th-filtered { color: var(--accent-text); }
 #trace-table > thead th.th-filterable { padding-right: 24px; }
 #trace-table > thead th.th-filterable:last-child { padding-right: calc(24px + var(--window-resize-gutter)); }
 .trace-filter-button {
@@ -1346,8 +1346,8 @@ body.resizing {
   background: transparent; color: var(--text-muted); cursor: pointer;
 }
 .trace-filter-button svg { width: 14px; height: 14px; fill: none; stroke: currentColor; }
-.th-filtered:not(.th-filter-bypassed) .trace-filter-button { color: var(--accent-text); }
-.th-filtered:not(.th-filter-bypassed) .trace-filter-button svg { fill: currentColor; }
+.th-filtered .trace-filter-button { color: var(--accent-text); }
+.th-filtered .trace-filter-button svg { fill: currentColor; }
 #trace-filter-summary {
   flex-wrap: wrap;
   align-items: flex-start;
@@ -1359,16 +1359,30 @@ body.resizing {
 #trace-filter-summary > .toolbar-group { flex-shrink: 0; }
 #btn-toggle-trace-filters { min-width: 76px; }
 .trace-filter-chip {
-  max-width: 100%; white-space: normal; overflow-wrap: anywhere; text-align: left;
-  min-height: var(--control-height-compact); padding: 3px 7px;
+  display: inline-flex; max-width: 100%; min-height: var(--control-height-compact);
   border: 1px solid var(--accent); border-radius: var(--control-radius);
   background: color-mix(in srgb, var(--accent) 15%, var(--bg2));
-  color: var(--accent-text); font: inherit; font-size: 12px; cursor: pointer;
+  color: var(--accent-text);
 }
-:where(.trace-filters-bypassed) .trace-filter-chip {
-  border-color: var(--border); background: var(--bg2); color: var(--text-muted);
+.trace-filters-bypassed .trace-filter-chip, .trace-filter-chip-off {
+  border-color: var(--text-muted); background: var(--bg2); color: var(--text-muted);
 }
-.trace-filter-chip:hover, .trace-filter-button:hover { background: var(--bg3); }
+.trace-filter-chip-off { border-style: dashed; }
+.trace-filter-chip > button {
+  border: 0; border-radius: calc(var(--control-radius) - 1px);
+  background: transparent; color: inherit; font: inherit; cursor: pointer;
+}
+.trace-filter-chip > .trace-filter-chip-toggle {
+  min-width: 0; padding: 3px 7px; text-align: left; font-size: 12px;
+  white-space: normal; overflow-wrap: anywhere;
+}
+.trace-filter-chip > .trace-filter-chip-remove {
+  flex: 0 0 24px; padding: 0; font-size: 15px;
+  border-inline-start: 1px solid var(--border);
+  border-start-start-radius: 0; border-end-start-radius: 0;
+}
+.trace-filter-chip > button:hover, .trace-filter-button:hover { background: var(--bg3); }
+.trace-filter-chip > .trace-filter-chip-remove:hover { color: var(--danger-text); }
 .col-resizer {
   position: absolute; right: 0; top: 0; bottom: 0; width: 5px;
   cursor: col-resize; z-index: 2;

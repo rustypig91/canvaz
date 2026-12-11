@@ -19,7 +19,8 @@ function harness() {
     const context = vm.createContext({ document: { getElementById: id => elements.get(id) === undefined ? { scrollTop: 0 } : elements.get(id) },
         channels: new Map(), ghostChannels: [], plotPanes: [], traceLocalBuffer: [], traceMaxRows: 1000, traceAppendRenderPending: false,
         firstCaptureFrameSequence: 0, startupFirstFrameSequence: null, nextChannelOpenAttempt: 0, lastTraceSequence: 0, clearedTraceSequence: 0, pendingTraceClear: null, appRunning: false, viewPaused: false, tipTarget: null,
-        hasTraceFilterCriteria: () => context.filtered, filtered: false, traceFiltersBypassed: false,
+        traceFilterCriteria: () => context.filtered ? [{ key: "canId" }] : [],
+        traceDisabledFilters: new Set(), filtered: false, traceFiltersBypassed: false,
         queueAppendTraceRender() { if (context.traceTabActive) context.renderAppendTrace(); } });
     mockViewLookups(context);
     vm.runInContext(code, context);

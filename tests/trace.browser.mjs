@@ -224,6 +224,12 @@ try {
     await page.getByText("All frames are hidden by filters", { exact: true }).waitFor();
     const filterSwitch = page.getByRole("switch", { name: "Trace filters", exact: true });
     const filterChip = page.locator('[data-criterion="canId"]');
+    const canIdFilter = filterChip.getByRole("button", { name: "CAN ID: None", exact: true });
+    await canIdFilter.click();
+    assert.equal(await canIdFilter.getAttribute("aria-pressed"), "false");
+    await waitForFrame(10000);
+    await canIdFilter.click();
+    await page.getByText("All frames are hidden by filters", { exact: true }).waitFor();
     const emptyAction = page.getByRole("button", { name: "Turn off filters", exact: true });
     await emptyAction.focus();
     await page.keyboard.press("Enter");
@@ -236,7 +242,12 @@ try {
     await page.getByText("All frames are hidden by filters", { exact: true }).waitFor();
     assert.equal(await filterSwitch.getAttribute("aria-checked"), "true");
     assert.equal(await frames.count(), 0);
-    await page.locator("#btn-clear-filters").click();
+    await canIdFilter.click();
+    await filterSwitch.click();
+    await filterSwitch.click();
+    assert.equal(await canIdFilter.getAttribute("aria-pressed"), "false");
+    await filterChip.getByRole("button", { name: "Remove CAN ID: None", exact: true }).click();
+    assert.equal(await filterChip.count(), 0);
     await waitForFrame(10000);
     await run.click();
     await page.getByRole("button", { name: "Stop", exact: true }).waitFor();
