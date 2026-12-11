@@ -53,7 +53,7 @@
 
 #j1939-channel { min-width: min(100%, 12ch); }
 #j1939-target, #j1939-source { width: 9ch; font-family: monospace; }
-#j1939-name { width: 21ch; font-family: monospace; }
+#j1939-name { width: 24ch; font-family: monospace; }
 
 #j1939-tester > summary {
   color: var(--text-muted);
