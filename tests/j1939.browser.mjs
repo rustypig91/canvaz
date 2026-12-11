@@ -100,6 +100,9 @@ try {
 
     await first.getByRole("cell", { name: "110", exact: true }).waitFor();
     await first.getByRole("cell", { name: "92", exact: true }).waitFor();
+    assert.match(await first.getByRole("columnheader", { name: "SPN" }).getAttribute("title") ?? "", /Suspect Parameter Number/);
+    assert.match(await page.getByLabel("ECU address (hex)").locator("..").getAttribute("title") ?? "", /source address/);
+    assert.equal(await page.locator("#diagnostics-j1939 [data-tip]").count(), 0, "Routine help uses the same native tooltips as UDS");
     await page.evaluate(() => window.j1939Test.setReport({ sequence: 8 }));
     await footer.getByText("1 active J1939 fault · 1 waiting", { exact: true }).waitFor();
     if (process.env.CANVAZ_J1939_SCREENSHOT) await page.screenshot({ path: process.env.CANVAZ_J1939_SCREENSHOT });
@@ -124,6 +127,7 @@ try {
 
     await page.locator("#j1939-channel").selectOption("2");
     assert.equal(await page.getByRole("button", { name: "Request DM2" }).isDisabled(), true);
+    assert.equal(await page.locator("#j1939-dm2-action").getAttribute("title"), "This channel is listen-only.");
     await page.locator("#j1939-channel").selectOption("1");
     await page.getByLabel("ECU address (hex)").fill("25");
     await page.getByRole("button", { name: "Request DM2" }).click();

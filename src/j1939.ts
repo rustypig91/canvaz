@@ -74,7 +74,7 @@ function renderReport(body: HTMLElement, report: Report) {
         const cell = doc.createElement("th");
         cell.scope = "col";
         cell.textContent = label;
-        cell.dataset.tip = explanation;
+        cell.title = explanation;
         heading.append(cell);
     }
     const tbody = table.createTBody();
@@ -82,7 +82,7 @@ function renderReport(body: HTMLElement, report: Report) {
         const row = tbody.insertRow();
         const spn = row.insertCell();
         spn.textContent = dtc.spn === null ? "Legacy encoding" : String(dtc.spn);
-        if (dtc.spn === null) spn.dataset.tip = `The ECU uses a legacy SPN conversion method. Raw DTC ${dtc.raw.map(address).join(" ")}`;
+        if (dtc.spn === null) spn.title = `The ECU uses a legacy SPN conversion method. Raw DTC ${dtc.raw.map(address).join(" ")}`;
         row.insertCell().textContent = dtc.fmi === null ? "—" : String(dtc.fmi);
         row.insertCell().textContent = dtc.occurrence_count === null ? "Unavailable" : String(dtc.occurrence_count);
     }
@@ -101,7 +101,7 @@ function makeCard(doc: Document, channel: Channel, source: number, traceFrame: (
     const state = doc.createElement("span");
     state.className = "j1939-card-state";
     const time = doc.createElement("time");
-    time.dataset.tip = "Time the latest report was captured";
+    time.title = "Time the latest report was captured";
     summary.append(title, state, time);
     const body = doc.createElement("div");
     body.className = "j1939-card-body";
@@ -137,7 +137,7 @@ function makeCard(doc: Document, channel: Channel, source: number, traceFrame: (
             state.textContent = report
                 ? (stale ? `DM1 stale · ${faultCount(count)} last reported` : faultCount(count))
                 : kind === "dm1" && monitored ? "Waiting for DM1" : `No ${kind.toUpperCase()} received`;
-            state.dataset.tip = stale ? "The latest DM1 is at least five seconds old. Its faults are shown as last reported." : "";
+            state.title = stale ? "The latest DM1 is at least five seconds old. Its faults are shown as last reported." : "";
             card.dataset.state = report && count && !stale && monitored && kind === "dm1" ? "fault" : "";
             const nextTime = report ? new Date(report.timestamp_ms).toISOString() : "";
             if (nextTime !== time.dateTime) {
@@ -248,7 +248,7 @@ export function setupJ1939(
             : submitting || channel.request?.pending ? "A request is in progress on this channel." : "";
         for (const message of kinds) {
             el<HTMLButtonElement>(`j1939-request-${message}`).disabled = !!disabled;
-            el(`j1939-${message}-action`).dataset.tip = disabled;
+            el(`j1939-${message}-action`).title = disabled;
         }
         const recent = channel?.request;
         const message = submitError || (recent && `${recent.kind.toUpperCase()} · ECU 0x${address(recent.target)} · ${recent.error ?? recent.message}`) || "";
