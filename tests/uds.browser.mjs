@@ -1060,6 +1060,25 @@ try {
     await page.getByRole("button", { name: "Start", exact: true }).waitFor();
     assert.equal(await sendRead.isDisabled(), true);
 
+    await page.reload();
+    await page.getByRole("button", { name: "Stop", exact: true }).waitFor();
+    const snapshotsBeforeOpen = await page.evaluate(() => {
+        window.testUds.live = false;
+        return window.testUds.calls.filter(([command]) => command === "uds_snapshot").length;
+    });
+    await page.getByRole("tab", { name: "Diagnostics" }).click();
+    await page.waitForFunction(count => window.testUds.calls.filter(([command]) => command === "uds_snapshot").length > count,
+        snapshotsBeforeOpen);
+    await page.getByText("Waiting for a compatible live channel", { exact: false }).waitFor();
+    assert.equal(await sendRead.isDisabled(), true);
+    await page.getByText("Waiting for a compatible Classical CAN link on this channel.", { exact: true }).waitFor();
+    // The link becomes ready after the first snapshot, with no new UI or IPC event.
+    await page.evaluate(() => { window.testUds.live = true; });
+    await page.waitForFunction(() => !document.getElementById("uds-send").disabled, undefined, { timeout: 5000 });
+    assert.equal(await page.evaluate(() => window.testUds.captureCount), 1);
+    await sendRead.click();
+    await page.getByText("Reply 62 F1 90 42", { exact: true }).waitFor();
+
     assert.deepEqual(errors, []);
     console.log("UDS monitoring, CAN FD requests, standalone ISO-TP transmission, and session restore passed with mocked Tauri IPC");
 } finally {

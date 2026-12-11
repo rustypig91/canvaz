@@ -463,7 +463,8 @@ export async function setupDiagnostics(
         const result = target ? snapshot.reads.find(read => read.target === id) : !selected ? snapshot.reads.find(read => read.id === lastRead) : undefined;
         let eligibility = "";
         if (target) {
-            if (!captureRunning() || !target.live) eligibility = `Start capture on a compatible ${formatLabel(target.config.format)} channel to send a request.`;
+            if (!captureRunning()) eligibility = `Start capture on a compatible ${formatLabel(target.config.format)} channel to send a request.`;
+            else if (!target.live) eligibility = `Waiting for a compatible ${formatLabel(target.config.format)} link on this channel.`;
             else if (!target.can_read) eligibility = "This channel is listen-only.";
             else if (target.busy && (!result || result.done || result.target !== id)) eligibility = "This channel or endpoint pair is busy.";
         } else if (selected) eligibility = "Assign a CAN channel to this target.";
@@ -887,4 +888,9 @@ export async function setupDiagnostics(
     const channelChanges = new MutationObserver(scheduleRefresh);
     channelChanges.observe(el("channel-list"), { childList: true });
     await listen<{ revision: number }>("uds-changed", scheduleRefresh);
+    window.setInterval(() => {
+        if (!panel.classList.contains("active") || !captureRunning() || !selected) return;
+        const id = liveIds.get(selected);
+        if (id !== undefined && !snapshot.targets.some(target => target.id === id && target.live)) scheduleRefresh();
+    }, 500);
 }
