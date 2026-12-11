@@ -30,7 +30,7 @@ type Message = {
 };
 type Snapshot = { targets: Target[]; history: Message[]; reads: ReadResult[] };
 type SnapshotUpdate = Snapshot & { history_pairings: [number, Message["pairing"]][]; settled_read_ids: number[] };
-type SourceFrame = {
+export type SourceFrame = {
     sequence: number; timestamp_ms: number; direction: string; can_id: number; is_extended: boolean; format: LinkFormat; data: number[];
 };
 type SavedTarget = Omit<TargetConfig, "channel"> & { channel: string };
@@ -137,7 +137,11 @@ function options(id: string, items: Iterable<[string, string]>, placeholder?: st
 }
 
 export let resetDiagnostics = () => {};
+export let updateUdsCaptureState = () => {};
 export let clearTraceSourceFrames = () => {};
+export let showTraceSourceFrames = async (
+    _heading: string, _channel: string, _count: number, _load: () => Promise<SourceFrame[]>, _selectExact = false,
+) => {};
 export let getUdsSettings = (): UdsSettings | undefined => undefined;
 export let applyUdsSettings = async (_settings?: UdsSettings, _renamedChannels?: ReadonlyMap<string, string>) => {};
 export let restoreUdsTargets = async (_renamedChannels?: ReadonlyMap<string, string>) => {};
@@ -349,20 +353,21 @@ export async function setupDiagnostics(
             }` : "");
     }
 
-    async function showInTrace(message: Message) {
+    showTraceSourceFrames = async (heading, channel, count, load, selectExact = false) => {
         const selection = ++traceSelection;
         viewTabButton("trace").click();
         el("trace-uds-source").hidden = false;
+        setText("trace-uds-heading", heading);
         el("trace-uds-heading").focus();
         setText("trace-uds-status", "Looking up captured frames…");
         const rows = el<HTMLTableSectionElement>("trace-uds-rows");
         rows.replaceChildren();
         try {
-            const frames = await invoke<SourceFrame[]>("uds_trace_frames", { channel: message.channel, sequences: message.sequences });
+            const frames = await load();
             if (traceSelection !== selection) return;
-            const expired = message.sequences.length - frames.length;
+            const expired = count - frames.length;
             setText("trace-uds-status", [
-                message.channel_name,
+                channel,
                 frames.length ? `${frames.length} retained` : "",
                 expired ? `${expired} expired from Trace` : "",
             ].filter(Boolean).join(" · "));
@@ -373,12 +378,25 @@ export async function setupDiagnostics(
                 cell(row, dateLabel(frame.timestamp_ms));
                 cell(row, frame.direction.toUpperCase());
                 cell(row, idLabel({ id: frame.can_id, extended: frame.is_extended }));
-                cell(row, formatLabel(frame.format));
+                cell(row, frame.data.length > 8 && frame.format === "classical" ? "J1939 TP" : formatLabel(frame.format));
                 cell(row, bytes(frame.data), "uds-bytes");
+                if (selectExact) {
+                    const traceRow = rows.ownerDocument.querySelector<HTMLTableRowElement>(`#trace-tbody > tr[data-sequence="${frame.sequence}"]`);
+                    const selected = traceRow?.getClientRects().length ? traceRow : row;
+                    selected.classList.add("j1939-trace-selection");
+                    selected.tabIndex = -1;
+                    selected.focus();
+                    selected.scrollIntoView({ block: "nearest" });
+                }
             }
         } catch (error) {
             if (traceSelection === selection) setText("trace-uds-status", String(error));
         }
+    };
+
+    function showInTrace(message: Message) {
+        return showTraceSourceFrames("UDS source frames", message.channel_name, message.sequences.length,
+            () => invoke<SourceFrame[]>("uds_trace_frames", { channel: message.channel, sequences: message.sequences }));
     }
 
     function renderHistory() {
@@ -445,7 +463,8 @@ export async function setupDiagnostics(
         const result = target ? snapshot.reads.find(read => read.target === id) : !selected ? snapshot.reads.find(read => read.id === lastRead) : undefined;
         let eligibility = "";
         if (target) {
-            if (!captureRunning() || !target.live) eligibility = `Start capture on a compatible ${formatLabel(target.config.format)} channel to send a request.`;
+            if (!captureRunning()) eligibility = `Start capture on a compatible ${formatLabel(target.config.format)} channel to send a request.`;
+            else if (!target.live) eligibility = `Waiting for a compatible ${formatLabel(target.config.format)} link on this channel.`;
             else if (!target.can_read) eligibility = "This channel is listen-only.";
             else if (target.busy && (!result || result.done || result.target !== id)) eligibility = "This channel or endpoint pair is busy.";
         } else if (selected) eligibility = "Assign a CAN channel to this target.";
@@ -541,6 +560,11 @@ export async function setupDiagnostics(
             if (panel.classList.contains("active")) void refresh();
         }, 120);
     }
+
+    updateUdsCaptureState = () => {
+        if (!captureRunning()) renderRead();
+        else if (panel.classList.contains("active")) void refresh();
+    };
 
     async function runAction(statusId: string, action: (generation: number) => Promise<void>) {
         const generation = projectGeneration;
@@ -863,6 +887,10 @@ export async function setupDiagnostics(
     }
     const channelChanges = new MutationObserver(scheduleRefresh);
     channelChanges.observe(el("channel-list"), { childList: true });
-    channelChanges.observe(el("btn-app-run"), { childList: true, attributes: true });
     await listen<{ revision: number }>("uds-changed", scheduleRefresh);
+    window.setInterval(() => {
+        if (!panel.classList.contains("active") || !captureRunning() || !selected) return;
+        const id = liveIds.get(selected);
+        if (id !== undefined && !snapshot.targets.some(target => target.id === id && target.live)) scheduleRefresh();
+    }, 500);
 }

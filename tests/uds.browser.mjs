@@ -89,7 +89,18 @@ try {
                         return true;
                     case "finish_capture_start":
                         network.captureCount++;
+                        if (sessionStorage.getItem("test-hold-uds-startup") === "true") {
+                            sessionStorage.removeItem("test-hold-uds-startup");
+                            network.holdStartupRestoration = true;
+                            await new Promise(resolve => { network.finishStartupCapture = resolve; });
+                        }
                         return Date.now() - 1000;
+                    case "add_periodic_frame":
+                        if (network.holdStartupRestoration) {
+                            network.holdStartupRestoration = false;
+                            await new Promise(resolve => { network.finishStartupRestoration = resolve; });
+                        }
+                        return 1;
                     case "get_logs": case "get_signal_history": case "get_frames": case "get_bus_stats": return [];
                     case "uds_snapshot": {
                         const snapshot = structuredClone({
@@ -1015,6 +1026,59 @@ try {
     await page.getByRole("dialog").getByRole("button", { name: "Remove channel", exact: true }).click();
     await page.locator(".channel-item").waitFor({ state: "detached" });
     assert.equal(await page.locator("#btn-remove-channel").isDisabled(), true);
+
+    await page.evaluate(() => {
+        sessionStorage.setItem("test-hold-uds-startup", "true");
+        sessionStorage.setItem("test-project", JSON.stringify({
+            channels: [{ name: "vcan0", backend: "socketcan" }],
+            plot_panes: [],
+            simulate_raw_frames: [{
+                channel: "socketcan:vcan0", can_id: 0x123, is_extended: false,
+                dlc: 1, data: [0], period_ms: 100, running: true,
+            }],
+            uds: {
+                targets: [{ name: "Saved ECU", channel: "socketcan:vcan0", format: "classical",
+                    request: { id: 0x7e0, extended: false }, response: { id: 0x7e8, extended: false } }],
+                selected: 0, service: "did", did: "F190", mask: "FF", templates: [],
+                custom: { sid: "", subfunction: "", dids: "", data: "", payload: "", reply: "standard", prefix: "" },
+            },
+        }));
+    });
+    await page.reload();
+    await page.waitForFunction(() => window.testUds.finishStartupCapture);
+    await page.getByRole("tab", { name: "Diagnostics" }).click();
+    await page.getByText("Waiting for traffic on these IDs", { exact: false }).waitFor();
+    assert.equal(await sendRead.isDisabled(), true, "Requests wait until automatic capture has started");
+    await page.evaluate(() => window.testUds.finishStartupCapture());
+    await page.waitForFunction(() => window.testUds.finishStartupRestoration);
+    await page.waitForFunction(() => !document.getElementById("uds-send").disabled, undefined, { timeout: 5000 });
+    assert.equal(await page.evaluate(() => window.testUds.captureCount), 1);
+    await sendRead.click();
+    await page.getByText("Reply 62 F1 90 42", { exact: true }).waitFor();
+    await page.evaluate(() => window.testUds.finishStartupRestoration());
+    await page.getByRole("button", { name: "Stop", exact: true }).click();
+    await page.getByRole("button", { name: "Start", exact: true }).waitFor();
+    assert.equal(await sendRead.isDisabled(), true);
+
+    await page.reload();
+    await page.getByRole("button", { name: "Stop", exact: true }).waitFor();
+    const snapshotsBeforeOpen = await page.evaluate(() => {
+        window.testUds.live = false;
+        return window.testUds.calls.filter(([command]) => command === "uds_snapshot").length;
+    });
+    await page.getByRole("tab", { name: "Diagnostics" }).click();
+    await page.waitForFunction(count => window.testUds.calls.filter(([command]) => command === "uds_snapshot").length > count,
+        snapshotsBeforeOpen);
+    await page.getByText("Waiting for a compatible live channel", { exact: false }).waitFor();
+    assert.equal(await sendRead.isDisabled(), true);
+    await page.getByText("Waiting for a compatible Classical CAN link on this channel.", { exact: true }).waitFor();
+    // The link becomes ready after the first snapshot, with no new UI or IPC event.
+    await page.evaluate(() => { window.testUds.live = true; });
+    await page.waitForFunction(() => !document.getElementById("uds-send").disabled, undefined, { timeout: 5000 });
+    assert.equal(await page.evaluate(() => window.testUds.captureCount), 1);
+    await sendRead.click();
+    await page.getByText("Reply 62 F1 90 42", { exact: true }).waitFor();
+
     assert.deepEqual(errors, []);
     console.log("UDS monitoring, CAN FD requests, standalone ISO-TP transmission, and session restore passed with mocked Tauri IPC");
 } finally {

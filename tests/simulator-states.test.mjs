@@ -37,7 +37,7 @@ function harness(kind = "raw", invoke = async () => 42) {
         document: { querySelector: () => row, getElementById: id => id === "sim-tx-status" ? footer : count },
         invoke: async (command, args) => command === "finish_capture_start" ? Date.now() : invoke(command, args),
         scheduleAutoSave() {}, updateQuickSend() {}, getIsoTpPeriodicSummaries: () => [], log() {}, channelName: () => "CAN 1", simSignalValues: () => ({}), simGenerators: () => [],
-        viewPaused: false, updatePauseViewBtn() {}, clearTraceSourceFrames() {}, stopBusStatsPoll() {}, renderChannelList() {},
+        viewPaused: false, updatePauseViewBtn() {}, clearTraceSourceFrames() {}, updateUdsCaptureState() {}, stopBusStatsPoll() {}, renderChannelList() {},
         sigKeyCache: new Map(), pgnMapCache: new Map(), plotPanes: [],
         channelRecoveryTimers: new Map(), channelRecoveryTasks: new Map(), failedChannelCloses: new Map(),
         channelToggleTasks: new Map(), resumeIsoTpChannel: async () => {}, pauseIsoTpChannel: async () => {}, restoringProject: false,
