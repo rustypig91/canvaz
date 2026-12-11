@@ -4963,6 +4963,7 @@ async function applyProject(project: Project) {
 }
 
 function syncFilteredHeaders() {
+    if (traceFiltersBypassed && !hasTraceFilterCriteria()) traceFiltersBypassed = false;
     const th = (k: string) => viewQuery<HTMLElement>(`#trace-table thead th[data-col="${k}"]`);
     th("channel")?.classList.toggle("th-filtered", traceFilterChannels !== null);
     th("canId")?.classList.toggle("th-filtered", traceFilterCanIds !== null);
@@ -4980,9 +4981,11 @@ function syncFilteredHeaders() {
         const header = th(def.key);
         const button = header?.querySelector<HTMLButtonElement>(".trace-filter-button");
         if (!button) continue;
-        const active = header!.classList.contains("th-filtered");
-        button.setAttribute("aria-label", `Filter ${def.label}: ${active ? "active" : "not filtered"}`);
-        button.title = `Filter ${def.label}${active ? " (active)" : ""}`;
+        const configured = header!.classList.contains("th-filtered");
+        header!.classList.toggle("th-filter-bypassed", configured && traceFiltersBypassed);
+        const status = traceFiltersBypassed ? "off" : "active";
+        button.setAttribute("aria-label", `Filter ${def.label}: ${configured ? status : "not filtered"}`);
+        button.title = `Filter ${def.label}${configured ? ` (${status})` : ""}`;
     }
     renderTraceFilterSummary();
 }
@@ -4992,6 +4995,7 @@ function restoreTraceFilters(f: TraceFiltersConfig) {
         ctxMenu.remove();
         ctxMenu = null;
     }
+    traceFiltersBypassed = false;
     // Channels are persisted as stable "backend:name" ids; map back to handles
     // (channels are already created by this point in applyProject).
     traceFilterChannels = f.channels
@@ -5034,7 +5038,6 @@ function restoreTraceFilters(f: TraceFiltersConfig) {
     seedJ1939(traceFilterDas, traceSeenDas);
 
     syncFilteredHeaders();
-    updateClearFiltersBtn();
 }
 
 // ── App recording start / stop ────────────────────────────────────────────────
@@ -6480,6 +6483,7 @@ const traceSeenPrios = new Set<number>();
 const traceSeenSas = new Set<number>();
 const traceSeenDas = new Set<number>();
 let traceSeenNoJ1939 = false;
+let traceFiltersBypassed = false;
 let traceFilterChannels: Set<number> | null = null;
 let traceFilterCanIds: Set<number> | null = null;
 let traceFilterMsgNames: Set<string> | null = null;
@@ -6555,6 +6559,7 @@ function parseByte(s: string): number | null {
 }
 
 function traceRowVisible(channelHandle: number, canId: number, bytes: number[], dir: string, cycleMs: number | null, dlc: number, msgName: string | null = null, j1939: J1939Info | null = null, frame?: Pick<TraceEntry, "format" | "brs" | "esi" | "reassembled" | "direction">): boolean {
+    if (traceFiltersBypassed) return true;
     if (traceFilterChannels !== null && !traceFilterChannels.has(channelHandle)) return false;
     if (traceFilterCanIds !== null && !traceFilterCanIds.has(canId)) return false;
     if (traceFilterDir !== null && !traceFilterDir.has(dir)) return false;
@@ -6596,10 +6601,10 @@ function updateTraceEmptyState() {
         return error ? [`${ch.config.display_name || ch.info.name}: ${error}`] : [];
     }).concat(ghostChannels.filter(g => g.config.enabled !== false).map(g => `${g.config.display_name || g.config.name}: ${g.error}`));
     let title: string, description: string, action = "", target = "";
-    if ((rows.length > 0 || traceLocalBuffer.length > 0) && anyFilterActive() && !viewPaused) {
+    if ((rows.length > 0 || traceLocalBuffer.length > 0) && !traceFiltersBypassed && hasTraceFilterCriteria() && !viewPaused) {
         title = "All frames are hidden by filters";
-        description = "Clear the trace filters to see captured frames.";
-        action = "Clear filters"; target = "btn-clear-filters";
+        description = "Turn off filters to see captured frames and keep your selections.";
+        action = "Turn off filters"; target = "btn-toggle-trace-filters";
     } else if (configured.length + ghostChannels.length === 0) {
         title = "No channels configured";
         description = "Add a CAN channel to begin capturing traffic.";
@@ -6635,14 +6640,18 @@ function updateTraceEmptyState() {
     const button = viewElement("trace-empty-action") as HTMLButtonElement;
     button.hidden = !action;
     button.textContent = action;
-    button.onclick = () => viewElement(target)?.click();
+    button.onclick = () => {
+        const control = viewElement(target);
+        control?.click();
+        if (target === "btn-toggle-trace-filters") control?.focus();
+    };
 }
 
-function applyTraceFilter() {
-    updateClearFiltersBtn();
-    scheduleAutoSave("trace filter changed");
+function applyTraceFilter({ save = true, preserveScroll = false } = {}) {
+    syncFilteredHeaders();
+    if (save) scheduleAutoSave("trace filter changed");
     if (traceMode === "append") {
-        renderAppendTrace();
+        renderAppendTrace(preserveScroll);
         return;
     }
     const tbody = viewElement("trace-tbody") as HTMLTableSectionElement;
@@ -7542,7 +7551,7 @@ function refreshTraceFormat() {
     }
 }
 
-function anyFilterActive(): boolean {
+function hasTraceFilterCriteria(): boolean {
     return traceFilterChannels !== null
         || traceFilterCanIds !== null
         || traceFilterMsgNames !== null
@@ -7562,8 +7571,9 @@ function anyFilterActive(): boolean {
 
 function traceFilterCriteria(): { key: string; text: string; clear: () => void }[] {
     const criteria: { key: string; text: string; clear: () => void }[] = [];
+    const emptySelection = traceFiltersBypassed ? "None" : "None (all frames hidden)";
     const addSet = <T,>(key: string, label: string, values: Set<T> | null, format: (v: T) => string, clear: () => void) => {
-        if (values !== null) criteria.push({ key, text: `${label}: ${values.size ? [...values].map(format).join(", ") : "None (all frames hidden)"}`, clear });
+        if (values !== null) criteria.push({ key, text: `${label}: ${values.size ? [...values].map(format).join(", ") : emptySelection}`, clear });
     };
     addSet("channel", "Channel", traceFilterChannels, channelName, () => { traceFilterChannels = null; });
     addSet("canId", "CAN ID", traceFilterCanIds, id => fmtId(id, id > 0x7FF), () => { traceFilterCanIds = null; });
@@ -7595,6 +7605,11 @@ function renderTraceFilterSummary() {
     if (!summary) return;
     const criteria = traceFilterCriteria();
     summary.hidden = criteria.length === 0;
+    summary.classList.toggle("trace-filters-bypassed", traceFiltersBypassed);
+    const toggle = viewElement("btn-toggle-trace-filters")!;
+    toggle.classList.toggle("active", !traceFiltersBypassed);
+    toggle.setAttribute("aria-checked", String(!traceFiltersBypassed));
+    toggle.textContent = traceFiltersBypassed ? "Filters off" : "Filters on";
     const list = viewElement("trace-filter-criteria")!;
     list.replaceChildren();
     for (const criterion of criteria) {
@@ -7616,12 +7631,6 @@ function renderTraceFilterSummary() {
     }
 }
 
-function updateClearFiltersBtn() {
-    const btn = viewElement("btn-clear-filters") as HTMLButtonElement | null;
-    if (btn) btn.style.display = anyFilterActive() ? "" : "none";
-    syncFilteredHeaders();
-}
-
 function clearAllFilters() {
     const restoreFocus = viewElement("trace-filter-summary")?.contains(viewDocument("trace").activeElement);
     traceFilterChannels = null;
@@ -7639,7 +7648,6 @@ function clearAllFilters() {
     traceFilterCycleMin = null;
     traceFilterCycleMax = null;
     traceFilterData.fill(null);
-    syncFilteredHeaders();
     applyTraceFilter();
     if (restoreFocus) viewQuery<HTMLButtonElement>(".trace-filter-button")?.focus();
 }
@@ -8520,6 +8528,10 @@ function setupTrace() {
             if (parent) collapseTraceRow(parent, tr);
             else { destroyTracePlot(tr); tr.remove(); }
         }
+    });
+    viewElement("btn-toggle-trace-filters")!.addEventListener("click", () => {
+        traceFiltersBypassed = !traceFiltersBypassed;
+        applyTraceFilter({ save: false, preserveScroll: true });
     });
     viewElement("btn-clear-filters")!.addEventListener("click", () => {
         clearAllFilters();

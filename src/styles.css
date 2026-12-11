@@ -1337,7 +1337,7 @@ body.resizing {
 }
 #trace-table > thead th { cursor: pointer; user-select: none; }
 #trace-table > thead th:hover { color: var(--text); }
-#trace-table > thead th.th-filtered { color: var(--accent-text); }
+#trace-table > thead th.th-filtered:not(.th-filter-bypassed) { color: var(--accent-text); }
 #trace-table > thead th.th-filterable { padding-right: 24px; }
 #trace-table > thead th.th-filterable:last-child { padding-right: calc(24px + var(--window-resize-gutter)); }
 .trace-filter-button {
@@ -1346,22 +1346,27 @@ body.resizing {
   background: transparent; color: var(--text-muted); cursor: pointer;
 }
 .trace-filter-button svg { width: 14px; height: 14px; fill: none; stroke: currentColor; }
-.th-filtered .trace-filter-button { color: var(--accent-text); }
-.th-filtered .trace-filter-button svg { fill: currentColor; }
+.th-filtered:not(.th-filter-bypassed) .trace-filter-button { color: var(--accent-text); }
+.th-filtered:not(.th-filter-bypassed) .trace-filter-button svg { fill: currentColor; }
 #trace-filter-summary {
+  flex-wrap: wrap;
   align-items: flex-start;
   max-height: 25vh;
   overflow-y: auto;
 }
 #trace-filter-summary[hidden] { display: none; }
-#trace-filter-criteria { display: flex; flex: 1; min-width: 0; flex-wrap: wrap; gap: 6px; }
-#trace-filter-summary > #btn-clear-filters { flex-shrink: 0; }
+#trace-filter-criteria { display: flex; flex: 1 1 160px; min-width: 0; flex-wrap: wrap; gap: 6px; }
+#trace-filter-summary > .toolbar-group { flex-shrink: 0; }
+#btn-toggle-trace-filters { min-width: 76px; }
 .trace-filter-chip {
   max-width: 100%; white-space: normal; overflow-wrap: anywhere; text-align: left;
   min-height: var(--control-height-compact); padding: 3px 7px;
   border: 1px solid var(--accent); border-radius: var(--control-radius);
   background: color-mix(in srgb, var(--accent) 15%, var(--bg2));
   color: var(--accent-text); font: inherit; font-size: 12px; cursor: pointer;
+}
+:where(.trace-filters-bypassed) .trace-filter-chip {
+  border-color: var(--border); background: var(--bg2); color: var(--text-muted);
 }
 .trace-filter-chip:hover, .trace-filter-button:hover { background: var(--bg3); }
 .col-resizer {
