@@ -24,9 +24,23 @@ const el = <T extends HTMLElement = HTMLElement>(id: string) => viewElement(id) 
 const kinds: Kind[] = ["dm1", "dm2"];
 const lampNames = ["Malfunction indicator", "Red stop", "Amber warning", "Protect"];
 const storageKey = "canvaz.j1939.testers";
+const developmentIdentityKey = "canvaz.j1939.developmentIdentity";
 
 function readSettings(): Record<string, { source: string; name: string }> {
     try { return JSON.parse(localStorage.getItem(storageKey) ?? "{}") ?? {}; } catch { return {}; }
+}
+
+function developmentTesterName() {
+    const identityMask = 0x1FFFFF;
+    let identity = 0;
+    try { identity = Number(localStorage.getItem(developmentIdentityKey)); } catch {}
+    if (!Number.isInteger(identity) || identity < 1 || identity > identityMask) {
+        identity = (crypto.getRandomValues(new Uint32Array(1))[0] & identityMask) || 1;
+        try { localStorage.setItem(developmentIdentityKey, String(identity)); } catch {}
+    }
+    // SAE J1939 NAME: off-board diagnostic tool function 129, manufacturer
+    // code zero for development, and a 21-bit installation identity.
+    return ((129n << 40n) | BigInt(identity)).toString(16).padStart(16, "0").toUpperCase();
 }
 
 function reconcile(parent: HTMLElement, elements: HTMLElement[]) {
@@ -191,6 +205,7 @@ export function setupJ1939(
     let submitError = "";
     let submitting = false;
     let refreshing = false;
+    let generatedName: string | undefined;
 
     const selected = () => reports.find(channel => String(channel.handle) === select.value);
 
@@ -363,15 +378,17 @@ export function setupJ1939(
             stage = source;
             const tester = parseHex(source.value, 0xFD, "Tester address");
             stage = name;
-            const identity = name.value.trim().replace(/^0x/i, "");
-            if (!/^[0-9a-f]{16}$/i.test(identity) || /^(?:0{16}|f{16})$/i.test(identity)) {
-                throw new Error("Enter the tester’s 16-digit hexadecimal J1939 NAME in Tester settings.");
+            const enteredName = name.value.trim();
+            const override = enteredName.replace(/^0x/i, "");
+            if (enteredName && (!/^[0-9a-f]{16}$/i.test(override) || /^(?:0{16}|f{16})$/i.test(override))) {
+                throw new Error("Enter a 16-digit hexadecimal tester NAME or leave the field blank.");
             }
+            const identity = override || (generatedName ??= developmentTesterName());
             submitting = true;
             selectKind(report);
             syncFields();
             await invoke("j1939_request", { request: { channel: channel.handle, kind: report, source: tester, target: ecu, name: identity } });
-            settings[channel.id] = { source: address(tester), name: identity };
+            settings[channel.id] = { source: address(tester), name: override };
             try { localStorage.setItem(storageKey, JSON.stringify(settings)); } catch { /* Settings stay available in this window. */ }
             el<HTMLDetailsElement>("j1939-tester").open = false;
         } catch (error) {

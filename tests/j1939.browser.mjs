@@ -57,7 +57,7 @@ try {
                     }));
                     case "j1939_request":
                         network.calls.push(args.request);
-                        network.result = { ...args.request, pending: false, message: "DM2 received", error: null };
+                        network.result = { ...args.request, pending: false, message: `${args.request.kind.toUpperCase()} received`, error: null };
                         break;
                     case "j1939_trace_frame":
                         network.trace = args;
@@ -127,16 +127,33 @@ try {
     await page.locator("#j1939-channel").selectOption("1");
     await page.getByLabel("ECU address (hex)").fill("25");
     await page.getByRole("button", { name: "Request DM2" }).click();
-    const tester = page.getByLabel("Tester NAME (hex)");
-    await tester.waitFor();
-    await tester.fill("0000000000001005");
-    await page.getByRole("button", { name: "Request DM2" }).click();
     await page.getByText(/ECU 0x25.*DM2 received/).waitFor();
+    const [automatic] = await page.evaluate(() => window.j1939Test.calls);
+    assert.match(automatic.name, /^0000810000[01][0-9A-F]{5}$/);
+    assert.deepEqual(automatic, { channel: 1, kind: "dm2", source: 249, target: 37, name: automatic.name });
+    await page.getByRole("button", { name: "Request DM1" }).click();
+    await page.getByText(/ECU 0x25.*DM1 received/).waitFor();
     assert.deepEqual(await page.evaluate(() => window.j1939Test.calls),
-        [{ channel: 1, kind: "dm2", source: 249, target: 37, name: "0000000000001005" }]);
+        [automatic, { ...automatic, kind: "dm1" }]);
     await page.getByRole("button", { name: "Stop", exact: true }).click();
     await footer.waitFor({ state: "hidden" });
     await page.getByText("Capture stopped · last reports").first().waitFor();
+
+    await page.getByRole("button", { name: "Start", exact: true }).click();
+    await page.getByRole("button", { name: "Stop", exact: true }).waitFor();
+    await page.getByLabel("ECU address (hex)").fill("25");
+    await page.getByText("Tester settings", { exact: true }).click();
+    const tester = page.getByLabel("Tester NAME (hex, optional)");
+    assert.equal(await tester.inputValue(), "", "The generated identity stays separate from the optional override");
+    await tester.fill("invalid");
+    await page.getByRole("button", { name: "Request DM2" }).click();
+    await page.getByText("Enter a 16-digit hexadecimal tester NAME or leave the field blank.").waitFor();
+    assert.equal(await page.evaluate(() => window.j1939Test.calls.length), 2);
+    await tester.fill("0000000000001005");
+    await page.getByRole("button", { name: "Request DM2" }).click();
+    await page.getByText(/ECU 0x25.*DM2 received/).waitFor();
+    assert.deepEqual(await page.evaluate(() => window.j1939Test.calls.at(-1)),
+        { channel: 1, kind: "dm2", source: 249, target: 37, name: "0000000000001005" });
     assert.deepEqual(errors, []);
     console.log("J1939 reports, trace lookup, request controls and global footer passed with mocked Tauri IPC");
 } finally {
