@@ -13,14 +13,14 @@ function harness() {
     const elements = new Map();
     const clicks = [];
     for (const id of ["trace-empty", "trace-tbody", "trace-empty-title", "trace-empty-description", "trace-empty-details", "trace-empty-action",
-        "btn-add-channel", "btn-app-run", "btn-reload-backends", "btn-toggle-trace-filters"]) {
+        "btn-add-channel", "btn-app-run", "btn-reload-backends", "btn-disable-trace-filters"]) {
         elements.set(id, { rows: [], hidden: false, textContent: "", focus() {}, click: () => clicks.push(id) });
     }
     const context = vm.createContext({ document: { getElementById: id => elements.get(id) === undefined ? { scrollTop: 0 } : elements.get(id) },
         channels: new Map(), ghostChannels: [], plotPanes: [], traceLocalBuffer: [], traceMaxRows: 1000, traceAppendRenderPending: false,
         firstCaptureFrameSequence: 0, startupFirstFrameSequence: null, nextChannelOpenAttempt: 0, lastTraceSequence: 0, clearedTraceSequence: 0, pendingTraceClear: null, appRunning: false, viewPaused: false, tipTarget: null,
         traceFilterCriteria: () => context.filtered ? [{ key: "canId" }] : [],
-        traceDisabledFilters: new Set(), filtered: false, traceFiltersBypassed: false, traceHistorySearchGeneration: null,
+        traceDisabledFilters: new Set(), filtered: false, traceHistorySearchGeneration: null,
         traceMode: "overwrite", traceRowVisible: () => true,
         queueAppendTraceRender() { if (context.traceTabActive) context.renderAppendTrace(); } });
     mockViewLookups(context);
@@ -74,7 +74,7 @@ for (const mode of ["overwrite", "append"]) {
         h.update();
         assert.equal(h.title(), "All frames are hidden by filters");
         h.action();
-        assert.deepEqual(h.clicks, ["btn-toggle-trace-filters"]);
+        assert.deepEqual(h.clicks, ["btn-disable-trace-filters"]);
         h.elements.get("trace-tbody").rows.push({ dataset: {}, style: { display: "" } });
         h.update();
         assert.equal(h.elements.get("trace-empty").hidden, true);

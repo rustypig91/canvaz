@@ -6,11 +6,11 @@ import vm from "node:vm";
 import ts from "typescript";
 
 const source = ts.createSourceFile("main.ts", readFileSync(new URL("../src/main.ts", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
-const names = ["traceFilterCriteria", "traceHistoryFilter", "clearAllFilters", "parseByte", "setupTraceHeaders", "traceRowVisible", "traceFormatLabel", "restoreTraceFilters", "buildProject"];
+const names = ["traceFilterCriteria", "traceHistoryFilter", "setAllTraceFiltersEnabled", "clearAllFilters", "parseByte", "setupTraceHeaders", "traceRowVisible", "traceFormatLabel", "restoreTraceFilters", "buildProject"];
 const code = ts.transpileModule(source.statements.filter(n => ts.isFunctionDeclaration(n) && names.includes(n.name?.text)).map(n => n.getText(source)).join("\n"), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
 function harness() {
     const context = vm.createContext({
-        ctxMenu: null, traceMenuAnchors: new WeakMap(), traceFiltersBypassed: false, traceDisabledFilters: new Set(),
+        ctxMenu: null, traceMenuAnchors: new WeakMap(), traceDisabledFilters: new Set(),
         traceFilterChannels: null, traceFilterCanIds: null, traceFilterMsgNames: null, traceFilterDir: null,
         traceFilterFormats: null,
         traceFilterPgns: null, traceFilterPrios: null, traceFilterSas: null, traceFilterDas: null,
@@ -72,8 +72,12 @@ test("History backfill sends only enabled criteria, including zero and empty sel
     assert.deepEqual(JSON.parse(JSON.stringify(h.traceHistoryFilter())), {
         formats: [], broadcast: false, dlc_min: 0, data: [[63, 255]],
     });
-    h.traceFiltersBypassed = true;
+    h.setAllTraceFiltersEnabled(false);
     assert.equal(h.traceHistoryFilter(), null);
+    h.setAllTraceFiltersEnabled(true);
+    assert.deepEqual(JSON.parse(JSON.stringify(h.traceHistoryFilter())), {
+        can_ids: [0x123], formats: [], broadcast: false, dlc_min: 0, data: [[0, 0], [63, 255]],
+    });
 });
 
 test("data byte filters distinguish decimal and hexadecimal and reject partial values", () => {
@@ -140,10 +144,8 @@ test("Format selections survive project save and restore, including empty select
         h.restoreTraceFilters(saved);
         assert.deepEqual(h.traceFilterFormats === null ? null : [...h.traceFilterFormats], selection);
     }
-    h.traceFiltersBypassed = true;
     h.traceDisabledFilters.add("format");
     h.restoreTraceFilters({ formats: ["FD"], data_format: "ascii", max_rows: 4200 });
-    assert.equal(h.traceFiltersBypassed, false);
     assert.equal(h.traceDisabledFilters.size, 0);
     assert.equal(h.traceDataFormat, "ascii");
     assert.equal(rowLimit.value, "4200");
@@ -189,14 +191,9 @@ for (const mode of ["append", "overwrite"]) {
         h.traceDisabledFilters.add("format");
         h.applyTraceFilter({ save: false });
         assert.deepEqual(tbody.rows.filter(row => row.style.display !== "none"), rows.slice(0, -1));
-        h.traceFiltersBypassed = true;
-        h.applyTraceFilter({ save: false });
+        h.setAllTraceFiltersEnabled(false);
         assert.deepEqual(tbody.rows.filter(row => row.style.display !== "none"), rows);
-        h.traceFiltersBypassed = false;
-        h.applyTraceFilter({ save: false });
-        assert.deepEqual(tbody.rows.filter(row => row.style.display !== "none"), rows.slice(0, -1));
-        h.traceDisabledFilters.delete("format");
-        h.applyTraceFilter({ save: false });
+        h.setAllTraceFiltersEnabled(true);
         assert.deepEqual(tbody.rows.filter(row => row.style.display !== "none"), [rows[2], rows[5]]);
         h.clearAllFilters();
         assert.deepEqual(tbody.rows.filter(row => row.style.display !== "none"), rows);

@@ -268,11 +268,12 @@
             <button id="btn-trace-cols" class="btn" title="Show/hide columns">Columns ▾</button>
           </div>
           <div id="trace-filter-summary" class="toolbar" role="group" aria-label="Trace filter settings" hidden>
-            <div class="toolbar-group">
-              <button id="btn-toggle-trace-filters" class="btn btn-sm active" type="button" role="switch" aria-label="Trace filters" aria-checked="true" title="Turn all Trace filters on or off while keeping your selections.">Filters on</button>
-              <button id="btn-clear-filters" class="btn btn-sm" type="button" title="Clear all column filters">Clear filters</button>
+            <div class="toolbar-group" role="group" aria-label="All Trace filters">
+              <button id="btn-enable-trace-filters" class="btn btn-sm" type="button" title="Enable every configured Trace filter.">Enable all</button>
+              <button id="btn-disable-trace-filters" class="btn btn-sm" type="button" title="Disable every Trace filter and keep its selections.">Disable all</button>
             </div>
             <div id="trace-filter-criteria"></div>
+            <button id="btn-clear-filters" class="btn btn-sm" type="button" title="Clear all column filters">Clear filters</button>
           </div>
           <section id="trace-uds-source" aria-labelledby="trace-uds-heading" hidden>
             <header class="toolbar">

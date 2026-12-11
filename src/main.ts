@@ -3066,7 +3066,7 @@ function setupViewInteractions(doc: Document) {
     doc.addEventListener("keydown", (e) => { if (e.key === "Escape" && ctxMenu) { ctxMenu.remove(); ctxMenu = null; } });
     const textFields = "textarea, input:not([type]), input:is([type=text], [type=search], [type=number], [type=password], [type=email], [type=tel], [type=url])";
     const tabStops = `${textFields}, .sim-group, #j1939-footer-action,
-        #btn-toggle-trace-filters, #btn-clear-filters, .trace-filter-chip > button, #trace-empty-action`;
+        #btn-enable-trace-filters, #btn-disable-trace-filters, #btn-clear-filters, .trace-filter-chip > button, #trace-empty-action`;
     const nonTextStops = `:is(a[href], area[href], button, select, summary, input, iframe, audio[controls], video[controls], [contenteditable]:not([contenteditable=false]), [tabindex]):not(:is(${tabStops}))`;
     const removeTabStop = (element: Element) => {
         if (element.closest("#tab-diagnostics, #dialog-confirm")) return;
@@ -4965,7 +4965,6 @@ async function applyProject(project: Project) {
 
 function syncFilteredHeaders() {
     const criteria = traceFilterCriteria();
-    if (criteria.length === 0) traceFiltersBypassed = false;
     for (const key of traceDisabledFilters) {
         if (!criteria.some(criterion => criterion.key === key)) traceDisabledFilters.delete(key);
     }
@@ -4975,8 +4974,7 @@ function syncFilteredHeaders() {
         const button = header.querySelector<HTMLButtonElement>(".trace-filter-button");
         if (!button) continue;
         const configured = criteria.some(criterion => criterion.column === def.key);
-        const active = !traceFiltersBypassed
-            && criteria.some(criterion => criterion.column === def.key && !traceDisabledFilters.has(criterion.key));
+        const active = criteria.some(criterion => criterion.column === def.key && !traceDisabledFilters.has(criterion.key));
         header.classList.toggle("th-filtered", active);
         const status = active ? "active" : "off";
         button.setAttribute("aria-label", `Filter ${def.label}: ${configured ? status : "not filtered"}`);
@@ -4990,7 +4988,6 @@ function restoreTraceFilters(f: TraceFiltersConfig) {
         ctxMenu.remove();
         ctxMenu = null;
     }
-    traceFiltersBypassed = false;
     traceDisabledFilters.clear();
     // Channels are persisted as stable "backend:name" ids; map back to handles
     // (channels are already created by this point in applyProject).
@@ -6480,7 +6477,6 @@ const traceSeenPrios = new Set<number>();
 const traceSeenSas = new Set<number>();
 const traceSeenDas = new Set<number>();
 let traceSeenNoJ1939 = false;
-let traceFiltersBypassed = false;
 const traceDisabledFilters = new Set<string>();
 let traceFilterChannels: Set<number> | null = null;
 let traceFilterCanIds: Set<number> | null = null;
@@ -6557,7 +6553,6 @@ function parseByte(s: string): number | null {
 }
 
 function traceRowVisible(channelHandle: number, canId: number, bytes: number[], dir: string, cycleMs: number | null, dlc: number, msgName: string | null = null, j1939: J1939Info | null = null, frame?: Pick<TraceEntry, "format" | "brs" | "esi" | "reassembled" | "direction">): boolean {
-    if (traceFiltersBypassed) return true;
     if (traceFilterChannels !== null && !traceDisabledFilters.has("channel") && !traceFilterChannels.has(channelHandle)) return false;
     if (traceFilterCanIds !== null && !traceDisabledFilters.has("canId") && !traceFilterCanIds.has(canId)) return false;
     if (traceFilterDir !== null && !traceDisabledFilters.has("dir") && !traceFilterDir.has(dir)) return false;
@@ -6608,11 +6603,11 @@ function updateTraceEmptyState() {
         title = "Searching retained frames";
         description = "Trace is looking for frames that match the current filters.";
     } else if ((rows.length > 0 || traceLocalBuffer.length > 0 || (traceMode === "append" && hasCapturedFrames))
-        && !traceFiltersBypassed && !viewPaused
+        && !viewPaused
         && traceFilterCriteria().some(criterion => !traceDisabledFilters.has(criterion.key))) {
         title = "All frames are hidden by filters";
-        description = "Turn off filters to see captured frames and keep your selections.";
-        action = "Turn off filters"; target = "btn-toggle-trace-filters";
+        description = "Disable filters to see captured frames and keep your selections.";
+        action = "Disable all filters"; target = "btn-disable-trace-filters";
     } else if (configured.length + ghostChannels.length === 0) {
         title = "No channels configured";
         description = "Add a CAN channel to begin capturing traffic.";
@@ -6651,7 +6646,7 @@ function updateTraceEmptyState() {
     button.onclick = () => {
         const control = viewElement(target);
         control?.click();
-        if (target === "btn-toggle-trace-filters") control?.focus();
+        if (target === "btn-disable-trace-filters") control?.focus();
     };
 }
 
@@ -7446,7 +7441,6 @@ async function clearCapturedTrace() {
 }
 
 function traceHistoryFilter() {
-    if (traceFiltersBypassed) return null;
     const active = (key: string) => !traceDisabledFilters.has(key);
     const selection = <T,>(key: string, values: Set<T> | null) => active(key) && values !== null ? [...values] : undefined;
     const data = traceFilterData.flatMap((value, index) =>
@@ -7668,11 +7662,6 @@ function renderTraceFilterSummary(criteria: TraceFilterCriterion[]) {
     const summary = viewElement("trace-filter-summary");
     if (!summary) return;
     summary.hidden = criteria.length === 0;
-    summary.classList.toggle("trace-filters-bypassed", traceFiltersBypassed);
-    const toggle = viewElement("btn-toggle-trace-filters")!;
-    toggle.classList.toggle("active", !traceFiltersBypassed);
-    toggle.setAttribute("aria-checked", String(!traceFiltersBypassed));
-    toggle.textContent = traceFiltersBypassed ? "Filters off" : "Filters on";
     const list = viewElement("trace-filter-criteria")!;
     list.replaceChildren();
     const doc = list.ownerDocument;
@@ -7712,6 +7701,16 @@ function renderTraceFilterSummary(criteria: TraceFilterCriterion[]) {
         chip.append(toggle, remove);
         list.appendChild(chip);
     }
+}
+
+function setAllTraceFiltersEnabled(enabled: boolean) {
+    const disabledBefore = traceDisabledFilters.size;
+    if (enabled) {
+        traceDisabledFilters.clear();
+    } else {
+        for (const { key } of traceFilterCriteria()) traceDisabledFilters.add(key);
+    }
+    if (traceDisabledFilters.size !== disabledBefore) applyTraceFilter({ save: false, preserveScroll: true });
 }
 
 function clearAllFilters() {
@@ -8611,10 +8610,8 @@ function setupTrace() {
             else { destroyTracePlot(tr); tr.remove(); }
         }
     });
-    viewElement("btn-toggle-trace-filters")!.addEventListener("click", () => {
-        traceFiltersBypassed = !traceFiltersBypassed;
-        applyTraceFilter({ save: false, preserveScroll: true });
-    });
+    viewElement("btn-enable-trace-filters")!.addEventListener("click", () => setAllTraceFiltersEnabled(true));
+    viewElement("btn-disable-trace-filters")!.addEventListener("click", () => setAllTraceFiltersEnabled(false));
     viewElement("btn-clear-filters")!.addEventListener("click", () => {
         clearAllFilters();
         scheduleAutoSave("trace filters cleared");

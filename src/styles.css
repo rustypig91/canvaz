@@ -1350,24 +1350,23 @@ body.resizing {
 .th-filtered .trace-filter-button svg { fill: currentColor; }
 #trace-filter-summary {
   flex-wrap: wrap;
-  align-items: flex-start;
   max-height: 25vh;
   overflow-y: auto;
 }
 #trace-filter-summary[hidden] { display: none; }
-#trace-filter-criteria { display: flex; flex: 1 1 160px; min-width: 0; flex-wrap: wrap; gap: 6px; }
+#trace-filter-criteria { display: contents; }
 #trace-filter-summary > .toolbar-group { flex-shrink: 0; }
-#btn-toggle-trace-filters { min-width: 76px; }
+#trace-filter-summary > #btn-clear-filters { margin-inline-start: auto; }
 .trace-filter-chip {
-  display: inline-flex; max-width: 100%; min-height: var(--control-height-compact);
+  display: inline-flex; flex: 0 0 auto; max-width: 100%; min-height: var(--control-height-compact);
   border: 1px solid var(--accent); border-radius: var(--control-radius);
   background: color-mix(in srgb, var(--accent) 15%, var(--bg2));
   color: var(--accent-text);
 }
-.trace-filters-bypassed .trace-filter-chip, .trace-filter-chip-off {
+.trace-filter-chip-off {
+  border-style: dashed;
   border-color: var(--text-muted); background: var(--bg2); color: var(--text-muted);
 }
-.trace-filter-chip-off { border-style: dashed; }
 .trace-filter-chip > button {
   border: 0; border-radius: calc(var(--control-radius) - 1px);
   background: transparent; color: inherit; font: inherit; cursor: pointer;
