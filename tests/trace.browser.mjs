@@ -46,6 +46,9 @@ try {
             return popup;
         };
         const start = Date.now() - 15000;
+        const historyFrame = frame => ({
+            ...frame, signals: frame.signals.length ? [{ name: "Speed", value: frame.signals[0], raw: frame.signals[1] }] : [],
+        });
         window.addFrames = (count, { id: forcedCanId, value: forcedValue } = {}) => {
             const batch = Array.from({ length: count }, () => {
                 sequence++;
@@ -106,9 +109,26 @@ try {
                     case "get_last_frame_sequence": return sequence;
                     case "get_frames":
                         window.traceHistoryLoads++;
-                        return history.slice(-args.limit).map(frame => ({
-                            ...frame, signals: frame.signals.length ? [{ name: "Speed", value: frame.signals[0], raw: frame.signals[1] }] : [],
-                        }));
+                        return history.slice(-args.limit).map(historyFrame);
+                    case "trace_history_page": {
+                        const { first_sequence, before_sequence, limit, filter } = args.query;
+                        const candidates = history.filter(frame => frame.sequence >= first_sequence
+                            && (before_sequence == null || frame.sequence < before_sequence)).reverse();
+                        const frames = [];
+                        let scanned = 0;
+                        while (scanned < Math.min(candidates.length, 64) && frames.length < limit) {
+                            const frame = candidates[scanned++];
+                            if (!filter.can_ids || filter.can_ids.includes(frame.can_id)) frames.push(historyFrame(frame));
+                        }
+                        if (window.holdMatchingHistory && filter.can_ids?.includes(288)) {
+                            window.holdMatchingHistory = false;
+                            await new Promise(resolve => { window.releaseMatchingHistory = resolve; });
+                        }
+                        return {
+                            frames, latest_sequence: candidates[0]?.sequence ?? null,
+                            next_before_sequence: scanned < candidates.length ? candidates[scanned - 1].sequence : null,
+                        };
+                    }
                     case "get_logs": case "get_signal_history": case "get_bus_stats": return [];
                     case "uds_snapshot": return { targets: [], history: [], history_pairings: [], reads: [], settled_read_ids: [] };
                     default: return null;
@@ -222,7 +242,71 @@ try {
     await page.keyboard.press("Escape");
     assert.equal(await frames.count(), 0);
     await page.getByText("All frames are hidden by filters", { exact: true }).waitFor();
-    await page.locator("#btn-clear-filters").click();
+    const enableAllFilters = page.getByRole("button", { name: "Enable all", exact: true });
+    const disableAllFilters = page.getByRole("button", { name: "Disable all", exact: true });
+    const filterChip = page.locator('[data-criterion="canId"]');
+    const canIdFilter = filterChip.getByRole("button", { name: "CAN ID: None", exact: true });
+    const chipLayout = await filterChip.evaluate(async chip => {
+        await document.fonts.ready;
+        const toolbar = chip.closest("#trace-filter-summary");
+        const actions = toolbar.querySelector(".toolbar-group");
+        const style = getComputedStyle(toolbar);
+        const { width, height } = chip.getBoundingClientRect();
+        const requiredWidth = actions.getBoundingClientRect().width + width + parseFloat(style.columnGap)
+            + parseFloat(style.paddingInlineStart) + parseFloat(style.paddingInlineEnd)
+            + parseFloat(style.borderInlineStartWidth) + parseFloat(style.borderInlineEndWidth);
+        const originalWidth = toolbar.style.inlineSize;
+        try {
+            // Exercise both sides of the wrap threshold with the runner's fonts.
+            toolbar.style.inlineSize = `${Math.ceil(requiredWidth) + 2}px`;
+            const beside = chip.getBoundingClientRect();
+            const actionBounds = actions.getBoundingClientRect();
+            toolbar.style.inlineSize = `${Math.floor(requiredWidth) - 2}px`;
+            const wrapped = chip.getBoundingClientRect();
+            return {
+                usesAvailableSpace: beside.left >= actionBounds.right && beside.top < actionBounds.bottom
+                    && beside.bottom > actionBounds.top,
+                wrapsIntact: wrapped.top >= actions.getBoundingClientRect().bottom
+                    && wrapped.width === width && wrapped.height === height,
+            };
+        } finally {
+            toolbar.style.inlineSize = originalWidth;
+        }
+    });
+    assert.equal(chipLayout.usesAvailableSpace, true, "a short chip shares the row when there is room");
+    assert.equal(chipLayout.wrapsIntact, true, "a short chip moves intact to the next row when space runs out");
+    await canIdFilter.click();
+    assert.equal(await canIdFilter.getAttribute("aria-pressed"), "false");
+    await waitForFrame(10000);
+    await canIdFilter.click();
+    await page.getByText("All frames are hidden by filters", { exact: true }).waitFor();
+    const emptyAction = page.getByRole("button", { name: "Disable all filters", exact: true });
+    await emptyAction.focus();
+    await page.keyboard.press("Enter");
+    await waitForFrame(10000);
+    assert.equal(await canIdFilter.getAttribute("aria-pressed"), "false");
+    assert.equal(await disableAllFilters.evaluate(el => el === el.ownerDocument.activeElement), true);
+    assert.equal(await filterChip.isVisible(), true);
+    await enableAllFilters.press("Space");
+    await page.getByText("All frames are hidden by filters", { exact: true }).waitFor();
+    assert.equal(await canIdFilter.getAttribute("aria-pressed"), "true");
+    assert.equal(await frames.count(), 0);
+    await canIdFilter.click();
+    await page.locator('th[data-col="dir"] .trace-filter-button').click();
+    await page.getByRole("button", { name: "None", exact: true }).click();
+    await page.getByRole("checkbox", { name: "RX", exact: true }).check();
+    await page.keyboard.press("Escape");
+    const directionFilter = page.getByRole("button", { name: "Direction: RX", exact: true });
+    assert.equal(await canIdFilter.getAttribute("aria-pressed"), "false");
+    assert.equal(await directionFilter.getAttribute("aria-pressed"), "true");
+    await disableAllFilters.click();
+    assert.equal(await directionFilter.getAttribute("aria-pressed"), "false");
+    await enableAllFilters.click();
+    await page.getByText("All frames are hidden by filters", { exact: true }).waitFor();
+    assert.equal(await canIdFilter.getAttribute("aria-pressed"), "true");
+    assert.equal(await directionFilter.getAttribute("aria-pressed"), "true");
+    await page.getByRole("button", { name: "Clear filters", exact: true }).click();
+    assert.equal(await filterChip.count(), 0);
     await waitForFrame(10000);
     await run.click();
     await page.getByRole("button", { name: "Stop", exact: true }).waitFor();
@@ -781,8 +865,20 @@ try {
     await trace.locator('#trace-table th[data-col="canId"] .trace-filter-button').click();
     await trace.getByRole("button", { name: "None", exact: true }).click();
     await trace.getByText("All frames are hidden by filters").waitFor();
+    const detachedEnableAll = trace.getByRole("button", { name: "Enable all", exact: true });
+    const detachedDisableAll = trace.getByRole("button", { name: "Disable all", exact: true });
+    const detachedCanIdFilter = trace.getByRole("button", { name: "CAN ID: None", exact: true });
     await trace.locator("#trace-empty-action").click();
-    assert.equal(await trace.locator("#trace-empty").isVisible(), false, "the empty-state action clears filters in detached Trace");
+    await traceFrame(latestSequence).waitFor();
+    assert.equal(await detachedCanIdFilter.getAttribute("aria-pressed"), "false");
+    const bypassedSequence = await page.evaluate(() => window.addFrames(1, { id: 288, value: 214 }));
+    await traceFrame(bypassedSequence).waitFor();
+    await detachedEnableAll.click();
+    await trace.getByText("All frames are hidden by filters").waitFor();
+    await detachedDisableAll.click();
+    await trace.getByRole("button", { name: "Clear filters", exact: true }).click();
+    assert.equal(await detachedEnableAll.isVisible(), false);
+    assert.equal(await trace.locator("#trace-empty").isVisible(), false);
 
     await trace.getByRole("button", { name: "All frames" }).click();
     const liveSequence = await page.evaluate(() => window.addFrames(1, { id: 288, value: 214 }));
@@ -1001,6 +1097,86 @@ try {
         const saved = JSON.parse(sessionStorage.getItem("/mock/last-session.canvaz"));
         return saved?.simulate_raw_frames.every(frame => frame.name !== "Conversion check");
     });
+
+    await page.getByRole("tab", { name: "Trace", exact: true }).click();
+    await page.getByRole("button", { name: "All frames", exact: true }).click();
+    await page.locator("#btn-clear-trace").click();
+    await page.getByText("Waiting for traffic", { exact: true }).waitFor();
+    await maxRows.fill("100");
+    await maxRows.press("Tab");
+    const oldMatch = await page.evaluate(() => window.addFrames(1, { id: 288 }));
+    const newestNonMatch = await page.evaluate(() => window.addFrames(140, { id: 289 }));
+    await waitForFrame(newestNonMatch);
+    await scrollTo(1);
+    await waitForFrame(newestNonMatch - 99);
+    assert.equal(await frame(oldMatch).count(), 0, "the older match is outside the unfiltered limit");
+    await scrollTo(0);
+    await page.evaluate(() => { window.holdMatchingHistory = true; });
+    await page.locator('th[data-col="canId"] .trace-filter-button').click();
+    await page.getByRole("button", { name: "None", exact: true }).click();
+    await page.getByRole("checkbox", { name: "120h", exact: true }).check();
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => window.releaseMatchingHistory !== undefined);
+    await page.getByText("Searching retained frames", { exact: true }).waitFor();
+    const liveMatch = await page.evaluate(() => window.addFrames(1, { id: 288 }));
+    await waitForFrame(liveMatch);
+    await page.evaluate(() => window.releaseMatchingHistory());
+    await waitForFrame(oldMatch);
+    await page.evaluate(() => window.addFrames(140, { id: 289 }));
+    await settle();
+    assert.deepEqual(await frames.evaluateAll(rows => rows.map(row => Number(row.dataset.sequence))), [liveMatch, oldMatch]);
+    const newestMatch = await page.evaluate(() => window.addFrames(110, { id: 288 }));
+    await waitForFrame(newestMatch);
+    await scrollTo(1);
+    await waitForFrame(newestMatch - 99);
+    assert.equal(await frames.last().getAttribute("data-sequence"), String(newestMatch - 99));
+    assert.equal(await frame(oldMatch).count(), 0, "only new matches consume the row budget");
+    await page.evaluate(() => window.addFrames(140, { id: 289 }));
+    await run.click();
+    await run.getByText("Start", { exact: true }).waitFor();
+    await page.getByRole("tab", { name: "Transmit", exact: true }).click();
+    await page.getByRole("tab", { name: "Trace", exact: true }).click();
+    await scrollTo(0);
+    await waitForFrame(newestMatch);
+    await run.click();
+    await run.getByText("Stop", { exact: true }).waitFor();
+    const matchAfterRestart = await page.evaluate(() => window.addFrames(1, { id: 288 }));
+    await waitForFrame(matchAfterRestart);
+    assert.deepEqual(await frames.evaluateAll(rows => rows.map(row => Number(row.dataset.sequence))), [matchAfterRestart]);
+
+    await page.evaluate(() => {
+        window.addFrames(1, { id: 0x7e5 });
+        window.addFrames(1, { id: 0x7ed });
+    });
+    await idHeader.locator("button").click();
+    await page.getByRole("button", { name: "None", exact: true }).click();
+    await page.getByRole("checkbox", { name: "7E5h", exact: true }).check();
+    await page.getByRole("checkbox", { name: "7EDh", exact: true }).check();
+    await page.keyboard.press("Escape");
+    const multiIdLabel = filterChip.getByRole("button", { name: "CAN ID: 7E5h, 7EDh", exact: true });
+    const multiIdLayout = await multiIdLabel.evaluate(async label => {
+        await document.fonts.ready;
+        const chip = label.parentElement;
+        const range = label.ownerDocument.createRange();
+        range.selectNodeContents(label);
+        const lineCount = () => new Set(Array.from(range.getClientRects(), rect => rect.top)).size;
+        const fullLabel = lineCount() === 1 && label.scrollWidth <= label.clientWidth;
+        const originalCap = chip.style.maxInlineSize;
+        try {
+            chip.style.maxInlineSize = `${Math.floor(chip.getBoundingClientRect().width) - 24}px`;
+            const remove = chip.querySelector(".trace-filter-chip-remove");
+            return {
+                fullLabel,
+                narrowLineCount: lineCount(),
+                clipsLabel: label.scrollWidth > label.clientWidth,
+                removeFits: remove.getBoundingClientRect().right <= chip.getBoundingClientRect().right,
+            };
+        } finally {
+            chip.style.maxInlineSize = originalCap;
+        }
+    });
+    assert.deepEqual(multiIdLayout, { fullLabel: true, narrowLineCount: 1, clipsLabel: true, removeFits: true });
+    assert.match(await multiIdLabel.getAttribute("title"), /CAN ID: 7E5h, 7EDh/);
 
     assert.deepEqual(errors, []);
     console.log("Quick Send, drag feedback, split resizing, context-menu detach, detached view state, and layout reset passed.");

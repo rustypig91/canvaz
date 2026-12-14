@@ -466,7 +466,23 @@ fn stop_capture_protocols(state: State<'_, TauriState>) -> Result<(), String> {
     let mut capture = state.capture_state.lock().map_err(|error| error.to_string())?;
     capture.isotp.stop_capture();
     capture.uds.stop_capture();
+    capture.stop_j1939();
     Ok(())
+}
+
+#[tauri::command]
+fn j1939_snapshot(state: State<'_, TauriState>) -> Result<Vec<j1939::ChannelSnapshot>, String> {
+    Ok(state.capture_state.lock().map_err(|error| error.to_string())?.j1939_snapshot())
+}
+
+#[tauri::command]
+fn j1939_request(request: j1939::Request, state: State<'_, TauriState>) -> Result<(), String> {
+    state.capture_state.lock().map_err(|error| error.to_string())?.j1939_request(request)
+}
+
+#[tauri::command]
+fn j1939_trace_frame(channel: u32, sequence: u64, state: State<'_, TauriState>) -> Result<Option<can_manager::TraceSourceFrame>, String> {
+    Ok(state.capture_state.lock().map_err(|error| error.to_string())?.j1939_trace_frame(channel, sequence))
 }
 
 #[tauri::command]
@@ -531,6 +547,14 @@ async fn get_frames(handle: Option<u32>, limit: Option<usize>, state: State<'_, 
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn trace_history_page(query: can_manager::TraceHistoryQuery, state: State<'_, TauriState>) -> Result<can_manager::TraceHistoryPage, String> {
+    let capture = Arc::clone(&state.capture_state);
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(capture.lock().map_err(|error| error.to_string())?.trace_history_page(query))
+    }).await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -850,6 +874,9 @@ pub fn run() {
             uds_read,
             uds_cancel,
             stop_capture_protocols,
+            j1939_snapshot,
+            j1939_request,
+            j1939_trace_frame,
             isotp_send,
             isotp_result,
             isotp_cancel,
@@ -859,6 +886,7 @@ pub fn run() {
             uds_trace_frames,
             get_last_frame_sequence,
             get_frames,
+            trace_history_page,
             get_signal_history,
             get_bus_stats,
             set_window_ms,

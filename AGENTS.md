@@ -4,6 +4,11 @@
 - Preserve existing line endings during feature and bug-fix work. Put line-ending normalization in a dedicated commit.
 - Before reporting completion, verify the Git diff for your changes. List any changed files omitted from the Codex activity badge, including files edited through shell commands.
 
+## Tooltips
+
+- Use the native `title` tooltip for routine help, including form fields, abbreviations, units, and explanations of controls. Follow the examples in **Diagnostics → UDS**.
+- Reserve app-rendered tooltips (`data-tip` and custom status popovers) for important live information that needs immediate visibility, such as bus health and the J1939 fault summary in the footer.
+
 ## Pull request reviews
 
 - Check GitHub Actions for the current PR head commit. Use the existing check results, and read relevant job logs or annotations when a check fails.

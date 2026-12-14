@@ -24,6 +24,7 @@ function harness(names, globals) {
     context.getIsoTpSettings = () => undefined;
     context.resumeIsoTpChannel = async () => {};
     context.restoreUdsTargets = async () => {};
+    context.updateUdsCaptureState = () => {};
     context.remapIsoTpChannel = () => {};
     vm.runInContext(code, context);
     return context;

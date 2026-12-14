@@ -13,13 +13,15 @@ function harness() {
     const elements = new Map();
     const clicks = [];
     for (const id of ["trace-empty", "trace-tbody", "trace-empty-title", "trace-empty-description", "trace-empty-details", "trace-empty-action",
-        "btn-add-channel", "btn-app-run", "btn-reload-backends", "btn-clear-filters"]) {
-        elements.set(id, { rows: [], hidden: false, textContent: "", click: () => clicks.push(id) });
+        "btn-add-channel", "btn-app-run", "btn-reload-backends", "btn-disable-trace-filters"]) {
+        elements.set(id, { rows: [], hidden: false, textContent: "", focus() {}, click: () => clicks.push(id) });
     }
     const context = vm.createContext({ document: { getElementById: id => elements.get(id) === undefined ? { scrollTop: 0 } : elements.get(id) },
         channels: new Map(), ghostChannels: [], plotPanes: [], traceLocalBuffer: [], traceMaxRows: 1000, traceAppendRenderPending: false,
         firstCaptureFrameSequence: 0, startupFirstFrameSequence: null, nextChannelOpenAttempt: 0, lastTraceSequence: 0, clearedTraceSequence: 0, pendingTraceClear: null, appRunning: false, viewPaused: false, tipTarget: null,
-        anyFilterActive: () => context.filtered, filtered: false,
+        traceFilterCriteria: () => context.filtered ? [{ key: "canId" }] : [],
+        traceDisabledFilters: new Set(), filtered: false, traceHistorySearchGeneration: null,
+        traceMode: "overwrite", traceRowVisible: () => true,
         queueAppendTraceRender() { if (context.traceTabActive) context.renderAppendTrace(); } });
     mockViewLookups(context);
     vm.runInContext(code, context);
@@ -72,7 +74,7 @@ for (const mode of ["overwrite", "append"]) {
         h.update();
         assert.equal(h.title(), "All frames are hidden by filters");
         h.action();
-        assert.deepEqual(h.clicks, ["btn-clear-filters"]);
+        assert.deepEqual(h.clicks, ["btn-disable-trace-filters"]);
         h.elements.get("trace-tbody").rows.push({ dataset: {}, style: { display: "" } });
         h.update();
         assert.equal(h.elements.get("trace-empty").hidden, true);
@@ -200,6 +202,7 @@ for (const mode of ["overwrite", "append"]) {
     test(`${mode}: live filtered traffic offers recovery and clearing filters restores it`, () => {
         const h = harness();
         const tbody = h.elements.get("trace-tbody");
+        const history = [];
         tbody.appendChild = row => tbody.rows.push(row);
         Object.assign(h.context, {
             appRunning: true, traceMode: mode, traceTabActive: true, filtered: true,
@@ -212,27 +215,36 @@ for (const mode of ["overwrite", "append"]) {
             signalValueEls: new Map(), signalRangeEls: new Map(),
             dbcMessageFor: () => null, traceKey: (handle, id) => `${handle}:${id}`,
             traceRowVisible: () => !h.context.filtered,
+            refreshAppendTrace() {
+                if (!h.context.filtered) {
+                    h.context.traceLocalBuffer = history.slice(-2).reverse().map(canId => ({ canId }));
+                }
+            },
             buildTraceRow: entry => ({
                 dataset: { handle: String(entry.channelHandle), canid: String(entry.canId), bytes: "[]" },
                 style: { display: h.context.filtered ? "none" : "" },
             }),
-            applyTraceSort() {}, destroyAllTracePlots() {}, updateClearFiltersBtn() {}, scheduleAutoSave() {},
+            applyTraceSort() {}, destroyAllTracePlots() {}, syncFilteredHeaders() {}, scheduleAutoSave() {},
         });
         h.context.channels.set(1, channel({ open: true }));
-        const event = id => ({ sequence: id, channel_handle: 1, can_id: id, timestamp_ms: id, data: [], dlc: 0, signals: [] });
+        const event = id => {
+            history.push(id);
+            return { sequence: id, channel_handle: 1, can_id: id, timestamp_ms: id, data: [], dlc: 0, signals: [] };
+        };
         h.context.onCanFrameBatch([event(1)]);
         assert.equal(h.title(), "All frames are hidden by filters");
         h.context.onCanFrameBatch([event(2), event(3)]);
-        if (mode === "append") assert.deepEqual(Array.from(h.context.traceLocalBuffer, e => e.canId), [3, 2]);
+        if (mode === "append") assert.equal(h.context.traceLocalBuffer.length, 0);
         h.context.filtered = false;
         h.context.applyTraceFilter();
         assert.equal(h.elements.get("trace-empty").hidden, true);
         assert.equal(tbody.rows.length, mode === "append" ? 2 : 3);
         assert.ok(tbody.rows.every(row => row.style.display !== "none"));
         if (mode === "append") {
-            // A filtered batch must evict older visible rows from the same window.
             h.context.filtered = true;
+            h.context.applyTraceFilter();
             h.context.onCanFrameBatch([event(4), event(5), event(6)]);
+            assert.equal(h.context.traceLocalBuffer.length, 0);
             assert.equal(tbody.rows.length, 0);
             assert.equal(h.title(), "All frames are hidden by filters");
             h.context.filtered = false;

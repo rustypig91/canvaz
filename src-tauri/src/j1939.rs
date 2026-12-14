@@ -2,11 +2,95 @@
 //! transport-protocol reassembly (TP.CM / TP.DT, both BAM broadcasts and
 //! RTS/CTS connections observed passively on the bus).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::can_communication::CanFrame;
+use crate::can_communication::{CanFrame, FrameBoundary, FrameFormat, LiveChannel};
+use crate::isotp::Dispatch;
+
+pub(crate) mod diagnostics;
+mod tester;
+pub(crate) use tester::{Request, RequestView};
+
+#[derive(Serialize)]
+pub(crate) struct ChannelSnapshot {
+    handle: u32,
+    live: bool,
+    can_request: bool,
+    ecus: Vec<diagnostics::EcuView>,
+    request: Option<RequestView>,
+}
+
+#[derive(Default)]
+pub(crate) struct Monitor {
+    ecus: BTreeMap<u8, diagnostics::Ecu>,
+    tester: tester::Tester,
+}
+
+impl Monitor {
+    pub fn open(&mut self, live: LiveChannel) {
+        self.close(None, "Channel reopened");
+        *self = Self::default();
+        self.tester.live = Some(live);
+    }
+
+    pub fn close(&mut self, instance: Option<u64>, message: &'static str) {
+        if instance.is_none_or(|instance| self.is_current(instance)) {
+            self.tester.close(message);
+        }
+    }
+
+    pub fn is_current(&self, instance: u64) -> bool {
+        self.tester.live.as_ref().is_some_and(|live| live.instance == instance)
+    }
+
+    pub fn request(&mut self, request: Request, now: Instant) -> Result<(), String> {
+        let target = request.target;
+        self.tester.request(request, now)?;
+        self.ecus.entry(target).or_default();
+        Ok(())
+    }
+
+    pub fn snapshot(&self, handle: u32, now: Instant) -> ChannelSnapshot {
+        ChannelSnapshot {
+            handle,
+            live: self.tester.live.is_some(),
+            can_request: self.tester.live.as_ref().is_some_and(|live| !live.settings.listen_only),
+            ecus: diagnostics::ecu_views(&self.ecus, now).collect(),
+            request: self.tester.view(),
+        }
+    }
+
+    pub fn tick(&mut self, now: Instant) -> Vec<Dispatch> {
+        self.tester.tick(now)
+    }
+
+    pub fn observe(&mut self, frame: &CanFrame, transported_to: Option<u8>, boundary: FrameBoundary, sequence: u64, ts: u64) {
+        if !self.is_current(boundary.instance) || !is_classical_j1939(frame) {
+            return;
+        }
+        let id = decode_id(frame.can_id);
+        if transported_to.is_none() {
+            self.tester.observe(id, &frame.data, boundary.at);
+        }
+        if id.sa >= 0xFE {
+            return;
+        }
+        let Some(kind) = diagnostics::ReportKind::from_pgn(id.pgn) else { return };
+        let payload = diagnostics::decode(&frame.data, transported_to.is_some());
+        self.tester.report(kind, id.sa, transported_to, payload.is_some(), boundary.at);
+        if let Some(payload) = payload {
+            let report = diagnostics::Report::new(sequence, ts, payload, boundary.at);
+            self.ecus.entry(id.sa).or_default().set(kind, report);
+        }
+    }
+}
+
+pub(crate) fn is_classical_j1939(frame: &CanFrame) -> bool {
+    frame.is_extended && frame.metadata.format == FrameFormat::Classical && frame.error.is_none()
+}
 
 /// PGN of the transport-protocol connection-management message (TP.CM).
 pub const PGN_TP_CM: u32 = 0x00EC00;
@@ -17,9 +101,10 @@ pub const PGN_TP_DT: u32 = 0x00EB00;
 const TP_MAX_SIZE: usize = 1785;
 /// A session with no traffic for this long is abandoned (spec T1 = 750 ms
 /// between consecutive TP.DT packets; use a slightly generous bound).
-const TP_SESSION_TIMEOUT_MS: u64 = 1250;
+const TP_SESSION_TIMEOUT: Duration = Duration::from_millis(1250);
 
 const TP_CM_RTS: u8 = 16;
+const TP_CM_CTS: u8 = 17;
 const TP_CM_BAM: u8 = 32;
 const TP_CM_ABORT: u8 = 255;
 
@@ -70,7 +155,7 @@ struct TpSession {
     num_packets: u8,
     next_seq: u8,
     data: Vec<u8>,
-    last_ts: u64,
+    last_received: Instant,
 }
 
 /// Reassembles multi-packet transport-protocol transfers, one session per
@@ -80,41 +165,47 @@ pub struct TpReassembler {
     sessions: HashMap<(u8, u8), TpSession>,
 }
 
+pub struct CompletedTransfer {
+    pub frame: CanFrame,
+    pub destination: u8,
+}
+
 impl TpReassembler {
     /// Feed one TP.CM / TP.DT frame. Returns the fully reassembled message as a
     /// synthetic CAN frame (announced PGN rebuilt into the ID, data longer than
     /// 8 bytes) once a transfer completes. Non-TP frames must not be passed in.
-    pub fn handle_frame(&mut self, frame: &CanFrame, ts: u64) -> Option<CanFrame> {
-        self.drop_stale(ts);
+    pub fn handle_frame(&mut self, frame: &CanFrame, now: Instant) -> Option<CompletedTransfer> {
+        self.sessions.retain(|_, session| now.saturating_duration_since(session.last_received) < TP_SESSION_TIMEOUT);
 
-        if !frame.is_extended || frame.error.is_some() {
+        if !is_classical_j1939(frame) {
             return None;
         }
 
         let id = decode_id(frame.can_id);
         match id.pgn {
             PGN_TP_CM => {
-                self.handle_cm(id, &frame.data, ts);
+                self.handle_cm(id, &frame.data, now);
                 None
             }
-            PGN_TP_DT => self.handle_dt(id, &frame.data, ts),
+            PGN_TP_DT => self.handle_dt(id, frame, now),
             _ => None,
         }
     }
 
-    fn handle_cm(&mut self, id: J1939Info, data: &[u8], ts: u64) {
+    fn handle_cm(&mut self, id: J1939Info, data: &[u8], now: Instant) {
         if data.len() != 8 {
             return;
         }
         let key = (id.sa, id.da);
+        let pgn = u32::from(data[5]) | u32::from(data[6]) << 8 | u32::from(data[7]) << 16;
         match data[0] {
             TP_CM_RTS | TP_CM_BAM => {
                 let total_size = u16::from_le_bytes([data[1], data[2]]) as usize;
                 let num_packets = data[3];
-                let pgn = u32::from(data[5]) | u32::from(data[6]) << 8 | u32::from(data[7]) << 16;
-                if total_size == 0 || total_size > TP_MAX_SIZE
+                if total_size <= 8 || total_size > TP_MAX_SIZE
                     || usize::from(num_packets) != total_size.div_ceil(7)
                     || pgn > 0x3_FFFF
+                    || (data[0] == TP_CM_BAM) != (id.da == 0xFF)
                 {
                     self.sessions.remove(&key);
                     return;
@@ -130,26 +221,31 @@ impl TpReassembler {
                         num_packets,
                         next_seq: 1,
                         data: Vec::with_capacity(total_size),
-                        last_ts: ts,
+                        last_received: now,
                     },
                 );
             }
             TP_CM_ABORT => {
                 // Either endpoint may abort; the receiver reverses SA and DA.
                 // An abort for another PGN must not cancel the current transfer.
-                let pgn = u32::from(data[5]) | u32::from(data[6]) << 8 | u32::from(data[7]) << 16;
                 for pair in [key, (id.da, id.sa)] {
                     if self.sessions.get(&pair).is_some_and(|s| s.pgn == pgn) {
                         self.sessions.remove(&pair);
                     }
                 }
             }
-            // CTS / EndOfMsgAck flow from the receiver; nothing to reassemble.
+            TP_CM_CTS if id.sa < 0xFE => {
+                if let Some(session) = self.sessions.get_mut(&(id.da, id.sa)).filter(|session| session.pgn == pgn) {
+                    // A receiver can send CTS with a zero window while it is busy.
+                    session.last_received = now;
+                }
+            }
             _ => {}
         }
     }
 
-    fn handle_dt(&mut self, id: J1939Info, data: &[u8], ts: u64) -> Option<CanFrame> {
+    fn handle_dt(&mut self, id: J1939Info, frame: &CanFrame, now: Instant) -> Option<CompletedTransfer> {
+        let data = &frame.data;
         let key = (id.sa, id.da);
         if data.len() != 8 {
             self.sessions.remove(&key);
@@ -164,7 +260,7 @@ impl TpReassembler {
             return None;
         }
         session.next_seq = session.next_seq.wrapping_add(1);
-        session.last_ts = ts;
+        session.last_received = now;
         session.data.extend_from_slice(&data[1..]);
 
         if seq < session.num_packets {
@@ -176,19 +272,19 @@ impl TpReassembler {
             return None; // announced more data than the packets carried
         }
         session.data.truncate(session.total_size);
-        Some(CanFrame {
-            metadata: Default::default(),
-            can_id: build_id(session.priority, session.pgn, session.da, id.sa),
-            is_extended: true,
-            data: session.data,
-            timestamp_ms: Some(ts),
-            error: None,
+        Some(CompletedTransfer {
+            destination: session.da,
+            frame: CanFrame {
+                metadata: Default::default(),
+                can_id: build_id(session.priority, session.pgn, session.da, id.sa),
+                is_extended: true,
+                data: session.data,
+                timestamp_ms: frame.timestamp_ms,
+                error: None,
+            },
         })
     }
 
-    fn drop_stale(&mut self, now: u64) {
-        self.sessions.retain(|_, s| now.saturating_sub(s.last_ts) < TP_SESSION_TIMEOUT_MS);
-    }
 }
 
 #[cfg(test)]
@@ -204,6 +300,12 @@ mod tests {
             timestamp_ms: None,
             error: None,
         }
+    }
+
+    fn feed(tp: &mut TpReassembler, mut frame: CanFrame, ms: u64) -> Option<CompletedTransfer> {
+        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        frame.timestamp_ms = Some(ms);
+        tp.handle_frame(&frame, *START.get_or_init(Instant::now) + Duration::from_millis(ms))
     }
 
     #[test]
@@ -237,13 +339,12 @@ mod tests {
         let mut tp = TpReassembler::default();
         // BAM from SA 0x21: PGN 0xFECA (DM1), 12 bytes in 2 packets.
         let cm_id = build_id(7, PGN_TP_CM, 0xFF, 0x21);
-        assert!(tp
-            .handle_frame(&frame(cm_id, vec![32, 12, 0, 2, 0xFF, 0xCA, 0xFE, 0x00]), 0)
+        assert!(feed(&mut tp, frame(cm_id, vec![32, 12, 0, 2, 0xFF, 0xCA, 0xFE, 0x00]), 0)
             .is_none());
 
         let dt_id = build_id(7, PGN_TP_DT, 0xFF, 0x21);
-        assert!(tp.handle_frame(&frame(dt_id, vec![1, 1, 2, 3, 4, 5, 6, 7]), 10).is_none());
-        let done = tp.handle_frame(&frame(dt_id, vec![2, 8, 9, 10, 11, 12, 0xFF, 0xFF]), 20).unwrap();
+        assert!(feed(&mut tp, frame(dt_id, vec![1, 1, 2, 3, 4, 5, 6, 7]), 10).is_none());
+        let done = feed(&mut tp, frame(dt_id, vec![2, 8, 9, 10, 11, 12, 0xFF, 0xFF]), 20).unwrap().frame;
 
         assert_eq!(done.can_id, build_id(7, 0xFECA, 0xFF, 0x21));
         assert_eq!(done.data, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
@@ -255,13 +356,12 @@ mod tests {
         let mut tp = TpReassembler::default();
         // RTS SA 0x10 → DA 0x20: PGN 0xEF00 (prop A), 9 bytes in 2 packets.
         let cm_id = build_id(6, PGN_TP_CM, 0x20, 0x10);
-        tp.handle_frame(&frame(cm_id, vec![16, 9, 0, 2, 0xFF, 0x00, 0xEF, 0x00]), 0);
+        feed(&mut tp, frame(cm_id, vec![16, 9, 0, 2, 0xFF, 0x00, 0xEF, 0x00]), 0);
 
         let dt_id = build_id(6, PGN_TP_DT, 0x20, 0x10);
-        assert!(tp.handle_frame(&frame(dt_id, vec![1, 1, 2, 3, 4, 5, 6, 7]), 1).is_none());
-        let done = tp
-            .handle_frame(&frame(dt_id, vec![2, 8, 9, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]), 2)
-            .unwrap();
+        assert!(feed(&mut tp, frame(dt_id, vec![1, 1, 2, 3, 4, 5, 6, 7]), 1).is_none());
+        let done = feed(&mut tp, frame(dt_id, vec![2, 8, 9, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]), 2)
+            .unwrap().frame;
 
         assert_eq!(done.can_id, build_id(6, 0xEF00, 0x20, 0x10));
         assert_eq!(done.data.len(), 9);
@@ -272,34 +372,33 @@ mod tests {
     fn out_of_order_drops_session() {
         let mut tp = TpReassembler::default();
         let cm_id = build_id(7, PGN_TP_CM, 0xFF, 0x21);
-        tp.handle_frame(&frame(cm_id, vec![32, 14, 0, 2, 0xFF, 0xCA, 0xFE, 0x00]), 0);
+        feed(&mut tp, frame(cm_id, vec![32, 14, 0, 2, 0xFF, 0xCA, 0xFE, 0x00]), 0);
         let dt_id = build_id(7, PGN_TP_DT, 0xFF, 0x21);
         // Sequence 2 first — broken transfer.
-        assert!(tp.handle_frame(&frame(dt_id, vec![2, 8, 9, 10, 11, 12, 13, 14]), 1).is_none());
-        assert!(tp.handle_frame(&frame(dt_id, vec![1, 1, 2, 3, 4, 5, 6, 7]), 2).is_none());
+        assert!(feed(&mut tp, frame(dt_id, vec![2, 8, 9, 10, 11, 12, 13, 14]), 1).is_none());
+        assert!(feed(&mut tp, frame(dt_id, vec![1, 1, 2, 3, 4, 5, 6, 7]), 2).is_none());
     }
 
     #[test]
     fn stale_session_times_out() {
         let mut tp = TpReassembler::default();
         let cm_id = build_id(7, PGN_TP_CM, 0xFF, 0x21);
-        tp.handle_frame(&frame(cm_id, vec![32, 14, 0, 2, 0xFF, 0xCA, 0xFE, 0x00]), 0);
+        feed(&mut tp, frame(cm_id, vec![32, 14, 0, 2, 0xFF, 0xCA, 0xFE, 0x00]), 0);
         let dt_id = build_id(7, PGN_TP_DT, 0xFF, 0x21);
         // First packet arrives long after the announcement.
-        assert!(tp.handle_frame(&frame(dt_id, vec![1, 1, 2, 3, 4, 5, 6, 7]), 5000).is_none());
-        assert!(tp.handle_frame(&frame(dt_id, vec![2, 8, 9, 10, 11, 12, 13, 14]), 5010).is_none());
+        assert!(feed(&mut tp, frame(dt_id, vec![1, 1, 2, 3, 4, 5, 6, 7]), 5000).is_none());
+        assert!(feed(&mut tp, frame(dt_id, vec![2, 8, 9, 10, 11, 12, 13, 14]), 5010).is_none());
     }
 
     #[test]
     fn abort_cancels_session() {
         let mut tp = TpReassembler::default();
         let cm_id = build_id(6, PGN_TP_CM, 0x20, 0x10);
-        tp.handle_frame(&frame(cm_id, vec![16, 9, 0, 2, 0xFF, 0x00, 0xEF, 0x00]), 0);
-        tp.handle_frame(&frame(cm_id, vec![255, 1, 0xFF, 0xFF, 0xFF, 0x00, 0xEF, 0x00]), 1);
+        feed(&mut tp, frame(cm_id, vec![16, 9, 0, 2, 0xFF, 0x00, 0xEF, 0x00]), 0);
+        feed(&mut tp, frame(cm_id, vec![255, 1, 0xFF, 0xFF, 0xFF, 0x00, 0xEF, 0x00]), 1);
         let dt_id = build_id(6, PGN_TP_DT, 0x20, 0x10);
-        assert!(tp.handle_frame(&frame(dt_id, vec![1, 1, 2, 3, 4, 5, 6, 7]), 2).is_none());
-        assert!(tp
-            .handle_frame(&frame(dt_id, vec![2, 8, 9, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]), 3)
+        assert!(feed(&mut tp, frame(dt_id, vec![1, 1, 2, 3, 4, 5, 6, 7]), 2).is_none());
+        assert!(feed(&mut tp, frame(dt_id, vec![2, 8, 9, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]), 3)
             .is_none());
     }
 
@@ -308,10 +407,10 @@ mod tests {
         let mut tp = TpReassembler::default();
         let cm = build_id(6, PGN_TP_CM, 0x20, 0x10);
         let reverse = build_id(6, PGN_TP_CM, 0x10, 0x20);
-        tp.handle_frame(&frame(cm, vec![16, 9, 0, 2, 0xFF, 0, 0xEF, 0]), 0);
-        tp.handle_frame(&frame(reverse, vec![255, 1, 0xFF, 0xFF, 0xFF, 0xCA, 0xFE, 0]), 1);
+        feed(&mut tp, frame(cm, vec![16, 9, 0, 2, 0xFF, 0, 0xEF, 0]), 0);
+        feed(&mut tp, frame(reverse, vec![255, 1, 0xFF, 0xFF, 0xFF, 0xCA, 0xFE, 0]), 1);
         assert_eq!(tp.sessions.len(), 1);
-        tp.handle_frame(&frame(reverse, vec![255, 1, 0xFF, 0xFF, 0xFF, 0, 0xEF, 0]), 2);
+        feed(&mut tp, frame(reverse, vec![255, 1, 0xFF, 0xFF, 0xFF, 0, 0xEF, 0]), 2);
         assert!(tp.sessions.is_empty());
     }
 
@@ -320,11 +419,11 @@ mod tests {
         let mut tp = TpReassembler::default();
         let cm = build_id(7, PGN_TP_CM, 0xFF, 0x21);
         let dt = build_id(7, PGN_TP_DT, 0xFF, 0x21);
-        tp.handle_frame(&frame(cm, vec![32, 9, 0, 3, 0xFF, 0xCA, 0xFE, 0]), 0);
+        feed(&mut tp, frame(cm, vec![32, 9, 0, 3, 0xFF, 0xCA, 0xFE, 0]), 0);
         assert!(tp.sessions.is_empty(), "packet count must match payload size");
-        tp.handle_frame(&frame(cm, vec![32, 9, 0, 2, 0xFF, 0xCA, 0xFE, 0]), 1);
-        assert!(tp.handle_frame(&frame(dt, vec![1, 1, 2, 3]), 2).is_none());
-        assert!(tp.handle_frame(&frame(dt, vec![2, 8, 9, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]), 3).is_none());
+        feed(&mut tp, frame(cm, vec![32, 9, 0, 2, 0xFF, 0xCA, 0xFE, 0]), 1);
+        assert!(feed(&mut tp, frame(dt, vec![1, 1, 2, 3]), 2).is_none());
+        assert!(feed(&mut tp, frame(dt, vec![2, 8, 9, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]), 3).is_none());
         assert!(tp.sessions.is_empty());
     }
 }

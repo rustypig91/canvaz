@@ -1,8 +1,10 @@
-use super::ManagerShared;
+use super::{ManagerShared, Protocol};
 use crate::can_communication::{FrameFormat, LiveChannel};
+use crate::j1939;
 use crate::uds::{TargetConfig, MAX_SOURCE_FRAMES};
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 #[derive(Serialize)]
 pub(crate) struct TraceSourceFrame {
@@ -16,6 +18,41 @@ pub(crate) struct TraceSourceFrame {
 }
 
 impl ManagerShared {
+    pub(crate) fn j1939_snapshot(&self) -> Vec<j1939::ChannelSnapshot> {
+        let now = Instant::now();
+        self.channels.iter().filter(|(_, channel)| channel.protocol == Protocol::J1939)
+            .map(|(&handle, channel)| channel.j1939.snapshot(handle, now)).collect()
+    }
+
+    pub(crate) fn j1939_request(&mut self, request: j1939::Request) -> Result<(), String> {
+        let channel = self.channels.get_mut(&request.channel).filter(|channel| channel.protocol == Protocol::J1939)
+            .ok_or("Select a J1939 channel.")?;
+        channel.j1939.request(request, Instant::now())
+    }
+
+    pub(crate) fn stop_j1939(&mut self) {
+        self.j1939_suspended = true;
+        for channel in self.channels.values_mut() {
+            channel.j1939.close(None, "Capture stopped");
+        }
+    }
+
+    pub(crate) fn j1939_trace_frame(&self, channel: u32, sequence: u64) -> Option<TraceSourceFrame> {
+        let channel = self.channels.get(&channel)?;
+        let index = channel.frames.binary_search_by_key(&sequence, |frame| frame.sequence).ok()?;
+        let frame = channel.frames.get(index)?;
+        frame.j1939.as_ref()?;
+        Some(TraceSourceFrame {
+            sequence: frame.sequence,
+            timestamp_ms: frame.timestamp_ms,
+            direction: frame.direction,
+            can_id: frame.can_id,
+            is_extended: frame.is_extended,
+            format: frame.metadata.format,
+            data: frame.data.clone(),
+        })
+    }
+
     pub(crate) fn save_uds_target(&mut self, id: Option<u32>, config: TargetConfig) -> Result<u32, String> {
         let channel = self.channels.get(&config.channel).ok_or("CAN channel is no longer configured")?;
         self.uds.save_target(id, config, channel.display_name().to_owned())
@@ -56,6 +93,11 @@ pub(super) fn channel_opened(backend: String, shared: Arc<Mutex<ManagerShared>>)
     move |index, live| {
         let Ok(mut shared) = shared.lock() else { return };
         if let Some(&handle) = shared.index_to_handle.get(&(backend.clone(), index)) {
+            if !shared.j1939_suspended {
+                if let Some(channel) = shared.channels.get_mut(&handle).filter(|channel| channel.protocol == Protocol::J1939) {
+                    channel.j1939.open(live.clone());
+                }
+            }
             shared.isotp.open(handle, live.clone());
             shared.uds.open(handle, live);
         }
@@ -121,6 +163,92 @@ mod tests {
             timing: Default::default(),
             listen_only: false,
         }
+    }
+
+    #[test]
+    fn j1939_reports_follow_capture_channels_and_link_to_the_exact_trace_sequence() {
+        let shared = capture("mock", "Powertrain", 0);
+        {
+            let mut state = shared.lock().unwrap();
+            let mut second = ChannelData::new(ChannelInfo { backend: "mock".into(), name: "Chassis".into(), capabilities: None });
+            second.protocol = Protocol::J1939;
+            state.channels.insert(2, second);
+            state.index_to_handle.insert(("mock".into(), 1), 2);
+        }
+        let opened = channel_opened("mock".into(), shared.clone());
+        let rx = make_frame_callback("mock".into(), shared.clone(), "rx");
+        let first = LiveChannel::new(settings());
+        let second = LiveChannel::new(settings());
+        opened(0, first.clone());
+        opened(1, second.clone());
+        let now = Instant::now();
+        let send = |index, instance, id, data: &[u8], format, is_extended| {
+            let frame = CanFrame {
+                can_id: id, is_extended, data: data.to_vec(), metadata: FrameMetadata { format, ..Default::default() },
+                timestamp_ms: Some(100), error: None,
+            };
+            rx(index, frame, FrameBoundary { at: now, instance, diagnostic: None, send_started: None });
+        };
+        let classical = FrameFormat::Classical;
+        let fault = [4, 255, 110, 0, 3, 1, 255, 255];
+        let empty = [0, 255, 0, 0, 0, 0, 255, 255];
+        send(0, first.instance, 0x18FECA21, &fault, classical, true);
+        send(1, second.instance, 0x18FECA21, &empty, classical, true);
+        send(0, first.instance, 0x18FECA21, &empty, FrameFormat::Fd, true);
+        send(0, first.instance, 0x18FECA21, &empty, classical, false);
+        send(0, first.instance, 0x18FECA21, &empty[..4], classical, true);
+        send(0, first.instance, 0x1CEBFF21, &[1, 0, 0, 0, 0, 0, 0, 0], classical, true);
+        let json_at = || {
+            let state = shared.lock().unwrap();
+            let value = serde_json::to_value(state.j1939_snapshot()).unwrap();
+            let mut channels = value.as_array().unwrap().clone();
+            channels.sort_by_key(|channel| channel["handle"].as_u64());
+            channels
+        };
+        let snapshot = json_at();
+        assert_eq!(snapshot[0]["ecus"][0]["dm1"]["dtcs"][0]["spn"], 110);
+        assert_eq!(snapshot[1]["ecus"][0]["dm1"]["dtcs"], json!([]));
+
+        // BAM DM2 from the same ECU, observed without a local request.
+        send(0, first.instance, 0x1CECFF21, &[32, 10, 0, 2, 255, 0xCB, 0xFE, 0], classical, true);
+        send(0, first.instance, 0x1CEBFF21, &[1, 0, 255, 1, 0, 2, 1, 2], classical, true);
+        send(0, first.instance, 0x1CEBFF21, &[2, 0, 2, 1, 255, 255, 255, 255], classical, true);
+        let snapshot = json_at();
+        let dm2 = &snapshot[0]["ecus"][0]["dm2"];
+        assert_eq!(dm2["dtcs"].as_array().unwrap().len(), 2);
+        let sequence = dm2["sequence"].as_u64().unwrap();
+        // A directed DM1 sent to a different tester stays passive and updates
+        // the ECU's active snapshot independently of its DM2.
+        send(0, first.instance, 0x1CECF821, &[16, 10, 0, 2, 2, 0xCA, 0xFE, 0], classical, true);
+        send(0, first.instance, 0x1CEC21F8, &[17, 2, 1, 255, 255, 0xCA, 0xFE, 0], classical, true);
+        send(0, first.instance, 0x1CEBF821, &[1, 0, 255, 4, 0, 2, 1, 5], classical, true);
+        send(0, first.instance, 0x1CEBF821, &[2, 0, 2, 1, 255, 255, 255, 255], classical, true);
+        assert_eq!(json_at()[0]["ecus"][0]["dm1"]["dtcs"].as_array().unwrap().len(), 2);
+        {
+            let mut state = shared.lock().unwrap();
+            assert_ne!(state.j1939_trace_frame(1, sequence - 1).unwrap().can_id, 0x1CFECB21);
+            let source = state.j1939_trace_frame(1, sequence).unwrap();
+            assert_eq!(source.can_id, 0x1CFECB21);
+            assert_eq!(source.data.len(), 10);
+            let monitor = &mut state.channels.get_mut(&1).unwrap().j1939;
+            assert!(monitor.tick(now).is_empty());
+            let aged = serde_json::to_value(monitor.snapshot(1, now + Duration::from_secs(5))).unwrap();
+            assert_eq!(aged["ecus"][0]["stale"], true);
+            state.stop_j1939();
+        }
+        send(0, first.instance, 0x18FECA21, &empty, classical, true);
+        let snapshot = json_at();
+        assert_eq!(snapshot[0]["live"], false);
+        assert_eq!(snapshot[0]["ecus"][0]["dm1"]["dtcs"].as_array().unwrap().len(), 2);
+        shared.lock().unwrap().j1939_suspended = false;
+        let reopened = LiveChannel::new(settings());
+        opened(0, reopened.clone());
+        send(0, first.instance, 0x18FECA21, &fault, classical, true);
+        assert_eq!(json_at()[0]["ecus"], json!([]));
+        send(0, reopened.instance, 0x18FECA21, &empty, classical, true);
+        let snapshot = json_at();
+        assert_eq!(snapshot[0]["ecus"][0]["dm1"]["dtcs"], json!([]));
+        assert_eq!(snapshot[0]["ecus"][0]["dm2"], Value::Null);
     }
 
     #[test]
@@ -254,9 +382,9 @@ mod tests {
             let path = dir.path().join(if enabled { "with-uds.csv" } else { "baseline.csv" });
             let shared = capture("mock", "Mixed CAN", 0);
             let live = LiveChannel::new(settings());
+            channel_opened("mock".into(), shared.clone())(0, live.clone());
             {
                 let mut shared = shared.lock().unwrap();
-                shared.uds.open(1, live.clone());
                 if enabled {
                     enable(&mut shared, "classical", 0x7e0, 0x7e8, false);
                 }

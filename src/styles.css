@@ -1349,21 +1349,40 @@ body.resizing {
 .th-filtered .trace-filter-button { color: var(--accent-text); }
 .th-filtered .trace-filter-button svg { fill: currentColor; }
 #trace-filter-summary {
-  align-items: flex-start;
+  flex-wrap: wrap;
   max-height: 25vh;
   overflow-y: auto;
 }
 #trace-filter-summary[hidden] { display: none; }
-#trace-filter-criteria { display: flex; flex: 1; min-width: 0; flex-wrap: wrap; gap: 6px; }
-#trace-filter-summary > #btn-clear-filters { flex-shrink: 0; }
+#trace-filter-criteria { display: contents; }
+#trace-filter-summary > .toolbar-group { flex-shrink: 0; }
+#trace-filter-summary > #btn-clear-filters { margin-inline-start: auto; }
 .trace-filter-chip {
-  max-width: 100%; white-space: normal; overflow-wrap: anywhere; text-align: left;
-  min-height: var(--control-height-compact); padding: 3px 7px;
+  display: inline-flex; flex: 0 0 auto; inline-size: max-content; max-width: 100%;
+  min-height: var(--control-height-compact);
   border: 1px solid var(--accent); border-radius: var(--control-radius);
   background: color-mix(in srgb, var(--accent) 15%, var(--bg2));
-  color: var(--accent-text); font: inherit; font-size: 12px; cursor: pointer;
+  color: var(--accent-text);
 }
-.trace-filter-chip:hover, .trace-filter-button:hover { background: var(--bg3); }
+.trace-filter-chip-off {
+  border-style: dashed;
+  border-color: var(--text-muted); background: var(--bg2); color: var(--text-muted);
+}
+.trace-filter-chip > button {
+  border: 0; border-radius: calc(var(--control-radius) - 1px);
+  background: transparent; color: inherit; font: inherit; cursor: pointer;
+}
+.trace-filter-chip > .trace-filter-chip-toggle {
+  min-width: 0; padding: 3px 7px; text-align: left; font-size: 12px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.trace-filter-chip > .trace-filter-chip-remove {
+  flex: 0 0 24px; padding: 0; font-size: 15px;
+  border-inline-start: 1px solid var(--border);
+  border-start-start-radius: 0; border-end-start-radius: 0;
+}
+.trace-filter-chip > button:hover, .trace-filter-button:hover { background: var(--bg3); }
+.trace-filter-chip > .trace-filter-chip-remove:hover { color: var(--danger-text); }
 .col-resizer {
   position: absolute; right: 0; top: 0; bottom: 0; width: 5px;
   cursor: col-resize; z-index: 2;

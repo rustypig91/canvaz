@@ -1,5 +1,6 @@
 use std::os::raw::{c_long, c_ulong};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use libloading::Library;
 
@@ -530,8 +531,6 @@ fn kvaser_channel_name(lib: &CanLib, index: i32) -> Option<String> {
 struct KvaserOsHandle {
     lib: Arc<CanLib>,
     handle: i32,
-    /// (hw_ms_at_first_event, wall_ms_at_first_event). Set on first TX/RX.
-    ts_anchor: Option<(u64, u64)>,
 }
 
 unsafe impl Send for KvaserOsHandle {}
@@ -574,13 +573,55 @@ impl TxHandle for KvaserTxHandle {
 
 // ── RX handle ─────────────────────────────────────────────────────────────────
 
-pub(crate) struct KvaserRxHandle(KvaserOsHandle);
+pub(crate) struct KvaserRxHandle(KvaserOsHandle, KvaserRxClock);
+
+struct TimestampAnchor {
+    hardware_ms: u64,
+    timestamp_ms: u64,
+    received_at: Instant,
+}
+
+#[derive(Default)]
+struct KvaserRxClock {
+    anchor: Option<TimestampAnchor>,
+    last_ms: u64,
+}
+
+impl KvaserRxClock {
+    fn timestamp(&mut self, hardware_ms: u64, received_at: Instant, wall_now: impl FnOnce() -> u64) -> u64 {
+        let Some(anchor) = &self.anchor else {
+            self.last_ms = wall_now();
+            self.anchor = Some(TimestampAnchor { hardware_ms, timestamp_ms: self.last_ms, received_at });
+            return self.last_ms;
+        };
+        let since_anchor = received_at.saturating_duration_since(anchor.received_at);
+        let receipt_ms = anchor.timestamp_ms.saturating_add(since_anchor.as_millis() as u64);
+
+        if hardware_ms == anchor.hardware_ms {
+            // Frames in the same hardware tick share a timestamp. If the
+            // device stops ticking, use elapsed time at receipt instead.
+            if since_anchor >= Duration::from_millis(20) {
+                self.last_ms = self.last_ms.max(receipt_ms);
+            }
+        } else {
+            let timestamp_ms = if hardware_ms < anchor.hardware_ms || self.last_ms > anchor.timestamp_ms {
+                // Re-anchor when the hardware timer resets, wraps, or resumes.
+                self.last_ms.max(receipt_ms)
+            } else {
+                anchor.timestamp_ms.saturating_add(hardware_ms - anchor.hardware_ms)
+            };
+            self.last_ms = timestamp_ms;
+            self.anchor = Some(TimestampAnchor { hardware_ms, timestamp_ms, received_at });
+        }
+        self.last_ms
+    }
+}
 
 unsafe impl Send for KvaserRxHandle {}
 
 impl RxHandle for KvaserRxHandle {
     fn receive(&mut self, timeout_ms: u64) -> Result<Option<CanFrame>, String> {
-        let h = &mut self.0;
+        let h = &self.0;
         let mut id: c_long = 0;
         let mut data = [0u8; 64];
         let mut dlc: u32 = 0;
@@ -598,14 +639,7 @@ impl RxHandle for KvaserRxHandle {
         if flags & (CAN_MSG_RTR | CAN_MSG_TXACK | CAN_MSG_LOCAL_TXACK) != 0 {
             return Ok(None);
         }
-        let hw_ms = timestamp as u64;
-        // Anchor the hw timer on the first frame. canReadWait gives ms since
-        // canBusOn, but the exact epoch of the Kvaser timer is driver-dependent.
-        if h.ts_anchor.is_none() {
-            h.ts_anchor = Some((hw_ms, now_ms()));
-        }
-        let (hw_base, wall_base) = h.ts_anchor.unwrap();
-        let abs_ms = wall_base.saturating_add(hw_ms.saturating_sub(hw_base));
+        let abs_ms = self.1.timestamp(timestamp as u64, Instant::now(), now_ms);
         let fd = flags & CAN_FD_MSG_FDF != 0;
         let len = (dlc as usize).min(if fd { 64 } else { 8 });
         if flags & CAN_MSG_ERROR_FRAME != 0 {
@@ -856,8 +890,8 @@ impl CanBackend for KvaserBackend {
 
         let lib = Arc::clone(lib);
         Ok((
-            Box::new(KvaserTxHandle(KvaserOsHandle { lib: Arc::clone(&lib), handle: tx_raw, ts_anchor: None })),
-            Box::new(KvaserRxHandle(KvaserOsHandle { lib, handle: rx_raw, ts_anchor: None })),
+            Box::new(KvaserTxHandle(KvaserOsHandle { lib: Arc::clone(&lib), handle: tx_raw })),
+            Box::new(KvaserRxHandle(KvaserOsHandle { lib, handle: rx_raw }, KvaserRxClock::default())),
         ))
     }
 
@@ -878,6 +912,34 @@ impl CanBackend for KvaserBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stalled_rx_clock_uses_receipt_time_and_resumes_hardware_timing() {
+        let mut clock = KvaserRxClock::default();
+        let started = Instant::now();
+        let mut timestamp = |hardware_ms, elapsed_ms| {
+            clock.timestamp(hardware_ms, started + Duration::from_millis(elapsed_ms), || 1000)
+        };
+        assert_eq!(timestamp(150, 0), 1000);
+        assert_eq!(timestamp(150, 1), 1000);
+        assert_eq!(timestamp(150, 40), 1040);
+        assert_eq!(timestamp(150, 70), 1070);
+        assert_eq!(timestamp(155, 80), 1080);
+        assert_eq!(timestamp(158, 85), 1083);
+    }
+
+    #[test]
+    fn rx_clock_reanchors_after_the_device_timer_moves_backward() {
+        let mut clock = KvaserRxClock::default();
+        let started = Instant::now();
+        let mut timestamp = |hardware_ms, elapsed_ms| {
+            clock.timestamp(hardware_ms, started + Duration::from_millis(elapsed_ms), || 1000)
+        };
+        assert_eq!(timestamp(10_000, 0), 1000);
+        assert_eq!(timestamp(10_010, 10), 1010);
+        assert_eq!(timestamp(1, 15), 1015);
+        assert_eq!(timestamp(8, 24), 1022);
+    }
 
     #[test]
     fn missing_controller_clock_uses_c200_reference_for_classical_can() {

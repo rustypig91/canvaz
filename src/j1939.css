@@ -1,0 +1,139 @@
+#diagnostics-j1939 {
+  min-height: 0;
+  overflow: auto;
+  padding: clamp(12px, 2vw, 22px);
+  font-size: 13px;
+}
+
+.j1939-workspace {
+  max-width: 1040px;
+  margin-inline: auto;
+}
+
+.j1939-controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 12px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+.j1939-reports, .j1939-request-actions {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.j1939-request {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px 12px;
+}
+
+.j1939-request label, .j1939-tester-fields label {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  font-size: 12px;
+}
+
+.j1939-controls input, .j1939-controls select {
+  min-height: var(--control-height-compact);
+  max-width: 100%;
+  padding: 4px 7px;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font: inherit;
+}
+
+#j1939-channel { min-width: min(100%, 12ch); }
+#j1939-target, #j1939-source { width: 9ch; font-family: monospace; }
+#j1939-name { width: 24ch; font-family: monospace; }
+
+#j1939-tester > summary {
+  color: var(--text-muted);
+  cursor: pointer;
+  padding-block: 4px;
+}
+
+#j1939-tester[open] {
+  grid-column: 1 / -1;
+  grid-row: 3;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 6px 10px 10px;
+  background: var(--bg2);
+}
+
+.j1939-tester-fields { display: flex; flex-wrap: wrap; gap: 8px 12px; margin-top: 5px; }
+#j1939-status { grid-column: 1 / -1; margin: 0; color: var(--text-muted); overflow-wrap: anywhere; }
+#j1939-status[data-error="true"] { color: var(--danger-text); }
+.j1939-empty { padding-block: 12px; color: var(--text-muted); }
+.j1939-group { margin-top: 14px; }
+
+.j1939-group h3 {
+  color: var(--text-strong);
+  font-size: 13px;
+  margin: 0 0 6px;
+  overflow-wrap: anywhere;
+}
+
+.j1939-group[data-highlight="true"] h3 { color: var(--warning); }
+.j1939-channel-status { margin: 0; color: var(--text-muted); font-weight: normal; font-size: 12px; }
+.j1939-card { border: 1px solid var(--border); border-radius: 5px; background: var(--bg2); }
+.j1939-card + .j1939-card { margin-top: 4px; }
+.j1939-card > summary { cursor: pointer; padding: 7px 10px; }
+.j1939-card > summary::marker { color: var(--text-muted); }
+.j1939-address { font-family: monospace; font-weight: 600; white-space: nowrap; margin-inline: 5px 9px; }
+.j1939-card-state { color: var(--text-muted); margin-inline-end: 8px; }
+.j1939-card[data-state="fault"] .j1939-card-state { color: var(--danger-text); font-weight: 600; }
+.j1939-card time { color: var(--text-muted); font-size: 11px; white-space: nowrap; }
+.j1939-card-body { padding: 0 10px 9px; }
+.j1939-lamps { display: flex; flex-wrap: wrap; gap: 3px 14px; margin: 1px 0 8px; }
+.j1939-lamps div { display: flex; align-items: baseline; gap: 4px; }
+.j1939-lamps dt { color: var(--text-muted); }
+.j1939-lamps dd { margin: 0; }
+.j1939-lamps [data-on="true"] dd { color: var(--warning); font-weight: 600; }
+.j1939-table-wrap { overflow: auto; margin-bottom: 8px; }
+.j1939-dtcs { width: 100%; max-width: 620px; border-collapse: collapse; text-align: left; }
+.j1939-dtcs :is(th, td) { padding: 4px 8px; border-bottom: 1px solid var(--border); }
+.j1939-dtcs th { color: var(--text-muted); font-size: 11px; font-weight: normal; }
+.j1939-dtcs td { font-family: monospace; }
+.j1939-trace-selection:focus { outline: 1px solid var(--accent-text); outline-offset: -1px; }
+
+#j1939-footer { position: relative; margin-inline: 6px; flex-shrink: 0; }
+#j1939-footer-action { background: var(--bg2); cursor: pointer; }
+#j1939-footer-action:is(:hover, :focus-visible) { color: var(--text-strong); }
+#j1939-footer-action[data-state="fault"] .bus-state { background: var(--danger); }
+#j1939-footer-action[data-state="coverage"] .bus-state { background: var(--warning); }
+#j1939-footer-tip {
+  display: none;
+  position: absolute;
+  z-index: 20;
+  inset-inline-end: 0;
+  bottom: calc(100% + 5px);
+  width: max-content;
+  max-width: min(42ch, 90vw);
+  overflow-wrap: anywhere;
+  padding: 6px 9px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg2);
+  color: var(--text);
+  white-space: pre-line;
+  font-size: 12px;
+  line-height: 1.5;
+  pointer-events: none;
+}
+
+#j1939-footer:is(:hover, :focus-within):not([data-dismissed]) #j1939-footer-tip { display: block; }
+
+@media (max-width: 540px) {
+  .j1939-controls { grid-template-columns: minmax(0, 1fr); }
+  #j1939-tester { grid-row: 3; }
+}
