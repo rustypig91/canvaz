@@ -189,7 +189,9 @@ asset; prepare Windows Store edition screenshots for submission. The archive
 is a maintainer bundle; upload the contained MSIX to Partner Center. CI does not
 submit to Partner Center automatically.
 
-Tag builds require the tag to match the Cargo application version. Every Store
+Production tags must match the Cargo application version. A
+[`v-test-<name>` rehearsal](windows-signing.md) uses the Cargo version and
+stops after assembling the workflow artifacts. Every Store
 build, including manual dispatch, derives the package version from that same
 Cargo version with an appended `.0`. No signing secrets
 or Partner Center credentials are required. The release workflow runs the

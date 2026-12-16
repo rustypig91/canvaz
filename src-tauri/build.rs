@@ -8,7 +8,7 @@ fn main() {
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| {
             std::process::Command::new("git")
-                .args(["describe", "--tags", "--always", "--dirty=-modified"])
+                .args(["describe", "--tags", "--exclude=v-test-*", "--always", "--dirty=-modified"])
                 .output()
                 .map(|o| String::from_utf8(o.stdout).unwrap_or_default().trim().to_string())
                 .unwrap_or_default()

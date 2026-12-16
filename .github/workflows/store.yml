@@ -2,6 +2,10 @@ name: Microsoft Store MSIX
 
 on:
   workflow_call:
+    inputs:
+      release_version:
+        type: string
+        required: true
   workflow_dispatch:
   pull_request:
     paths:
@@ -41,7 +45,7 @@ jobs:
     runs-on: windows-latest
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/src-tauri/target/store
-      CANVAZ_VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
+      CANVAZ_VERSION: ${{ inputs.release_version || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || '' }}
     defaults:
       run:
         shell: pwsh
@@ -75,7 +79,7 @@ jobs:
           $metadata = cargo metadata --manifest-path src-tauri/Cargo.toml --locked --no-deps --format-version 1
           if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed' }
           $version = (($metadata | ConvertFrom-Json).packages | Where-Object name -eq 'canvaz').version
-          if ($env:GITHUB_REF_NAME -ne "v$version") { throw "Tag does not match application version $version" }
+          if ($env:CANVAZ_VERSION -ne "v$version") { throw "Release version does not match application version $version" }
       - name: Build unsigned MSIX for Partner Center
         run: python scripts/build-msix.py --skip-dependency-install
       - name: Test Store edition

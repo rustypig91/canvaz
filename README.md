@@ -409,9 +409,12 @@ replace the AppImage in its existing folder (which must be writable) and restart
 Update `.deb` and `.rpm` installations through your package manager instead.
 The downloads page remains available as a manual fallback.
 
-The GitHub release workflow (`.github/workflows/release.yml`) publishes the
-installers, AppImage, Debian package, and screenshot on a `v*` tag only after the
-Linux, Windows, and Microsoft Store builds and website deployment all succeed.
+The [release workflow](.github/workflows/release.yml) publishes the installers,
+AppImage, Debian package, and screenshot on a tag matching `v<Cargo version>`
+after the builds, Windows signature checks, and website deployment succeed.
+The Windows app, setup EXE, uninstaller, and MSI carry timestamped Authenticode
+signatures. A `v-test-<name>` tag runs the same builds and real signing checks
+without publishing. See [Windows signing and release rehearsals](docs/windows-signing.md).
 Every successful Store workflow run uploads `store-submission.zip` in the
 `canvaz-store-submission-<run-id>` artifact. The release workflow attaches the
 same ZIP, containing the unsigned MSIX, checksum, build metadata, Store listing

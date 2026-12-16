@@ -10,34 +10,118 @@ permissions:
 
 jobs:
   verify-version:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
     runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+      publish: ${{ steps.tag.outputs.publish }}
     steps:
       - uses: actions/checkout@v7
-      - name: Verify tag matches Cargo.toml version
-        run: |
-          CARGO_VERSION="$(grep -m1 '^version *= *"' src-tauri/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
-          TAG_VERSION="${GITHUB_REF_NAME#v}"
-          echo "Cargo.toml version: $CARGO_VERSION"
-          echo "Tag version:        $TAG_VERSION"
-          if [ "$CARGO_VERSION" != "$TAG_VERSION" ]; then
-            echo "::error::Release tag '$GITHUB_REF_NAME' does not match Cargo.toml version '$CARGO_VERSION'"
-            exit 1
-          fi
+      - name: Validate release tag or select a non-publishing rehearsal
+        id: tag
+        run: bash scripts/release-version.sh | tee -a "$GITHUB_OUTPUT"
+        shell: bash
 
   build:
     needs: verify-version
-    if: startsWith(github.ref, 'refs/tags/v')
     uses: ./.github/workflows/build.yml
+    with:
+      release_version: ${{ needs.verify-version.outputs.version }}
 
   store:
     needs: verify-version
-    if: startsWith(github.ref, 'refs/tags/v')
     uses: ./.github/workflows/store.yml
+    with:
+      release_version: ${{ needs.verify-version.outputs.version }}
+
+  sign-windows:
+    needs: build
+    runs-on: windows-latest
+    environment: windows-signing
+    timeout-minutes: 30
+    outputs:
+      thumbprint: ${{ steps.bundle.outputs.thumbprint }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: lts/*
+          package-manager-cache: false
+      - name: Install locked Tauri CLI and checksum-verified Jsign
+        shell: pwsh
+        run: |
+          npm ci --ignore-scripts --no-audit
+          if ($LASTEXITCODE) { throw 'npm ci failed' }
+          $jar = Join-Path $env:RUNNER_TEMP jsign.jar
+          Invoke-WebRequest https://github.com/ebourg/jsign/releases/download/7.7/jsign-7.7.jar -OutFile $jar
+          if ((Get-FileHash $jar -Algorithm SHA256).Hash -ne '61045bff112a523422fc0a8aa90b45c3606666608ad07b180809adc25dea4db1') {
+            throw 'Unexpected Jsign checksum'
+          }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: canvaz-windows-payload-${{ github.run_id }}
+          path: src-tauri/target/release
+      - name: Sign each patched application and its installer with SimplySign
+        id: bundle
+        shell: pwsh
+        env:
+          CERTUM_EMAIL: ${{ secrets.CERTUM_EMAIL }}
+          CERTUM_TOTP_SECRET: ${{ secrets.CERTUM_TOTP_SECRET }}
+          CERTUM_THUMBPRINT: ${{ vars.CERTUM_THUMBPRINT }}
+        run: |
+          if (!$env:CERTUM_EMAIL -or !$env:CERTUM_TOTP_SECRET -or $env:CERTUM_THUMBPRINT -notmatch '^[0-9a-f]{40}$') {
+            throw 'Check the windows-signing environment secrets and certificate thumbprint'
+          }
+          "thumbprint=$env:CERTUM_THUMBPRINT" >> $env:GITHUB_OUTPUT
+          node node_modules/@tauri-apps/cli/tauri.js bundle --ci --bundles nsis,msi --config src-tauri/tauri.signing.conf.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: canvaz-windows-bundles-${{ github.run_id }}
+          overwrite: true
+          if-no-files-found: error
+          path: |
+            src-tauri/target/release/bundle/nsis/*-setup.exe
+            src-tauri/target/release/bundle/msi/*.msi
+
+  # Install and inspect the actual packages on a clean runner without signing access.
+  assemble:
+    needs: [verify-version, sign-windows, store]
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: canvaz-windows-bundles-${{ github.run_id }}
+          path: bundles
+      - uses: actions/download-artifact@v8
+        with:
+          name: canvaz-ubuntu-22.04-build-${{ github.run_id }}
+          path: release-assets
+      - uses: actions/download-artifact@v8
+        with:
+          name: canvaz-store-submission-${{ github.run_id }}
+          path: release-assets
+      - name: Verify Authenticode signatures and stage Windows installers
+        shell: pwsh
+        env:
+          CERTUM_THUMBPRINT: ${{ needs.sign-windows.outputs.thumbprint }}
+          CANVAZ_VERSION: ${{ needs.verify-version.outputs.version }}
+        run: ./scripts/verify-windows-signatures.ps1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: canvaz-release-assets-${{ github.run_id }}
+          overwrite: true
+          if-no-files-found: error
+          path: release-assets/*
 
   publish-privacy-policy:
-    needs: [build, store]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [verify-version, assemble]
+    if: needs.verify-version.outputs.publish == 'true'
     permissions:
       contents: read
       pages: write
@@ -46,28 +130,16 @@ jobs:
 
   # Default success() gating also blocks releases on failed, cancelled, or skipped jobs.
   release:
-    needs: [build, store, publish-privacy-policy]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [verify-version, assemble, publish-privacy-policy]
+    if: needs.verify-version.outputs.publish == 'true'
     permissions:
       contents: write
     runs-on: ubuntu-22.04
     steps:
-      - name: Download Linux release assets
+      - name: Download verified release assets
         uses: actions/download-artifact@v8
         with:
-          name: canvaz-ubuntu-22.04-build-${{ github.run_id }}
-          path: release-assets
-
-      - name: Download Windows release assets
-        uses: actions/download-artifact@v8
-        with:
-          name: canvaz-windows-latest-build-${{ github.run_id }}
-          path: release-assets
-
-      - name: Download Store submission archive
-        uses: actions/download-artifact@v8
-        with:
-          name: canvaz-store-submission-${{ github.run_id }}
+          name: canvaz-release-assets-${{ github.run_id }}
           path: release-assets
 
       - name: Release
@@ -87,8 +159,8 @@ jobs:
           files: release-assets/**/*
 
   publish-apt:
-    needs: release
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [verify-version, release]
+    if: needs.verify-version.outputs.publish == 'true'
     runs-on: ubuntu-22.04
     permissions: {}
     steps:
