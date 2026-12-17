@@ -6810,6 +6810,11 @@ function updateTraceDataCell(cell: HTMLTableCellElement, data: number[]) {
     }
 }
 
+function fmtCycleMs(ms: number | null): string {
+    if (ms == null) return "—";
+    return Number.isInteger(ms) ? ms.toFixed(1) : String(ms);
+}
+
 function buildTraceCellHtml(key: string, entry: Omit<TraceEntry, "sequence">): string {
     const dirClass = entry.direction === "tx" ? "dir-tx" : entry.direction === "err" ? "dir-err" : "dir-rx";
     const j = entry.j1939;
@@ -6831,7 +6836,7 @@ function buildTraceCellHtml(key: string, entry: Omit<TraceEntry, "sequence">): s
         }
         case "dlc": return `<td data-col="dlc">${entry.dlc}</td>`;
         case "data": return `<td data-col="data" class="td-data">${escapeHtml(fmtData(entry.data))}</td>`;
-        case "cycle": return `<td data-col="cycle" class="td-cycle">${entry.cycleTimeMs != null ? entry.cycleTimeMs.toFixed(1) : "—"}</td>`;
+        case "cycle": return `<td data-col="cycle" class="td-cycle">${fmtCycleMs(entry.cycleTimeMs)}</td>`;
         default: return `<td data-col="${key}"></td>`;
     }
 }
@@ -6945,7 +6950,7 @@ function updateTraceRowEl(tr: HTMLTableRowElement, entry: TraceEntry) {
     }
     const dlcCell = gc("dlc"); if (dlcCell) dlcCell.textContent = String(entry.dlc);
     const dataCell = gc("data"); if (dataCell) updateTraceDataCell(dataCell, entry.data);
-    const cycleCell = gc("cycle"); if (cycleCell) cycleCell.textContent = entry.cycleTimeMs != null ? entry.cycleTimeMs.toFixed(1) : "—";
+    const cycleCell = gc("cycle"); if (cycleCell) cycleCell.textContent = fmtCycleMs(entry.cycleTimeMs);
     // The CAN ID and its transport badge are part of the overwrite key.
     if (messageChanged) {
         const msgCell = gc("msg");

@@ -398,7 +398,9 @@ mod tests {
             let history = state.get_frames(Some(1), 10);
             assert_eq!(history[0].metadata.timestamp_sub_ms_us, Some(7));
             assert_eq!(history[1].metadata.timestamp_sub_ms_us, Some(999));
-            assert_eq!(history[1].cycle_time_ms, Some(3.0));
+            // 105.999 ms - 102.007 ms, including the confirmation's microseconds.
+            assert_eq!(history[1].cycle_time_ms, Some(3.992));
+            assert_eq!(state.pending_events[1].cycle_time_ms, Some(3.992));
         }
         let (last, late) = TxConfirmation::simulated(&frame);
         tx(0, frame.clone(), boundary, Some(last));

@@ -59,11 +59,27 @@ pub struct FrameMetadata {
     /// the frame itself is timestamped at the host I/O boundary.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sample_timestamp_ms: Option<u64>,
+    /// Keep the source fraction for cycle calculations when Trace uses host time.
+    #[serde(skip)]
+    pub sample_sub_ms_us: u16,
 }
 
 impl FrameMetadata {
     pub fn fd(brs: bool, esi: bool) -> Self {
         Self { format: FrameFormat::Fd, brs, esi, ..Default::default() }
+    }
+
+    pub fn sample_time_us(&self, timestamp_ms: u64) -> u64 {
+        let (ms, us) = match self.sample_timestamp_ms {
+            Some(ms) => (ms, self.sample_sub_ms_us),
+            None => (timestamp_ms, self.timestamp_sub_ms_us.unwrap_or(0)),
+        };
+        ms.saturating_mul(1000).saturating_add(u64::from(us))
+    }
+
+    fn set_sample_time_us(&mut self, sample: u64) {
+        self.sample_timestamp_ms = Some(sample / 1000);
+        self.sample_sub_ms_us = (sample % 1000) as u16;
     }
 }
 
@@ -376,7 +392,7 @@ impl HardwareClock {
             frame.set_timestamp_us(sample);
         } else {
             self.host.stamp(frame, at);
-            frame.metadata.sample_timestamp_ms = Some(sample / 1000);
+            frame.metadata.set_sample_time_us(sample);
         }
     }
 }
@@ -390,6 +406,7 @@ trait TxRecords: Send + Sync {
 
 struct TxStamp {
     id: u32,
+    deadline: Instant,
     timestamp: std::sync::OnceLock<u64>,
 }
 
@@ -425,20 +442,33 @@ impl TxTracker {
             self.fallback();
             return None;
         }
-        let stamp = Arc::new(TxStamp { id: self.next_id.fetch_add(1, Ordering::Relaxed), timestamp: Default::default() });
+        let stamp = Arc::new(TxStamp {
+            id: self.next_id.fetch_add(1, Ordering::Relaxed),
+            deadline: Instant::now() + TxConfirmation::TIMEOUT,
+            timestamp: Default::default(),
+        });
         pending.push_back((frame.clone(), stamp.clone()));
         Some(TxConfirmation { tracker: self.clone(), stamp })
     }
 
     fn confirm(&self, id: Option<u32>, matches: impl Fn(&CanFrame) -> bool, us: u64, at: Instant) {
-        self.confirm_with(id, matches, || self.clock.map(us, at));
+        self.confirm_with(id, at, matches, || self.clock.map(us, at));
     }
 
     // SocketCAN supplies a per-write ID. CANlib and PCAN identify the frame,
     // so consume the oldest matching write once for identical payloads.
-    fn confirm_with(&self, id: Option<u32>, matches: impl Fn(&CanFrame) -> bool, timestamp: impl FnOnce() -> u64) {
+    fn confirm_with(&self, id: Option<u32>, at: Instant, matches: impl Fn(&CanFrame) -> bool, timestamp: impl FnOnce() -> u64) {
         let mut pending = self.pending.lock().unwrap();
         if !self.clock.enabled() { return; }
+        // The dispatcher may not have polled yet. Once the oldest write has
+        // expired, an identical echo could belong to a later transmission.
+        // SocketCAN records have unique IDs and may already be queued when
+        // the dispatcher drains the socket at the deadline.
+        if id.is_none() && pending.front().is_some_and(|(_, stamp)| at >= stamp.deadline) {
+            drop(pending);
+            self.fallback();
+            return;
+        }
         if let Some(i) = pending.iter().position(|(frame, stamp)| id.is_none_or(|id| id == stamp.id) && matches(frame)) {
             let (_, stamp) = pending.remove(i).unwrap();
             let _ = stamp.timestamp.set(timestamp());
@@ -469,6 +499,10 @@ impl TxTimeout {
 
 impl TxConfirmation {
     pub(crate) const TIMEOUT: Duration = HardwareClock::CONFIRM_TIMEOUT;
+
+    pub(crate) fn deadline(&self) -> Instant {
+        self.stamp.deadline
+    }
 
     #[cfg(test)]
     pub(crate) fn simulated(frame: &CanFrame) -> (Self, impl FnOnce(u64)) {
@@ -520,17 +554,16 @@ impl ReceiveClock {
     }
 
     fn stamp(&mut self, frame: &mut CanFrame, at: Instant) {
-        let source = frame.timestamp_ms;
+        let source = frame.timestamp_ms.map(|ms| frame.metadata.sample_time_us(ms));
         let host_us = self.host.timestamp_us(at);
         frame.set_timestamp_us(host_us);
         let Some(source) = source else { return };
-        let (base, local) = *self.source_anchor.get_or_insert((source, host_us / 1000));
+        let (base, local) = *self.source_anchor.get_or_insert((source, host_us));
         let sample = if source >= base { local.saturating_add(source - base) } else { local.saturating_sub(base - source) };
         if self.listen_only {
-            frame.timestamp_ms = Some(sample);
-            frame.metadata.timestamp_sub_ms_us = None;
+            frame.set_timestamp_us(sample);
         } else {
-            frame.metadata.sample_timestamp_ms = Some(sample);
+            frame.metadata.set_sample_time_us(sample);
         }
     }
 }
@@ -540,6 +573,7 @@ impl CanFrame {
         self.timestamp_ms = Some(timestamp_us / 1000);
         self.metadata.timestamp_sub_ms_us = Some((timestamp_us % 1000) as u16);
         self.metadata.sample_timestamp_ms = None;
+        self.metadata.sample_sub_ms_us = 0;
     }
 
     fn validate_transmit(&self) -> Result<(), String> {
@@ -1553,6 +1587,29 @@ mod tests {
             _ => panic!("expected updated periodic entry"),
         }
         can.close(0).unwrap();
+    }
+
+    #[test]
+    fn late_echo_cannot_claim_an_expired_write_before_the_dispatcher_polls() {
+        let tracker = TxTracker::new(true, None);
+        let mut sent = frame(1, false, 1);
+        tracker.clock.host.stamp(&mut sent, tracker.clock.host.start);
+        let first = tracker.register(&sent).unwrap();
+        let second = tracker.register(&sent).unwrap();
+        // The dispatcher may still be busy with another channel or a CSV export.
+        let late = Instant::now() + TxConfirmation::TIMEOUT;
+        tracker.confirm(None, |_| true, 123, late);
+        assert!(first.resolve(&mut sent, false));
+        assert_eq!(sent.timestamp_ms, Some(tracker.clock.host.epoch_us / 1000));
+        assert!(second.resolve(&mut sent, false));
+        assert!(tracker.register(&sent).is_none());
+
+        // A kernel record drained at the deadline still identifies its write.
+        let tracker = TxTracker::new(true, None);
+        let write = tracker.register(&sent).unwrap();
+        tracker.confirm(Some(write.stamp.id), |_| true, 123, write.deadline());
+        assert!(write.resolve(&mut sent, true));
+        assert!(tracker.clock.enabled());
     }
 
     #[test]

@@ -154,7 +154,9 @@ Virtual SocketCAN interfaces and send-enabled Socketcand use host time from
 the start. Host timestamps mark the start of a successful write and the read
 that delivered a frame. Driver queues and network delays can affect these
 times. Several Socketcand frames in one TCP read can share a timestamp.
+Listen-only Socketcand preserves the server's microsecond intervals in Trace.
 PCAN and Socketcand retain source timing for RX plots and cycle times.
+Trace calculates and filters cycle times with microsecond precision.
 
 ### Verification
 

@@ -599,7 +599,7 @@ fn acknowledge(tracker: &TxTracker, clock: &Mutex<KvaserClock>, ack: CanlibMessa
     let mask = CAN_MSG_TXACK | CAN_MSG_LOCAL_TXACK | CAN_MSG_TXRQ | CAN_MSG_TXNACK
         | CAN_MSG_ERROR_FRAME | CAN_MSG_RTR | CAN_MSG_EXT | CAN_FD_MSG_FDF | CAN_FD_MSG_BRS;
     if ack.flags & CAN_MSG_TXACK == 0 { return; }
-    tracker.confirm_with(None, |frame| {
+    tracker.confirm_with(None, at, |frame| {
         ack.flags & mask == (transmit_flags(frame) | CAN_MSG_TXACK)
             && ack.id == frame.can_id as c_long
             && ack.data.get(..ack.dlc as usize) == Some(frame.data.as_slice())

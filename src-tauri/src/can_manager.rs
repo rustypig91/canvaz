@@ -388,11 +388,11 @@ impl ChannelData {
 
     // Measure against the preceding captured frame even if it is later evicted
     // or the webview receives the history and live batches in a different order.
-    fn track_cycle_time(&mut self, key: TraceFrameKey, timestamp_ms: u64) -> Option<f64> {
-        self.last_frame_timestamps.insert(key, timestamp_ms)
+    fn track_cycle_time(&mut self, key: TraceFrameKey, timestamp_us: u64) -> Option<f64> {
+        self.last_frame_timestamps.insert(key, timestamp_us)
             // A reanchored device or adjusted server clock starts a new interval.
-            .and_then(|previous| timestamp_ms.checked_sub(previous))
-            .map(|elapsed| elapsed as f64)
+            .and_then(|previous| timestamp_us.checked_sub(previous))
+            .map(|elapsed| elapsed as f64 / 1000.0)
     }
 
     /// Apply the rolling window to startup traffic independently of the visible capture.
@@ -1665,7 +1665,7 @@ struct PendingCapture {
 
 impl PendingCapture {
     fn deadline(&self) -> Instant {
-        self.captured_at + TxConfirmation::TIMEOUT
+        self.confirmation.as_ref().map_or(self.captured_at, TxConfirmation::deadline)
     }
 }
 
@@ -1741,7 +1741,10 @@ impl ManagerShared {
             if let Some(confirmation) = &frame.confirmation {
                 if !confirmation.resolve(&mut frame.raw, expired) {
                     if !force { break; }
-                    self.published_timeouts.push_back((frame.deadline(), confirmation.timeout()));
+                    // Across workers, registration order can differ from capture order.
+                    let deadline = confirmation.deadline();
+                    let index = self.published_timeouts.partition_point(|(at, _)| *at <= deadline);
+                    self.published_timeouts.insert(index, (deadline, confirmation.timeout()));
                 }
             }
             let frame = self.pending_captures.pop_front().unwrap();
@@ -1779,7 +1782,7 @@ fn ingest_frame(lock: &mut ManagerShared, frame: PendingCapture) {
             format: raw.metadata.format,
             direction,
             reassembled,
-        }, raw.metadata.sample_timestamp_ms.unwrap_or(ts))
+        }, raw.metadata.sample_time_us(ts))
     });
 
     let j1939_info = (protocol == Protocol::J1939 && raw.metadata.format == FrameFormat::Classical && raw.is_extended && !is_error).then(|| j1939::decode_id(raw.can_id));
@@ -1911,9 +1914,9 @@ mod tests {
     fn buffered_rx_keeps_source_cycles_and_host_time_in_live_and_stored_trace() {
         let mut shared = ManagerShared::new();
         shared.register_channel_info(1, ChannelInfo { capabilities: None, backend: "socketcand".into(), name: "test".into() });
-        for sample in [1000, 1125] {
+        for (sample, fraction) in [(1000, 780), (1125, 120)] {
             let frame = CanFrame {
-                metadata: FrameMetadata { sample_timestamp_ms: Some(sample), timestamp_sub_ms_us: Some(410), ..Default::default() },
+                metadata: FrameMetadata { sample_timestamp_ms: Some(sample), sample_sub_ms_us: fraction, timestamp_sub_ms_us: Some(410), ..Default::default() },
                 can_id: 0x123, is_extended: false, data: vec![42], timestamp_ms: Some(1000), error: None,
             };
             shared.capture(PendingCapture {
@@ -1927,7 +1930,7 @@ mod tests {
             assert_eq!(row["timestamp_ms"], 1000);
             assert_eq!(row["timestamp_sub_ms_us"], 410);
             assert_eq!(row["sample_timestamp_ms"], 1125);
-            assert_eq!(row["cycle_time_ms"], 125.0);
+            assert_eq!(row["cycle_time_ms"], 124.34);
         }
     }
 
@@ -1947,22 +1950,22 @@ mod tests {
         let transmitted = TraceFrameKey { direction: "tx", ..fd };
         let reassembled = TraceFrameKey { reassembled: true, ..classic };
 
-        assert_eq!(channel.track_cycle_time(fd, 10), None);
-        assert_eq!(channel.track_cycle_time(classic, 11), None);
-        assert_eq!(channel.track_cycle_time(extended, 12), None);
-        assert_eq!(channel.track_cycle_time(transmitted, 13), None);
-        assert_eq!(channel.track_cycle_time(reassembled, 14), None);
-        assert_eq!(channel.track_cycle_time(fd, 20), Some(10.0));
-        assert_eq!(channel.track_cycle_time(fd, 26), Some(6.0));
-        assert_eq!(channel.track_cycle_time(classic, 30), Some(19.0));
+        assert_eq!(channel.track_cycle_time(fd, 10_000), None);
+        assert_eq!(channel.track_cycle_time(classic, 11_000), None);
+        assert_eq!(channel.track_cycle_time(extended, 12_000), None);
+        assert_eq!(channel.track_cycle_time(transmitted, 13_000), None);
+        assert_eq!(channel.track_cycle_time(reassembled, 14_000), None);
+        assert_eq!(channel.track_cycle_time(fd, 20_000), Some(10.0));
+        assert_eq!(channel.track_cycle_time(fd, 26_000), Some(6.0));
+        assert_eq!(channel.track_cycle_time(classic, 30_000), Some(19.0));
 
         channel.prepare_capture(true);
-        assert_eq!(channel.track_cycle_time(fd, 40), Some(14.0));
-        assert_eq!(channel.track_cycle_time(fd, 40), Some(0.0));
-        assert_eq!(channel.track_cycle_time(fd, 35), None);
-        assert_eq!(channel.track_cycle_time(fd, 42), Some(7.0));
+        assert_eq!(channel.track_cycle_time(fd, 40_000), Some(14.0));
+        assert_eq!(channel.track_cycle_time(fd, 40_000), Some(0.0));
+        assert_eq!(channel.track_cycle_time(fd, 35_000), None);
+        assert_eq!(channel.track_cycle_time(fd, 42_000), Some(7.0));
         channel.prepare_capture(false);
-        assert_eq!(channel.track_cycle_time(fd, 55), None);
+        assert_eq!(channel.track_cycle_time(fd, 55_000), None);
     }
 
     #[test]

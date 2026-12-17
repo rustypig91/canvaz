@@ -441,12 +441,15 @@ fn parse_frame(message: &str) -> Result<CanFrame, String> {
         if let ["error", class, timestamp @ ..] = parts.as_slice() {
             if timestamp.len() <= 1 && class.bytes().all(|b| b.is_ascii_hexdigit()) {
                 let class = u32::from_str_radix(class, 16).map_err(|_| invalid())?;
-                let timestamp_ms = timestamp.first().map(|ts| parse_timestamp(ts).ok_or_else(invalid)).transpose()?;
-                return Ok(CanFrame {
+                let mut frame = CanFrame {
                     metadata: Default::default(),
-                    can_id: 0, is_extended: false, data: Vec::new(), timestamp_ms,
+                    can_id: 0, is_extended: false, data: Vec::new(), timestamp_ms: None,
                     error: Some(format!("SocketCAN bus error 0x{class:X}")),
-                });
+                };
+                if let Some(ts) = timestamp.first() {
+                    frame.set_timestamp_us(parse_timestamp_us(ts).ok_or_else(invalid)?);
+                }
+                return Ok(frame);
             }
         }
         return Err(format!("Socketcand server reported: {message}"));
@@ -466,17 +469,19 @@ fn parse_frame(message: &str) -> Result<CanFrame, String> {
     let is_extended = id.len() == 8;
     if !(id.len() == 3 || is_extended) || !id.bytes().all(|b| b.is_ascii_hexdigit())
         || can_id > if is_extended { 0x1fffffff } else { 0x7ff } { return Err(invalid()); }
-    let timestamp_ms = parse_timestamp(timestamp).ok_or_else(invalid)?;
+    let timestamp_us = parse_timestamp_us(timestamp).ok_or_else(invalid)?;
     let payload = payload.first().copied().unwrap_or("");
     if payload.len() > 2 * max_bytes || payload.len() % 2 != 0 || !payload.bytes().all(|b| b.is_ascii_hexdigit()) { return Err(invalid()); }
     let data = (0..payload.len()).step_by(2).map(|i| u8::from_str_radix(&payload[i..i+2], 16).map_err(|_| invalid())).collect::<Result<_, _>>()?;
-    Ok(CanFrame { metadata, can_id, is_extended, data, timestamp_ms: Some(timestamp_ms), error: None })
+    let mut frame = CanFrame { metadata, can_id, is_extended, data, timestamp_ms: None, error: None };
+    frame.set_timestamp_us(timestamp_us);
+    Ok(frame)
 }
 
-fn parse_timestamp(timestamp: &str) -> Option<u64> {
+fn parse_timestamp_us(timestamp: &str) -> Option<u64> {
     let (seconds, micros) = timestamp.split_once('.')?;
     if micros.len() != 6 || !micros.bytes().all(|b| b.is_ascii_digit()) { return None; }
-    seconds.parse::<u64>().ok()?.checked_mul(1000)?.checked_add(micros.parse::<u64>().ok()? / 1000)
+    seconds.parse::<u64>().ok()?.checked_mul(1_000_000)?.checked_add(micros.parse::<u64>().ok()?)
 }
 
 #[cfg(test)]
@@ -506,8 +511,10 @@ mod tests {
         assert!(f.is_extended);
         assert_eq!(f.data, [1,255]);
         assert_eq!(f.timestamp_ms, Some(1700000000123));
+        assert_eq!(f.metadata.timestamp_sub_ms_us, Some(456));
         assert!(parse_frame("frame 123 1.000000").unwrap().data.is_empty());
-        assert_eq!(parse_frame("fdframe 123 02 1.000000").unwrap().metadata, FrameMetadata::fd(false, true));
+        assert_eq!(parse_frame("fdframe 123 02 1.000000").unwrap().metadata,
+            FrameMetadata { timestamp_sub_ms_us: Some(0), ..FrameMetadata::fd(false, true) });
         for bad in [
             "frame 800 1.000000 FF", "frame 123 1.000000 F", "frame 123 NaN FF", "error denied",
             "fdframe +12 01 1.000000", "fdframe 123 0100 1.000000", "fdframe 123 03 1.000000 F",
@@ -859,6 +866,20 @@ mod tests {
         rx.pending = b"< fdframe 123 00 3.000000 AA >< frame 123 3.000000 CC >".to_vec();
         assert!(rx.receive(0).unwrap().is_none());
         assert_eq!(rx.receive(100).unwrap().unwrap().data, [0xCC]);
+    }
+
+    #[test]
+    fn listen_only_preserves_server_microseconds_across_a_millisecond_boundary() {
+        let host = HostClock { start: Instant::now(), epoch_us: 1_700_000_000_000_000 };
+        let mut clock = ReceiveClock::new(host, true);
+        let mut receive = |message| {
+            let mut frame = parse_frame(message).unwrap();
+            clock.stamp(&mut frame, host.start);
+            frame.timestamp_ms.unwrap() * 1000 + u64::from(frame.metadata.timestamp_sub_ms_us.unwrap_or(0))
+        };
+        let first = receive("frame 123 1.000990 AA");
+        assert_eq!(receive("fdframe 123 01 1.001020 BB") - first, 30);
+        assert_eq!(receive("error 004 1.001125") - first, 135);
     }
 
     #[test]

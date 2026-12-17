@@ -616,6 +616,21 @@ test("Trace renders CAN FD ASCII payload characters as text", () => {
         `<td data-col="data" class="td-data">${" ".repeat(60)}&lt;&amp;&gt;&quot;</td>`);
 });
 
+test("Trace preserves microsecond cycle intervals on initial render and live updates", () => {
+    const cycle = {};
+    const row = { dataset: {}, style: {}, classList: { toggle() {} },
+        querySelector: key => key === '[data-col="cycle"]' ? cycle : null };
+    const ctx = harness(["buildTraceCellHtml", "updateTraceRowEl", "fmtCycleMs"], {
+        traceRowDecoded: new WeakMap(), traceRowVisible: () => true,
+    });
+    for (const [cycleTimeMs, expected] of [[null, "—"], [2, "2.0"], [0.03, "0.03"], [3.992, "3.992"]]) {
+        const entry = { cycleTimeMs, data: [], direction: "rx", messageName: null };
+        assert.equal(ctx.buildTraceCellHtml("cycle", entry), `<td data-col="cycle" class="td-cycle">${expected}</td>`);
+        ctx.updateTraceRowEl(row, entry);
+        assert.equal(cycle.textContent, expected);
+    }
+});
+
 test("Trace can sort by format while the Format column is hidden", () => {
     const ctx = harness(["traceRowSortKey", "traceFormatLabel", "compareSortKeys"]);
     const rows = [
