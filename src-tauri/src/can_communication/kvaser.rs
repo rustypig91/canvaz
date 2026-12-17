@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use libloading::Library;
-use super::{TxConfirmation, TxTracker, WorkerOpeners};
+use super::{HostClock, TxConfirmation, TxTracker, WorkerOpeners};
 
 use super::{rank_timing_options, solve_bit_timing, timing_candidates, BitTiming, BusState, BusStatus, CalculatedTiming, CanBackend, CanFrame, CanOpenError, ChannelCapabilities, ChannelSettings, FrameFormat, FrameMetadata, PhaseTiming, RxHandle, TimingLimits, TxHandle};
 
@@ -686,6 +686,7 @@ pub(crate) struct KvaserRxHandle(KvaserOsHandle);
 // Both handles use the same free-running CANlib timer. Never clamp a
 // delayed TX acknowledgement to the timestamp of a newer RX (or vice versa).
 struct KvaserClock {
+    host: HostClock,
     tick: Option<u32>,
     epoch_us: u64,
     at: Instant,
@@ -693,16 +694,16 @@ struct KvaserClock {
 }
 
 impl KvaserClock {
-    fn new() -> Self {
-        let host = super::HostClock::new();
-        Self { tick: None, epoch_us: host.epoch_us, at: host.start, stalled: false }
+    fn new(host: HostClock) -> Self {
+        Self { host, tick: None, epoch_us: host.epoch_us, at: host.start, stalled: false }
     }
 
     fn timestamp(&mut self, tick: Option<u32>, at: Instant, last_us: u64) -> u64 {
-        // A send may have started before the other thread updated the anchor.
+        // Buffered reads move the device anchor relative to the host. Write
+        // estimates and fallback RX must always use the fixed host origin.
+        let Some(tick) = tick else { return self.host.timestamp_us(at) };
         let elapsed = if at >= self.at { (at - self.at).as_micros() as i64 } else { -((self.at - at).as_micros() as i64) };
         let estimate = self.epoch_us.saturating_add_signed(elapsed);
-        let Some(tick) = tick else { return estimate };
         let mut timestamp = estimate;
         if let Some(previous) = self.tick {
             // CANlib's unsigned long is 32 bits on Windows. Select the wrap
@@ -725,7 +726,7 @@ impl KvaserClock {
                 timestamp = estimate.max(last_us);
             }
         }
-        *self = Self { tick: Some(tick), epoch_us: timestamp, at, stalled: false };
+        *self = Self { tick: Some(tick), epoch_us: timestamp, at, stalled: false, ..*self };
         timestamp
     }
 }
@@ -860,9 +861,10 @@ impl CanBackend for KvaserBackend {
     }
 
     fn worker_openers(&self, index: u8, settings: ChannelSettings) -> Option<WorkerOpeners> {
+        let tracker = TxTracker::new(true, None);
         let tx = Arc::new(KvaserChannel {
-            lib: self.lib.clone(), index, settings, clock: Arc::new(Mutex::new(KvaserClock::new())),
-            tracker: TxTracker::new(true, None),
+            lib: self.lib.clone(), index, settings,
+            clock: Arc::new(Mutex::new(KvaserClock::new(tracker.clock.host))), tracker,
         });
         let rx = tx.clone();
         Some((
@@ -1024,7 +1026,7 @@ mod tests {
     use std::time::Duration;
 
     fn test_clock() -> KvaserClock {
-        KvaserClock { epoch_us: 1_000_000, ..KvaserClock::new() }
+        KvaserClock::new(HostClock { start: Instant::now(), epoch_us: 1_000_000 })
     }
 
     #[test]
@@ -1109,6 +1111,19 @@ mod tests {
         assert_eq!(reply, request + 300);
         let idle = 2 * (1u64 << 32) + 10;
         assert_eq!(clock.timestamp(Some(210), started + Duration::from_micros(idle), request), reply + idle);
+    }
+
+    #[test]
+    fn buffered_rx_does_not_move_unconfirmed_writes_backwards() {
+        let mut clock = test_clock();
+        let start = clock.at;
+        let first = clock.timestamp(Some(1000), start, 0);
+        let write = clock.timestamp(None, start + Duration::from_millis(10), 0);
+        // The adapter queued this frame 1 ms after the first but delivered it 10 ms late.
+        let rx = clock.timestamp(Some(2000), start + Duration::from_millis(11), first);
+        assert_eq!(rx, first + 1000);
+        let next_write = clock.timestamp(None, start + Duration::from_millis(12), 0);
+        assert_eq!(next_write, write + 2000);
     }
 
     #[test]

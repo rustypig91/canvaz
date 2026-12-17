@@ -294,6 +294,59 @@ mod tests {
     }
 
     #[test]
+    fn closing_one_channel_keeps_another_channels_pending_timestamp() {
+        use crate::can_communication::TxConfirmation;
+        let shared = capture("mock", "First", 0);
+        {
+            let mut state = shared.lock().unwrap();
+            state.register_channel_info(2, ChannelInfo { backend: "mock".into(), name: "Second".into(), capabilities: None });
+            state.index_to_handle.insert(("mock".into(), 1), 2);
+        }
+        let tx = make_capture_callback("mock".into(), shared.clone(), "tx");
+        let boundary = FrameBoundary { instance: 1, at: Instant::now(), diagnostic: None, send_started: None };
+        let frame = CanFrame {
+            can_id: 0x123, is_extended: false, data: vec![42], metadata: Default::default(),
+            timestamp_ms: Some(100), error: None,
+        };
+        let (first, _) = TxConfirmation::simulated(&frame);
+        let (second, confirm) = TxConfirmation::simulated(&frame);
+        tx(0, frame.clone(), boundary, Some(first));
+        tx(1, frame, boundary, Some(second));
+        ManagerShared::finish_channel_captures(&shared, 1).unwrap();
+        assert_eq!(shared.lock().unwrap().get_frames(Some(1), 1)[0].timestamp_ms, 100);
+        confirm(103_123);
+        let mut state = shared.lock().unwrap();
+        state.publish_captures(Instant::now(), false);
+        assert_eq!(state.get_frames(Some(2), 1)[0].timestamp_ms, 103);
+    }
+
+    #[test]
+    fn diagnostic_and_export_snapshots_include_frames_awaiting_publication() {
+        use crate::can_communication::TxConfirmation;
+        let shared = capture("mock", "Test", 0);
+        let tx = make_capture_callback("mock".into(), shared.clone(), "tx");
+        let rx = make_frame_callback("mock".into(), shared.clone(), "rx");
+        let boundary = FrameBoundary { instance: 1, at: Instant::now(), diagnostic: None, send_started: None };
+        let frame = CanFrame {
+            can_id: 0x18FECA21, is_extended: true, data: vec![0; 8], metadata: Default::default(),
+            timestamp_ms: Some(100), error: None,
+        };
+        let (first, confirm) = TxConfirmation::simulated(&frame);
+        tx(0, frame.clone(), boundary, Some(first));
+        rx(0, frame.clone(), boundary);
+        confirm(101_000);
+        {
+            let state = ManagerShared::published_snapshot(&shared, Some(2)).unwrap();
+            assert_eq!(state.uds_trace_frames(1, vec![1, 2]).unwrap().len(), 2);
+            assert!(state.j1939_trace_frame(1, 2).is_some());
+        }
+        let (last, _) = TxConfirmation::simulated(&frame);
+        tx(0, frame, boundary, Some(last));
+        let state = ManagerShared::published_snapshot(&shared, None).unwrap();
+        assert_eq!(state.get_frames(Some(1), 10).len(), 3);
+    }
+
+    #[test]
     fn recording_boundary_keeps_the_timeout_for_an_unconfirmed_write() {
         use crate::can_communication::TxConfirmation;
         let shared = capture("mock", "Test", 0);

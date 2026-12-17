@@ -6433,7 +6433,7 @@ let traceHeaderEls: HTMLTableCellElement[] = [];
 
 interface TraceColDef { key: string; label: string; defaultWidth: number; }
 const TRACE_COL_DEFS: TraceColDef[] = [
-    { key: "ts", label: "Timestamp", defaultWidth: 100 },
+    { key: "ts", label: "Timestamp", defaultWidth: 124 },
     { key: "dir", label: "Dir", defaultWidth: 56 },
     { key: "channel", label: "Channel", defaultWidth: 80 },
     { key: "canId", label: "CAN ID", defaultWidth: 90 },

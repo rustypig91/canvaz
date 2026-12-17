@@ -1183,14 +1183,16 @@ try {
     await page.locator("#btn-clear-trace").click();
     await page.getByText("Waiting for traffic", { exact: true }).waitFor();
     // Both frames have the same whole millisecond. Only the CANlib ticks distinguish them.
-    const reply = await page.evaluate(() => window.addFrames(1, { id: 0x7ed, subMsUs: 790 }));
+    const reply = await page.evaluate(() => window.addFrames(1, { id: 0x7ed, timestampOffset: 36_000_000, subMsUs: 790 }));
     await waitForFrame(reply);
-    const request = await page.evaluate(() => window.addFrames(1, { id: 0x7e5, direction: "tx", timestampOffset: -1, subMsUs: 120 }));
+    const request = await page.evaluate(() => window.addFrames(1, { id: 0x7e5, direction: "tx", timestampOffset: 35_999_999, subMsUs: 120 }));
     const checkTimestampOrder = async () => {
         await waitForFrame(request);
         assert.deepEqual(await frames.evaluateAll(rows => rows.map(row => Number(row.dataset.sequence))), [reply, request]);
         assert.match(await frame(reply).locator(".td-ts").textContent(), /\.\d{3}790$/);
         assert.match(await frame(request).locator(".td-ts").textContent(), /\.\d{3}120$/);
+        assert.ok(await frame(request).locator(".td-ts").evaluate(cell => cell.scrollWidth <= cell.clientWidth),
+            "The default Timestamp column shows microseconds after ten hours of capture");
     };
     await checkTimestampOrder();
     await run.click();

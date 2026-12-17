@@ -1090,10 +1090,7 @@ impl CanManager {
             }
         }
         can.close(hw_index)?;
-        let mut shared = self.shared.lock().map_err(|e| e.to_string())?;
-        if shared.pending_captures.iter().any(|frame| frame.handle == handle) {
-            shared.publish_captures(Instant::now(), true);
-        }
+        ManagerShared::finish_channel_captures(&self.shared, handle)?;
         Ok(true)
     }
 
@@ -1409,8 +1406,7 @@ impl CanManager {
     pub fn export_frames_csv(&self, path: &str, start_ms: u64) -> Result<usize, String> {
         use std::io::{BufWriter, Write};
 
-        let lock = self.shared.lock().map_err(|_| "Lock poisoned".to_string())?;
-
+        let lock = ManagerShared::published_snapshot(&self.shared, None)?;
         let mut frames: Vec<(&str, &StoredFrame)> = lock
             .channels
             .values()
@@ -1435,8 +1431,7 @@ impl CanManager {
     pub fn export_signals_csv(&self, path: &str, start_ms: u64) -> Result<usize, String> {
         use std::io::{BufWriter, Write};
 
-        let lock = self.shared.lock().map_err(|_| "Lock poisoned".to_string())?;
-
+        let lock = ManagerShared::published_snapshot(&self.shared, None)?;
         let mut rows: Vec<(u64, &str, &str, &str, f64, &str)> = Vec::new();
         for ch in lock.channels.values() {
             for f in &ch.frames {
@@ -1675,6 +1670,44 @@ impl PendingCapture {
 }
 
 impl ManagerShared {
+    fn finish_channel_captures(shared: &Mutex<Self>, handle: u32) -> Result<(), String> {
+        let mut state = shared.lock().map_err(|e| e.to_string())?;
+        // The channel's workers have exited. Resolve its remaining writes once
+        // without forcing unrelated channels to give up their confirmations.
+        let mut last = None;
+        for frame in state.pending_captures.iter_mut().filter(|frame| frame.handle == handle) {
+            if let Some(confirmation) = frame.confirmation.take() {
+                confirmation.resolve(&mut frame.raw, false);
+            }
+            last = Some(frame.sequence);
+        }
+        if let Some(sequence) = last {
+            drop(state);
+            drop(Self::published_snapshot(shared, Some(sequence))?);
+        }
+        Ok(())
+    }
+
+    /// Diagnostics can reference a sequence before its timestamp is final.
+    /// Wait only through the requested sequence (or the current tail for CSV),
+    /// releasing the capture lock between polls so I/O and timers keep running.
+    pub(crate) fn published_snapshot(
+        shared: &Mutex<Self>,
+        through: Option<u64>,
+    ) -> Result<std::sync::MutexGuard<'_, Self>, String> {
+        let mut state = shared.lock().map_err(|e| e.to_string())?;
+        let through = through.unwrap_or(u64::MAX).min(state.last_frame_sequence());
+        loop {
+            state.publish_captures(Instant::now(), false);
+            if state.pending_captures.front().is_none_or(|frame| frame.sequence > through) {
+                return Ok(state);
+            }
+            drop(state);
+            std::thread::sleep(Duration::from_millis(1));
+            state = shared.lock().map_err(|e| e.to_string())?;
+        }
+    }
+
     fn capture(&mut self, frame: PendingCapture) {
         self.next_frame_sequence += 1;
         if self.pending_captures.is_empty() && frame.confirmation.is_none() {
