@@ -9,10 +9,37 @@ use std::time::Duration;
 
 pub(super) const HEADER: &str = "timestamp_ms,elapsed_s,channel,can_id,direction,dlc,data,message,pgn,src,dst,prio,reassembled,frame_format,brs,esi\n";
 
-pub(super) fn write_frame(writer: &mut impl Write, channel: &str, f: &StoredFrame, start_ms: u64) -> std::io::Result<()> {
-    let sub_ms_us = f.metadata.timestamp_sub_ms_us.unwrap_or(0);
-    let elapsed = (f.timestamp_ms as f64 - start_ms as f64 + f64::from(sub_ms_us) / 1000.0) / 1000.0;
+fn elapsed_seconds(ms: u64, sub_ms_us: u16, start_ms: u64) -> (f64, usize) {
+    let elapsed = (ms as f64 - start_ms as f64 + f64::from(sub_ms_us) / 1000.0) / 1000.0;
     let precision = if sub_ms_us == 0 { 3 } else { 6 };
+    (elapsed, precision)
+}
+
+pub(super) fn write_signals<'a>(
+    writer: &mut impl Write,
+    frames: impl Iterator<Item = (&'a str, &'a StoredFrame)>,
+    start_ms: u64,
+) -> std::io::Result<usize> {
+    // All signals decoded from one frame share its source timestamp.
+    let mut frames: Vec<_> = frames.filter(|(_, frame)| !frame.signals.is_empty()).collect();
+    frames.sort_unstable_by_key(|(_, frame)| (frame.sample_time_us(), frame.sequence));
+    writeln!(writer, "timestamp_ms,elapsed_s,channel,message,signal_name,value,unit")?;
+    let mut count = 0;
+    for (channel, frame) in frames {
+        let us = frame.sample_time_us();
+        let ms = us / 1000;
+        let (elapsed, precision) = elapsed_seconds(ms, (us % 1000) as u16, start_ms);
+        let message = frame.message_name.as_deref().unwrap_or("");
+        for signal in &frame.signals {
+            writeln!(writer, "{ms},{elapsed:.precision$},{channel},{message},{},{},{}", signal.name, signal.value, signal.unit)?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+pub(super) fn write_frame(writer: &mut impl Write, channel: &str, f: &StoredFrame, start_ms: u64) -> std::io::Result<()> {
+    let (elapsed, precision) = elapsed_seconds(f.timestamp_ms, f.metadata.timestamp_sub_ms_us.unwrap_or(0), start_ms);
     let id = if f.is_extended {
         format!("{:08X}", f.can_id)
     } else {
@@ -183,6 +210,27 @@ mod tests {
             dbc_revision: None,
             signals: vec![],
         }
+    }
+
+    #[test]
+    fn signal_csv_orders_buffered_and_direct_samples_by_source_microseconds() {
+        let mut later = frame(1000);
+        later.message_name = Some("Status".into());
+        later.metadata.timestamp_sub_ms_us = Some(790);
+        later.signals.push(super::super::StoredSignal { name: "Value".into(), value: 2.0, raw: 2, unit: "V".into() });
+        let mut earlier = later.clone();
+        earlier.sequence = 2;
+        earlier.timestamp_ms = 1005;
+        earlier.metadata.sample_timestamp_ms = Some(1000);
+        earlier.metadata.sample_sub_ms_us = Some(450);
+        earlier.signals[0].value = 1.0;
+        let mut csv = Vec::new();
+        let frames = [("CAN", &later), ("CAN", &earlier)].into_iter();
+        assert_eq!(write_signals(&mut csv, frames, 1000).unwrap(), 2);
+        assert_eq!(String::from_utf8(csv).unwrap().lines().skip(1).collect::<Vec<_>>(), [
+            "1000,0.000450,CAN,Status,Value,1,V",
+            "1000,0.000790,CAN,Status,Value,2,V",
+        ]);
     }
 
     #[test]

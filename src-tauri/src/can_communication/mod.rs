@@ -59,9 +59,9 @@ pub struct FrameMetadata {
     /// the frame itself is timestamped at the host I/O boundary.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sample_timestamp_ms: Option<u64>,
-    /// Keep the source fraction for cycle calculations when Trace uses host time.
-    #[serde(skip)]
-    pub sample_sub_ms_us: u16,
+    /// Fraction of sample_timestamp_ms when Trace uses host time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample_sub_ms_us: Option<u16>,
 }
 
 impl FrameMetadata {
@@ -70,16 +70,14 @@ impl FrameMetadata {
     }
 
     pub fn sample_time_us(&self, timestamp_ms: u64) -> u64 {
-        let (ms, us) = match self.sample_timestamp_ms {
-            Some(ms) => (ms, self.sample_sub_ms_us),
-            None => (timestamp_ms, self.timestamp_sub_ms_us.unwrap_or(0)),
-        };
-        ms.saturating_mul(1000).saturating_add(u64::from(us))
+        let ms = self.sample_timestamp_ms.unwrap_or(timestamp_ms);
+        let us = if self.sample_timestamp_ms.is_some() { self.sample_sub_ms_us } else { self.timestamp_sub_ms_us };
+        ms.saturating_mul(1000).saturating_add(u64::from(us.unwrap_or(0)))
     }
 
     fn set_sample_time_us(&mut self, sample: u64) {
         self.sample_timestamp_ms = Some(sample / 1000);
-        self.sample_sub_ms_us = (sample % 1000) as u16;
+        self.sample_sub_ms_us = Some((sample % 1000) as u16);
     }
 }
 
@@ -573,7 +571,7 @@ impl CanFrame {
         self.timestamp_ms = Some(timestamp_us / 1000);
         self.metadata.timestamp_sub_ms_us = Some((timestamp_us % 1000) as u16);
         self.metadata.sample_timestamp_ms = None;
-        self.metadata.sample_sub_ms_us = 0;
+        self.metadata.sample_sub_ms_us = None;
     }
 
     fn validate_transmit(&self) -> Result<(), String> {

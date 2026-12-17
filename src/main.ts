@@ -128,6 +128,7 @@ interface CanFrameEvent {
     sequence: number;
     timestamp_sub_ms_us?: number;
     sample_timestamp_ms?: number;
+    sample_sub_ms_us?: number;
     format?: FrameFormat;
     brs?: boolean;
     esi?: boolean;
@@ -311,6 +312,7 @@ function updatePlotTheme(chart: Chart, colorIndices: readonly number[]) {
 interface SignalSample {
     sequence: number;
     timestamp_ms: number;
+    timestamp_sub_ms_us?: number;
     value: number;
 }
 
@@ -1273,7 +1275,7 @@ function appendPlotPoint(samples: PlotSamples, sequence: number, x: number, y: n
         return true;
     }
     // RX and TX timestamps can arrive out of order. Keep the chart sorted
-    // and use the capture sequence to distinguish samples in the same millisecond.
+    // and use the capture sequence to distinguish samples with identical timestamps.
     let start = 0;
     let end = data.length;
     while (start < end) {
@@ -1294,7 +1296,7 @@ function mergePlotHistory(samples: PlotSamples, history: SignalSample[], capture
         if (sample.sequence < firstSequence || liveSequences.has(sample.sequence)) continue;
         points.push({
             sequence: sample.sequence,
-            x: (sample.timestamp_ms - captureStart) / 1000,
+            x: ((sample.timestamp_ms - captureStart) * 1000 + (sample.timestamp_sub_ms_us ?? 0)) / 1_000_000,
             y: sample.value,
         });
     }
@@ -7072,7 +7074,9 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
         // pause state (frozen charts display a snapshot, data keeps flowing).
         if (msg && ev.signals.length > 0) {
             const keys = sigKeysFor(ev.channel_handle, msg, ev.dbc_revision);
-            const x = ((ev.sample_timestamp_ms ?? ev.timestamp_ms) - appStartTime) / 1000;
+            const ms = ev.sample_timestamp_ms ?? ev.timestamp_ms;
+            const fraction = ev.sample_timestamp_ms == null ? ev.timestamp_sub_ms_us : ev.sample_sub_ms_us;
+            const x = ((ms - appStartTime) * 1000 + (fraction ?? 0)) / 1_000_000;
             const n = Math.min(keys.length, ev.signals.length >>> 1);
             for (let i = 0; i < n; i++) {
                 const value = ev.signals[2 * i];

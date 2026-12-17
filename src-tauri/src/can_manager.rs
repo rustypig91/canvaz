@@ -157,6 +157,7 @@ pub struct FrameSignal {
 pub struct SignalSample {
     pub sequence: u64,
     pub timestamp_ms: u64,
+    pub timestamp_sub_ms_us: u16,
     pub value: f64,
 }
 
@@ -234,8 +235,8 @@ struct StoredFrame {
 }
 
 impl StoredFrame {
-    fn sample_timestamp_ms(&self) -> u64 {
-        self.metadata.sample_timestamp_ms.unwrap_or(self.timestamp_ms)
+    fn sample_time_us(&self) -> u64 {
+        self.metadata.sample_time_us(self.timestamp_ms)
     }
 
     fn to_frame_info(&self, handle: u32) -> FrameInfo {
@@ -425,15 +426,18 @@ impl ChannelData {
             // Match the decoded identity, not just the wire ID: standard and
             // extended frames may share an ID, and J1939 priority/DA may vary.
             .filter(|f| {
-                f.sample_timestamp_ms() >= since_ms
+                f.sample_time_us() / 1000 >= since_ms
                     && f.dbc_msg_id == Some(can_id)
                     && dbc_revision.is_none_or(|revision| f.dbc_revision == Some(revision))
             })
             .filter_map(|f| {
-                f.signals.iter().find(|s| s.name == signal_name).map(|s| SignalSample {
+                let signal = f.signals.iter().find(|s| s.name == signal_name)?;
+                let us = f.sample_time_us();
+                Some(SignalSample {
                     sequence: f.sequence,
-                    timestamp_ms: f.sample_timestamp_ms(),
-                    value: s.value,
+                    timestamp_ms: us / 1000,
+                    timestamp_sub_ms_us: (us % 1000) as u16,
+                    value: signal.value,
                 })
             })
             .collect()
@@ -1432,41 +1436,12 @@ impl CanManager {
         use std::io::{BufWriter, Write};
 
         let lock = ManagerShared::published_snapshot(&self.shared, None)?;
-        let mut rows: Vec<(u64, &str, &str, &str, f64, &str)> = Vec::new();
-        for ch in lock.channels.values() {
-            for f in &ch.frames {
-                let msg_name = f.message_name.as_deref().unwrap_or("");
-                for sig in &f.signals {
-                    rows.push((
-                        f.sample_timestamp_ms(),
-                        ch.display_name(),
-                        msg_name,
-                        sig.name.as_str(),
-                        sig.value,
-                        sig.unit.as_str(),
-                    ));
-                }
-            }
-        }
-        rows.sort_unstable_by_key(|r| r.0);
-
+        let frames = lock.channels.values().flat_map(|ch| ch.frames.iter().map(move |f| (ch.display_name(), f)));
         let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
         let mut writer = BufWriter::new(file);
-
-        writeln!(writer, "timestamp_ms,elapsed_s,channel,message,signal_name,value,unit").map_err(|e| e.to_string())?;
-
-        for (ts, ch_name, msg_name, sig_name, value, unit) in &rows {
-            let elapsed = (*ts as f64 - start_ms as f64) / 1000.0;
-            writeln!(
-                writer,
-                "{},{:.3},{},{},{},{},{}",
-                ts, elapsed, ch_name, msg_name, sig_name, value, unit
-            )
-            .map_err(|e| e.to_string())?;
-        }
-
+        let count = recording::write_signals(&mut writer, frames, start_ms).map_err(|e| e.to_string())?;
         writer.flush().map_err(|e| e.to_string())?;
-        Ok(rows.len())
+        Ok(count)
     }
 
     /// Returns (total_frame_count, estimated_heap_bytes) across all channels.
@@ -1916,7 +1891,7 @@ mod tests {
         shared.register_channel_info(1, ChannelInfo { capabilities: None, backend: "socketcand".into(), name: "test".into() });
         for (sample, fraction) in [(1000, 780), (1125, 120)] {
             let frame = CanFrame {
-                metadata: FrameMetadata { sample_timestamp_ms: Some(sample), sample_sub_ms_us: fraction, timestamp_sub_ms_us: Some(410), ..Default::default() },
+                metadata: FrameMetadata { sample_timestamp_ms: Some(sample), sample_sub_ms_us: Some(fraction), timestamp_sub_ms_us: Some(410), ..Default::default() },
                 can_id: 0x123, is_extended: false, data: vec![42], timestamp_ms: Some(1000), error: None,
             };
             shared.capture(PendingCapture {
@@ -1925,6 +1900,7 @@ mod tests {
             });
         }
         let live = serde_json::to_value(&shared.pending_events[1]).unwrap();
+        assert_eq!(live["sample_sub_ms_us"], 120);
         let history = serde_json::to_value(&shared.get_frames(Some(1), 2)[1]).unwrap();
         for row in [live, history] {
             assert_eq!(row["timestamp_ms"], 1000);
@@ -1995,13 +1971,18 @@ mod tests {
 
         // A reconnect may keep old samples for the same key and signal name.
         channel.frames[0].dbc_revision = Some(1);
+        channel.frames[0].metadata.timestamp_sub_ms_us = Some(790);
         let mut replacement = channel.frames[0].clone();
         replacement.sequence = 4;
         replacement.dbc_revision = Some(2);
         replacement.timestamp_ms = 200;
         replacement.metadata.sample_timestamp_ms = Some(175);
+        replacement.metadata.sample_sub_ms_us = Some(450);
         replacement.signals[0].value = 10.0;
         channel.frames.push_back(replacement);
+        let history = serde_json::to_value(channel.get_signal_history(0x123, "Value", 0, None)).unwrap();
+        assert_eq!(history[0]["timestamp_sub_ms_us"], 790);
+        assert_eq!(history[1]["timestamp_sub_ms_us"], 450);
         assert_eq!(channel.get_signal_history(0x123, "Value", 0, Some(1))[0].value, 1.0);
         assert_eq!(channel.get_signal_history(0x123, "Value", 0, Some(2))[0].value, 10.0);
         assert!(channel.get_signal_history(0x123, "Value", 150, Some(1)).is_empty());

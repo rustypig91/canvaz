@@ -147,15 +147,16 @@ If either direction lacks timestamps, a confirmation is still missing after
 25 ms, or the pending queue fills, both directions fall back to the host clock
 until the channel is reopened. Stopping capture or changing recording state
 publishes outstanding frames using the best timestamp available.
-Frame CSV exports and live recordings keep `timestamp_ms` in whole milliseconds
-and preserve sub-millisecond timing in `elapsed_s` with up to six decimal places.
+Frame and signal CSV exports and live recordings keep `timestamp_ms` in whole
+milliseconds and preserve microseconds in `elapsed_s` with up to six decimal places.
 
 Virtual SocketCAN interfaces and send-enabled Socketcand use host time from
 the start. Host timestamps mark the start of a successful write and the read
 that delivered a frame. Driver queues and network delays can affect these
 times. Several Socketcand frames in one TCP read can share a timestamp.
 Listen-only Socketcand preserves the server's microsecond intervals in Trace.
-PCAN and Socketcand retain source timing for RX plots and cycle times.
+Plots and signal exports use the same microsecond timestamps, including
+source timing for PCAN and Socketcand RX samples when Trace uses host time.
 Trace calculates and filters cycle times with microsecond precision.
 
 ### Verification

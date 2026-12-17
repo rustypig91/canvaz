@@ -839,13 +839,14 @@ test("a second plot loads retained history while the first plot has only live sa
     const [secondSeries] = second.series.values();
     ctx.appendPlotPoint(secondSeries, 2, 0.02, 20);
     history.resolve([
-        { sequence: 1, timestamp_ms: 110, value: 10 },
+        { sequence: 1, timestamp_ms: 120, timestamp_sub_ms_us: 790, value: 10 },
         { sequence: 2, timestamp_ms: 120, value: 20 },
     ]);
     await Promise.all([firstLoad, secondLoad]);
 
     for (const series of [firstSeries, secondSeries]) {
-        assert.deepEqual(Array.from(series.data, point => point.sequence), [1, 2]);
+        assert.deepEqual(Array.from(series.data, point => [point.sequence, point.x]), [[2, 0.02], [1, 0.02079]]);
+        assert.equal(series.lastValue, 10);
     }
 });
 
@@ -912,7 +913,7 @@ test("retained Trace plots use only history and live samples from their DBC revi
     assert.equal(sidebarSeries.unit, "A");
     ctx.plotPanes.push(other);
 
-    ctx.onCanFrameBatch([frame(4, 1, 3), frame(5, 2, 800)]);
+    ctx.onCanFrameBatch([frame(4, 1, 3), { ...frame(5, 2, 800), timestamp_sub_ms_us: 790 }]);
     assert.deepEqual(Array.from(plotted.data, point => point.y), [1, 2, 3]);
     assert.deepEqual(otherSeries.data.map(point => point.y), [700, 800]);
     assert.deepEqual(inline.data.map(point => point.y), [2, 3]);
@@ -931,10 +932,12 @@ test("retained Trace plots use only history and live samples from their DBC revi
     assert.equal(ctx.signalMaxValues.get(newKey), 850);
 
     // Buffered samples keep their source timing even when Trace uses host time.
-    const lateSample = { ...frame(6, 2, 750), timestamp_ms: 105, timestamp_sub_ms_us: 120, sample_timestamp_ms: 96 };
+    const lateSample = { ...frame(6, 2, 750), timestamp_ms: 105, timestamp_sub_ms_us: 120,
+        sample_timestamp_ms: 100, sample_sub_ms_us: 450 };
     ctx.onCanFrameBatch([lateSample, lateSample]);
     assert.equal(ctx.traceLocalBuffer.find(entry => entry.sequence === 6).timestampMs, 105.12);
     assert.deepEqual(Array.from(sidebarSeries.data, point => point.y), [500, 850, 750, 800]);
+    assert.deepEqual(Array.from(sidebarSeries.data, point => point.x), [0.09, 0.095, 0.10045, 0.10079]);
     assert.equal(sidebarSeries.lastValue, 800);
 
     const changedSignal = { ...newSignal, unit: "mA" };
