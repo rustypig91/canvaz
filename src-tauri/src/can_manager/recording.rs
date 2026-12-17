@@ -10,7 +10,9 @@ use std::time::Duration;
 pub(super) const HEADER: &str = "timestamp_ms,elapsed_s,channel,can_id,direction,dlc,data,message,pgn,src,dst,prio,reassembled,frame_format,brs,esi\n";
 
 pub(super) fn write_frame(writer: &mut impl Write, channel: &str, f: &StoredFrame, start_ms: u64) -> std::io::Result<()> {
-    let elapsed = (f.timestamp_ms as f64 - start_ms as f64) / 1000.0;
+    let sub_ms_us = f.metadata.timestamp_sub_ms_us.unwrap_or(0);
+    let elapsed = (f.timestamp_ms as f64 - start_ms as f64 + f64::from(sub_ms_us) / 1000.0) / 1000.0;
+    let precision = if sub_ms_us == 0 { 3 } else { 6 };
     let id = if f.is_extended {
         format!("{:08X}", f.can_id)
     } else {
@@ -24,9 +26,8 @@ pub(super) fn write_frame(writer: &mut impl Write, channel: &str, f: &StoredFram
         .unwrap_or_else(|| ",,,".into());
     writeln!(
         writer,
-        "{},{:.3},\"{}\",{},{},{},\"{}\",\"{}\",{},{},{},{},{}",
+        "{},{elapsed:.precision$},\"{}\",{},{},{},\"{}\",\"{}\",{},{},{},{},{}",
         f.timestamp_ms,
-        elapsed,
         channel.replace('"', "\"\""),
         id,
         f.direction,
@@ -181,6 +182,17 @@ mod tests {
             dbc_msg_id: None,
             dbc_revision: None,
             signals: vec![],
+        }
+    }
+
+    #[test]
+    fn csv_preserves_sub_millisecond_elapsed_time_across_the_recording_origin() {
+        for (ms, expected) in [(999, "999,-0.000210,"), (1000, "1000,0.000790,")] {
+            let mut f = frame(ms);
+            f.metadata.timestamp_sub_ms_us = Some(790);
+            let mut csv = Vec::new();
+            write_frame(&mut csv, "CAN", &f, 1000).unwrap();
+            assert!(String::from_utf8(csv).unwrap().starts_with(expected));
         }
     }
 

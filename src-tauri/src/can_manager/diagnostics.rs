@@ -294,6 +294,28 @@ mod tests {
     }
 
     #[test]
+    fn recording_boundary_keeps_the_timeout_for_an_unconfirmed_write() {
+        use crate::can_communication::TxConfirmation;
+        let shared = capture("mock", "Test", 0);
+        let tx = make_capture_callback("mock".into(), shared.clone(), "tx");
+        let boundary = FrameBoundary { instance: 1, at: Instant::now(), diagnostic: None, send_started: None };
+        let mut frame = CanFrame {
+            can_id: 0x123, is_extended: false, data: vec![42], metadata: Default::default(),
+            timestamp_ms: Some(100), error: None,
+        };
+        let (confirmation, _) = TxConfirmation::simulated(&frame);
+        tx(0, frame.clone(), boundary, Some(confirmation.clone()));
+        let mut state = shared.lock().unwrap();
+        let deadline = state.pending_captures.front().unwrap().deadline();
+        state.publish_captures(boundary.at, true);
+        assert!(!confirmation.resolve(&mut frame, false));
+        assert_eq!(state.get_frames(Some(1), 10)[0].timestamp_ms, 100);
+        state.publish_captures(deadline, false);
+        assert!(confirmation.resolve(&mut frame, false));
+        assert_eq!(state.pending_events.len(), 1);
+    }
+
+    #[test]
     fn delayed_tx_confirmation_preserves_capture_order_recording_and_stop_boundaries() {
         use crate::can_communication::TxConfirmation;
         let shared = capture("mock", "Test", 0);

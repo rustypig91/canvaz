@@ -3,7 +3,7 @@ mod demo;
 mod recording;
 mod diagnostics;
 mod trace_history;
-use crate::can_communication::TxConfirmation;
+use crate::can_communication::{TxConfirmation, TxTimeout};
 pub(crate) use trace_history::{TraceHistoryPage, TraceHistoryQuery};
 pub(crate) use diagnostics::TraceSourceFrame;
 pub use recording::RecordingStatus;
@@ -453,6 +453,7 @@ pub(crate) struct ManagerShared {
     /// and a flusher thread drains it every FLUSH_INTERVAL_MS as one batched
     /// "can-frame-batch" event — one IPC message per tick instead of per frame.
     pending_captures: VecDeque<PendingCapture>,
+    published_timeouts: VecDeque<(Instant, TxTimeout)>,
     capture_wake: Option<std::sync::mpsc::SyncSender<()>>,
     pending_events: Vec<CanFrameEvent>,
     next_frame_sequence: u64,
@@ -470,6 +471,7 @@ impl ManagerShared {
             index_to_handle: HashMap::new(),
             handle_to_index: HashMap::new(),
             pending_captures: VecDeque::new(),
+            published_timeouts: VecDeque::new(),
             capture_wake: None,
             pending_events: Vec::new(),
             next_frame_sequence: 1,
@@ -705,6 +707,7 @@ impl CanManager {
                     sends.extend(channel.j1939.tick(now));
                 }
                 next_wake = lock.uds.next_send_at().into_iter().chain(lock.isotp.next_send_at())
+                    .chain(lock.published_timeouts.front().map(|(deadline, _)| *deadline))
                     .chain(lock.pending_captures.front().map(|frame| frame.deadline().min(now + Duration::from_millis(1))))
                     .fold(next_flush, Instant::min);
                 (batch, sends, uds_changed)
@@ -1694,11 +1697,19 @@ impl ManagerShared {
     // delayed TX. At recording and channel boundaries keep the write estimate
     // for any outstanding frame instead of leaking it into the next session.
     fn publish_captures(&mut self, now: Instant, force: bool) {
+        // Forced publication ends the wait for display and recording only.
+        // A missing echo must still time out before it can steal a later match.
+        while self.published_timeouts.front().is_some_and(|(deadline, _)| *deadline <= now) {
+            self.published_timeouts.pop_front().unwrap().1.expire();
+        }
         while let Some(frame) = self.pending_captures.front() {
             let expired = now >= frame.deadline() || self.pending_captures.len() >= MAX_PENDING_CAPTURES;
             let frame = self.pending_captures.front_mut().unwrap();
             if let Some(confirmation) = &frame.confirmation {
-                if !confirmation.resolve(&mut frame.raw, expired) && !force { break; }
+                if !confirmation.resolve(&mut frame.raw, expired) {
+                    if !force { break; }
+                    self.published_timeouts.push_back((frame.deadline(), confirmation.timeout()));
+                }
             }
             let frame = self.pending_captures.pop_front().unwrap();
             ingest_frame(self, frame);

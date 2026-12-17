@@ -416,8 +416,10 @@ impl TxTracker {
     }
 
     fn register(self: &Arc<Self>, frame: &CanFrame) -> Option<TxConfirmation> {
-        if !self.clock.enabled() { return None; }
         let mut pending = self.pending.lock().unwrap();
+        // Fallback can clear the queue on the RX worker or dispatcher.
+        // Check under the same lock so no new write can outlive that clear.
+        if !self.clock.enabled() { return None; }
         if pending.len() >= MAX_TX_CONFIRMATIONS {
             drop(pending);
             self.fallback();
@@ -436,6 +438,7 @@ impl TxTracker {
     // so consume the oldest matching write once for identical payloads.
     fn confirm_with(&self, id: Option<u32>, matches: impl Fn(&CanFrame) -> bool, timestamp: impl FnOnce() -> u64) {
         let mut pending = self.pending.lock().unwrap();
+        if !self.clock.enabled() { return; }
         if let Some(i) = pending.iter().position(|(frame, stamp)| id.is_none_or(|id| id == stamp.id) && matches(frame)) {
             let (_, stamp) = pending.remove(i).unwrap();
             let _ = stamp.timestamp.set(timestamp());
@@ -447,6 +450,21 @@ impl TxTracker {
 pub struct TxConfirmation {
     tracker: Arc<TxTracker>,
     stamp: Arc<TxStamp>,
+}
+
+// A recording boundary can publish a write before its echo arrives. Keep
+// checking its deadline without keeping a closed channel's socket alive.
+pub(crate) struct TxTimeout {
+    tracker: std::sync::Weak<TxTracker>,
+    stamp: std::sync::Weak<TxStamp>,
+}
+
+impl TxTimeout {
+    pub(crate) fn expire(self) {
+        if let (Some(tracker), Some(stamp)) = (self.tracker.upgrade(), self.stamp.upgrade()) {
+            TxConfirmation { tracker, stamp }.poll(true);
+        }
+    }
 }
 
 impl TxConfirmation {
@@ -464,18 +482,25 @@ impl TxConfirmation {
         self.tracker.pending.lock().unwrap().retain(|(_, stamp)| !Arc::ptr_eq(stamp, &self.stamp));
     }
 
-    /// Poll only. Unconfirmed writes retain their original write-start stamp
-    /// when either direction has to fall back to the host clock.
-    pub(crate) fn resolve(&self, frame: &mut CanFrame, expired: bool) -> bool {
+    pub(crate) fn timeout(&self) -> TxTimeout {
+        TxTimeout { tracker: Arc::downgrade(&self.tracker), stamp: Arc::downgrade(&self.stamp) }
+    }
+
+    fn poll(&self, expired: bool) -> bool {
         if self.stamp.timestamp.get().is_none() && self.tracker.clock.enabled() {
             if let Some(records) = &self.tracker.records { records.drain(&self.tracker); }
         }
+        if self.stamp.timestamp.get().is_some() { return true; }
+        if expired { self.tracker.fallback(); }
+        !self.tracker.clock.enabled()
+    }
+
+    /// Poll only. Unconfirmed writes retain their original write-start stamp
+    /// when either direction has to fall back to the host clock.
+    pub(crate) fn resolve(&self, frame: &mut CanFrame, expired: bool) -> bool {
+        if !self.poll(expired) { return false; }
         if let Some(&us) = self.stamp.timestamp.get() {
             frame.set_timestamp_us(us);
-        } else if expired {
-            self.tracker.fallback();
-        } else if self.tracker.clock.enabled() {
-            return false;
         }
         true
     }

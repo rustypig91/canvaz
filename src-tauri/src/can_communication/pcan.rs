@@ -458,6 +458,11 @@ impl PcanRxHandle {
                 s_primary
             };
             if status & PCAN_RX_OVERRUN != 0 && s_primary & !(PCAN_RX_OVERRUN | PCAN_ERROR_QRCVEMPTY) == 0 {
+                // Echoes share this queue and have no send ID. A lost echo
+                // makes subsequent identical writes impossible to distinguish.
+                if !timing.pending.lock().unwrap().is_empty() {
+                    timing.fallback();
+                }
                 let mut notice = CanFrame {
                     metadata: Default::default(),
                     can_id: 0,
@@ -928,6 +933,35 @@ mod tests {
         assert_eq!(frame.data, [0xAB; 12]);
         let failure = PcanRxHandle::receive_pcan_frame(100, &timing, "CAN_ReadFD", read).unwrap_err();
         assert!(failure.contains("not initialized"));
+    }
+
+    #[test]
+    fn pcan_overrun_cannot_shift_echoes_between_identical_writes() {
+        let timing = TxTracker::new(true, None);
+        let mut frame = CanFrame {
+            can_id: 0x123, is_extended: false, data: vec![42], metadata: Default::default(),
+            timestamp_ms: Some(100), error: None,
+        };
+        let first = timing.register(&frame).unwrap();
+        let second = timing.register(&frame).unwrap();
+        let notice = PcanRxHandle::receive_pcan_frame(0, &timing, "CAN_Read", |_| {
+            (PCAN_ERROR_QOVERRUN, 0)
+        }).unwrap().unwrap();
+        assert!(notice.error.is_some());
+        // The first echo was dropped. The surviving echo belongs to the second write.
+        let echo = PcanRxHandle::receive_pcan_frame(0, &timing, "CAN_Read", |msg| {
+            msg.id = 0x123;
+            msg.msg_type = PCAN_MESSAGE_ECHO;
+            msg.dlc = 1;
+            msg.data[0] = 42;
+            (PCAN_ERROR_OK, 1200)
+        }).unwrap();
+        assert!(echo.is_none());
+        for confirmation in [first, second] {
+            assert!(confirmation.resolve(&mut frame, false));
+            assert_eq!(frame.timestamp_ms, Some(100));
+        }
+        assert!(timing.register(&frame).is_none());
     }
 
     #[test]
