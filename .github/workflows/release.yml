@@ -16,7 +16,7 @@ jobs:
       version: ${{ steps.tag.outputs.version }}
       publish: ${{ steps.tag.outputs.publish }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Validate release tag or select a non-publishing rehearsal
         id: tag
         run: bash scripts/release-version.sh | tee -a "$GITHUB_OUTPUT"
@@ -40,31 +40,18 @@ jobs:
     environment: windows-signing
     timeout-minutes: 30
     outputs:
-      thumbprint: ${{ steps.bundle.outputs.thumbprint }}
+      thumbprint: ${{ steps.login.outputs.thumbprint }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: lts/*
-          package-manager-cache: false
-      - name: Install locked Tauri CLI and checksum-verified Jsign
+      - name: Download and verify Jsign
         shell: pwsh
-        run: |
-          npm ci --ignore-scripts --no-audit
-          if ($LASTEXITCODE) { throw 'npm ci failed' }
-          $jar = Join-Path $env:RUNNER_TEMP jsign.jar
-          Invoke-WebRequest https://github.com/ebourg/jsign/releases/download/7.7/jsign-7.7.jar -OutFile $jar
-          if ((Get-FileHash $jar -Algorithm SHA256).Hash -ne '61045bff112a523422fc0a8aa90b45c3606666608ad07b180809adc25dea4db1') {
-            throw 'Unexpected Jsign checksum'
-          }
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: canvaz-windows-payload-${{ github.run_id }}
-          path: src-tauri/target/release
-      - name: Sign each patched application and its installer with SimplySign
-        id: bundle
+        run: ./scripts/install-jsign.ps1
+      # Authenticate before running npm, Tauri or any installer tools. Only
+      # this step receives the long-lived credentials, even on a rehearsal.
+      - name: Open a temporary SimplySign session
+        id: login
         shell: pwsh
         env:
           CERTUM_EMAIL: ${{ secrets.CERTUM_EMAIL }}
@@ -74,8 +61,39 @@ jobs:
           if (!$env:CERTUM_EMAIL -or !$env:CERTUM_TOTP_SECRET -or $env:CERTUM_THUMBPRINT -notmatch '^[0-9a-f]{40}$') {
             throw 'Check the windows-signing environment secrets and certificate thumbprint'
           }
+          $cache = Join-Path $env:RUNNER_TEMP 'canvaz-jsign'
+          New-Item -ItemType Directory -Path $cache -ErrorAction Stop | Out-Null
+          $jar = Join-Path $env:RUNNER_TEMP jsign.jar
+          & java "-Djsign.cachedir=$cache" --class-path $jar scripts/CertumLogin.java *> $null
+          if ($LASTEXITCODE) { throw 'Could not open the Certum signing session' }
           "thumbprint=$env:CERTUM_THUMBPRINT" >> $env:GITHUB_OUTPUT
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: lts/*
+          package-manager-cache: false
+      - name: Install locked Tauri CLI
+        run: npm ci --ignore-scripts --no-audit
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: canvaz-windows-payload-${{ github.run_id }}
+          path: src-tauri/target/release
+      - name: Sign each patched application and its installer with SimplySign
+        shell: pwsh
+        env:
+          CERTUM_THUMBPRINT: ${{ steps.login.outputs.thumbprint }}
+        run: |
+          if ($env:CERTUM_EMAIL -or $env:CERTUM_TOTP_SECRET -or $env:JSIGN_STOREPASS) {
+            throw 'Unexpected signing credentials in the packaging environment'
+          }
           node node_modules/@tauri-apps/cli/tauri.js bundle --ci --bundles nsis,msi --config src-tauri/tauri.signing.conf.json
+      - name: Delete the signing session before uploading any artifacts
+        if: always()
+        shell: pwsh
+        run: |
+          $cache = Join-Path $env:RUNNER_TEMP 'canvaz-jsign'
+          if (Test-Path -LiteralPath $cache) {
+            Remove-Item -LiteralPath $cache -Recurse -Force -ErrorAction Stop
+          }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: canvaz-windows-bundles-${{ github.run_id }}
@@ -91,18 +109,18 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: canvaz-windows-bundles-${{ github.run_id }}
           path: bundles
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: canvaz-ubuntu-22.04-build-${{ github.run_id }}
           path: release-assets
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: canvaz-store-submission-${{ github.run_id }}
           path: release-assets
@@ -112,7 +130,7 @@ jobs:
           CERTUM_THUMBPRINT: ${{ needs.sign-windows.outputs.thumbprint }}
           CANVAZ_VERSION: ${{ needs.verify-version.outputs.version }}
         run: ./scripts/verify-windows-signatures.ps1
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: canvaz-release-assets-${{ github.run_id }}
           overwrite: true
@@ -137,13 +155,13 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Download verified release assets
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: canvaz-release-assets-${{ github.run_id }}
           path: release-assets
 
       - name: Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ github.ref_name }}
           name: "Rusty's Canvaz - CAN Analyzer ${{ github.ref_name }}"

@@ -5,8 +5,8 @@ Set-StrictMode -Version Latest
 $scripts = Split-Path $PSScriptRoot
 $env:RUNNER_TEMP = [IO.Directory]::CreateTempSubdirectory('canvaz signing ').FullName
 $env:CERTUM_THUMBPRINT = 'A' * 40
-$env:CERTUM_EMAIL = 'fixture@example.invalid'
-$env:CERTUM_TOTP_SECRET = 'fixture-seed'
+$env:CERTUM_EMAIL = $null
+$env:CERTUM_TOTP_SECRET = $null
 $env:CANVAZ_VERSION = 'v1.2.3'
 
 function Expect-Failure([scriptblock]$Action, [string]$Message) {
@@ -18,8 +18,9 @@ function Expect-Failure([scriptblock]$Action, [string]$Message) {
 }
 
 function java {
-    if ($env:JSIGN_STOREPASS -ne 'fixture@example.invalid|fixture-seed' -or
-        $args -notcontains 'env:JSIGN_STOREPASS' -or $args -notcontains 'CERTUMCLOUD' -or
+    if ($env:JSIGN_STOREPASS -or $env:CERTUM_EMAIL -or $env:CERTUM_TOTP_SECRET -or
+        $args -notcontains "-Djsign.cachedir=$cache" -or $args -notcontains 'CERTUMCLOUD' -or
+        $args -notcontains 'canvaz-session|!' -or
         $args -notcontains 'RFC3161' -or $args -notcontains $env:CERTUM_THUMBPRINT -or
         $args -match 'fixture-seed' -or $args[-1] -ne "Rusty's setup.exe") { throw 'Unexpected Jsign arguments' }
     $global:LASTEXITCODE = 1
@@ -48,6 +49,12 @@ function Get-AuthenticodeSignature($LiteralPath) {
 Push-Location $env:RUNNER_TEMP
 try {
     & "$scripts/sign-windows.ps1" 'WixUIExtension.dll'
+    $cache = Join-Path $env:RUNNER_TEMP 'canvaz-jsign'
+    $env:CERTUM_TOTP_SECRET = 'fixture-seed'
+    Expect-Failure { & "$scripts/sign-windows.ps1" "Rusty's setup.exe" } 'Unexpected signing credentials'
+    $env:CERTUM_TOTP_SECRET = $null
+    Expect-Failure { & "$scripts/sign-windows.ps1" "Rusty's setup.exe" } 'Missing signing session'
+    New-Item -ItemType Directory $cache | Out-Null
     Expect-Failure { & "$scripts/sign-windows.ps1" "Rusty's setup.exe" } 'Jsign failed'
     if ($env:JSIGN_STOREPASS) { throw 'Credentials leaked after failure' }
 
