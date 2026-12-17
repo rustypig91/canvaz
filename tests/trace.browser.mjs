@@ -49,14 +49,15 @@ try {
         const historyFrame = frame => ({
             ...frame, signals: frame.signals.length ? [{ name: "Speed", value: frame.signals[0], raw: frame.signals[1] }] : [],
         });
-        window.addFrames = (count, { id: forcedCanId, value: forcedValue, direction = "rx", timestampOffset = 0 } = {}) => {
+        window.addFrames = (count, { id: forcedCanId, value: forcedValue, direction = "rx", timestampOffset = 0, subMsUs } = {}) => {
             const batch = Array.from({ length: count }, () => {
                 sequence++;
                 const id = forcedCanId ?? canId(sequence);
                 const value = forcedValue ?? sequence % 256;
                 return { sequence, channel_handle: 1, can_id: id, dbc_message_id: id === 288 ? id : null,
                     message_name: id === 288 ? "Status" : null, is_extended: false, format: "classical", dlc: 8,
-                    timestamp_ms: start + sequence + timestampOffset, data: [value & 0xff, value >> 8, 2, 3, 4, 5, 6, 7],
+                    timestamp_ms: start + sequence + timestampOffset, timestamp_sub_ms_us: subMsUs,
+                    data: [value & 0xff, value >> 8, 2, 3, 4, 5, 6, 7],
                     cycle_time_ms: 2, direction, signals: id === 288 ? [value, value] : [] };
             });
             history = history.concat(batch).slice(-10000);
@@ -1181,12 +1182,15 @@ try {
     // The RX thread delivers the reply before the TX thread reports its earlier send.
     await page.locator("#btn-clear-trace").click();
     await page.getByText("Waiting for traffic", { exact: true }).waitFor();
-    const reply = await page.evaluate(() => window.addFrames(1, { id: 0x7ed }));
+    // Both frames have the same whole millisecond. Only the CANlib ticks distinguish them.
+    const reply = await page.evaluate(() => window.addFrames(1, { id: 0x7ed, subMsUs: 790 }));
     await waitForFrame(reply);
-    const request = await page.evaluate(() => window.addFrames(1, { id: 0x7e5, direction: "tx", timestampOffset: -3 }));
+    const request = await page.evaluate(() => window.addFrames(1, { id: 0x7e5, direction: "tx", timestampOffset: -1, subMsUs: 120 }));
     const checkTimestampOrder = async () => {
         await waitForFrame(request);
         assert.deepEqual(await frames.evaluateAll(rows => rows.map(row => Number(row.dataset.sequence))), [reply, request]);
+        assert.match(await frame(reply).locator(".td-ts").textContent(), /\.\d{3}790$/);
+        assert.match(await frame(request).locator(".td-ts").textContent(), /\.\d{3}120$/);
     };
     await checkTimestampOrder();
     await run.click();
@@ -1213,10 +1217,12 @@ try {
 
     await page.locator("#btn-trace-latest").click();
     await page.getByRole("button", { name: "Clear filters", exact: true }).click();
-    const firstId = await page.evaluate(() => window.addFrames(1, { id: 288 }));
-    const secondId = await page.evaluate(() => window.addFrames(1, { id: 290 }));
+    const firstId = await page.evaluate(() => window.addFrames(1, { id: 288, subMsUs: 790 }));
+    const secondId = await page.evaluate(() => window.addFrames(1, { id: 290, direction: "tx", timestampOffset: -1, subMsUs: 120 }));
     const thirdId = await page.evaluate(() => window.addFrames(1, { id: 289 }));
     await waitForFrame(thirdId);
+    await timestampHeader.click();
+    assert.deepEqual(await displayedSequences(), [secondId, firstId, thirdId]);
     await frame(firstId).click();
     await idHeader.click();
     assert.deepEqual(await displayedSequences(), [firstId, thirdId, secondId]);

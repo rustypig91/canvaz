@@ -52,11 +52,18 @@ pub struct FrameMetadata {
     pub brs: bool,
     /// Received error state indicator. TX backends leave this unset.
     pub esi: bool,
+    /// Microseconds within timestamp_ms, when the backend provides finer timing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timestamp_sub_ms_us: Option<u16>,
+    /// Adapter/server RX timing for signal samples and cycle intervals when
+    /// the frame itself is timestamped at the host I/O boundary.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample_timestamp_ms: Option<u64>,
 }
 
 impl FrameMetadata {
     pub fn fd(brs: bool, esi: bool) -> Self {
-        Self { format: FrameFormat::Fd, brs, esi }
+        Self { format: FrameFormat::Fd, brs, esi, ..Default::default() }
     }
 }
 
@@ -301,8 +308,8 @@ pub struct CanFrame {
     pub can_id: u32,
     pub is_extended: bool,
     pub data: Vec<u8>,
-    /// Timestamp in milliseconds since the Unix epoch. Set by the backend on
-    /// both received frames (from hardware clock) and sent frames (post-send).
+    /// Capture timestamp in milliseconds since the Unix epoch. Each channel
+    /// uses one time base for both transmitted and received frames.
     /// `None` on frames that have not yet been sent or received.
     pub timestamp_ms: Option<u64>,
     /// `Some(description)` marks a bus error frame rather than a data frame.
@@ -311,7 +318,205 @@ pub struct CanFrame {
     pub error: Option<String>,
 }
 
+/// Copy the same origin to both workers when opening a channel. Subsequent
+/// wall-clock adjustments cannot move one direction relative to the other.
+#[derive(Clone, Copy)]
+struct HostClock {
+    start: Instant,
+    epoch_us: u64,
+}
+
+impl HostClock {
+    fn new() -> Self {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        Self { start: Instant::now(), epoch_us: now.as_micros() as u64 }
+    }
+
+    fn timestamp_us(self, at: Instant) -> u64 {
+        self.epoch_us + at.saturating_duration_since(self.start).as_micros() as u64
+    }
+
+    fn stamp(self, frame: &mut CanFrame, at: Instant) {
+        frame.set_timestamp_us(self.timestamp_us(at));
+    }
+}
+
+/// A TX acknowledgement can arrive after an RX frame with a later timestamp.
+/// Anchor the device clock once per open and allow signed offsets on both sides.
+struct HardwareClock {
+    host: HostClock,
+    enabled: AtomicBool,
+    anchor: Mutex<Option<(u64, u64)>>,
+}
+
+impl HardwareClock {
+    const CONFIRM_TIMEOUT: Duration = Duration::from_millis(25);
+
+    fn new(enabled: bool) -> Self {
+        Self { host: HostClock::new(), enabled: AtomicBool::new(enabled), anchor: Mutex::new(None) }
+    }
+
+    fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    // Never resume mid-capture. A late confirmation could match a repeated send.
+    fn fallback(&self) -> bool {
+        self.enabled.swap(false, Ordering::AcqRel)
+    }
+
+    fn map(&self, device_us: u64, at: Instant) -> u64 {
+        let (base, local) = *self.anchor.lock().unwrap().get_or_insert_with(|| (device_us, self.host.timestamp_us(at)));
+        if device_us >= base { local.saturating_add(device_us - base) } else { local.saturating_sub(base - device_us) }
+    }
+
+    fn stamp_rx(&self, frame: &mut CanFrame, device_us: u64, at: Instant) {
+        let sample = self.map(device_us, at);
+        if self.enabled() {
+            frame.set_timestamp_us(sample);
+        } else {
+            self.host.stamp(frame, at);
+            frame.metadata.sample_timestamp_ms = Some(sample / 1000);
+        }
+    }
+}
+
+/// PCAN pushes echoes from the RX worker. SocketCAN has a separate queue
+/// which can be drained without waiting or consuming a normal RX frame.
+trait TxRecords: Send + Sync {
+    fn drain(&self, tracker: &TxTracker);
+    fn disable(&self);
+}
+
+struct TxStamp {
+    id: u32,
+    timestamp: std::sync::OnceLock<u64>,
+}
+
+const MAX_TX_CONFIRMATIONS: usize = 512;
+
+struct TxTracker {
+    clock: HardwareClock,
+    next_id: std::sync::atomic::AtomicU32,
+    pending: Mutex<std::collections::VecDeque<(CanFrame, Arc<TxStamp>)>>,
+    records: Option<Arc<dyn TxRecords>>,
+}
+
+impl TxTracker {
+    fn new(enabled: bool, records: Option<Arc<dyn TxRecords>>) -> Arc<Self> {
+        Arc::new(Self { clock: HardwareClock::new(enabled), next_id: Default::default(), pending: Mutex::default(), records })
+    }
+
+    fn fallback(&self) {
+        if self.clock.fallback() {
+            self.pending.lock().unwrap().clear();
+            if let Some(records) = &self.records { records.disable(); }
+            log::debug!("Hardware timing unavailable, using host timestamps until reopen");
+        }
+    }
+
+    fn register(self: &Arc<Self>, frame: &CanFrame) -> Option<TxConfirmation> {
+        if !self.clock.enabled() { return None; }
+        let mut pending = self.pending.lock().unwrap();
+        if pending.len() >= MAX_TX_CONFIRMATIONS {
+            drop(pending);
+            self.fallback();
+            return None;
+        }
+        let stamp = Arc::new(TxStamp { id: self.next_id.fetch_add(1, Ordering::Relaxed), timestamp: Default::default() });
+        pending.push_back((frame.clone(), stamp.clone()));
+        Some(TxConfirmation { tracker: self.clone(), stamp })
+    }
+
+    fn confirm(&self, id: Option<u32>, matches: impl Fn(&CanFrame) -> bool, us: u64, at: Instant) {
+        self.confirm_with(id, matches, || self.clock.map(us, at));
+    }
+
+    // SocketCAN supplies a per-write ID. CANlib and PCAN identify the frame,
+    // so consume the oldest matching write once for identical payloads.
+    fn confirm_with(&self, id: Option<u32>, matches: impl Fn(&CanFrame) -> bool, timestamp: impl FnOnce() -> u64) {
+        let mut pending = self.pending.lock().unwrap();
+        if let Some(i) = pending.iter().position(|(frame, stamp)| id.is_none_or(|id| id == stamp.id) && matches(frame)) {
+            let (_, stamp) = pending.remove(i).unwrap();
+            let _ = stamp.timestamp.set(timestamp());
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct TxConfirmation {
+    tracker: Arc<TxTracker>,
+    stamp: Arc<TxStamp>,
+}
+
+impl TxConfirmation {
+    pub(crate) const TIMEOUT: Duration = HardwareClock::CONFIRM_TIMEOUT;
+
+    #[cfg(test)]
+    pub(crate) fn simulated(frame: &CanFrame) -> (Self, impl FnOnce(u64)) {
+        let confirmation = TxTracker::new(true, None).register(frame).unwrap();
+        let stamp = confirmation.stamp.clone();
+        (confirmation, move |us| stamp.timestamp.set(us).unwrap())
+    }
+
+    #[cfg(feature = "pcan")]
+    fn cancel(self) {
+        self.tracker.pending.lock().unwrap().retain(|(_, stamp)| !Arc::ptr_eq(stamp, &self.stamp));
+    }
+
+    /// Poll only. Unconfirmed writes retain their original write-start stamp
+    /// when either direction has to fall back to the host clock.
+    pub(crate) fn resolve(&self, frame: &mut CanFrame, expired: bool) -> bool {
+        if self.stamp.timestamp.get().is_none() && self.tracker.clock.enabled() {
+            if let Some(records) = &self.tracker.records { records.drain(&self.tracker); }
+        }
+        if let Some(&us) = self.stamp.timestamp.get() {
+            frame.set_timestamp_us(us);
+        } else if expired {
+            self.tracker.fallback();
+        } else if self.tracker.clock.enabled() {
+            return false;
+        }
+        true
+    }
+}
+
+/// Socketcand provides source timestamps on reads but not writes.
+/// Preserve RX intervals separately so buffering does not distort plots.
+struct ReceiveClock {
+    host: HostClock,
+    listen_only: bool,
+    source_anchor: Option<(u64, u64)>,
+}
+
+impl ReceiveClock {
+    fn new(host: HostClock, listen_only: bool) -> Self {
+        Self { host, listen_only, source_anchor: None }
+    }
+
+    fn stamp(&mut self, frame: &mut CanFrame, at: Instant) {
+        let source = frame.timestamp_ms;
+        let host_us = self.host.timestamp_us(at);
+        frame.set_timestamp_us(host_us);
+        let Some(source) = source else { return };
+        let (base, local) = *self.source_anchor.get_or_insert((source, host_us / 1000));
+        let sample = if source >= base { local.saturating_add(source - base) } else { local.saturating_sub(base - source) };
+        if self.listen_only {
+            frame.timestamp_ms = Some(sample);
+            frame.metadata.timestamp_sub_ms_us = None;
+        } else {
+            frame.metadata.sample_timestamp_ms = Some(sample);
+        }
+    }
+}
+
 impl CanFrame {
+    fn set_timestamp_us(&mut self, timestamp_us: u64) {
+        self.timestamp_ms = Some(timestamp_us / 1000);
+        self.metadata.timestamp_sub_ms_us = Some((timestamp_us % 1000) as u16);
+        self.metadata.sample_timestamp_ms = None;
+    }
+
     fn validate_transmit(&self) -> Result<(), String> {
         let max_id = if self.is_extended { 0x1FFF_FFFF } else { 0x7FF };
         if self.can_id > max_id {
@@ -402,9 +607,14 @@ impl From<String> for CanOpenError {
 
 pub trait TxHandle: Send + 'static {
     /// Send `frame`, setting `frame.timestamp_ms` to the transmit time in
-    /// milliseconds since the Unix epoch. Backends with hardware clocks use an
-    /// hw-derived value; others use a wall-clock approximation captured post-send.
+    /// milliseconds since the Unix epoch. Without a timestamped transmission
+    /// acknowledgement, use the start of the successful write.
     fn send(&mut self, frame: &mut CanFrame) -> Result<(), String>;
+    /// Transfer the confirmation to capture without waiting for the adapter.
+    fn take_confirmation(&mut self) -> Option<TxConfirmation> { None }
+    /// Drain already available acknowledgements on a thread-bound TX handle.
+    /// Return true while another nonblocking poll is needed between sends.
+    fn poll_confirmations(&mut self) -> bool { false }
     fn close(&mut self);
 }
 
@@ -427,7 +637,33 @@ pub trait RxHandle: Send + 'static {
     fn close(&mut self);
 }
 
+type OpenWorker<H> = Box<dyn FnOnce() -> Result<Box<H>, CanOpenError> + Send>;
+type WorkerOpeners = (OpenWorker<dyn TxHandle>, OpenWorker<dyn RxHandle>);
+
+// Keep the handle on this worker from open through drop. The second channel
+// gates I/O until both opens and the manager's on_open callback have succeeded.
+fn open_worker<H: ?Sized + 'static>(
+    open: OpenWorker<H>,
+    run: impl FnOnce(Box<H>, LiveChannel) + Send + 'static,
+) -> Result<(JoinHandle<()>, std::sync::mpsc::Sender<LiveChannel>), CanOpenError> {
+    let (ready, result) = std::sync::mpsc::channel();
+    let (start, gate) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || match open() {
+        Ok(handle) => {
+            if ready.send(Ok(())).is_ok() {
+                if let Ok(live) = gate.recv() { run(handle, live); }
+            }
+        }
+        Err(error) => { let _ = ready.send(Err(error)); }
+    });
+    result.recv().map_err(|_| "CAN worker exited during initialization")??;
+    Ok((thread, start))
+}
+
 pub trait CanBackend: Send + 'static {
+    /// Drivers with thread-affine handles open TX first (initialization access)
+    /// and then RX on their respective I/O workers.
+    fn worker_openers(&self, _index: u8, _settings: ChannelSettings) -> Option<WorkerOpeners> { None }
     fn register_channel(&mut self, _name: &str) -> Result<(), String> { Ok(()) }
     fn unregister_channel(&mut self, _index: u8) {}
     fn replace_registrations(&mut self, _removed: &[u8], _names: &[&str]) -> Result<(), String> { Ok(()) }
@@ -448,8 +684,11 @@ pub trait CanBackend: Send + 'static {
         &mut self,
         index: u8,
         settings: ChannelSettings,
-        admin_password: Option<&str>,
-    ) -> Result<(Box<dyn TxHandle>, Box<dyn RxHandle>), CanOpenError>;
+        _admin_password: Option<&str>,
+    ) -> Result<(Box<dyn TxHandle>, Box<dyn RxHandle>), CanOpenError> {
+        let (tx, rx) = self.worker_openers(index, settings).ok_or("Backend has no channel opener")?;
+        Ok((tx()?, rx()?))
+    }
     /// Reset and re-enumerate hardware. Call only after all channels are closed.
     /// Default is a no-op; backends that support hot-plug override this.
     fn reinitialize(&self) {}
@@ -499,7 +738,7 @@ impl FrameUpdate {
         CanFrame {
             can_id: self.can_id.unwrap_or(previous.can_id),
             is_extended: self.is_extended.unwrap_or(previous.is_extended),
-            metadata: FrameMetadata { format, brs, esi: false },
+            metadata: FrameMetadata { format, brs, ..Default::default() },
             data: self.data,
             timestamp_ms: None,
             error: None,
@@ -642,7 +881,7 @@ pub struct Can {
     backend: Box<dyn CanBackend>,
     channels: HashMap<u8, OpenChannel>,
     on_rx: FrameCallback,
-    on_tx: FrameCallback,
+    on_tx: TxCallback,
     /// Called with (channel, error, fatal). `fatal = true` means the RX loop
     /// died and the channel no longer receives; `fatal = false` is a TX send
     /// failure on an otherwise live channel.
@@ -657,7 +896,7 @@ impl Can {
     pub fn new(
         backend: impl CanBackend,
         on_rx: impl Fn(u8, CanFrame, FrameBoundary) + Send + Sync + 'static,
-        on_tx: impl Fn(u8, CanFrame, FrameBoundary) + Send + Sync + 'static,
+        on_tx: impl Fn(u8, CanFrame, FrameBoundary, Option<TxConfirmation>) + Send + Sync + 'static,
         on_error: impl Fn(u8, String, bool, u64) + Send + Sync + 'static,
         on_status: impl Fn(u8, BusStatus) + Send + Sync + 'static,
         on_open: impl Fn(u8, LiveChannel) + Send + 'static,
@@ -727,41 +966,41 @@ impl Can {
             self.admin_password = Some(admin_password.unwrap().to_string());
         }
 
+        if let Some((tx, rx)) = self.backend.worker_openers(channel, settings) {
+            return self.start_workers(channel, settings, tx, rx);
+        }
         let (tx_handle, rx_handle) = self.backend.open_channel(channel, settings, self.admin_password.as_deref())?;
-        Ok(self.start_channel(channel, settings, tx_handle, rx_handle))
+        self.start_channel(channel, settings, tx_handle, rx_handle)
     }
 
-    pub(crate) fn start_channel(&mut self, channel: u8, settings: ChannelSettings, tx_handle: Box<dyn TxHandle>, rx_handle: Box<dyn RxHandle>) -> u64 {
-        debug_assert!(!self.is_open(channel));
-        let live = LiveChannel::new(settings);
+    pub(crate) fn start_channel(&mut self, channel: u8, settings: ChannelSettings, tx: Box<dyn TxHandle>, rx: Box<dyn RxHandle>) -> Result<u64, CanOpenError> {
+        self.start_workers(channel, settings, Box::new(move || Ok(tx)), Box::new(move || Ok(rx)))
+    }
 
+    fn start_workers(&mut self, channel: u8, settings: ChannelSettings, tx: OpenWorker<dyn TxHandle>, rx: OpenWorker<dyn RxHandle>) -> Result<u64, CanOpenError> {
+        debug_assert!(!self.is_open(channel));
+        let on_tx = self.on_tx.clone();
+        let on_error = self.on_error.clone();
+        let (tx_thread, start_tx) = open_worker(tx, move |tx, live| tx_loop(tx, live, channel, on_tx, on_error))?;
+        let on_rx = self.on_rx.clone();
+        let on_error = self.on_error.clone();
+        let on_status = self.on_status.clone();
+        let (rx_thread, start_rx) = match open_worker(rx, move |rx, live| rx_loop(rx, live, channel, on_rx, on_error, on_status)) {
+            Ok(worker) => worker,
+            Err(error) => {
+                drop(start_tx);
+                let _ = tx_thread.join();
+                return Err(error);
+            }
+        };
         // Establish the capture clock before either worker can publish frames.
+        let live = LiveChannel::new(settings);
         let started_ms = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as u64;
         (self.on_open)(channel, live.clone());
-        let rx_thread = {
-            let live = live.clone();
-            let on_rx = Arc::clone(&self.on_rx);
-            let on_error = Arc::clone(&self.on_error);
-            let on_status = Arc::clone(&self.on_status);
-            std::thread::spawn(move || rx_loop(rx_handle, live, channel, on_rx, on_error, on_status))
-        };
-
-        let tx_thread = {
-            let live = live.clone();
-            let on_tx = Arc::clone(&self.on_tx);
-            let on_error = Arc::clone(&self.on_error);
-            std::thread::spawn(move || tx_loop(tx_handle, live, channel, on_tx, on_error))
-        };
-
-        self.channels.insert(
-            channel,
-            OpenChannel {
-                live,
-                rx_thread,
-                tx_thread,
-            },
-        );
-        started_ms
+        start_rx.send(live.clone()).map_err(|_| "RX worker exited before start")?;
+        start_tx.send(live.clone()).map_err(|_| "TX worker exited before start")?;
+        self.channels.insert(channel, OpenChannel { live, rx_thread, tx_thread });
+        Ok(started_ms)
     }
 
     pub fn close(&mut self, channel: u8) -> Result<(), String> {
@@ -923,6 +1162,7 @@ impl Drop for Can {
 /// How often the RX loop polls the backend for controller status.
 const STATUS_POLL_INTERVAL: Duration = Duration::from_secs(1);
 type FrameCallback = Arc<dyn Fn(u8, CanFrame, FrameBoundary) + Send + Sync>;
+type TxCallback = Arc<dyn Fn(u8, CanFrame, FrameBoundary, Option<TxConfirmation>) + Send + Sync>;
 type ErrorCallback = Arc<dyn Fn(u8, String, bool, u64) + Send + Sync>;
 
 enum ReadyTx {
@@ -975,7 +1215,7 @@ fn tx_loop(
     mut tx: Box<dyn TxHandle>,
     live: LiveChannel,
     channel: u8,
-    on_tx: FrameCallback,
+    on_tx: TxCallback,
     on_error: ErrorCallback,
 ) {
     let (lock, cvar) = &*live.queue;
@@ -986,7 +1226,7 @@ fn tx_loop(
     let mut ready = Vec::new();
     while !live.stop.load(Ordering::Acquire) {
         let now = Instant::now();
-        let mut next_deadline: Option<Instant> = None;
+        let mut next_deadline = tx.poll_confirmations().then(|| now + Duration::from_millis(1));
 
         let mut q = match lock.lock() {
             Ok(q) => q,
@@ -1023,8 +1263,9 @@ fn tx_loop(
         }
         // Driver calls and callbacks must not hold the queue lock.
         drop(q);
-        for ready in ready.drain(..) {
+        for (index, ready) in ready.drain(..).enumerate() {
             if live.stop.load(Ordering::Acquire) { break; }
+            if index != 0 && index % 16 == 0 { tx.poll_confirmations(); }
             let (mut frame, ticket) = match ready {
                 ReadyTx::Once(frame, ticket) => (frame, ticket),
                 ReadyTx::Periodic(handle) => {
@@ -1059,7 +1300,7 @@ fn tx_loop(
             if result.is_ok() {
                 last_tx_err = None;
                 let diagnostic = ticket.as_ref().map(|ticket| ticket.transaction);
-                on_tx(channel, frame, FrameBoundary { instance: live.instance, at, diagnostic, send_started });
+                on_tx(channel, frame, FrameBoundary { instance: live.instance, at, diagnostic, send_started }, tx.take_confirmation());
             }
             if ticket.is_some() {
                 live.end_diagnostic();
@@ -1154,7 +1395,7 @@ mod tests {
             source: Some(Box::new(|| vec![0; 9])),
         });
         tx_loop(Box::new(NoSend), live.clone(), 0,
-            Arc::new(|_, _, _| panic!("invalid payload reported as transmitted")),
+            Arc::new(|_, _, _, _| panic!("invalid payload reported as transmitted")),
             Arc::new(move |_, error, fatal, _| {
                 assert!(error.contains("CAN FD payload length"));
                 assert!(!fatal);
@@ -1171,8 +1412,70 @@ mod tests {
     }
 
     #[test]
+    fn thread_bound_handles_poll_while_idle_and_release_on_open_failure() {
+        use std::{sync::mpsc, thread};
+        struct Driver {
+            owner: thread::ThreadId,
+            polls: u8,
+            events: mpsc::Sender<&'static str>,
+        }
+        impl Drop for Driver {
+            fn drop(&mut self) {
+                assert_eq!(thread::current().id(), self.owner);
+                self.events.send("released").unwrap();
+            }
+        }
+        impl TxHandle for Driver {
+            fn send(&mut self, _: &mut CanFrame) -> Result<(), String> {
+                assert_eq!(thread::current().id(), self.owner);
+                self.polls = 2;
+                Ok(())
+            }
+            fn poll_confirmations(&mut self) -> bool {
+                assert_eq!(thread::current().id(), self.owner);
+                if self.polls == 0 { return false; }
+                self.polls -= 1;
+                if self.polls == 0 { self.events.send("ack").unwrap(); }
+                self.polls != 0
+            }
+            fn close(&mut self) {}
+        }
+        struct Idle;
+        impl RxHandle for Idle {
+            fn receive(&mut self, _: u64) -> Result<Option<CanFrame>, String> {
+                thread::sleep(Duration::from_millis(1));
+                Ok(None)
+            }
+            fn close(&mut self) {}
+        }
+        let (events, rx) = mpsc::channel();
+        let tx = || -> OpenWorker<dyn TxHandle> {
+            let events = events.clone();
+            Box::new(move || Ok(Box::new(Driver { owner: thread::current().id(), polls: 0, events })))
+        };
+        let settings = ChannelSettings {
+            mode: FrameFormat::Classical, bitrate: 500_000, data_bitrate: None, timing: Default::default(), listen_only: false,
+        };
+        let opened = events.clone();
+        let mut can = Can::new(UnusedBackend, |_, _, _| {}, |_, _, _, _| {}, |_, _, _, _| {}, |_, _| {},
+            move |_, _| opened.send("opened").unwrap());
+        let failure = can.start_workers(0, settings, tx(), Box::new(|| Err("RX failed".into())));
+        assert!(failure.unwrap_err().to_string().contains("RX failed"));
+        assert!(!can.is_open(0));
+        assert_eq!(rx.try_recv().unwrap(), "released");
+        for _ in 0..2 {
+            can.start_workers(0, settings, tx(), Box::new(|| Ok(Box::new(Idle)))).unwrap();
+            assert_eq!(rx.try_recv().unwrap(), "opened");
+            can.send_once(0, frame(1, false, 1)).unwrap();
+            assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "ack");
+            can.close(0).unwrap();
+            assert_eq!(rx.try_recv().unwrap(), "released");
+        }
+    }
+
+    #[test]
     fn invalid_updates_leave_the_previous_periodic_entry_intact() {
-        let mut can = Can::new(UnusedBackend, |_, _, _| {}, |_, _, _| {}, |_, _, _, _| {}, |_, _| {}, |_, _| {});
+        let mut can = Can::new(UnusedBackend, |_, _, _| {}, |_, _, _, _| {}, |_, _, _, _| {}, |_, _| {}, |_, _| {});
         let live = LiveChannel::new(ChannelSettings {
             mode: FrameFormat::Classical, bitrate: 500_000, data_bitrate: None, timing: Default::default(), listen_only: false,
         });
@@ -1228,6 +1531,54 @@ mod tests {
     }
 
     #[test]
+    fn tx_worker_sends_a_burst_and_completes_diagnostics_before_any_confirmation() {
+        struct Driver(Arc<TxTracker>, Option<TxConfirmation>);
+        impl TxHandle for Driver {
+            fn send(&mut self, frame: &mut CanFrame) -> Result<(), String> {
+                self.1 = self.0.register(frame);
+                self.0.clock.host.stamp(frame, Instant::now());
+                Ok(())
+            }
+            fn take_confirmation(&mut self) -> Option<TxConfirmation> { self.1.take() }
+            fn close(&mut self) {}
+        }
+        let live = LiveChannel::new(ChannelSettings {
+            mode: FrameFormat::Classical, bitrate: 500_000, data_bitrate: None, timing: Default::default(), listen_only: false,
+        });
+        let tracker = TxTracker::new(true, None);
+        let ticket = Arc::new(DiagnosticTx::new(1, live.instance, Instant::now() + Duration::from_secs(2)));
+        live.enqueue_once(frame(1, false, 1), None).unwrap();
+        live.enqueue_diagnostic(frame(2, false, 1), ticket.clone()).unwrap();
+        live.enqueue_once(frame(1, false, 1), None).unwrap();
+        let (sender, received) = std::sync::mpsc::channel();
+        let stop = live.stop.clone();
+        tx_loop(Box::new(Driver(tracker.clone(), None)), live, 0,
+            Arc::new(move |_, frame, boundary, confirmation| {
+                let confirmation = confirmation.unwrap();
+                if confirmation.stamp.id == 2 { stop.store(true, Ordering::Release); }
+                sender.send((frame, boundary, confirmation)).unwrap();
+            }),
+            Arc::new(|_, error, _, _| panic!("{error}")));
+        let mut rows: Vec<_> = received.try_iter().collect();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1].1.diagnostic, Some(1));
+        assert_eq!(ticket.state().completed, Some((rows[1].1.at, Ok(()))));
+        assert!(rows.iter_mut().all(|(f, _, c)| !c.resolve(f, false)));
+
+        // The last write is identical to the first, but has its own kernel ID.
+        let at = tracker.clock.host.start;
+        tracker.confirm(Some(2), |f| f.can_id == 1, 1500, at);
+        assert!(rows[0].2.stamp.timestamp.get().is_none());
+        tracker.confirm(Some(0), |f| f.can_id == 1, 1000, at);
+        tracker.confirm(Some(1), |f| f.can_id == 2, 1250, at);
+        for ((frame, _, confirmation), offset) in rows.iter_mut().zip([500, 250, 0]) {
+            assert!(confirmation.resolve(frame, false));
+            let us = frame.timestamp_ms.unwrap() * 1000 + u64::from(frame.metadata.timestamp_sub_ms_us.unwrap());
+            assert_eq!(us + offset, tracker.clock.host.epoch_us);
+        }
+    }
+
+    #[test]
     fn cancelled_and_expired_diagnostic_sends_never_reach_a_busy_driver() {
         use std::sync::mpsc;
 
@@ -1257,7 +1608,7 @@ mod tests {
         let worker = {
             let live = live.clone();
             std::thread::spawn(move || tx_loop(Box::new(Driver { writes, release }), live, 0,
-                Arc::new(move |_, frame, boundary| captured.send((frame.can_id, boundary.diagnostic)).unwrap()),
+                Arc::new(move |_, frame, boundary, _| captured.send((frame.can_id, boundary.diagnostic)).unwrap()),
                 Arc::new(|_, error, _, _| panic!("Unexpected TX error: {error}")),
             ))
         };

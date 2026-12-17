@@ -108,7 +108,7 @@ pub(super) fn channel_opened(backend: String, shared: Arc<Mutex<ManagerShared>>)
 mod tests {
     use super::*;
     use crate::can_communication::{CanFrame, ChannelSettings, FrameBoundary, FrameMetadata};
-    use crate::can_manager::{make_frame_callback, ChannelData, ChannelInfo, Protocol};
+    use crate::can_manager::{make_capture_callback, make_frame_callback, ChannelData, ChannelInfo, Protocol};
     use serde_json::{json, Value};
     use std::time::{Duration, Instant};
 
@@ -294,11 +294,64 @@ mod tests {
     }
 
     #[test]
+    fn delayed_tx_confirmation_preserves_capture_order_recording_and_stop_boundaries() {
+        use crate::can_communication::TxConfirmation;
+        let shared = capture("mock", "Test", 0);
+        let tx = make_capture_callback("mock".into(), shared.clone(), "tx");
+        let rx = make_frame_callback("mock".into(), shared.clone(), "rx");
+        let boundary = FrameBoundary { instance: 1, at: Instant::now(), diagnostic: None, send_started: None };
+        let frame = CanFrame {
+            can_id: 0x123, is_extended: false, data: vec![42], metadata: Default::default(),
+            timestamp_ms: Some(100), error: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("async.csv");
+        shared.lock().unwrap().recorder.start(path.to_string_lossy().into_owned(), 100).unwrap();
+        let (first, confirm_first) = TxConfirmation::simulated(&frame);
+        let (second, confirm_second) = TxConfirmation::simulated(&frame);
+        tx(0, frame.clone(), boundary, Some(first));
+        tx(0, frame.clone(), boundary, Some(second));
+        confirm_second(105_999);
+        rx(0, CanFrame { timestamp_ms: Some(106), ..frame.clone() }, boundary);
+        assert!(shared.lock().unwrap().pending_events.is_empty());
+        confirm_first(102_007);
+        {
+            let mut state = shared.lock().unwrap();
+            state.publish_captures(Instant::now(), false);
+            assert_eq!(state.pending_events.iter().map(|e| (e.sequence, e.timestamp_ms)).collect::<Vec<_>>(),
+                [(1, 102), (2, 105), (3, 106)]);
+            let history = state.get_frames(Some(1), 10);
+            assert_eq!(history[0].metadata.timestamp_sub_ms_us, Some(7));
+            assert_eq!(history[1].metadata.timestamp_sub_ms_us, Some(999));
+            assert_eq!(history[1].cycle_time_ms, Some(3.0));
+        }
+        let (last, late) = TxConfirmation::simulated(&frame);
+        tx(0, frame.clone(), boundary, Some(last));
+        {
+            let mut state = shared.lock().unwrap();
+            state.publish_captures(Instant::now(), true);
+            assert_eq!(state.recorder.stop().frames, 4);
+            assert_eq!(state.get_frames(Some(1), 10)[3].timestamp_ms, 100);
+            assert!(state.pending_captures.is_empty());
+            state.channels.get_mut(&1).unwrap().begin_capture();
+        }
+        late(999_999);
+        rx(0, frame, FrameBoundary { instance: 2, ..boundary });
+        let mut state = shared.lock().unwrap();
+        state.channels.get_mut(&1).unwrap().finish_capture(Instant::now(), Duration::from_secs(1));
+        let rows = state.get_frames(Some(1), 10);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].sequence, 5);
+        assert_eq!(std::fs::read_to_string(path).unwrap().lines().skip(1)
+            .map(|line| line.split(',').next().unwrap()).collect::<Vec<_>>(), ["102", "105", "106", "100"]);
+    }
+
+    #[test]
     fn standalone_iso_tp_uses_trace_and_cancels_on_capture_stop() {
         for (format, name, first_capacity) in [(FrameFormat::Classical, "classical", 6), (FrameFormat::Fd, "fd", 62)] {
             let shared = capture("mock", "Mixed CAN", 0);
             let opened = channel_opened("mock".into(), shared.clone());
-            let tx = make_frame_callback("mock".into(), shared.clone(), "tx");
+            let tx = make_capture_callback("mock".into(), shared.clone(), "tx");
             let rx = make_frame_callback("mock".into(), shared.clone(), "rx");
             let live = LiveChannel::new(settings());
             opened(0, live.clone());
@@ -310,14 +363,15 @@ mod tests {
             let start = || shared.lock().unwrap().isotp.send(request(&payload)).unwrap();
             let dispatch = || shared.lock().unwrap().advance_isotp(Instant::now());
             let status = |id| serde_json::to_value(shared.lock().unwrap().isotp.result(1, id)).unwrap()["status"].clone();
-            let send = |frame: crate::isotp::Dispatch| {
+            let write = |frame: crate::isotp::Dispatch, confirmation| {
                 let at = Instant::now();
                 assert!(frame.ticket.begin(at));
                 frame.ticket.complete(at, Ok(()));
                 tx(0, frame.frame, FrameBoundary {
                     instance: frame.ticket.instance, at, diagnostic: Some(frame.ticket.transaction), send_started: Some(at),
-                });
+                }, confirmation);
             };
+            let send = |frame| write(frame, None);
             let flow = |instance, can_id| rx(0, CanFrame {
                 can_id, is_extended: false, data: vec![0x30, 0, 0],
                 metadata: FrameMetadata { format, ..Default::default() }, timestamp_ms: None, error: None,
@@ -327,7 +381,10 @@ mod tests {
             let first = dispatch().pop().unwrap();
             assert_eq!(first.frame.metadata.format, format);
             assert_eq!(first.frame.data, [&[0x10, payload.len() as u8], &payload[..first_capacity]].concat());
-            send(first);
+            // Withhold the first timestamp until after flow control and the
+            // next send. Protocol progress must not depend on Trace publication.
+            let (pending, _) = crate::can_communication::TxConfirmation::simulated(&first.frame);
+            write(first, Some(pending));
             assert_eq!(status(id), "waiting_flow_control");
             flow(live.instance, 0x7e9);
             assert!(dispatch().is_empty());
@@ -336,6 +393,12 @@ mod tests {
             assert_eq!(last.frame.data, [0x21, 0x22, 0x22, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc]);
             send(last);
             assert_eq!(status(id), "sent");
+            {
+                let mut state = shared.lock().unwrap();
+                assert!(state.pending_events.is_empty());
+                let deadline = state.pending_captures.front().unwrap().deadline();
+                state.publish_captures(deadline, false);
+            }
             assert_eq!(shared.lock().unwrap().get_frames(Some(1), 10).len(), 4);
 
             // Standalone traffic stays out of UDS history even for a configured pair.
@@ -509,7 +572,7 @@ mod tests {
         let mut can = Can::new(
             backend,
             make_frame_callback(backend_name.into(), shared.clone(), "rx"),
-            make_frame_callback(backend_name.into(), shared.clone(), "tx"),
+            make_capture_callback(backend_name.into(), shared.clone(), "tx"),
             |_, error, _, _| panic!("Unexpected SocketCAN error: {error}"),
             |_, _| {},
             channel_opened(backend_name.into(), shared.clone()),

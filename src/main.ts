@@ -100,6 +100,7 @@ interface FrameSignal {
 
 interface FrameInfo {
     sequence: number;
+    timestamp_sub_ms_us?: number;
     format?: FrameFormat;
     brs?: boolean;
     esi?: boolean;
@@ -125,6 +126,8 @@ interface FrameInfo {
 
 interface CanFrameEvent {
     sequence: number;
+    timestamp_sub_ms_us?: number;
+    sample_timestamp_ms?: number;
     format?: FrameFormat;
     brs?: boolean;
     esi?: boolean;
@@ -6538,13 +6541,17 @@ function fmtData(data: number[]): string {
 }
 
 function fmtElapsed(ts: number): string {
-    const elapsed = Math.max(0, ts - appStartTime);
+    // Round after subtracting the epoch so fractional milliseconds render
+    // as the original microseconds, without floating-point noise.
+    const us = Math.max(0, Math.round((ts - appStartTime) * 1000));
+    const elapsed = Math.floor(us / 1000);
     const h = Math.floor(elapsed / 3600000);
     const m = Math.floor((elapsed % 3600000) / 60000);
     const s = Math.floor((elapsed % 60000) / 1000);
     const ms = elapsed % 1000;
     const hPart = h > 0 ? `${h}:` : "";
-    return `${hPart}${m.toString().padStart(2, "0")}:${s.toString().padStart(2, "0")}.${ms.toString().padStart(3, "0")}`;
+    const fraction = us % 1000 ? (us % 1000).toString().padStart(3, "0") : "";
+    return `${hPart}${m.toString().padStart(2, "0")}:${s.toString().padStart(2, "0")}.${ms.toString().padStart(3, "0")}${fraction}`;
 }
 
 function parseByte(s: string): number | null {
@@ -6709,7 +6716,7 @@ function applyTraceFilter({ save = true, preserveScroll = false } = {}) {
 type TraceSortKey = number | string | number[];
 function traceRowSortKey(tr: HTMLTableRowElement, col: Exclude<TraceSortCol, null>): TraceSortKey {
     switch (col) {
-        case "ts": return parseInt(tr.dataset.ts ?? "0");
+        case "ts": return Number(tr.dataset.ts ?? "0");
         case "dir": return tr.dataset.dir ?? "";
         case "channel": return channelName(parseInt(tr.dataset.channelHandle ?? "0"));
         case "canId": return parseInt(tr.dataset.canid ?? "0");
@@ -6841,7 +6848,7 @@ function entryFromRow(tr: HTMLTableRowElement): Omit<TraceEntry, "sequence"> {
         esi: tr.dataset.esi === "1",
         dbcMessage: decoded?.dbcMessage ?? null,
         dbcRevision: decoded?.dbcRevision,
-        timestampMs: parseInt(tr.dataset.ts ?? "0"),
+        timestampMs: Number(tr.dataset.ts ?? "0"),
         direction: (tr.dataset.dir as "rx" | "tx" | "err") ?? "rx",
         messageName: tr.dataset.msg || null,
         dlc: parseInt(tr.dataset.dlc ?? "0"),
@@ -7060,7 +7067,7 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
         // pause state (frozen charts display a snapshot, data keeps flowing).
         if (msg && ev.signals.length > 0) {
             const keys = sigKeysFor(ev.channel_handle, msg, ev.dbc_revision);
-            const x = (ev.timestamp_ms - appStartTime) / 1000;
+            const x = ((ev.sample_timestamp_ms ?? ev.timestamp_ms) - appStartTime) / 1000;
             const n = Math.min(keys.length, ev.signals.length >>> 1);
             for (let i = 0; i < n; i++) {
                 const value = ev.signals[2 * i];
@@ -7100,7 +7107,7 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
             dlc: ev.dlc,
             data: ev.data,
             messageName,
-            timestampMs: ev.timestamp_ms,
+            timestampMs: ev.timestamp_ms + (ev.timestamp_sub_ms_us ?? 0) / 1000,
             cycleTimeMs: ev.cycle_time_ms,
             direction: ev.direction ?? "rx",
             j1939: ev.j1939 ?? null,
@@ -7574,7 +7581,7 @@ async function loadTraceFrames() {
             dlc: f.dlc,
             data: f.data,
             messageName: f.message_name,
-            timestampMs: f.timestamp_ms,
+            timestampMs: f.timestamp_ms + (f.timestamp_sub_ms_us ?? 0) / 1000,
             cycleTimeMs: f.cycle_time_ms,
             direction: f.direction,
             j1939: f.j1939 ?? null,

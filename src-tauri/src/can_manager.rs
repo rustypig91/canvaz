@@ -3,6 +3,7 @@ mod demo;
 mod recording;
 mod diagnostics;
 mod trace_history;
+use crate::can_communication::TxConfirmation;
 pub(crate) use trace_history::{TraceHistoryPage, TraceHistoryQuery};
 pub(crate) use diagnostics::TraceSourceFrame;
 pub use recording::RecordingStatus;
@@ -233,6 +234,10 @@ struct StoredFrame {
 }
 
 impl StoredFrame {
+    fn sample_timestamp_ms(&self) -> u64 {
+        self.metadata.sample_timestamp_ms.unwrap_or(self.timestamp_ms)
+    }
+
     fn to_frame_info(&self, handle: u32) -> FrameInfo {
         FrameInfo {
             sequence: self.sequence,
@@ -420,14 +425,14 @@ impl ChannelData {
             // Match the decoded identity, not just the wire ID: standard and
             // extended frames may share an ID, and J1939 priority/DA may vary.
             .filter(|f| {
-                f.timestamp_ms >= since_ms
+                f.sample_timestamp_ms() >= since_ms
                     && f.dbc_msg_id == Some(can_id)
                     && dbc_revision.is_none_or(|revision| f.dbc_revision == Some(revision))
             })
             .filter_map(|f| {
                 f.signals.iter().find(|s| s.name == signal_name).map(|s| SignalSample {
                     sequence: f.sequence,
-                    timestamp_ms: f.timestamp_ms,
+                    timestamp_ms: f.sample_timestamp_ms(),
                     value: s.value,
                 })
             })
@@ -447,6 +452,8 @@ pub(crate) struct ManagerShared {
     /// Frames waiting to be emitted to the frontend. RX/TX callbacks append here
     /// and a flusher thread drains it every FLUSH_INTERVAL_MS as one batched
     /// "can-frame-batch" event — one IPC message per tick instead of per frame.
+    pending_captures: VecDeque<PendingCapture>,
+    capture_wake: Option<std::sync::mpsc::SyncSender<()>>,
     pending_events: Vec<CanFrameEvent>,
     next_frame_sequence: u64,
     recorder: recording::Recorder,
@@ -462,6 +469,8 @@ impl ManagerShared {
             channels: HashMap::new(),
             index_to_handle: HashMap::new(),
             handle_to_index: HashMap::new(),
+            pending_captures: VecDeque::new(),
+            capture_wake: None,
             pending_events: Vec::new(),
             next_frame_sequence: 1,
             recorder: recording::Recorder::default(),
@@ -585,7 +594,7 @@ fn build_cans(shared: &Arc<Mutex<ManagerShared>>, app: &AppHandle) -> BTreeMap<S
                 Can::new(
                     backend,
                     make_frame_callback("kvaser".into(), Arc::clone(shared), "rx"),
-                    make_frame_callback("kvaser".into(), Arc::clone(shared), "tx"),
+                    make_capture_callback("kvaser".into(), Arc::clone(shared), "tx"),
                     make_error_callback("kvaser".into(), Arc::clone(shared), app.clone()),
                     make_status_callback("kvaser".into(), Arc::clone(shared)),
                     diagnostics::channel_opened("kvaser".into(), Arc::clone(shared)),
@@ -604,7 +613,7 @@ fn build_cans(shared: &Arc<Mutex<ManagerShared>>, app: &AppHandle) -> BTreeMap<S
                 Can::new(
                     backend,
                     make_frame_callback("pcan".into(), Arc::clone(shared), "rx"),
-                    make_frame_callback("pcan".into(), Arc::clone(shared), "tx"),
+                    make_capture_callback("pcan".into(), Arc::clone(shared), "tx"),
                     make_error_callback("pcan".into(), Arc::clone(shared), app.clone()),
                     make_status_callback("pcan".into(), Arc::clone(shared)),
                     diagnostics::channel_opened("pcan".into(), Arc::clone(shared)),
@@ -624,7 +633,7 @@ fn build_cans(shared: &Arc<Mutex<ManagerShared>>, app: &AppHandle) -> BTreeMap<S
             Can::new(
                 SocketCanBackend::default(),
                 make_frame_callback("socketcan".into(), Arc::clone(shared), "rx"),
-                make_frame_callback("socketcan".into(), Arc::clone(shared), "tx"),
+                make_capture_callback("socketcan".into(), Arc::clone(shared), "tx"),
                 make_error_callback("socketcan".into(), Arc::clone(shared), app.clone()),
                 make_status_callback("socketcan".into(), Arc::clone(shared)),
                 diagnostics::channel_opened("socketcan".into(), Arc::clone(shared)),
@@ -636,7 +645,7 @@ fn build_cans(shared: &Arc<Mutex<ManagerShared>>, app: &AppHandle) -> BTreeMap<S
     cans.insert("socketcand".into(), Can::new(
         crate::can_communication::SocketcandBackend::default(),
         make_frame_callback("socketcand".into(), Arc::clone(shared), "rx"),
-        make_frame_callback("socketcand".into(), Arc::clone(shared), "tx"),
+        make_capture_callback("socketcand".into(), Arc::clone(shared), "tx"),
         make_error_callback("socketcand".into(), Arc::clone(shared), app.clone()),
         make_status_callback("socketcand".into(), Arc::clone(shared)),
         diagnostics::channel_opened("socketcand".into(), Arc::clone(shared)),
@@ -663,7 +672,8 @@ impl CanManager {
         let (wake_dispatcher, dispatch_ready) = sync_channel(1);
         let mut state = ManagerShared::new();
         state.uds.set_dispatch_wake(wake_dispatcher.clone());
-        state.isotp.set_wake(wake_dispatcher);
+        state.isotp.set_wake(wake_dispatcher.clone());
+        state.capture_wake = Some(wake_dispatcher);
         let shared = Arc::new(Mutex::new(state));
 
         // Flusher: drain buffered frame events into one batched webview event per
@@ -681,6 +691,7 @@ impl CanManager {
             let (batch, sends, uds_changed) = {
                 let Ok(mut lock) = flush_shared.lock() else { break };
                 let now = Instant::now();
+                lock.publish_captures(now, false);
                 let (batch, mut sends, uds_changed) = if now >= next_flush {
                     next_flush = now + interval;
                     let (sends, uds_changed) = lock.uds.tick(now);
@@ -693,7 +704,9 @@ impl CanManager {
                 for channel in lock.channels.values_mut() {
                     sends.extend(channel.j1939.tick(now));
                 }
-                next_wake = lock.uds.next_send_at().into_iter().chain(lock.isotp.next_send_at()).fold(next_flush, Instant::min);
+                next_wake = lock.uds.next_send_at().into_iter().chain(lock.isotp.next_send_at())
+                    .chain(lock.pending_captures.front().map(|frame| frame.deadline().min(now + Duration::from_millis(1))))
+                    .fold(next_flush, Instant::min);
                 (batch, sends, uds_changed)
             };
             for send in sends {
@@ -716,12 +729,15 @@ impl CanManager {
 
     pub fn start_recording(&self, path: String, start_ms: u64) -> Result<RecordingStatus, String> {
         let mut shared = self.shared.lock().map_err(|e| e.to_string())?;
+        shared.publish_captures(Instant::now(), true);
         shared.recorder.start(path, start_ms)?;
         Ok(shared.recorder.status())
     }
 
     pub fn stop_recording(&self) -> RecordingStatus {
-        self.shared.lock().unwrap().recorder.stop()
+        let mut shared = self.shared.lock().unwrap();
+        shared.publish_captures(Instant::now(), true);
+        shared.recorder.stop()
     }
 
     pub fn recording_status(&self) -> RecordingStatus {
@@ -1010,7 +1026,7 @@ impl CanManager {
             guard.opening_socketcand.remove(&handle);
             let (tx, rx) = connection.map_err(|e| e.to_string())?;
             let can = guard.cans.get_mut(&backend_name).ok_or("Backend not found")?;
-            let started_ms = can.start_channel(hw_index, settings, tx, rx);
+            let started_ms = can.start_channel(hw_index, settings, tx, rx).map_err(|e| e.to_string())?;
             guard.capture_start_ms.get_or_insert(started_ms);
             return guard.opened_channel_dbc(handle, dbc);
         }
@@ -1070,7 +1086,12 @@ impl CanManager {
                 channel.j1939.close(None, "Channel closed");
             }
         }
-        can.close(hw_index).map(|()| true)
+        can.close(hw_index)?;
+        let mut shared = self.shared.lock().map_err(|e| e.to_string())?;
+        if shared.pending_captures.iter().any(|frame| frame.handle == handle) {
+            shared.publish_captures(Instant::now(), true);
+        }
+        Ok(true)
     }
 
     fn cancel_socketcand_open(&mut self, handle: u32) -> bool {
@@ -1111,6 +1132,7 @@ impl CanManager {
             }
         }
         if let Ok(mut lock) = self.shared.lock() {
+            lock.publish_captures(Instant::now(), true);
             if !keep_history {
                 lock.channels.clear();
                 lock.pending_events.clear();
@@ -1391,7 +1413,7 @@ impl CanManager {
             .values()
             .flat_map(|ch| ch.frames.iter().map(move |frame| (ch.display_name(), frame)))
             .collect();
-        frames.sort_unstable_by_key(|(_, frame)| (frame.timestamp_ms, frame.sequence));
+        frames.sort_unstable_by_key(|(_, frame)| (frame.timestamp_ms, frame.metadata.timestamp_sub_ms_us.unwrap_or(0), frame.sequence));
 
         let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
         let mut writer = BufWriter::new(file);
@@ -1418,7 +1440,7 @@ impl CanManager {
                 let msg_name = f.message_name.as_deref().unwrap_or("");
                 for sig in &f.signals {
                     rows.push((
-                        f.timestamp_ms,
+                        f.sample_timestamp_ms(),
                         ch.display_name(),
                         msg_name,
                         sig.name.as_str(),
@@ -1509,11 +1531,20 @@ fn make_frame_callback(
     shared: Arc<Mutex<ManagerShared>>,
     direction: &'static str,
 ) -> impl Fn(u8, CanFrame, crate::can_communication::FrameBoundary) + Send + Sync + 'static {
-    move |hw_index, raw, boundary| {
-        let ts = raw.timestamp_ms.unwrap_or_else(now_ms);
+    let capture = make_capture_callback(backend, shared, direction);
+    move |hw_index, raw, boundary| capture(hw_index, raw, boundary, None)
+}
 
-        // Hold the lock only long enough to decode, store the frame, and queue
-        // the event; the flusher thread emits queued events in batches.
+fn make_capture_callback(
+    backend: String,
+    shared: Arc<Mutex<ManagerShared>>,
+    direction: &'static str,
+) -> impl Fn(u8, CanFrame, crate::can_communication::FrameBoundary, Option<TxConfirmation>) + Send + Sync + 'static {
+    move |hw_index, mut raw, boundary, confirmation| {
+        let ts = *raw.timestamp_ms.get_or_insert_with(now_ms);
+
+        // Advance protocol state immediately, even when the capture timestamp
+        // will be finalized by the dispatcher.
         let mut lock = match shared.lock() {
             Ok(l) => l,
             Err(_) => return,
@@ -1552,7 +1583,12 @@ fn make_frame_callback(
             }
         }
 
-        ingest_frame(&mut lock, handle, protocol, dbc.as_deref(), raw, ts, direction, false);
+        let captured_at = Instant::now();
+        let reassembled_confirmation = completed.as_ref().and_then(|_| confirmation.clone());
+        lock.capture(PendingCapture {
+            handle, protocol, dbc: dbc.clone(), raw, sequence, direction, reassembled: false,
+            captured_at, confirmation,
+        });
         if let Some(j1939::CompletedTransfer { frame, destination }) = completed {
             let sequence = lock.next_frame_sequence;
             if !local {
@@ -1560,7 +1596,10 @@ fn make_frame_callback(
                     ch.j1939.observe(&frame, Some(destination), boundary, sequence, ts);
                 }
             }
-            ingest_frame(&mut lock, handle, protocol, dbc.as_deref(), frame, ts, direction, true);
+            lock.capture(PendingCapture {
+                handle, protocol, dbc, raw: frame, sequence, direction, reassembled: true,
+                captured_at, confirmation: reassembled_confirmation,
+            });
         }
     }
 }
@@ -1609,19 +1648,69 @@ fn make_error_callback(backend: String, shared: Arc<Mutex<ManagerShared>>, app: 
     }
 }
 
-/// Decode a frame, store it in the channel's ring buffer and queue its webview
-/// event. Called once per raw frame and once more for each reassembled J1939
-/// transport message (`reassembled = true` in that second call).
-fn ingest_frame(
-    lock: &mut ManagerShared,
+// Bound the sequence-ordered backlog even if the dispatcher is starved.
+const MAX_PENDING_CAPTURES: usize = 4096;
+
+/// Snapshot the decoder and capture identity before a delayed TX timestamp
+/// becomes available. Protocols already processed this frame at the I/O boundary.
+struct PendingCapture {
     handle: u32,
     protocol: Protocol,
-    dbc: Option<&ParsedDbc>,
+    dbc: Option<Arc<ParsedDbc>>,
     raw: CanFrame,
-    ts: u64,
+    sequence: u64,
     direction: &'static str,
     reassembled: bool,
-) {
+    captured_at: Instant,
+    confirmation: Option<TxConfirmation>,
+}
+
+impl PendingCapture {
+    fn deadline(&self) -> Instant {
+        self.captured_at + TxConfirmation::TIMEOUT
+    }
+}
+
+impl ManagerShared {
+    fn capture(&mut self, frame: PendingCapture) {
+        self.next_frame_sequence += 1;
+        if self.pending_captures.is_empty() && frame.confirmation.is_none() {
+            ingest_frame(self, frame);
+            return;
+        }
+        // The existing dispatcher polls confirmations only while work is
+        // outstanding. A burst does not need a wakeup for every write.
+        if self.pending_captures.is_empty() {
+            if let Some(wake) = &self.capture_wake { let _ = wake.try_send(()); }
+        }
+        self.pending_captures.push_back(frame);
+        if self.pending_captures.len() >= MAX_PENDING_CAPTURES {
+            self.publish_captures(Instant::now(), false);
+        }
+    }
+
+    // Protocol state has already advanced at the I/O boundary. Publish in
+    // sequence order so history cursors, events and recording cannot skip a
+    // delayed TX. At recording and channel boundaries keep the write estimate
+    // for any outstanding frame instead of leaking it into the next session.
+    fn publish_captures(&mut self, now: Instant, force: bool) {
+        while let Some(frame) = self.pending_captures.front() {
+            let expired = now >= frame.deadline() || self.pending_captures.len() >= MAX_PENDING_CAPTURES;
+            let frame = self.pending_captures.front_mut().unwrap();
+            if let Some(confirmation) = &frame.confirmation {
+                if !confirmation.resolve(&mut frame.raw, expired) && !force { break; }
+            }
+            let frame = self.pending_captures.pop_front().unwrap();
+            ingest_frame(self, frame);
+        }
+    }
+}
+
+/// Decode, store, record and queue one event with the finalized timestamp.
+fn ingest_frame(lock: &mut ManagerShared, frame: PendingCapture) {
+    let PendingCapture { handle, protocol, dbc, raw, sequence, direction, reassembled, captured_at, .. } = frame;
+    let ts = raw.timestamp_ms.unwrap_or_else(now_ms);
+    let dbc = dbc.as_deref();
     let window_ms = lock.window_ms;
     let is_error = raw.error.is_some();
     let direction = if is_error { "err" } else { direction };
@@ -1646,7 +1735,7 @@ fn ingest_frame(
             format: raw.metadata.format,
             direction,
             reassembled,
-        }, ts)
+        }, raw.metadata.sample_timestamp_ms.unwrap_or(ts))
     });
 
     let j1939_info = (protocol == Protocol::J1939 && raw.metadata.format == FrameFormat::Classical && raw.is_extended && !is_error).then(|| j1939::decode_id(raw.can_id));
@@ -1690,11 +1779,9 @@ fn ingest_frame(
         }
     }
 
-    let sequence = lock.next_frame_sequence;
-    lock.next_frame_sequence += 1;
     let stored = StoredFrame {
         sequence,
-        captured_at: Instant::now(),
+        captured_at,
         metadata: raw.metadata,
         can_id: raw.can_id,
         is_extended: raw.is_extended,
@@ -1777,6 +1864,30 @@ mod tests {
     }
 
     #[test]
+    fn buffered_rx_keeps_source_cycles_and_host_time_in_live_and_stored_trace() {
+        let mut shared = ManagerShared::new();
+        shared.register_channel_info(1, ChannelInfo { capabilities: None, backend: "socketcand".into(), name: "test".into() });
+        for sample in [1000, 1125] {
+            let frame = CanFrame {
+                metadata: FrameMetadata { sample_timestamp_ms: Some(sample), timestamp_sub_ms_us: Some(410), ..Default::default() },
+                can_id: 0x123, is_extended: false, data: vec![42], timestamp_ms: Some(1000), error: None,
+            };
+            shared.capture(PendingCapture {
+                handle: 1, protocol: Protocol::None, dbc: None, raw: frame, sequence: shared.next_frame_sequence,
+                direction: "rx", reassembled: false, captured_at: Instant::now(), confirmation: None,
+            });
+        }
+        let live = serde_json::to_value(&shared.pending_events[1]).unwrap();
+        let history = serde_json::to_value(&shared.get_frames(Some(1), 2)[1]).unwrap();
+        for row in [live, history] {
+            assert_eq!(row["timestamp_ms"], 1000);
+            assert_eq!(row["timestamp_sub_ms_us"], 410);
+            assert_eq!(row["sample_timestamp_ms"], 1125);
+            assert_eq!(row["cycle_time_ms"], 125.0);
+        }
+    }
+
+    #[test]
     fn trace_cycle_times_follow_frame_identity_and_capture_boundaries() {
         let info = ChannelInfo { capabilities: None, backend: "test".into(), name: "test".into() };
         let mut channel = ChannelData::new(info);
@@ -1841,11 +1952,15 @@ mod tests {
         replacement.sequence = 4;
         replacement.dbc_revision = Some(2);
         replacement.timestamp_ms = 200;
+        replacement.metadata.sample_timestamp_ms = Some(175);
         replacement.signals[0].value = 10.0;
         channel.frames.push_back(replacement);
         assert_eq!(channel.get_signal_history(0x123, "Value", 0, Some(1))[0].value, 1.0);
         assert_eq!(channel.get_signal_history(0x123, "Value", 0, Some(2))[0].value, 10.0);
         assert!(channel.get_signal_history(0x123, "Value", 150, Some(1)).is_empty());
+        assert_eq!(channel.get_signal_history(0x123, "Value", 175, Some(2))[0].timestamp_ms, 175);
+        assert!(channel.get_signal_history(0x123, "Value", 176, Some(2)).is_empty());
+        assert_eq!(channel.get_frames(1, 1)[0].timestamp_ms, 200);
 
         channel.stats.error_frames = 2;
         channel.stats.last_query = Some((std::time::Instant::now(), 3, 0, 0));

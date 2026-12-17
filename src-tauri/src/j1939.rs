@@ -275,7 +275,7 @@ impl TpReassembler {
         Some(CompletedTransfer {
             destination: session.da,
             frame: CanFrame {
-                metadata: Default::default(),
+                metadata: frame.metadata,
                 can_id: build_id(session.priority, session.pgn, session.da, id.sa),
                 is_extended: true,
                 data: session.data,

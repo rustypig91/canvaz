@@ -915,9 +915,10 @@ test("retained Trace plots use only history and live samples from their DBC revi
     assert.equal(ctx.signalLastRaw.get(newKey), 1);
     assert.equal(ctx.signalMaxValues.get(newKey), 850);
 
-    // Hardware RX and software TX clocks can produce out-of-order timestamps.
-    const lateSample = { ...frame(6, 2, 750), timestamp_ms: 96 };
+    // Buffered samples keep their source timing even when Trace uses host time.
+    const lateSample = { ...frame(6, 2, 750), timestamp_ms: 105, timestamp_sub_ms_us: 120, sample_timestamp_ms: 96 };
     ctx.onCanFrameBatch([lateSample, lateSample]);
+    assert.equal(ctx.traceLocalBuffer.find(entry => entry.sequence === 6).timestampMs, 105.12);
     assert.deepEqual(Array.from(sidebarSeries.data, point => point.y), [500, 850, 750, 800]);
     assert.equal(sidebarSeries.lastValue, 800);
 

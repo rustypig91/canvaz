@@ -1,7 +1,9 @@
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use libloading::Library;
 
+use super::{TxConfirmation, TxTracker};
 use super::{fd_dlc_to_len, fd_len_to_dlc, rank_timing_options, timing_candidates, BitTiming, BusState, BusStatus, CalculatedTiming, CanBackend, CanFrame, CanOpenError, ChannelCapabilities, ChannelSettings, ChannelTiming, FrameFormat, FrameMetadata, PhaseTiming, RxHandle, TimingLimits, TxHandle};
 
 #[cfg(unix)]
@@ -64,6 +66,7 @@ const PCAN_LISTEN_ONLY: u8 = 0x08;
 // CAN_SetValue parameter: deliver bus error frames through CAN_Read
 // (msg_type PCAN_MESSAGE_ERRFRAME) instead of suppressing them.
 const PCAN_ALLOW_ERROR_FRAMES: u8 = 0x20;
+const PCAN_ALLOW_ECHO_FRAMES: u8 = 0x2C;
 const PCAN_PARAMETER_OFF: u32 = 0x00;
 const PCAN_PARAMETER_ON: u32  = 0x01;
 
@@ -133,6 +136,12 @@ struct TPCANTimestamp {
     millis: u32,
     millis_overflow: u16,
     micros: u16,
+}
+
+impl TPCANTimestamp {
+    fn as_micros(&self) -> u64 {
+        ((u64::from(self.millis_overflow) << 32) + u64::from(self.millis)) * 1000 + u64::from(self.micros)
+    }
 }
 
 // ── Function types ────────────────────────────────────────────────────────────
@@ -299,17 +308,25 @@ fn enumerate_channels(lib: &PcanLib) -> Vec<(TPCANHandle, String, u32)> {
 // ── Shared channel state ──────────────────────────────────────────────────────
 //
 // A single PCAN channel handle is shared between the TX and RX threads via Arc.
-// PCAN-Basic does not echo transmitted frames back to the receive queue by
-// default, so no TX-flag filtering is needed on the RX side.
+// Only the RX worker reads the driver's queue, including our TX echoes.
+
+fn pcan_echo(timing: &TxTracker, msg: &TPCANMsgFd, micros: u64, at: Instant) {
+    if msg.msg_type & (PCAN_MESSAGE_RTR | PCAN_MESSAGE_ERRFRAME) != 0 { return; }
+    let fd = msg.msg_type & PCAN_MESSAGE_FD != 0;
+    let len = if fd { fd_dlc_to_len(msg.dlc) } else { Some(usize::from(msg.dlc)) };
+    timing.confirm(None, |sent| {
+        msg.id == sent.can_id && (msg.msg_type & PCAN_MESSAGE_EXTENDED != 0) == sent.is_extended
+            && fd == (sent.metadata.format == FrameFormat::Fd)
+            && (msg.msg_type & PCAN_MESSAGE_BRS != 0) == sent.metadata.brs
+            && len == Some(sent.data.len()) && msg.data[..sent.data.len()] == sent.data
+    }, micros, at);
+}
 
 struct PcanChannel {
     lib: Arc<PcanLib>,
     handle: TPCANHandle,
     fd: Option<PcanFdApi>,
-    /// Anchors the PCAN hardware timer to wall clock on the first received frame.
-    /// (hw_ms_at_first_frame, wall_ms_at_first_frame). None until first frame arrives.
-    /// This handles drivers that don't reset their timer at CAN_Initialize.
-    ts_anchor: Mutex<Option<(u64, u64)>>,
+    timing: Arc<TxTracker>,
 }
 
 // SAFETY: PCAN-Basic is thread-safe for concurrent CAN_Read + CAN_Write on the
@@ -326,17 +343,18 @@ impl Drop for PcanChannel {
 
 // ── TX handle ─────────────────────────────────────────────────────────────────
 
-pub(crate) struct PcanTxHandle(Arc<PcanChannel>);
-
-unsafe impl Send for PcanTxHandle {}
+pub(crate) struct PcanTxHandle {
+    channel: Arc<PcanChannel>,
+    echo: Option<TxConfirmation>,
+}
 
 impl TxHandle for PcanTxHandle {
     fn send(&mut self, frame: &mut CanFrame) -> Result<(), String> {
-        let ch = &*self.0;
+        let ch = &self.channel;
         frame.validate_transmit()?;
         let len = frame.data.len();
         let id_flag = if frame.is_extended { PCAN_MESSAGE_EXTENDED } else { 0 };
-        let (s, api) = if let Some(fd) = ch.fd {
+        let (s, api, started) = if let Some(fd) = ch.fd {
             let mut msg = TPCANMsgFd { id: frame.can_id, msg_type: id_flag, dlc: len as u8, data: [0; 64] };
             if frame.metadata.format == FrameFormat::Fd {
                 msg.msg_type |= PCAN_MESSAGE_FD;
@@ -344,24 +362,27 @@ impl TxHandle for PcanTxHandle {
                 msg.dlc = fd_len_to_dlc(len).ok_or("Invalid CAN FD payload length")?;
             }
             msg.data[..len].copy_from_slice(&frame.data);
-            (unsafe { (fd.write)(ch.handle, &mut msg) }, "CAN_WriteFD")
+            self.echo = ch.timing.register(frame);
+            let started = Instant::now();
+            (unsafe { (fd.write)(ch.handle, &mut msg) }, "CAN_WriteFD", started)
         } else {
             if frame.metadata.format == FrameFormat::Fd { return Err("PCAN channel requires Classical CAN".into()); }
             let mut msg = TPCANMsg { id: frame.can_id, msg_type: id_flag, len: len as u8, data: [0; 8] };
             msg.data[..len].copy_from_slice(&frame.data);
-            (unsafe { (ch.lib.write)(ch.handle, &mut msg) }, "CAN_Write")
+            self.echo = ch.timing.register(frame);
+            let started = Instant::now();
+            (unsafe { (ch.lib.write)(ch.handle, &mut msg) }, "CAN_Write", started)
         };
         if s != PCAN_ERROR_OK {
+            if let Some(echo) = self.echo.take() { echo.cancel(); }
             return Err(format!("{api} failed: {}", pcan_err(s)));
         }
-        // PCAN_Write has no built-in hardware timestamp; use wall clock post-send.
-        frame.timestamp_ms = Some(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64,
-        );
+        ch.timing.clock.host.stamp(frame, started);
         Ok(())
+    }
+
+    fn take_confirmation(&mut self) -> Option<TxConfirmation> {
+        self.echo.take()
     }
 
     fn close(&mut self) {}
@@ -369,21 +390,23 @@ impl TxHandle for PcanTxHandle {
 
 // ── RX handle ─────────────────────────────────────────────────────────────────
 
-pub(crate) struct PcanRxHandle(Arc<PcanChannel>);
+pub(crate) struct PcanRxHandle {
+    channel: Arc<PcanChannel>,
+}
 
 unsafe impl Send for PcanRxHandle {}
 
 impl RxHandle for PcanRxHandle {
     fn receive(&mut self, timeout_ms: u64) -> Result<Option<CanFrame>, String> {
-        let ch = &*self.0;
+        let ch = &self.channel;
         if let Some(fd) = ch.fd {
-            Self::receive_pcan_frame(timeout_ms, &ch.ts_anchor, "CAN_ReadFD", |msg| {
+            Self::receive_pcan_frame(timeout_ms, &ch.timing, "CAN_ReadFD", |msg| {
                 let mut micros = 0u64;
                 let status = unsafe { (fd.read)(ch.handle, msg, &mut micros) };
-                (status, micros / 1_000)
+                (status, micros)
             })
         } else {
-            Self::receive_pcan_frame(timeout_ms, &ch.ts_anchor, "CAN_Read", |msg| {
+            Self::receive_pcan_frame(timeout_ms, &ch.timing, "CAN_Read", |msg| {
                 let mut classic = TPCANMsg { id: msg.id, msg_type: 0, len: 0, data: [0; 8] };
                 let mut ts = TPCANTimestamp { millis: 0, millis_overflow: 0, micros: 0 };
                 let status = unsafe { (ch.lib.read)(ch.handle, &mut classic, &mut ts) };
@@ -391,13 +414,13 @@ impl RxHandle for PcanRxHandle {
                 msg.msg_type = classic.msg_type;
                 msg.dlc = classic.len;
                 msg.data[..8].copy_from_slice(&classic.data);
-                (status, u64::from(ts.millis_overflow) * 0x1_0000_0000 + u64::from(ts.millis))
+                (status, ts.as_micros())
             })
         }
     }
 
     fn poll_status(&mut self) -> Option<BusStatus> {
-        let ch = &*self.0;
+        let ch = &self.channel;
         // SAFETY: handle is a valid initialized channel.
         let s = unsafe { (ch.lib.get_status)(ch.handle) };
         Some(BusStatus {
@@ -412,7 +435,7 @@ impl RxHandle for PcanRxHandle {
 impl PcanRxHandle {
     fn receive_pcan_frame(
         timeout_ms: u64,
-        ts_anchor: &Mutex<Option<(u64, u64)>>,
+        timing: &TxTracker,
         api: &str,
         mut read: impl FnMut(&mut TPCANMsgFd) -> (TPCANStatus, u64),
     ) -> Result<Option<CanFrame>, String> {
@@ -420,7 +443,8 @@ impl PcanRxHandle {
 
         loop {
             let mut msg = TPCANMsgFd { id: u32::MAX, msg_type: 0, dlc: 0, data: [0; 64] };
-            let (s, hw_ms) = read(&mut msg);
+            let (s, hw_us) = read(&mut msg);
+            let received_at = Instant::now();
             let mut s_primary = s & !PCAN_ERROR_ANYBUSERR;
             // A bus state can be reported without a frame in the output buffer.
             if s != PCAN_ERROR_OK && s_primary == PCAN_ERROR_OK && msg.id == u32::MAX && msg.msg_type == 0 {
@@ -434,17 +458,22 @@ impl PcanRxHandle {
                 s_primary
             };
             if status & PCAN_RX_OVERRUN != 0 && s_primary & !(PCAN_RX_OVERRUN | PCAN_ERROR_QRCVEMPTY) == 0 {
-                return Ok(Some(CanFrame {
+                let mut notice = CanFrame {
                     metadata: Default::default(),
                     can_id: 0,
                     is_extended: false,
                     data: Vec::new(),
                     timestamp_ms: None,
                     error: Some("PCAN receive overrun: frames were dropped".into()),
-                }));
+                };
+                timing.clock.host.stamp(&mut notice, received_at);
+                return Ok(Some(notice));
             }
 
             // Other status frames are covered by bus polling.
+            if !is_status && s_primary == PCAN_ERROR_OK && msg.msg_type & PCAN_MESSAGE_ECHO != 0 {
+                pcan_echo(timing, &msg, hw_us, received_at);
+            }
             let skip = is_status
                 || (s_primary == PCAN_ERROR_OK && msg.msg_type & (PCAN_MESSAGE_RTR | PCAN_MESSAGE_ECHO) != 0);
             if skip {
@@ -458,43 +487,19 @@ impl PcanRxHandle {
                 let len = if fd_frame {
                     fd_dlc_to_len(msg.dlc).ok_or_else(|| format!("PCAN returned invalid CAN FD DLC {}", msg.dlc))?
                 } else { usize::from(msg.dlc).min(8) };
-                // Anchor the hw timer to wall clock on the first frame. The PCAN driver
-                // may not reset its counter at CAN_Initialize (it can count from driver
-                // load or device plug-in), so we cannot simply add open_time_ms.
-                let abs_ms = {
-                    let mut anchor = ts_anchor.lock().unwrap();
-                    if anchor.is_none() {
-                        let now = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis() as u64;
-                        *anchor = Some((hw_ms, now));
-                    }
-                    let (hw_base, wall_base) = anchor.unwrap();
-                    wall_base.saturating_add(hw_ms.saturating_sub(hw_base))
-                };
-                if msg.msg_type & PCAN_MESSAGE_ERRFRAME != 0 {
-                    // PCAN-Basic reports no structured error detail; the raw
-                    // payload is kept as the frame data.
-                    return Ok(Some(CanFrame {
-                        metadata: Default::default(),
-                        can_id: 0,
-                        is_extended: false,
-                        data: msg.data[..len].to_vec(),
-                        timestamp_ms: Some(abs_ms),
-                        error: Some("Bus error frame".to_string()),
-                    }));
-                }
-                return Ok(Some(CanFrame {
+                let error = msg.msg_type & PCAN_MESSAGE_ERRFRAME != 0;
+                let mut frame = CanFrame {
                     metadata: if fd_frame {
                         FrameMetadata::fd(msg.msg_type & PCAN_MESSAGE_BRS != 0, msg.msg_type & PCAN_MESSAGE_ESI != 0)
                     } else { FrameMetadata::default() },
-                    can_id: msg.id,
-                    is_extended: (msg.msg_type & PCAN_MESSAGE_EXTENDED) != 0,
+                    can_id: if error { 0 } else { msg.id },
+                    is_extended: !error && (msg.msg_type & PCAN_MESSAGE_EXTENDED) != 0,
                     data: msg.data[..len].to_vec(),
-                    timestamp_ms: Some(abs_ms),
-                    error: None,
-                }));
+                    timestamp_ms: None,
+                    error: error.then(|| "Bus error frame".to_string()),
+                };
+                timing.clock.stamp_rx(&mut frame, hw_us, received_at);
+                return Ok(Some(frame));
             } else if s_primary & !(PCAN_ERROR_QRCVEMPTY | PCAN_ERROR_ILLDATA) == 0 {
                 if std::time::Instant::now() >= deadline {
                     return Ok(None);
@@ -700,11 +705,19 @@ impl CanBackend for PcanBackend {
             log::warn!("CAN_SetValue(PCAN_ALLOW_ERROR_FRAMES) failed: {} — error frames will not be shown", pcan_err(s));
         }
 
-        let channel = Arc::new(PcanChannel { lib, handle: pcan_handle, fd: fd.map(|(api, _)| api), ts_anchor: Mutex::new(None) });
+        let mut enable = PCAN_PARAMETER_ON;
+        let hardware = settings.listen_only || unsafe {
+            (lib.set_value)(pcan_handle, PCAN_ALLOW_ECHO_FRAMES, (&mut enable as *mut u32).cast(), 4)
+        } == PCAN_ERROR_OK;
+        if !hardware {
+            log::debug!("PCAN TX echoes unsupported, using host timestamps");
+        }
+        let timing = TxTracker::new(hardware, None);
+        let channel = Arc::new(PcanChannel { lib, handle: pcan_handle, fd: fd.map(|(api, _)| api), timing });
 
         Ok((
-            Box::new(PcanTxHandle(Arc::clone(&channel))),
-            Box::new(PcanRxHandle(channel)),
+            Box::new(PcanTxHandle { channel: Arc::clone(&channel), echo: None }),
+            Box::new(PcanRxHandle { channel }),
         ))
     }
 }
@@ -875,7 +888,7 @@ mod tests {
     #[test]
     fn pcan_capture_reports_overruns_and_continues_reading() {
         const PCAN_ERROR_INITIALIZE: TPCANStatus = 0x0400_0000;
-        let anchor = Mutex::new(None);
+        let timing = TxTracker::new(false, None);
         let mut records = [
             (PCAN_ERROR_OVERRUN, Some(PCAN_ERROR_OVERRUN)),
             (PCAN_ERROR_OK, Some(PCAN_ERROR_OVERRUN)),
@@ -900,28 +913,157 @@ mod tests {
         };
 
         for _ in 0..3 {
-            let notice = PcanRxHandle::receive_pcan_frame(100, &anchor, "CAN_ReadFD", &mut read).unwrap().unwrap();
+            let notice = PcanRxHandle::receive_pcan_frame(100, &timing, "CAN_ReadFD", &mut read).unwrap().unwrap();
             assert_eq!(notice.error.as_deref(), Some("PCAN receive overrun: frames were dropped"));
-            assert_eq!(notice.metadata, FrameMetadata::default());
+            assert_eq!(notice.metadata.format, FrameFormat::Classical);
+            assert!(notice.metadata.timestamp_sub_ms_us.is_some());
+            assert!(timing.clock.anchor.lock().unwrap().is_none());
             assert!(notice.data.is_empty());
         }
-        let frame = PcanRxHandle::receive_pcan_frame(100, &anchor, "CAN_ReadFD", &mut read).unwrap().unwrap();
+        let frame = PcanRxHandle::receive_pcan_frame(100, &timing, "CAN_ReadFD", &mut read).unwrap().unwrap();
         assert_eq!(frame.can_id, 0x123);
         assert!(frame.is_extended);
-        assert_eq!(frame.metadata, FrameMetadata::fd(true, false));
+        assert_eq!((frame.metadata.format, frame.metadata.brs, frame.metadata.esi), (FrameFormat::Fd, true, false));
+        assert_eq!(frame.metadata.sample_timestamp_ms, frame.timestamp_ms);
         assert_eq!(frame.data, [0xAB; 12]);
-        let failure = PcanRxHandle::receive_pcan_frame(100, &anchor, "CAN_ReadFD", read).unwrap_err();
+        let failure = PcanRxHandle::receive_pcan_frame(100, &timing, "CAN_ReadFD", read).unwrap_err();
         assert!(failure.contains("not initialized"));
     }
 
     #[test]
-    fn pcan_bus_state_without_a_message_does_not_create_a_zero_id_frame() {
-        let anchor = Mutex::new(None);
-        let idle = PcanRxHandle::receive_pcan_frame(0, &anchor, "CAN_ReadFD", |_| (PCAN_ERROR_BUSOFF, 0)).unwrap();
-        assert!(idle.is_none());
-        assert!(anchor.lock().unwrap().is_none());
+    fn pcan_classical_timestamp_includes_overflow_and_micros() {
+        let before = TPCANTimestamp { millis: u32::MAX, millis_overflow: 1, micros: 983 };
+        let after = TPCANTimestamp { millis: 0, millis_overflow: 2, micros: 22 };
+        assert_eq!(after.as_micros() - before.as_micros(), 39);
+    }
 
-        let frame = PcanRxHandle::receive_pcan_frame(0, &anchor, "CAN_ReadFD", |msg| {
+    #[test]
+    fn pcan_only_matching_echo_dates_tx_even_when_reply_is_read_first() {
+        for fd in [false, true] {
+            let timing = TxTracker::new(true, None);
+            let mut tx = CanFrame {
+                can_id: 0x123, is_extended: fd, data: vec![42; if fd { 12 } else { 8 }],
+                metadata: if fd { FrameMetadata::fd(true, false) } else { FrameMetadata::default() },
+                timestamp_ms: None, error: None,
+            };
+            let echo = timing.register(&tx).unwrap();
+            let flags = if fd { PCAN_MESSAGE_FD | PCAN_MESSAGE_BRS | PCAN_MESSAGE_EXTENDED } else { 0 };
+            let mut queue = [
+                (flags, 42, 10_021), // Same data from a peer must remain RX.
+                (flags | PCAN_MESSAGE_ECHO, 43, 9_000),
+                (flags | PCAN_MESSAGE_ECHO, 42, 9_990),
+                (flags, 44, 10_200),
+            ].into_iter();
+            let mut read = |msg: &mut TPCANMsgFd| {
+                let (flags, byte, time) = queue.next().unwrap();
+                msg.id = 0x123;
+                msg.msg_type = flags;
+                msg.dlc = if fd { 9 } else { 8 };
+                msg.data.fill(byte);
+                (PCAN_ERROR_OK, time)
+            };
+            let reply = PcanRxHandle::receive_pcan_frame(100, &timing, "read", &mut read).unwrap().unwrap();
+            let next = PcanRxHandle::receive_pcan_frame(100, &timing, "read", read).unwrap().unwrap();
+            assert!(echo.resolve(&mut tx, false));
+            let us = |f: &CanFrame| f.timestamp_ms.unwrap() * 1000 + u64::from(f.metadata.timestamp_sub_ms_us.unwrap());
+            assert_eq!(us(&reply) - us(&tx), 31);
+            assert_eq!(us(&next) - us(&tx), 210);
+            assert_eq!(next.data[0], 44);
+        }
+    }
+
+    #[test]
+    fn pcan_burst_matches_reordered_echoes_and_repeated_frames_once() {
+        let tracker = TxTracker::new(true, None);
+        let sent = CanFrame {
+            can_id: 0x123, is_extended: false, data: vec![42], metadata: Default::default(),
+            timestamp_ms: None, error: None,
+        };
+        let first = tracker.register(&sent).unwrap();
+        tracker.register(&sent).unwrap().cancel(); // Rejected write.
+        let second = tracker.register(&CanFrame { can_id: 0x100, ..sent.clone() }).unwrap();
+        let third = tracker.register(&sent).unwrap();
+        let echo = |id, time| pcan_echo(&tracker, &TPCANMsgFd {
+            id, msg_type: PCAN_MESSAGE_ECHO, dlc: 1, data: [42; 64],
+        }, time, tracker.clock.host.start);
+        echo(0x100, 1000);
+        echo(0x123, 1100);
+        assert!(!third.resolve(&mut sent.clone(), false));
+        echo(0x123, 1200);
+        for (c, offset) in [(first, 100), (second, 0), (third, 200)] {
+            assert_eq!(c.stamp.timestamp.get().copied(), Some(tracker.clock.host.epoch_us + offset));
+        }
+        assert!(tracker.pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn pcan_missing_echo_switches_both_directions_to_host_until_reopen() {
+        let timing = TxTracker::new(true, None);
+        let mut tx = CanFrame {
+            can_id: 1, is_extended: false, data: vec![], metadata: Default::default(),
+            timestamp_ms: None, error: None,
+        };
+        let echo = timing.register(&tx).unwrap();
+        timing.clock.host.stamp(&mut tx, timing.clock.host.start);
+        assert!(!echo.resolve(&mut tx, false));
+        assert!(echo.resolve(&mut tx, true));
+        assert_eq!(tx.timestamp_ms, Some(timing.clock.host.epoch_us / 1000));
+        assert!(timing.register(&tx).is_none());
+        let mut rx = tx.clone();
+        timing.clock.stamp_rx(&mut rx, 1000, timing.clock.host.start);
+        timing.clock.stamp_rx(&mut rx, 10_000_000, timing.clock.host.start + std::time::Duration::from_millis(5));
+        assert_eq!(rx.timestamp_ms.unwrap() - tx.timestamp_ms.unwrap(), 5);
+        assert!(rx.metadata.sample_timestamp_ms.is_some());
+        let reopened = TxTracker::new(true, None);
+        assert!(reopened.register(&tx).is_some());
+        assert!(reopened.clock.anchor.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn pcan_receive_keeps_microsecond_spacing() {
+        let timing = TxTracker::new(true, None);
+        let receive = |micros| {
+            let frame = PcanRxHandle::receive_pcan_frame(100, &timing, "CAN_ReadFD", |msg| {
+                msg.id = 0x123;
+                (PCAN_ERROR_OK, micros)
+            }).unwrap().unwrap();
+            frame.timestamp_ms.unwrap() * 1000 + u64::from(frame.metadata.timestamp_sub_ms_us.unwrap_or(0))
+        };
+        let first = receive(9_980);
+        assert_eq!(receive(10_023) - first, 43);
+    }
+
+    #[test]
+    fn pcan_echo_is_skipped_and_device_clock_changes_do_not_reorder_trace() {
+        let timing = TxTracker::new(false, None);
+        let host = timing.clock.host;
+        let mut queue = [(0, 9_000_000), (PCAN_MESSAGE_ECHO, 8_500_000), (PCAN_MESSAGE_ERRFRAME, 8_000_000)].into_iter();
+        let mut read = |msg: &mut TPCANMsgFd| {
+            let (flags, ts) = queue.next().unwrap();
+            msg.id = 0x123;
+            msg.msg_type = flags;
+            (PCAN_ERROR_OK, ts)
+        };
+        let first = PcanRxHandle::receive_pcan_frame(100, &timing, "CAN_Read", &mut read).unwrap().unwrap();
+        let mut tx = first.clone();
+        let started = Instant::now();
+        let error = PcanRxHandle::receive_pcan_frame(100, &timing, "CAN_Read", read).unwrap().unwrap();
+        host.stamp(&mut tx, started);
+        let time = |f: &CanFrame| (f.timestamp_ms.unwrap(), f.metadata.timestamp_sub_ms_us.unwrap());
+        assert!(time(&first) <= time(&tx) && time(&tx) <= time(&error));
+        assert!(tx.metadata.sample_timestamp_ms.is_none());
+        assert!(error.error.is_some());
+        assert_eq!(error.metadata.sample_timestamp_ms.unwrap() + 1000, first.metadata.sample_timestamp_ms.unwrap());
+    }
+
+    #[test]
+    fn pcan_bus_state_without_a_message_does_not_create_a_zero_id_frame() {
+        let timing = TxTracker::new(false, None);
+        let idle = PcanRxHandle::receive_pcan_frame(0, &timing, "CAN_ReadFD", |_| (PCAN_ERROR_BUSOFF, 0)).unwrap();
+        assert!(idle.is_none());
+        assert!(timing.clock.anchor.lock().unwrap().is_none());
+
+        let frame = PcanRxHandle::receive_pcan_frame(0, &timing, "CAN_ReadFD", |msg| {
             msg.id = 0;
             (PCAN_ERROR_BUSHEAVY, 0)
         }).unwrap().unwrap();
