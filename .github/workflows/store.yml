@@ -2,6 +2,10 @@ name: Microsoft Store MSIX
 
 on:
   workflow_call:
+    inputs:
+      release_version:
+        type: string
+        required: true
   workflow_dispatch:
   pull_request:
     paths:
@@ -41,23 +45,25 @@ jobs:
     runs-on: windows-latest
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/src-tauri/target/store
-      CANVAZ_VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
+      CANVAZ_VERSION: ${{ inputs.release_version || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || '' }}
     defaults:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: lts/*
-          cache: npm
-      - uses: actions/setup-python@v6
+          cache: ${{ inputs.release_version == '' && 'npm' || '' }}
+          package-manager-cache: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.14'
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: x86_64-pc-windows-msvc
-      - uses: swatinem/rust-cache@v2
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: inputs.release_version == ''
         with:
           workspaces: './src-tauri -> target/store'
           key: microsoft-store
@@ -75,7 +81,7 @@ jobs:
           $metadata = cargo metadata --manifest-path src-tauri/Cargo.toml --locked --no-deps --format-version 1
           if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed' }
           $version = (($metadata | ConvertFrom-Json).packages | Where-Object name -eq 'canvaz').version
-          if ($env:GITHUB_REF_NAME -ne "v$version") { throw "Tag does not match application version $version" }
+          if ($env:CANVAZ_VERSION -ne "v$version") { throw "Release version does not match application version $version" }
       - name: Build unsigned MSIX for Partner Center
         run: python scripts/build-msix.py --skip-dependency-install
       - name: Test Store edition
@@ -86,7 +92,7 @@ jobs:
           --package-directory src-tauri/target/release-assets/store
           --output src-tauri/target/release-assets/store-submission.zip
       - name: Upload Store submission artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: canvaz-store-msix-${{ github.run_id }}
           overwrite: true
@@ -96,7 +102,7 @@ jobs:
             src-tauri/target/release-assets/store/*.sha256
             src-tauri/target/release-assets/store/*.build-info.json
       - name: Upload Store submission archive
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: canvaz-store-submission-${{ github.run_id }}
           overwrite: true

@@ -2,6 +2,10 @@ name: "build"
 
 on:
   workflow_call:
+    inputs:
+      release_version:
+        type: string
+        required: true
   workflow_dispatch:
   pull_request:
   push:
@@ -27,61 +31,89 @@ jobs:
             args: ""
 
     runs-on: ${{ matrix.platform }}
+    env:
+      CANVAZ_VERSION: ${{ inputs.release_version || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || '' }}
+      # Tagged Windows builds are packaged on an isolated signing runner.
+      WINDOWS_PAYLOAD: ${{ matrix.platform == 'windows-latest' && inputs.release_version != '' }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: install dependencies (ubuntu only)
         if: matrix.platform == 'ubuntu-22.04' || matrix.platform == 'ubuntu-22.04-arm' # This must match the platform value defined above.
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xvfb xauth xdotool imagemagick
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xvfb xauth xdotool imagemagick python3-yaml
 
       - name: setup node
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: lts/*
-          cache: "npm" # Set this to npm, yarn or pnpm.
+          cache: ${{ inputs.release_version == '' && 'npm' || '' }}
+          package-manager-cache: false
 
       - name: install Rust stable
-        uses: dtolnay/rust-toolchain@stable # Set this to dtolnay/rust-toolchain@nightly
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           # Those targets are only used on macos runners so it's in an `if` to slightly speed up windows and linux builds.
           targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
 
       - name: Rust cache
-        uses: swatinem/rust-cache@v2
+        if: inputs.release_version == ''
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "./src-tauri -> target"
 
       - name: install frontend dependencies
-        # If you don't have `beforeBuildCommand` configured you may want to build your frontend here too.
-        run: npm install # change this to npm or pnpm depending on which one you use.
+        run: npm ci
 
-      - uses: tauri-apps/tauri-action@v0
+      - name: Test release tag handling and signing checks without credentials
+        if: runner.os == 'Linux' && github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          bash scripts/tests/test-release-version.sh
+          /usr/bin/python3 scripts/tests/check-signing-workflow.py
+          pwsh -NoProfile -File scripts/tests/test-windows-signing.ps1
+
+      - name: Test Jsign session handling with a fake token
+        if: runner.os == 'Windows' && github.event_name == 'pull_request'
+        shell: pwsh
+        run: ./scripts/tests/test-certum-session.ps1
+
+      - name: Compile Windows release payload without signing credentials
+        if: env.WINDOWS_PAYLOAD == 'true'
+        run: npm run tauri -- build --ci --no-bundle -- --locked
+
+      - name: Pass the unbundled application to the signing job
+        if: env.WINDOWS_PAYLOAD == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: canvaz-windows-payload-${{ github.run_id }}
+          path: src-tauri/target/release/canvaz.exe
+          overwrite: true
+          if-no-files-found: error
+
+      - uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
+        if: env.WINDOWS_PAYLOAD != 'true'
         id: tauri
         # AppImage and Windows bundling download external tools. Retry once
         # when a transient download failure interrupts packaging.
         continue-on-error: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # On a tag build, pin the in-app version to the tag so it isn't marked
-          # "-modified" when the CI build step dirties the working tree. Empty on
-          # non-tag builds, where build.rs falls back to `git describe`.
-          CANVAZ_VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
         with:
           args: ${{ matrix.args }}
 
       - name: Retry build and packaging
         if: ${{ !cancelled() && steps.tauri.outcome == 'failure' }}
-        uses: tauri-apps/tauri-action@v0
+        uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         id: tauri-retry
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CANVAZ_VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
         with:
           args: ${{ matrix.args }}
 
       - name: Stage release bundles with canonical filenames
+        if: env.WINDOWS_PAYLOAD != 'true'
         shell: bash
         env:
           ARTIFACT_PATHS: ${{ steps.tauri-retry.outputs.artifactPaths || steps.tauri.outputs.artifactPaths }}
@@ -130,8 +162,6 @@ jobs:
       # Never bundle or distribute the demo binary.
       - name: Build screenshot demo (ubuntu only)
         if: matrix.platform == 'ubuntu-22.04'
-        env:
-          CANVAZ_VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
         run: npm run tauri -- build --no-bundle --features demo
 
       - name: Capture screenshot (ubuntu only)
@@ -144,7 +174,8 @@ jobs:
         run: cp screenshot/canvaz-screenshot.png release-assets/
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v7
+        if: env.WINDOWS_PAYLOAD != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: canvaz-${{ matrix.platform }}-build-${{ github.run_id }}
           # Retain successful platforms' artifacts when rerunning a failed job.
