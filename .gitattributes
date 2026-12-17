@@ -1,5 +1,2 @@
-# Keep shell scripts runnable after a Windows checkout.
-*.sh text eol=lf
-
-# Keep TypeScript source consistent across platforms.
-*.ts text eol=lf
+# Use LF for all text files on every platform and leave binary files untouched.
+* text=auto eol=lf
