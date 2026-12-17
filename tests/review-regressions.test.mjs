@@ -1267,6 +1267,24 @@ function appendTraceHarness(globals = {}) {
     });
 }
 
+test("All frames displays delayed TX by timestamp while retaining rows in capture order", () => {
+    const ctx = appendTraceHarness();
+    const rx = { sequence: 1, timestampMs: 102, direction: "rx" };
+    const tx = { sequence: 2, timestampMs: 100, direction: "tx" };
+    const sameTick = { sequence: 3, timestampMs: 102, direction: "rx" };
+    ctx.appendTraceEntries([rx]);
+    ctx.renderAppendTrace();
+    ctx.appendTraceEntries([tx, sameTick]);
+    ctx.renderAppendTrace();
+    assert.deepEqual(Array.from(ctx.traceAppendVisible), [sameTick, rx, tx]);
+    assert.deepEqual(Array.from(ctx.traceLocalBuffer), [sameTick, tx, rx]);
+
+    ctx.traceSortCol = "ts";
+    ctx.traceSortDir = "asc";
+    ctx.renderAppendTrace();
+    assert.deepEqual(Array.from(ctx.traceAppendVisible), [tx, sameTick, rx]);
+});
+
 test("Append Trace retains expanded frames across delayed batches and refreshes", () => {
     const ctx = appendTraceHarness();
     const append = (...sequences) => ctx.appendTraceEntries(sequences.map(sequence => ({ sequence, canId: sequence })));
