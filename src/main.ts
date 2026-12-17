@@ -6500,7 +6500,9 @@ let traceFilterDlcMax: number | null = null;
 let traceFilterDir: Set<string> | null = null;
 let traceFilterFormats: Set<string> | null = null;
 type TraceSortCol = "ts" | "dir" | "channel" | "canId" | "pgn" | "prio" | "sa" | "da" | "msg" | "format" | "dlc" | "data" | "cycle" | null;
-let traceSortCol: TraceSortCol = null;
+// All frames starts in timestamp order. Clearing a column sort explicitly
+// selects arrival order, even when timestamps differ from capture sequence.
+let traceSortCol: TraceSortCol | "arrival" = null;
 let traceSortDir: "asc" | "desc" = "asc";
 let traceLocalBuffer: TraceEntry[] = [];
 let tracePendingAppend: TraceEntry[] = [];
@@ -6751,8 +6753,8 @@ function compareSortKeys(a: TraceSortKey, b: TraceSortKey): number {
 // batch and after bulk rebuilds, so it exits without touching the DOM when the
 // rows are already in order. Rows move together with their open expansion row.
 function applyTraceSort() {
-    if (!traceSortCol) return;
     const col = traceSortCol;
+    if (!col || col === "arrival") return;
     const tbody = viewElement("trace-tbody") as HTMLTableSectionElement;
 
     const rows = Array.from(tbody.rows).filter(r => !(r as HTMLTableRowElement).dataset.expand) as HTMLTableRowElement[];
@@ -6761,7 +6763,11 @@ function applyTraceSort() {
     keyed.sort((a, b) => dir * compareSortKeys(a.k, b.k));
 
     if (keyed.every((e, i) => e.r === rows[i])) return; // already sorted
+    moveTraceRows(keyed.map(e => e.r));
+}
 
+function moveTraceRows(rows: Iterable<HTMLTableRowElement>) {
+    const tbody = viewElement("trace-tbody") as HTMLTableSectionElement;
     // Capture parent → expansion pairs before moving anything; the sibling
     // relationships change as rows are re-appended.
     const expansions = new Map<HTMLTableRowElement, HTMLTableRowElement>();
@@ -6769,8 +6775,8 @@ function applyTraceSort() {
         const parent = r.previousElementSibling as HTMLTableRowElement | null;
         if (parent) expansions.set(parent, r);
     }
-    const frag = document.createDocumentFragment();
-    for (const { r } of keyed) {
+    const frag = tbody.ownerDocument.createDocumentFragment();
+    for (const r of rows) {
         frag.appendChild(r);
         const exp = expansions.get(r);
         if (exp) frag.appendChild(exp);
@@ -7261,7 +7267,11 @@ function renderAppendTrace(preserveScroll = false) {
 
     let entries = traceLocalBuffer.filter(traceEntryVisible);
     const col = traceSortCol;
-    if (col) {
+    if (!col) {
+        // A reply can reach Trace before the TX callback. Sort only the visible
+        // copy so equal timestamps and history retention keep capture order.
+        entries.sort((a, b) => b.timestampMs - a.timestampMs);
+    } else if (col !== "arrival") {
         const direction = traceSortDir === "asc" ? 1 : -1;
         // Stable sort preserves capture order (newest first) for equal keys.
         entries = entries.map(entry => ({ entry, key: traceEntrySortKey(entry, col) }))
@@ -7902,12 +7912,20 @@ function setupTraceHeaders() {
             th.appendChild(handle);
         }
 
-        // Sort on click
+        th.title = "Click to sort ascending, click again for descending, then click a third time to restore arrival order.";
         th.addEventListener("click", () => {
-            if (traceSortCol === key) traceSortDir = traceSortDir === "asc" ? "desc" : "asc";
-            else { traceSortCol = key as TraceSortCol; traceSortDir = "asc"; }
+            if (traceSortCol !== key) {
+                traceSortCol = key as TraceSortCol;
+                traceSortDir = "asc";
+            } else if (traceSortDir === "asc") {
+                traceSortDir = "desc";
+            } else {
+                traceSortCol = "arrival";
+            }
             updateSortIndicators();
             if (traceMode === "append") renderAppendTrace();
+            // Latest per ID updates rows in place. The map retains first-seen order.
+            else if (traceSortCol === "arrival") moveTraceRows(traceRowEls.values());
             else applyTraceSort();
         });
 

@@ -49,15 +49,15 @@ try {
         const historyFrame = frame => ({
             ...frame, signals: frame.signals.length ? [{ name: "Speed", value: frame.signals[0], raw: frame.signals[1] }] : [],
         });
-        window.addFrames = (count, { id: forcedCanId, value: forcedValue } = {}) => {
+        window.addFrames = (count, { id: forcedCanId, value: forcedValue, direction = "rx", timestampOffset = 0 } = {}) => {
             const batch = Array.from({ length: count }, () => {
                 sequence++;
                 const id = forcedCanId ?? canId(sequence);
                 const value = forcedValue ?? sequence % 256;
                 return { sequence, channel_handle: 1, can_id: id, dbc_message_id: id === 288 ? id : null,
                     message_name: id === 288 ? "Status" : null, is_extended: false, format: "classical", dlc: 8,
-                    timestamp_ms: start + sequence, data: [value & 0xff, value >> 8, 2, 3, 4, 5, 6, 7],
-                    cycle_time_ms: 2, direction: "rx", signals: id === 288 ? [value, value] : [] };
+                    timestamp_ms: start + sequence + timestampOffset, data: [value & 0xff, value >> 8, 2, 3, 4, 5, 6, 7],
+                    cycle_time_ms: 2, direction, signals: id === 288 ? [value, value] : [] };
             });
             history = history.concat(batch).slice(-10000);
             callbacks.get(listeners.get("can-frame-batch"))?.({ event: "can-frame-batch", payload: batch });
@@ -1177,6 +1177,58 @@ try {
     });
     assert.deepEqual(multiIdLayout, { fullLabel: true, narrowLineCount: 1, clipsLabel: true, removeFits: true });
     assert.match(await multiIdLabel.getAttribute("title"), /CAN ID: 7E5h, 7EDh/);
+
+    // The RX thread delivers the reply before the TX thread reports its earlier send.
+    await page.locator("#btn-clear-trace").click();
+    await page.getByText("Waiting for traffic", { exact: true }).waitFor();
+    const reply = await page.evaluate(() => window.addFrames(1, { id: 0x7ed }));
+    await waitForFrame(reply);
+    const request = await page.evaluate(() => window.addFrames(1, { id: 0x7e5, direction: "tx", timestampOffset: -3 }));
+    const checkTimestampOrder = async () => {
+        await waitForFrame(request);
+        assert.deepEqual(await frames.evaluateAll(rows => rows.map(row => Number(row.dataset.sequence))), [reply, request]);
+    };
+    await checkTimestampOrder();
+    await run.click();
+    await run.getByText("Start", { exact: true }).waitFor();
+    await page.locator("#btn-trace-latest").click();
+    await page.locator("#btn-trace-all").click();
+    await checkTimestampOrder();
+
+    const timestampHeader = page.locator('#trace-table th[data-col="ts"]');
+    const displayedSequences = () => frames.evaluateAll(rows => rows.map(row => Number(row.dataset.sequence)));
+    await timestampHeader.click();
+    assert.deepEqual(await displayedSequences(), [request, reply]);
+    await timestampHeader.click();
+    assert.deepEqual(await displayedSequences(), [reply, request]);
+    await timestampHeader.click();
+    assert.deepEqual(await displayedSequences(), [request, reply], "reset restores newest arrivals first");
+    assert.equal(await timestampHeader.textContent(), "Timestamp");
+    await run.click();
+    await run.getByText("Stop", { exact: true }).waitFor();
+    const nextReply = await page.evaluate(() => window.addFrames(1, { id: 0x7ed }));
+    const nextRequest = await page.evaluate(() => window.addFrames(1, { id: 0x7e5, direction: "tx", timestampOffset: -3 }));
+    await waitForFrame(nextRequest);
+    assert.deepEqual(await displayedSequences(), [nextRequest, nextReply]);
+
+    await page.locator("#btn-trace-latest").click();
+    await page.getByRole("button", { name: "Clear filters", exact: true }).click();
+    const firstId = await page.evaluate(() => window.addFrames(1, { id: 288 }));
+    const secondId = await page.evaluate(() => window.addFrames(1, { id: 290 }));
+    const thirdId = await page.evaluate(() => window.addFrames(1, { id: 289 }));
+    await waitForFrame(thirdId);
+    await frame(firstId).click();
+    await idHeader.click();
+    assert.deepEqual(await displayedSequences(), [firstId, thirdId, secondId]);
+    await idHeader.click();
+    assert.deepEqual(await displayedSequences(), [secondId, thirdId, firstId]);
+    const updated = await page.evaluate(() => window.addFrames(1, { id: 288 }));
+    await waitForFrame(updated);
+    await idHeader.click();
+    assert.deepEqual(await displayedSequences(), [updated, secondId, thirdId], "reset restores first-seen IDs");
+    assert.equal(await frame(updated).locator("+ tr[data-expand]").count(), 1);
+    await idHeader.click();
+    assert.deepEqual(await displayedSequences(), [updated, thirdId, secondId]);
 
     assert.deepEqual(errors, []);
     console.log("Quick Send, drag feedback, split resizing, context-menu detach, detached view state, and layout reset passed.");
