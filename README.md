@@ -157,7 +157,10 @@ times. Several Socketcand frames in one TCP read can share a timestamp.
 Listen-only Socketcand preserves the server's microsecond intervals in Trace.
 Plots and signal exports use the same microsecond timestamps, including
 source timing for PCAN and Socketcand RX samples when Trace uses host time.
-Trace calculates and filters cycle times with microsecond precision.
+Trace shows timestamps as `HH:MM:SS.ffffff` and rounds cycle times to whole
+milliseconds by default. In the **Cycle (ms)** filter menu, choose **Display
+precision** to show up to three decimal places. Canvaz remembers this choice.
+Filtering and sorting always use the full microsecond precision.
 
 ### Verification
 

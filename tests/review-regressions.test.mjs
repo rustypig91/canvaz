@@ -619,24 +619,31 @@ test("Trace renders CAN FD ASCII payload characters as text", () => {
 test("Trace preserves signed microseconds on both sides of the capture origin", () => {
     const appStartTime = 1_700_000_000_000;
     const ctx = harness(["fmtElapsed"], { appStartTime });
-    assert.equal(ctx.fmtElapsed(appStartTime - 0.21), "-00:00.000210");
-    assert.equal(ctx.fmtElapsed(appStartTime - 1.001), "-00:00.001001");
-    assert.equal(ctx.fmtElapsed(appStartTime), "00:00.000");
-    assert.equal(ctx.fmtElapsed(appStartTime + 0.007), "00:00.000007");
+    assert.equal(ctx.fmtElapsed(appStartTime - 0.21), "-00:00:00.000210");
+    assert.equal(ctx.fmtElapsed(appStartTime - 1.001), "-00:00:00.001001");
+    assert.equal(ctx.fmtElapsed(appStartTime), "00:00:00.000000");
+    assert.equal(ctx.fmtElapsed(appStartTime + 0.007), "00:00:00.000007");
+    assert.equal(ctx.fmtElapsed(appStartTime + 3_600_123), "01:00:00.123000");
+    assert.equal(ctx.fmtElapsed(appStartTime + 360_000_000), "100:00:00.000000");
 });
 
-test("Trace preserves microsecond cycle intervals on initial render and live updates", () => {
+test("Trace rounds Cycle for display only and pads the selected decimal places on live updates", () => {
     const cycle = {};
     const row = { dataset: {}, style: {}, classList: { toggle() {} },
-        querySelector: key => key === '[data-col="cycle"]' ? cycle : null };
+        querySelector: key => key === ".td-cycle" ? cycle : null };
     const ctx = harness(["buildTraceCellHtml", "updateTraceRowEl", "fmtCycleMs"], {
-        traceRowDecoded: new WeakMap(), traceRowVisible: () => true,
+        traceRowDecoded: new WeakMap(), traceRowVisible: () => true, preferences: {},
     });
-    for (const [cycleTimeMs, expected] of [[null, "—"], [2, "2.0"], [0.03, "0.03"], [3.992, "3.992"]]) {
+    for (const [digits, cycleTimeMs, expected] of [
+        [undefined, null, "—"], [undefined, 2, "2"], [undefined, 0.03, "0"], [undefined, 3.992, "4"],
+        [1, 2, "2.0"], [2, 1.005, "1.01"], [3, 0.03, "0.030"], [3, 3.992, "3.992"], [3, 0, "0.000"],
+    ]) {
+        ctx.preferences.traceCycleDecimals = digits;
         const entry = { cycleTimeMs, data: [], direction: "rx", messageName: null };
-        assert.equal(ctx.buildTraceCellHtml("cycle", entry), `<td data-col="cycle" class="td-cycle">${expected}</td>`);
+        assert.equal(ctx.buildTraceCellHtml("cycle", entry), `<td data-col="cycle"><span class="td-cycle">${expected}</span></td>`);
         ctx.updateTraceRowEl(row, entry);
         assert.equal(cycle.textContent, expected);
+        assert.equal(row.dataset.cycle, cycleTimeMs == null ? "" : String(cycleTimeMs));
     }
 });
 

@@ -49,7 +49,7 @@ try {
         const historyFrame = frame => ({
             ...frame, signals: frame.signals.length ? [{ name: "Speed", value: frame.signals[0], raw: frame.signals[1] }] : [],
         });
-        window.addFrames = (count, { id: forcedCanId, value: forcedValue, direction = "rx", timestampOffset = 0, subMsUs } = {}) => {
+        window.addFrames = (count, { id: forcedCanId, value: forcedValue, direction = "rx", timestampOffset = 0, subMsUs, cycleMs = 2 } = {}) => {
             const batch = Array.from({ length: count }, () => {
                 sequence++;
                 const id = forcedCanId ?? canId(sequence);
@@ -58,7 +58,7 @@ try {
                     message_name: id === 288 ? "Status" : null, is_extended: false, format: "classical", dlc: 8,
                     timestamp_ms: start + sequence + timestampOffset, timestamp_sub_ms_us: subMsUs,
                     data: [value & 0xff, value >> 8, 2, 3, 4, 5, 6, 7],
-                    cycle_time_ms: 2, direction, signals: id === 288 ? [value, value] : [] };
+                    cycle_time_ms: cycleMs, direction, signals: id === 288 ? [value, value] : [] };
             });
             history = history.concat(batch).slice(-10000);
             callbacks.get(listeners.get("can-frame-batch"))?.({ event: "can-frame-batch", payload: batch });
@@ -1230,13 +1230,43 @@ try {
     assert.deepEqual(await displayedSequences(), [firstId, thirdId, secondId]);
     await idHeader.click();
     assert.deepEqual(await displayedSequences(), [secondId, thirdId, firstId]);
-    const updated = await page.evaluate(() => window.addFrames(1, { id: 288 }));
+    const updated = await page.evaluate(() => window.addFrames(1, { id: 288, cycleMs: 1.992 }));
     await waitForFrame(updated);
     await idHeader.click();
     assert.deepEqual(await displayedSequences(), [updated, secondId, thirdId], "reset restores first-seen IDs");
     assert.equal(await frame(updated).locator("+ tr[data-expand]").count(), 1);
     await idHeader.click();
     assert.deepEqual(await displayedSequences(), [updated, thirdId, secondId]);
+
+    const cycleFilter = page.locator('#trace-table th[data-col="cycle"] button');
+    const precision = page.getByRole("combobox", { name: "Display precision" });
+    const cycleCell = seq => frame(seq).locator(".td-cycle");
+    assert.match(await frame(updated).locator(".td-ts").innerText(), /^\d{2}:\d{2}:\d{2}\.\d{3}000$/);
+    assert.equal(await cycleCell(updated).innerText(), "2");
+    await cycleFilter.click();
+    assert.equal(await precision.inputValue(), "0");
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("Tab");
+    assert.ok(await precision.evaluate(select => select === document.activeElement));
+    // Both rows display 2 ms, but the filter still compares the original intervals.
+    await page.getByLabel("Cycle (ms) minimum").fill("1.993");
+    assert.equal(await frame(updated).isVisible(), false);
+    assert.equal(await frame(thirdId).isVisible(), true);
+    await precision.selectOption({ label: "0.001 ms" });
+    assert.equal(await cycleCell(thirdId).innerText(), "2.000");
+    await page.getByRole("dialog", { name: "Cycle (ms) filter" }).getByText("Clear", { exact: true }).click();
+    assert.equal(await cycleCell(updated).innerText(), "1.992");
+    const live = await page.evaluate(() => window.addFrames(1, { id: 288, cycleMs: 1.2 }));
+    await waitForFrame(live);
+    assert.equal(await cycleCell(live).innerText(), "1.200");
+    await page.locator("#btn-trace-all").click();
+    await waitForFrame(live);
+    await cycleFilter.click();
+    assert.equal(await precision.inputValue(), "3");
+    await precision.selectOption({ label: "0.01 ms" });
+    assert.equal(await cycleCell(live).innerText(), "1.20");
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => JSON.parse(sessionStorage.getItem("/mock/preferences.json"))?.traceCycleDecimals === 2);
 
     assert.deepEqual(errors, []);
     console.log("Quick Send, drag feedback, split resizing, context-menu detach, detached view state, and layout reset passed.");

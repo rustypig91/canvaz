@@ -3070,7 +3070,7 @@ function setupViewInteractions(doc: Document) {
     doc.addEventListener("click", () => { if (ctxMenu) { ctxMenu.remove(); ctxMenu = null; } });
     doc.addEventListener("keydown", (e) => { if (e.key === "Escape" && ctxMenu) { ctxMenu.remove(); ctxMenu = null; } });
     const textFields = "textarea, input:not([type]), input:is([type=text], [type=search], [type=number], [type=password], [type=email], [type=tel], [type=url])";
-    const tabStops = `${textFields}, .sim-group, #j1939-footer-action,
+    const tabStops = `${textFields}, .sim-group, #j1939-footer-action, .range-filter-menu select,
         #btn-enable-trace-filters, #btn-disable-trace-filters, #btn-clear-filters, .trace-filter-chip > button, #trace-empty-action`;
     const nonTextStops = `:is(a[href], area[href], button, select, summary, input, iframe, audio[controls], video[controls], [contenteditable]:not([contenteditable=false]), [tabindex]):not(:is(${tabStops}))`;
     const removeTabStop = (element: Element) => {
@@ -3254,7 +3254,7 @@ function showFilterMenu(
 
 function showRangeFilterMenu(
     x: number, y: number,
-    label: string,
+    column: "dlc" | "cycle",
     initMin: number | null, initMax: number | null,
     onChange: (min: number | null, max: number | null) => void,
 ) {
@@ -3263,6 +3263,7 @@ function showRangeFilterMenu(
     menu.className = "ctx-menu range-filter-menu";
     menu.addEventListener("click", ev => ev.stopPropagation());
 
+    const label = TRACE_COL_DEFS.find(def => def.key === column)!.label;
     const state = { min: initMin, max: initMax };
 
     const title = document.createElement("div");
@@ -3278,6 +3279,7 @@ function showRangeFilterMenu(
         lbl.textContent = key === "min" ? "Min:" : "Max:";
         const inp = document.createElement("input");
         inp.type = "number"; inp.min = "0";
+        if (column === "cycle") inp.step = "0.001";
         inp.setAttribute("aria-label", `${label} ${key === "min" ? "minimum" : "maximum"}`);
         inp.className = "control range-filter-inp";
         inp.placeholder = "—";
@@ -3288,6 +3290,30 @@ function showRangeFilterMenu(
             onChange(state.min, state.max);
         });
         row.append(lbl, inp);
+        menu.appendChild(row);
+    }
+
+    if (column === "cycle") {
+        const row = document.createElement("label");
+        row.className = "range-filter-row";
+        row.textContent = "Display precision";
+        const precision = document.createElement("select");
+        precision.className = "control range-filter-inp";
+        precision.title = "Changes the Cycle column only. Filtering and sorting use the full measured interval.";
+        for (const [digits, step] of ["1", "0.1", "0.01", "0.001"].entries()) {
+            precision.add(new Option(`${step} ms`, String(digits)));
+        }
+        precision.value = String(preferences.traceCycleDecimals ?? 0);
+        precision.addEventListener("change", () => {
+            preferences.traceCycleDecimals = Number(precision.value);
+            void savePreferences();
+            // Refresh mounted rows in place, including a paused or detached Trace.
+            for (const value of viewElements<HTMLElement>("#trace-tbody .td-cycle")) {
+                const raw = value.closest("tr")!.dataset.cycle;
+                value.textContent = fmtCycleMs(raw ? Number(raw) : null);
+            }
+        });
+        row.appendChild(precision);
         menu.appendChild(row);
     }
 
@@ -5720,6 +5746,7 @@ type Theme = "light" | "dark" | "system";
 
 interface Preferences {
     theme?: Theme;
+    traceCycleDecimals?: number;
     sidebarWidth?: number;
     quickSendExpanded?: boolean;
     interfaceZoomPercent?: number;
@@ -5741,6 +5768,7 @@ async function loadPreferences() {
         const raw = await invoke<string>("read_text_file", { path: preferencesPath });
         const saved = JSON.parse(raw);
         if (saved && typeof saved === "object" && !Array.isArray(saved)) preferences = saved;
+        if (![0, 1, 2, 3].includes(preferences.traceCycleDecimals ?? 0)) delete preferences.traceCycleDecimals;
     } catch {
         // No saved preferences yet — keep defaults.
     }
@@ -6548,14 +6576,12 @@ function fmtElapsed(ts: number): string {
     // Socketcand can deliver frames during the handshake, before capture starts.
     const offsetUs = Math.round((ts - appStartTime) * 1000);
     const us = Math.abs(offsetUs);
-    const elapsed = Math.floor(us / 1000);
-    const h = Math.floor(elapsed / 3600000);
-    const m = Math.floor((elapsed % 3600000) / 60000);
-    const s = Math.floor((elapsed % 60000) / 1000);
-    const ms = elapsed % 1000;
-    const hPart = h > 0 ? `${h}:` : "";
-    const fraction = us % 1000 ? (us % 1000).toString().padStart(3, "0") : "";
-    return `${offsetUs < 0 ? "-" : ""}${hPart}${m.toString().padStart(2, "0")}:${s.toString().padStart(2, "0")}.${ms.toString().padStart(3, "0")}${fraction}`;
+    const seconds = Math.floor(us / 1_000_000);
+    const h = String(Math.floor(seconds / 3600)).padStart(2, "0");
+    const m = String(Math.floor(seconds / 60) % 60).padStart(2, "0");
+    const s = String(seconds % 60).padStart(2, "0");
+    const fraction = String(us % 1_000_000).padStart(6, "0");
+    return `${offsetUs < 0 ? "-" : ""}${h}:${m}:${s}.${fraction}`;
 }
 
 function parseByte(s: string): number | null {
@@ -6816,7 +6842,12 @@ function updateTraceDataCell(cell: HTMLTableCellElement, data: number[]) {
 
 function fmtCycleMs(ms: number | null): string {
     if (ms == null) return "—";
-    return Number.isInteger(ms) ? ms.toFixed(1) : String(ms);
+    const digits = preferences.traceCycleDecimals ?? 0;
+    if (digits === 0) return String(Math.round(ms));
+    // Round from integer microseconds so decimal ties such as 1.005 round up.
+    const us = Math.round(ms * 1000);
+    const rounded = Math.round(us / 10 ** (3 - digits)) / 10 ** digits;
+    return rounded.toFixed(digits);
 }
 
 function buildTraceCellHtml(key: string, entry: Omit<TraceEntry, "sequence">): string {
@@ -6840,7 +6871,7 @@ function buildTraceCellHtml(key: string, entry: Omit<TraceEntry, "sequence">): s
         }
         case "dlc": return `<td data-col="dlc">${entry.dlc}</td>`;
         case "data": return `<td data-col="data" class="td-data">${escapeHtml(fmtData(entry.data))}</td>`;
-        case "cycle": return `<td data-col="cycle" class="td-cycle">${fmtCycleMs(entry.cycleTimeMs)}</td>`;
+        case "cycle": return `<td data-col="cycle"><span class="td-cycle">${fmtCycleMs(entry.cycleTimeMs)}</span></td>`;
         default: return `<td data-col="${key}"></td>`;
     }
 }
@@ -6954,7 +6985,7 @@ function updateTraceRowEl(tr: HTMLTableRowElement, entry: TraceEntry) {
     }
     const dlcCell = gc("dlc"); if (dlcCell) dlcCell.textContent = String(entry.dlc);
     const dataCell = gc("data"); if (dataCell) updateTraceDataCell(dataCell, entry.data);
-    const cycleCell = gc("cycle"); if (cycleCell) cycleCell.textContent = fmtCycleMs(entry.cycleTimeMs);
+    const cycle = tr.querySelector(".td-cycle"); if (cycle) cycle.textContent = fmtCycleMs(entry.cycleTimeMs);
     // The CAN ID and its transport badge are part of the overwrite key.
     if (messageChanged) {
         const msgCell = gc("msg");
@@ -8231,14 +8262,14 @@ function setupTraceHeaders() {
         } else if (key === "dlc") {
             onFilterOpen((e) => {
                 e.preventDefault();
-                showRangeFilterMenu(e.clientX, e.clientY, "Bytes", traceFilterDlcMin, traceFilterDlcMax, (mn, mx) => {
+                showRangeFilterMenu(e.clientX, e.clientY, "dlc", traceFilterDlcMin, traceFilterDlcMax, (mn, mx) => {
                     traceFilterDlcMin = mn; traceFilterDlcMax = mx; applyTraceFilter();
                 });
             });
         } else if (key === "cycle") {
             onFilterOpen((e) => {
                 e.preventDefault();
-                showRangeFilterMenu(e.clientX, e.clientY, "Cycle (ms)", traceFilterCycleMin, traceFilterCycleMax, (mn, mx) => {
+                showRangeFilterMenu(e.clientX, e.clientY, "cycle", traceFilterCycleMin, traceFilterCycleMax, (mn, mx) => {
                     traceFilterCycleMin = mn; traceFilterCycleMax = mx; applyTraceFilter();
                 });
             });
