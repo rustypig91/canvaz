@@ -6545,7 +6545,9 @@ function fmtData(data: number[]): string {
 function fmtElapsed(ts: number): string {
     // Round after subtracting the epoch so fractional milliseconds render
     // as the original microseconds, without floating-point noise.
-    const us = Math.max(0, Math.round((ts - appStartTime) * 1000));
+    // Socketcand can deliver frames during the handshake, before capture starts.
+    const offsetUs = Math.round((ts - appStartTime) * 1000);
+    const us = Math.abs(offsetUs);
     const elapsed = Math.floor(us / 1000);
     const h = Math.floor(elapsed / 3600000);
     const m = Math.floor((elapsed % 3600000) / 60000);
@@ -6553,7 +6555,7 @@ function fmtElapsed(ts: number): string {
     const ms = elapsed % 1000;
     const hPart = h > 0 ? `${h}:` : "";
     const fraction = us % 1000 ? (us % 1000).toString().padStart(3, "0") : "";
-    return `${hPart}${m.toString().padStart(2, "0")}:${s.toString().padStart(2, "0")}.${ms.toString().padStart(3, "0")}${fraction}`;
+    return `${offsetUs < 0 ? "-" : ""}${hPart}${m.toString().padStart(2, "0")}:${s.toString().padStart(2, "0")}.${ms.toString().padStart(3, "0")}${fraction}`;
 }
 
 function parseByte(s: string): number | null {

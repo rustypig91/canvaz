@@ -200,7 +200,7 @@ try {
                     case "isotp_stop_periodic": network.periodicIsoTp.delete(args.id); return null;
                     case "uds_trace_frames":
                         if (network.captureCount > 1) return [];
-                        return [{ sequence: args.sequences[0], timestamp_ms: 100, direction: "rx",
+                        return [{ sequence: args.sequences[0], timestamp_ms: 100, timestamp_sub_ms_us: 7, direction: "rx",
                             can_id: 0x7e8, is_extended: false, format: "classical", data: [4, 0x62, 0xf1, 0x90, 0x42] }];
                     default: return null;
                 }
@@ -330,6 +330,7 @@ try {
     await page.mouse.up();
     await page.getByText("1 expired from Trace", { exact: false }).waitFor();
     assert.deepEqual(await page.locator("#trace-uds-rows tr").evaluateAll(rows => rows.map(row => row.dataset.sequence)), ["11"]);
+    assert.match(await page.locator("#trace-uds-rows td").nth(1).innerText(), /\.100007$/);
     assert.match(await page.locator("#trace-uds-rows").innerText(), /04 62 F1 90 42/);
     assert.deepEqual(await page.evaluate(() => window.testUds.calls.find(([cmd]) => cmd === "uds_trace_frames")[1]), { channel: 1, sequences: [11, 12] });
 

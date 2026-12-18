@@ -616,6 +616,15 @@ test("Trace renders CAN FD ASCII payload characters as text", () => {
         `<td data-col="data" class="td-data">${" ".repeat(60)}&lt;&amp;&gt;&quot;</td>`);
 });
 
+test("Trace preserves signed microseconds on both sides of the capture origin", () => {
+    const appStartTime = 1_700_000_000_000;
+    const ctx = harness(["fmtElapsed"], { appStartTime });
+    assert.equal(ctx.fmtElapsed(appStartTime - 0.21), "-00:00.000210");
+    assert.equal(ctx.fmtElapsed(appStartTime - 1.001), "-00:00.001001");
+    assert.equal(ctx.fmtElapsed(appStartTime), "00:00.000");
+    assert.equal(ctx.fmtElapsed(appStartTime + 0.007), "00:00.000007");
+});
+
 test("Trace preserves microsecond cycle intervals on initial render and live updates", () => {
     const cycle = {};
     const row = { dataset: {}, style: {}, classList: { toggle() {} },

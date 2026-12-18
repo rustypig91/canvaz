@@ -61,7 +61,7 @@ try {
                         break;
                     case "j1939_trace_frame":
                         network.trace = args;
-                        if (network.retained) return { sequence: args.sequence, timestamp_ms: Date.now(), direction: "rx",
+                        if (network.retained) return { sequence: args.sequence, timestamp_ms: 999, timestamp_sub_ms_us: 790, direction: "rx",
                             can_id: 0x1CFECA00, is_extended: true, format: "classical", data: [4, 255, 110, 0, 3, 92, 3, 0, 5, 1] };
                         break;
                 }
@@ -109,6 +109,7 @@ try {
     await first.getByRole("button", { name: "Show in Trace" }).click();
     await page.getByText("DM1 source frame", { exact: true }).waitFor();
     await page.getByRole("cell", { name: "J1939 TP", exact: true }).waitFor();
+    assert.match(await page.locator("#trace-uds-rows td").nth(1).innerText(), /\.999790$/);
     assert.equal((await page.evaluate(() => window.j1939Test.trace)).channel, 1);
     await page.evaluate(() => { window.j1939Test.retained = false; });
     await footer.click();

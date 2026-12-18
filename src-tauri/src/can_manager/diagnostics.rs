@@ -1,4 +1,4 @@
-use super::{ManagerShared, Protocol};
+use super::{ManagerShared, Protocol, StoredFrame};
 use crate::can_communication::{FrameFormat, LiveChannel};
 use crate::j1939;
 use crate::uds::{TargetConfig, MAX_SOURCE_FRAMES};
@@ -10,11 +10,28 @@ use std::time::Instant;
 pub(crate) struct TraceSourceFrame {
     sequence: u64,
     timestamp_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timestamp_sub_ms_us: Option<u16>,
     direction: &'static str,
     can_id: u32,
     is_extended: bool,
     format: FrameFormat,
     data: Vec<u8>,
+}
+
+impl From<&StoredFrame> for TraceSourceFrame {
+    fn from(frame: &StoredFrame) -> Self {
+        Self {
+            sequence: frame.sequence,
+            timestamp_ms: frame.timestamp_ms,
+            timestamp_sub_ms_us: frame.metadata.timestamp_sub_ms_us,
+            direction: frame.direction,
+            can_id: frame.can_id,
+            is_extended: frame.is_extended,
+            format: frame.metadata.format,
+            data: frame.data.clone(),
+        }
+    }
 }
 
 impl ManagerShared {
@@ -42,15 +59,7 @@ impl ManagerShared {
         let index = channel.frames.binary_search_by_key(&sequence, |frame| frame.sequence).ok()?;
         let frame = channel.frames.get(index)?;
         frame.j1939.as_ref()?;
-        Some(TraceSourceFrame {
-            sequence: frame.sequence,
-            timestamp_ms: frame.timestamp_ms,
-            direction: frame.direction,
-            can_id: frame.can_id,
-            is_extended: frame.is_extended,
-            format: frame.metadata.format,
-            data: frame.data.clone(),
-        })
+        Some(frame.into())
     }
 
     pub(crate) fn save_uds_target(&mut self, id: Option<u32>, config: TargetConfig) -> Result<u32, String> {
@@ -75,15 +84,7 @@ impl ManagerShared {
                         let index = frames.binary_search_by_key(&sequence, |frame| frame.sequence).ok()?;
                         frames.get(index)
                     })?;
-                (!frame.reassembled).then(|| TraceSourceFrame {
-                    sequence: frame.sequence,
-                    timestamp_ms: frame.timestamp_ms,
-                    direction: frame.direction,
-                    can_id: frame.can_id,
-                    is_extended: frame.is_extended,
-                    format: frame.metadata.format,
-                    data: frame.data.clone(),
-                })
+                (!frame.reassembled).then(|| frame.into())
             })
             .collect())
     }
@@ -334,10 +335,17 @@ mod tests {
         let (first, confirm) = TxConfirmation::simulated(&frame);
         tx(0, frame.clone(), boundary, Some(first));
         rx(0, frame.clone(), boundary);
-        confirm(101_000);
+        confirm(101_007);
         {
             let state = ManagerShared::published_snapshot(&shared, Some(2)).unwrap();
-            assert_eq!(state.uds_trace_frames(1, vec![1, 2]).unwrap().len(), 2);
+            let uds = state.uds_trace_frames(1, vec![1, 2]).unwrap();
+            assert_eq!(uds.len(), 2);
+            let j1939 = state.j1939_trace_frame(1, 1).unwrap();
+            for source in [&uds[0], &j1939] {
+                let row = serde_json::to_value(source).unwrap();
+                assert_eq!(row["timestamp_ms"], 101);
+                assert_eq!(row["timestamp_sub_ms_us"], 7);
+            }
             assert!(state.j1939_trace_frame(1, 2).is_some());
         }
         let (last, _) = TxConfirmation::simulated(&frame);
