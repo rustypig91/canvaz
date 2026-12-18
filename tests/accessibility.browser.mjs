@@ -32,6 +32,8 @@ try {
         const callbacks = new Map();
         const customWindow = sessionStorage.getItem("customWindow") === "true";
         const platform = sessionStorage.getItem("windowPlatform") ?? "linux";
+        window.__CANVAZ_THEME__ = sessionStorage.getItem("startupTheme") ?? "dark";
+        window.backgrounds = {};
         const nativeResize = sessionStorage.getItem("nativeResize") === "true";
         const windowControls = new Set(["close", "minimize", "start_dragging", "start_resize_dragging", "toggle_maximize"]);
         let fdTimingRequests = 0;
@@ -54,6 +56,14 @@ try {
                     throw new Error(`Window control ${operation} is not permitted on ${platform}`);
                 }
                 if (command === "plugin:window|is_decorated") return !customWindow;
+                if (command === "plugin:window|set_background_color" || command === "plugin:webview|set_webview_background_color") {
+                    const [layer, operation] = command.slice(7).split("|");
+                    if (!permissions.includes(`core:${layer}:allow-${operation.replaceAll("_", "-")}`)) {
+                        throw new Error(`Missing permission for ${command}`);
+                    }
+                    window.backgrounds[layer] = args.color;
+                    return null;
+                }
                 if (command === "has_native_window_resize") return nativeResize;
                 if (command === "plugin:window|is_maximized") return windowMaximized;
                 if (command === "plugin:window|start_resize_dragging") { window.windowActions.push(args.value); return null; }
@@ -167,6 +177,7 @@ try {
     }, windowCapability);
     await page.goto(`http://127.0.0.1:${server.address().port}`);
     await page.waitForFunction(() => window.finishPreferenceLoad);
+    assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).colorScheme), "dark");
     const openProjectAction = page.locator('[data-action="open-project"]');
     assert.equal(await openProjectAction.isDisabled(), true, "projects cannot be opened before startup restores the session");
     for (const id of ["btn-add-channel", "btn-reload-backends", "btn-app-run"]) {
@@ -689,9 +700,11 @@ try {
     await page.waitForFunction(() => window.preferenceWrites.at(-1)?.theme === "system");
     await page.emulateMedia({ colorScheme: "dark" });
     await page.waitForFunction(() => document.documentElement.dataset.theme === "dark");
+    assert.deepEqual(await page.evaluate(() => window.backgrounds), { window: "#1a1b1e", webview: "#1a1b1e" });
     await waitForCanvasColor(inlinePlot, [59, 130, 246]);
     assert.equal(await page.evaluate(() => window.preferenceWrites.at(-1)?.theme), "system");
     await chooseTheme("light");
+    assert.deepEqual(await page.evaluate(() => window.backgrounds), { window: "#fff", webview: "#fff" });
     await waitForCanvasColor(inlinePlot, [29, 91, 198], [59, 130, 246]);
     assert.ok((await inlinePlotImage()) === pausedPlotImage, "retheming keeps the paused Trace sample data");
     await page.locator("#btn-pause-view").click();
@@ -712,14 +725,25 @@ try {
     assert.equal(await page.evaluate(() => window.destroyedWith.interfaceZoomPercent), 110);
     assert.equal(await page.evaluate(() => window.destroyedWith.theme), "light");
     // Both supported desktop platforms use the shared custom title bar.
-    for (const [platform, nativeResize] of [["linux", false], ["windows", false], ["windows", true]]) {
-        await page.evaluate(([platform, nativeResize]) => {
+    for (const [platform, nativeResize, startupTheme] of [
+        ["linux", false, null],
+        ["windows", false, "light"],
+        ["windows", true, "system"],
+    ]) {
+        await page.evaluate(([platform, nativeResize, startupTheme]) => {
+            if (startupTheme) {
+                // Simulate a fresh launch rather than a reload after switching themes.
+                sessionStorage.removeItem("canvaz-theme");
+                sessionStorage.setItem("startupTheme", startupTheme);
+            }
             sessionStorage.setItem("customWindow", "true");
             sessionStorage.setItem("windowPlatform", platform);
             sessionStorage.setItem("nativeResize", String(nativeResize));
-        }, [platform, nativeResize]);
+        }, [platform, nativeResize, startupTheme]);
+        if (startupTheme === "system") await page.emulateMedia({ colorScheme: "light" });
         await page.reload();
         await page.waitForFunction(() => window.finishPreferenceLoad);
+        assert.equal(await theme(), "light", "the first render matches the native background before preferences load");
         await page.evaluate(() => window.finishPreferenceLoad());
         await page.waitForFunction(() => window.finishSessionLoad);
         assert.equal(await theme(), "light", "an explicit theme is restored regardless of system appearance");

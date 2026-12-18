@@ -4,6 +4,7 @@ import { open as dialogOpen, save as dialogSave } from "@tauri-apps/plugin-dialo
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { applyUdsSettings, clearTraceSourceFrames, getUdsSettings, resetDiagnostics, restoreUdsTargets, setupDiagnostics, updateUdsCaptureState, type SourceFrame, type UdsSettings } from "./uds";
 import { setupJ1939 } from "./j1939";
 import { applyIsoTpSettings, disarmIsoTpSchedules, getIsoTpPeriodicSummaries, getIsoTpQuickSend, getIsoTpSettings, pauseIsoTpChannel, resumeIsoTpChannel, remapIsoTpChannel, setupIsoTp, type IsoTpQuickSendEntry, type IsoTpSettings } from "./isotp";
@@ -5761,12 +5762,24 @@ function savePreferences() {
 
 const systemColorScheme = window.matchMedia("(prefers-color-scheme: dark)");
 
+async function syncWindowBackground() {
+    try {
+        const background = getComputedStyle(document.documentElement).getPropertyValue("--bg").trim();
+        await getCurrentWebviewWindow().setBackgroundColor(background);
+    } catch (error) {
+        log("debug", `Failed to update window background: ${error}`);
+    }
+}
+
 function setTheme(value: unknown, persist = false) {
     const theme = value === "light" || value === "system" ? value : "dark";
     const resolved = theme === "system" ? (systemColorScheme.matches ? "dark" : "light") : theme;
     const root = document.documentElement;
-    if (root.dataset.theme !== resolved) {
+    const changed = (root.dataset.theme ?? "dark") !== resolved;
+    if (changed || !plotColors) {
         root.dataset.theme = resolved;
+        // The WebView and the OS can report different system appearances.
+        if (changed || theme === "system") void syncWindowBackground();
         applyDetachedTheme(resolved);
         plotColors = readPlotColors();
         for (const pane of plotPanes) {
@@ -5780,6 +5793,8 @@ function setTheme(value: unknown, persist = false) {
     });
     if (persist) {
         preferences.theme = theme;
+        // A reload reruns the original native initialization script.
+        try { sessionStorage.setItem("canvaz-theme", theme); } catch { /* Optional reload hint. */ }
         void savePreferences();
     }
 }
