@@ -4,6 +4,18 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Rusty's Canvaz - CAN Analyzer</title>
+    <script>
+      // Match the native background before CSS paints, including on a WebView reload.
+      (() => {
+        let theme = window.__CANVAZ_THEME__;
+        try {
+          theme = sessionStorage.getItem("canvaz-theme") ?? theme;
+        } catch { /* Storage may be unavailable. */ }
+        if (theme === "light" || (theme === "system" && !matchMedia("(prefers-color-scheme: dark)").matches)) {
+          document.documentElement.dataset.theme = "light";
+        }
+      })();
+    </script>
     <link rel="stylesheet" href="/src/styles.css" />
     <link rel="stylesheet" href="/src/uds.css" />
     <link rel="stylesheet" href="/src/j1939.css" />
