@@ -6,7 +6,7 @@ import vm from "node:vm";
 import ts from "typescript";
 
 const source = ts.createSourceFile("main.ts", readFileSync(new URL("../src/main.ts", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
-const names = ["traceFilterCriteria", "traceHistoryFilter", "setAllTraceFiltersEnabled", "clearAllFilters", "parseByte", "setupTraceHeaders", "traceRowVisible", "traceFormatLabel", "restoreTraceFilters", "buildProject"];
+const names = ["traceFilterCriteria", "traceHistoryFilter", "setAllTraceFiltersEnabled", "clearAllFilters", "parseByte", "traceHeaderTooltip", "setupTraceHeaders", "traceRowVisible", "traceFormatLabel", "restoreTraceFilters", "buildProject"];
 const code = ts.transpileModule(source.statements.filter(n => ts.isFunctionDeclaration(n) && names.includes(n.name?.text)).map(n => n.getText(source)).join("\n"), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
 function harness() {
     const context = vm.createContext({
@@ -263,6 +263,9 @@ for (const column of ["dir", "format"]) {
             showFilterMenu(x, y, items, active, onChange) { h.coords = [x, y]; h.ctxMenu = menu; h.items = items; h.onChange = onChange; },
         });
         h.setupTraceHeaders();
+        assert.equal(th.title, column === "dir"
+            ? "Whether the frame was received or transmitted."
+            : "CAN 2.0 or CAN FD frame format.");
         let stopped = false;
         th.child.listeners.click({ stopPropagation() { stopped = true; } });
         assert.equal(stopped, true);

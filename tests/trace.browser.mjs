@@ -1202,6 +1202,7 @@ try {
     await checkTimestampOrder();
 
     const timestampHeader = page.locator('#trace-table th[data-col="ts"]');
+    assert.equal(await timestampHeader.getAttribute("title"), "Time when the frame was captured.");
     const displayedSequences = () => frames.evaluateAll(rows => rows.map(row => Number(row.dataset.sequence)));
     await timestampHeader.click();
     assert.deepEqual(await displayedSequences(), [request, reply]);

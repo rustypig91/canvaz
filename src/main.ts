@@ -6477,6 +6477,25 @@ const TRACE_COL_DEFS: TraceColDef[] = [
     { key: "data", label: "Data", defaultWidth: 220 },
     { key: "cycle", label: "Cycle (ms)", defaultWidth: 90 },
 ];
+
+function traceHeaderTooltip(key: string): string {
+    switch (key) {
+        case "ts": return "Time when the frame was captured.";
+        case "dir": return "Whether the frame was received or transmitted.";
+        case "channel": return "CAN channel that captured or sent the frame.";
+        case "canId": return "CAN identifier (11-bit or 29-bit).";
+        case "pgn": return "J1939 Parameter Group Number.";
+        case "prio": return "J1939 message priority.";
+        case "sa": return "J1939 source address.";
+        case "da": return "J1939 destination address.";
+        case "msg": return "DBC message name decoded from the CAN identifier.";
+        case "format": return "CAN 2.0 or CAN FD frame format.";
+        case "dlc": return "Data length code: number of payload bytes.";
+        case "data": return "Raw payload bytes carried by the frame.";
+        case "cycle": return "Time since the previous frame with the same identifier, in milliseconds.";
+        default: return "";
+    }
+}
 // Columns that only carry data on J1939 channels; they exist in the table
 // (order, widths, hidden state all persist) but are only rendered while at
 // least one configured channel uses the J1939 protocol.
@@ -7961,7 +7980,7 @@ function setupTraceHeaders() {
             th.appendChild(handle);
         }
 
-        th.title = "Click to sort ascending, click again for descending, then click a third time to restore arrival order.";
+        th.title = traceHeaderTooltip(key);
         th.addEventListener("click", () => {
             if (traceSortCol !== key) {
                 traceSortCol = key as TraceSortCol;
