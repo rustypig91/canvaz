@@ -616,6 +616,38 @@ test("Trace renders CAN FD ASCII payload characters as text", () => {
         `<td data-col="data" class="td-data">${" ".repeat(60)}&lt;&amp;&gt;&quot;</td>`);
 });
 
+test("Trace preserves signed microseconds on both sides of the capture origin", () => {
+    const appStartTime = 1_700_000_000_000;
+    const ctx = harness(["fmtElapsed"], { appStartTime });
+    assert.equal(ctx.fmtElapsed(appStartTime - 0.21), "-00:00:00.000210");
+    assert.equal(ctx.fmtElapsed(appStartTime - 1.001), "-00:00:00.001001");
+    assert.equal(ctx.fmtElapsed(appStartTime), "00:00:00.000000");
+    assert.equal(ctx.fmtElapsed(appStartTime + 0.007), "00:00:00.000007");
+    assert.equal(ctx.fmtElapsed(appStartTime + 3_600_123), "01:00:00.123000");
+    assert.equal(ctx.fmtElapsed(appStartTime + 360_000_000), "100:00:00.000000");
+});
+
+test("Trace rounds Cycle for display only and pads the selected decimal places on live updates", () => {
+    const cycle = {};
+    const row = { dataset: {}, style: {}, classList: { toggle() {} },
+        querySelector: key => key === ".td-cycle" ? cycle : null };
+    const ctx = harness(["buildTraceCellHtml", "updateTraceRowEl", "fmtCycleMs"], {
+        traceRowDecoded: new WeakMap(), traceRowVisible: () => true, preferences: {},
+    });
+    for (const [digits, cycleTimeMs, expected] of [
+        [undefined, null, "—"], [undefined, 2, "2.0"], [undefined, 0.03, "0.0"], [undefined, 3.992, "4.0"],
+        [undefined, 10.123, "10.1"], [0, 3.992, "4"], [1, 2, "2.0"], [2, 1.005, "1.01"],
+        [3, 0.03, "0.030"], [3, 3.992, "3.992"], [3, 0, "0.000"],
+    ]) {
+        ctx.preferences.traceCycleDecimals = digits;
+        const entry = { cycleTimeMs, data: [], direction: "rx", messageName: null };
+        assert.equal(ctx.buildTraceCellHtml("cycle", entry), `<td data-col="cycle"><span class="td-cycle">${expected}</span></td>`);
+        ctx.updateTraceRowEl(row, entry);
+        assert.equal(cycle.textContent, expected);
+        assert.equal(row.dataset.cycle, cycleTimeMs == null ? "" : String(cycleTimeMs));
+    }
+});
+
 test("Trace can sort by format while the Format column is hidden", () => {
     const ctx = harness(["traceRowSortKey", "traceFormatLabel", "compareSortKeys"]);
     const rows = [
@@ -824,13 +856,14 @@ test("a second plot loads retained history while the first plot has only live sa
     const [secondSeries] = second.series.values();
     ctx.appendPlotPoint(secondSeries, 2, 0.02, 20);
     history.resolve([
-        { sequence: 1, timestamp_ms: 110, value: 10 },
+        { sequence: 1, timestamp_ms: 120, timestamp_sub_ms_us: 790, value: 10 },
         { sequence: 2, timestamp_ms: 120, value: 20 },
     ]);
     await Promise.all([firstLoad, secondLoad]);
 
     for (const series of [firstSeries, secondSeries]) {
-        assert.deepEqual(Array.from(series.data, point => point.sequence), [1, 2]);
+        assert.deepEqual(Array.from(series.data, point => [point.sequence, point.x]), [[2, 0.02], [1, 0.02079]]);
+        assert.equal(series.lastValue, 10);
     }
 });
 
@@ -897,7 +930,7 @@ test("retained Trace plots use only history and live samples from their DBC revi
     assert.equal(sidebarSeries.unit, "A");
     ctx.plotPanes.push(other);
 
-    ctx.onCanFrameBatch([frame(4, 1, 3), frame(5, 2, 800)]);
+    ctx.onCanFrameBatch([frame(4, 1, 3), { ...frame(5, 2, 800), timestamp_sub_ms_us: 790 }]);
     assert.deepEqual(Array.from(plotted.data, point => point.y), [1, 2, 3]);
     assert.deepEqual(otherSeries.data.map(point => point.y), [700, 800]);
     assert.deepEqual(inline.data.map(point => point.y), [2, 3]);
@@ -915,10 +948,13 @@ test("retained Trace plots use only history and live samples from their DBC revi
     assert.equal(ctx.signalLastRaw.get(newKey), 1);
     assert.equal(ctx.signalMaxValues.get(newKey), 850);
 
-    // Hardware RX and software TX clocks can produce out-of-order timestamps.
-    const lateSample = { ...frame(6, 2, 750), timestamp_ms: 96 };
+    // Buffered samples keep their source timing even when Trace uses host time.
+    const lateSample = { ...frame(6, 2, 750), timestamp_ms: 105, timestamp_sub_ms_us: 120,
+        sample_timestamp_ms: 100, sample_sub_ms_us: 450 };
     ctx.onCanFrameBatch([lateSample, lateSample]);
+    assert.equal(ctx.traceLocalBuffer.find(entry => entry.sequence === 6).timestampMs, 105.12);
     assert.deepEqual(Array.from(sidebarSeries.data, point => point.y), [500, 850, 750, 800]);
+    assert.deepEqual(Array.from(sidebarSeries.data, point => point.x), [0.09, 0.095, 0.10045, 0.10079]);
     assert.equal(sidebarSeries.lastValue, 800);
 
     const changedSignal = { ...newSignal, unit: "mA" };

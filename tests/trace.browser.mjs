@@ -49,15 +49,16 @@ try {
         const historyFrame = frame => ({
             ...frame, signals: frame.signals.length ? [{ name: "Speed", value: frame.signals[0], raw: frame.signals[1] }] : [],
         });
-        window.addFrames = (count, { id: forcedCanId, value: forcedValue, direction = "rx", timestampOffset = 0 } = {}) => {
+        window.addFrames = (count, { id: forcedCanId, value: forcedValue, direction = "rx", timestampOffset = 0, subMsUs, cycleMs = 2 } = {}) => {
             const batch = Array.from({ length: count }, () => {
                 sequence++;
                 const id = forcedCanId ?? canId(sequence);
                 const value = forcedValue ?? sequence % 256;
                 return { sequence, channel_handle: 1, can_id: id, dbc_message_id: id === 288 ? id : null,
                     message_name: id === 288 ? "Status" : null, is_extended: false, format: "classical", dlc: 8,
-                    timestamp_ms: start + sequence + timestampOffset, data: [value & 0xff, value >> 8, 2, 3, 4, 5, 6, 7],
-                    cycle_time_ms: 2, direction, signals: id === 288 ? [value, value] : [] };
+                    timestamp_ms: start + sequence + timestampOffset, timestamp_sub_ms_us: subMsUs,
+                    data: [value & 0xff, value >> 8, 2, 3, 4, 5, 6, 7],
+                    cycle_time_ms: cycleMs, direction, signals: id === 288 ? [value, value] : [] };
             });
             history = history.concat(batch).slice(-10000);
             callbacks.get(listeners.get("can-frame-batch"))?.({ event: "can-frame-batch", payload: batch });
@@ -1181,12 +1182,17 @@ try {
     // The RX thread delivers the reply before the TX thread reports its earlier send.
     await page.locator("#btn-clear-trace").click();
     await page.getByText("Waiting for traffic", { exact: true }).waitFor();
-    const reply = await page.evaluate(() => window.addFrames(1, { id: 0x7ed }));
+    // Both frames have the same whole millisecond. Only the CANlib ticks distinguish them.
+    const reply = await page.evaluate(() => window.addFrames(1, { id: 0x7ed, timestampOffset: 36_000_000, subMsUs: 790 }));
     await waitForFrame(reply);
-    const request = await page.evaluate(() => window.addFrames(1, { id: 0x7e5, direction: "tx", timestampOffset: -3 }));
+    const request = await page.evaluate(() => window.addFrames(1, { id: 0x7e5, direction: "tx", timestampOffset: 35_999_999, subMsUs: 120 }));
     const checkTimestampOrder = async () => {
         await waitForFrame(request);
         assert.deepEqual(await frames.evaluateAll(rows => rows.map(row => Number(row.dataset.sequence))), [reply, request]);
+        assert.match(await frame(reply).locator(".td-ts").textContent(), /\.\d{3}790$/);
+        assert.match(await frame(request).locator(".td-ts").textContent(), /\.\d{3}120$/);
+        assert.ok(await frame(request).locator(".td-ts").evaluate(cell => cell.scrollWidth <= cell.clientWidth),
+            "The default Timestamp column shows microseconds after ten hours of capture");
     };
     await checkTimestampOrder();
     await run.click();
@@ -1196,6 +1202,7 @@ try {
     await checkTimestampOrder();
 
     const timestampHeader = page.locator('#trace-table th[data-col="ts"]');
+    assert.equal(await timestampHeader.getAttribute("title"), "Time when the frame was captured.");
     const displayedSequences = () => frames.evaluateAll(rows => rows.map(row => Number(row.dataset.sequence)));
     await timestampHeader.click();
     assert.deepEqual(await displayedSequences(), [request, reply]);
@@ -1213,22 +1220,54 @@ try {
 
     await page.locator("#btn-trace-latest").click();
     await page.getByRole("button", { name: "Clear filters", exact: true }).click();
-    const firstId = await page.evaluate(() => window.addFrames(1, { id: 288 }));
-    const secondId = await page.evaluate(() => window.addFrames(1, { id: 290 }));
+    const firstId = await page.evaluate(() => window.addFrames(1, { id: 288, subMsUs: 790 }));
+    const secondId = await page.evaluate(() => window.addFrames(1, { id: 290, direction: "tx", timestampOffset: -1, subMsUs: 120 }));
     const thirdId = await page.evaluate(() => window.addFrames(1, { id: 289 }));
     await waitForFrame(thirdId);
+    await timestampHeader.click();
+    assert.deepEqual(await displayedSequences(), [secondId, firstId, thirdId]);
     await frame(firstId).click();
     await idHeader.click();
     assert.deepEqual(await displayedSequences(), [firstId, thirdId, secondId]);
     await idHeader.click();
     assert.deepEqual(await displayedSequences(), [secondId, thirdId, firstId]);
-    const updated = await page.evaluate(() => window.addFrames(1, { id: 288 }));
+    const updated = await page.evaluate(() => window.addFrames(1, { id: 288, cycleMs: 1.992 }));
     await waitForFrame(updated);
     await idHeader.click();
     assert.deepEqual(await displayedSequences(), [updated, secondId, thirdId], "reset restores first-seen IDs");
     assert.equal(await frame(updated).locator("+ tr[data-expand]").count(), 1);
     await idHeader.click();
     assert.deepEqual(await displayedSequences(), [updated, thirdId, secondId]);
+
+    const cycleFilter = page.locator('#trace-table th[data-col="cycle"] button');
+    const precision = page.getByRole("combobox", { name: "Display precision" });
+    const cycleCell = seq => frame(seq).locator(".td-cycle");
+    assert.match(await frame(updated).locator(".td-ts").innerText(), /^\d{2}:\d{2}:\d{2}\.\d{3}000$/);
+    assert.equal(await cycleCell(updated).innerText(), "2.0");
+    await cycleFilter.click();
+    assert.equal(await precision.inputValue(), "1");
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("Tab");
+    assert.ok(await precision.evaluate(select => select === document.activeElement));
+    // Both rows display 2.0 ms, but the filter still compares the original intervals.
+    await page.getByLabel("Cycle (ms) minimum").fill("1.993");
+    assert.equal(await frame(updated).isVisible(), false);
+    assert.equal(await frame(thirdId).isVisible(), true);
+    await precision.selectOption({ label: "0.001 ms" });
+    assert.equal(await cycleCell(thirdId).innerText(), "2.000");
+    await page.getByRole("dialog", { name: "Cycle (ms) filter" }).getByText("Clear", { exact: true }).click();
+    assert.equal(await cycleCell(updated).innerText(), "1.992");
+    const live = await page.evaluate(() => window.addFrames(1, { id: 288, cycleMs: 1.2 }));
+    await waitForFrame(live);
+    assert.equal(await cycleCell(live).innerText(), "1.200");
+    await page.locator("#btn-trace-all").click();
+    await waitForFrame(live);
+    await cycleFilter.click();
+    assert.equal(await precision.inputValue(), "3");
+    await precision.selectOption({ label: "0.01 ms" });
+    assert.equal(await cycleCell(live).innerText(), "1.20");
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => JSON.parse(sessionStorage.getItem("/mock/preferences.json"))?.traceCycleDecimals === 2);
 
     assert.deepEqual(errors, []);
     console.log("Quick Send, drag feedback, split resizing, context-menu detach, detached view state, and layout reset passed.");

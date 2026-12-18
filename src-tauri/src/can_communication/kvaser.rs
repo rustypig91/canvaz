@@ -1,8 +1,9 @@
 use std::os::raw::{c_long, c_ulong};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use libloading::Library;
+use super::{HostClock, TxConfirmation, TxTracker, WorkerOpeners};
 
 use super::{rank_timing_options, solve_bit_timing, timing_candidates, BitTiming, BusState, BusStatus, CalculatedTiming, CanBackend, CanFrame, CanOpenError, ChannelCapabilities, ChannelSettings, FrameFormat, FrameMetadata, PhaseTiming, RxHandle, TimingLimits, TxHandle};
 
@@ -36,18 +37,20 @@ const BAUD_50K: c_long = -7;
 const CAN_MSG_EXT: u32 = 0x0004;
 const CAN_MSG_RTR: u32 = 0x0001;
 const CAN_MSG_ERROR_FRAME: u32 = 0x0020;
-// Transmit acknowledgements: canMSG_TXACK marks a frame this handle sent;
-// canMSG_LOCAL_TXACK (CANlib ≥ 5.39) marks a frame echoed because another
-// handle on the same channel — our TX handle — sent it. Neither is bus traffic,
-// so the RX path drops both (the app records its own TX entries itself).
+// Only the sending handle's TXACK identifies our own transmission.
 const CAN_MSG_TXACK: u32 = 0x0040;
+const CAN_MSG_TXRQ: u32 = 0x0080;
+const CAN_MSG_TXNACK: u32 = 0x0200_0000;
+const CAN_MSGERR_OVERRUN: u32 = 0x0600;
 const CAN_MSG_LOCAL_TXACK: u32 = 0x1000_0000;
 
 const CAN_OK: i32 = 0;
 const CAN_ERR_NOMSG: i32 = -2;
 
-// canIOCTL_SET_LOCAL_TXECHO = 32: frames sent on this handle are NOT echoed back
-// to other handles open on the same physical channel (including our own RX handle).
+const CANIOCTL_SET_TIMER_SCALE: u32 = 6;
+const CANIOCTL_SET_TXACK: u32 = 7;
+const CANIOCTL_FLUSH_RX_BUFFER: u32 = 10;
+const CANIOCTL_SET_BUSON_TIME_AUTO_RESET: u32 = 30;
 const CANIOCTL_SET_LOCAL_TXECHO: u32 = 32;
 
 // Driver types for canSetBusOutputControl. canDRIVER_SILENT puts the CAN
@@ -82,7 +85,8 @@ type FnBusOff = unsafe extern "system" fn(i32) -> i32;
 type FnIoCtl = unsafe extern "system" fn(i32, u32, *mut std::ffi::c_void, u32) -> i32;
 type FnSetBusOutputControl = unsafe extern "system" fn(i32, u32) -> i32;
 type FnReadWait = unsafe extern "system" fn(i32, *mut c_long, *mut u8, *mut u32, *mut u32, *mut c_ulong, c_ulong) -> i32;
-type FnWriteWait = unsafe extern "system" fn(i32, c_long, *const u8, u32, u32, c_ulong) -> i32;
+type FnWrite = unsafe extern "system" fn(i32, c_long, *const u8, u32, u32) -> i32;
+type FnWriteSync = unsafe extern "system" fn(i32, c_ulong) -> i32;
 type FnGetChannelData = unsafe extern "system" fn(i32, i32, *mut u8, usize) -> i32;
 type FnReadStatus = unsafe extern "system" fn(i32, *mut c_ulong) -> i32;
 type FnReadErrorCounters = unsafe extern "system" fn(i32, *mut u32, *mut u32, *mut u32) -> i32;
@@ -217,7 +221,8 @@ struct CanLib {
     ioctl: FnIoCtl,
     set_bus_output_control: FnSetBusOutputControl,
     read_wait: FnReadWait,
-    write_wait: FnWriteWait,
+    write: FnWrite,
+    write_sync: FnWriteSync,
     read_status: FnReadStatus,
     read_error_counters: FnReadErrorCounters,
 }
@@ -350,7 +355,8 @@ impl CanLib {
                 ioctl: sym!(b"canIoCtl\0", FnIoCtl),
                 set_bus_output_control: sym!(b"canSetBusOutputControl\0", FnSetBusOutputControl),
                 read_wait: sym!(b"canReadWait\0", FnReadWait),
-                write_wait: sym!(b"canWriteWait\0", FnWriteWait),
+                write: sym!(b"canWrite\0", FnWrite),
+                write_sync: sym!(b"canWriteSync\0", FnWriteSync),
                 read_status: sym!(b"canReadStatus\0", FnReadStatus),
                 read_error_counters: sym!(b"canReadErrorCounters\0", FnReadErrorCounters),
                 _lib: lib,
@@ -500,15 +506,12 @@ fn canlib_err(status: i32) -> String {
         -8 => "not properly initialized",
         -9 => "out of handles",
         -10 => "invalid handle",
+        -13 => "transmit queue full",
         -19 => "operation not supported by hardware or firmware",
         -32 => "operation not implemented",
         _ => "unknown error",
     };
     format!("CANlib error {status} ({desc})")
-}
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
 fn kvaser_channel_name(lib: &CanLib, index: i32) -> Option<String> {
@@ -531,9 +534,35 @@ fn kvaser_channel_name(lib: &CanLib, index: i32) -> Option<String> {
 struct KvaserOsHandle {
     lib: Arc<CanLib>,
     handle: i32,
+    clock: Arc<Mutex<KvaserClock>>,
+    tracker: Arc<TxTracker>,
+    last_us: u64,
 }
 
-unsafe impl Send for KvaserOsHandle {}
+impl KvaserOsHandle {
+    fn stamp(&mut self, frame: &mut CanFrame, tick: Option<u32>, at: Instant) {
+        let us = self.clock.lock().unwrap().timestamp(tick, at, self.last_us);
+        if tick.is_some() { self.last_us = us; }
+        frame.set_timestamp_us(us);
+    }
+
+    fn read(&self, timeout_ms: u64) -> Result<CanlibMessage, i32> {
+        let mut msg = CanlibMessage { id: 0, data: [0; 64], dlc: 0, flags: 0, timestamp: 0 };
+        let status = unsafe {
+            (self.lib.read_wait)(self.handle, &mut msg.id, msg.data.as_mut_ptr(), &mut msg.dlc,
+                &mut msg.flags, &mut msg.timestamp, timeout_ms as c_ulong)
+        };
+        if status == CAN_OK { Ok(msg) } else { Err(status) }
+    }
+}
+
+struct CanlibMessage {
+    id: c_long,
+    data: [u8; 64],
+    dlc: u32,
+    flags: u32,
+    timestamp: c_ulong,
+}
 
 impl Drop for KvaserOsHandle {
     fn drop(&mut self) {
@@ -546,124 +575,189 @@ impl Drop for KvaserOsHandle {
 
 // ── TX handle ─────────────────────────────────────────────────────────────────
 
-pub(crate) struct KvaserTxHandle(KvaserOsHandle);
+pub(crate) struct KvaserTxHandle {
+    os: KvaserOsHandle,
+    confirmation: Option<TxConfirmation>,
+    last_write: Option<Instant>,
+}
 
-unsafe impl Send for KvaserTxHandle {}
+fn transmit_flags(frame: &CanFrame) -> u32 {
+    let mut flags = if frame.is_extended { CAN_MSG_EXT } else { 0 };
+    if frame.metadata.format == FrameFormat::Fd {
+        flags |= CAN_FD_MSG_FDF;
+        if frame.metadata.brs { flags |= CAN_FD_MSG_BRS; }
+    }
+    flags
+}
+
+fn acknowledge(tracker: &TxTracker, clock: &Mutex<KvaserClock>, ack: CanlibMessage, at: Instant) {
+    // A lost ACK could shift every subsequent identical write by one.
+    if ack.flags & CAN_MSGERR_OVERRUN != 0 {
+        tracker.fallback();
+        return;
+    }
+    let mask = CAN_MSG_TXACK | CAN_MSG_LOCAL_TXACK | CAN_MSG_TXRQ | CAN_MSG_TXNACK
+        | CAN_MSG_ERROR_FRAME | CAN_MSG_RTR | CAN_MSG_EXT | CAN_FD_MSG_FDF | CAN_FD_MSG_BRS;
+    if ack.flags & CAN_MSG_TXACK == 0 { return; }
+    tracker.confirm_with(None, at, |frame| {
+        ack.flags & mask == (transmit_flags(frame) | CAN_MSG_TXACK)
+            && ack.id == frame.can_id as c_long
+            && ack.data.get(..ack.dlc as usize) == Some(frame.data.as_slice())
+    }, || clock.lock().unwrap().timestamp(Some(ack.timestamp as u32), at, 0));
+}
+
+impl KvaserTxHandle {
+    fn pending(&self) -> bool {
+        self.os.tracker.clock.enabled() && !self.os.tracker.pending.lock().unwrap().is_empty()
+    }
+}
 
 impl TxHandle for KvaserTxHandle {
     fn send(&mut self, frame: &mut CanFrame) -> Result<(), String> {
-        let h = &self.0;
-        let mut flags = if frame.is_extended { CAN_MSG_EXT } else { 0 };
-        if frame.metadata.format == FrameFormat::Fd {
-            flags |= CAN_FD_MSG_FDF;
-            if frame.metadata.brs { flags |= CAN_FD_MSG_BRS; }
+        let h = &self.os;
+        let flags = transmit_flags(frame);
+        // During idle periods the TX handle also collects unrelated traffic.
+        // Never flush an outstanding ACK from a preceding write in a burst.
+        if h.tracker.clock.enabled() && !self.pending() {
+            unsafe { (h.lib.ioctl)(h.handle, CANIOCTL_FLUSH_RX_BUFFER, std::ptr::null_mut(), 0) };
         }
-        let s = unsafe {
-            (h.lib.write_wait)(h.handle, frame.can_id as c_long, frame.data.as_ptr(), frame.data.len() as u32, flags, 100)
+        let started = Instant::now();
+        let status = unsafe {
+            (h.lib.write)(h.handle, frame.can_id as c_long, frame.data.as_ptr(), frame.data.len() as u32, flags)
         };
-        if s < CAN_OK {
-            return Err(format!("canWriteWait failed: {}", canlib_err(s)));
+        if status < CAN_OK {
+            return Err(format!("canWrite failed: {}", canlib_err(status)));
         }
-        frame.timestamp_ms = Some(now_ms());
+        self.last_write = Some(Instant::now());
+        // Only this worker can consume the ACK, so register after acceptance.
+        self.confirmation = h.tracker.register(frame);
+        self.os.stamp(frame, None, started);
         Ok(())
     }
 
-    fn close(&mut self) {}
+    fn take_confirmation(&mut self) -> Option<TxConfirmation> {
+        self.confirmation.take()
+    }
+
+    fn poll_confirmations(&mut self) -> bool {
+        if !self.pending() { return false; }
+        // Bound work on a saturated bus. A zero timeout never waits for an ACK.
+        for _ in 0..256 {
+            match self.os.read(0) {
+                Ok(msg) => {
+                    let ack = msg.flags & (CAN_MSG_TXACK | CAN_MSGERR_OVERRUN) != 0;
+                    if ack {
+                        acknowledge(&self.os.tracker, &self.os.clock, msg, Instant::now());
+                        if !self.pending() { return false; }
+                    }
+                }
+                Err(CAN_ERR_NOMSG) => break,
+                Err(status) => {
+                    log::warn!("Kvaser TX acknowledgement read failed: {}", canlib_err(status));
+                    self.os.tracker.fallback();
+                    return false;
+                }
+            }
+        }
+        // A recording boundary can publish the estimate and drop the last
+        // waiter before its deadline. Don't poll a lost ACK forever when idle.
+        if self.pending() && self.last_write.is_some_and(|at| at.elapsed() >= TxConfirmation::TIMEOUT) {
+            self.os.tracker.fallback();
+        }
+        self.pending()
+    }
+
+    fn close(&mut self) {
+        // Only shutdown may wait for queued writes before canBusOff.
+        if self.last_write.is_some() && (self.pending() || !self.os.tracker.clock.enabled()) {
+            let status = unsafe { (self.os.lib.write_sync)(self.os.handle, 100) };
+            if status < CAN_OK {
+                log::warn!("Kvaser transmit queue did not drain before close: {}", canlib_err(status));
+            }
+            self.poll_confirmations();
+        }
+    }
 }
 
 // ── RX handle ─────────────────────────────────────────────────────────────────
 
-pub(crate) struct KvaserRxHandle(KvaserOsHandle, KvaserRxClock);
+pub(crate) struct KvaserRxHandle(KvaserOsHandle);
 
-struct TimestampAnchor {
-    hardware_ms: u64,
-    timestamp_ms: u64,
-    received_at: Instant,
+// Both handles use the same free-running CANlib timer. Never clamp a
+// delayed TX acknowledgement to the timestamp of a newer RX (or vice versa).
+struct KvaserClock {
+    host: HostClock,
+    tick: Option<u32>,
+    epoch_us: u64,
+    at: Instant,
+    stalled: bool,
 }
 
-#[derive(Default)]
-struct KvaserRxClock {
-    anchor: Option<TimestampAnchor>,
-    last_ms: u64,
-}
+impl KvaserClock {
+    fn new(host: HostClock) -> Self {
+        Self { host, tick: None, epoch_us: host.epoch_us, at: host.start, stalled: false }
+    }
 
-impl KvaserRxClock {
-    fn timestamp(&mut self, hardware_ms: u64, received_at: Instant, wall_now: impl FnOnce() -> u64) -> u64 {
-        let Some(anchor) = &self.anchor else {
-            self.last_ms = wall_now();
-            self.anchor = Some(TimestampAnchor { hardware_ms, timestamp_ms: self.last_ms, received_at });
-            return self.last_ms;
-        };
-        let since_anchor = received_at.saturating_duration_since(anchor.received_at);
-        let receipt_ms = anchor.timestamp_ms.saturating_add(since_anchor.as_millis() as u64);
-
-        if hardware_ms == anchor.hardware_ms {
-            // Frames in the same hardware tick share a timestamp. If the
-            // device stops ticking, use elapsed time at receipt instead.
-            if since_anchor >= Duration::from_millis(20) {
-                self.last_ms = self.last_ms.max(receipt_ms);
+    fn timestamp(&mut self, tick: Option<u32>, at: Instant, last_us: u64) -> u64 {
+        // Buffered reads move the device anchor relative to the host. Write
+        // estimates and fallback RX must always use the fixed host origin.
+        let Some(tick) = tick else { return self.host.timestamp_us(at) };
+        let elapsed = if at >= self.at { (at - self.at).as_micros() as i64 } else { -((self.at - at).as_micros() as i64) };
+        let estimate = self.epoch_us.saturating_add_signed(elapsed);
+        let mut timestamp = estimate;
+        if let Some(previous) = self.tick {
+            // CANlib's unsigned long is 32 bits on Windows. Select the wrap
+            // nearest the elapsed monotonic time, even after a long idle period.
+            let expected = previous.wrapping_add(elapsed as u32);
+            let error = tick.wrapping_sub(expected) as i32;
+            let device_us = estimate.saturating_add_signed(i64::from(error));
+            if device_us == self.epoch_us {
+                if elapsed >= 20_000 { self.stalled = true; }
+                return if self.stalled { estimate.max(last_us) } else { device_us };
             }
-        } else {
-            let timestamp_ms = if hardware_ms < anchor.hardware_ms || self.last_ms > anchor.timestamp_ms {
-                // Re-anchor when the hardware timer resets, wraps, or resumes.
-                self.last_ms.max(receipt_ms)
+            if !self.stalled && device_us >= last_us {
+                if device_us < self.epoch_us {
+                    return device_us; // Older event from the other handle.
+                }
+                timestamp = device_us;
             } else {
-                anchor.timestamp_ms.saturating_add(hardware_ms - anchor.hardware_ms)
-            };
-            self.last_ms = timestamp_ms;
-            self.anchor = Some(TimestampAnchor { hardware_ms, timestamp_ms, received_at });
+                // A backwards jump within one handle, or a stalled timer
+                // resuming, requires a new shared origin.
+                timestamp = estimate.max(last_us);
+            }
         }
-        self.last_ms
+        *self = Self { tick: Some(tick), epoch_us: timestamp, at, stalled: false, ..*self };
+        timestamp
     }
 }
 
-unsafe impl Send for KvaserRxHandle {}
-
 impl RxHandle for KvaserRxHandle {
     fn receive(&mut self, timeout_ms: u64) -> Result<Option<CanFrame>, String> {
-        let h = &self.0;
-        let mut id: c_long = 0;
-        let mut data = [0u8; 64];
-        let mut dlc: u32 = 0;
-        let mut flags: u32 = 0;
-        let mut timestamp: c_ulong = 0;
-        let s = unsafe {
-            (h.lib.read_wait)(h.handle, &mut id, data.as_mut_ptr(), &mut dlc, &mut flags, &mut timestamp, timeout_ms as c_ulong)
+        let h = &mut self.0;
+        let CanlibMessage { id, data, dlc, flags, timestamp } = match h.read(timeout_ms) {
+            Ok(message) => message,
+            Err(CAN_ERR_NOMSG) => return Ok(None),
+            Err(s) => return Err(format!("canReadWait failed: {}", canlib_err(s))),
         };
-        if s == CAN_ERR_NOMSG {
+        if flags & (CAN_MSG_RTR | CAN_MSG_TXACK | CAN_MSG_LOCAL_TXACK | CAN_MSG_TXRQ | CAN_MSG_TXNACK) != 0 {
             return Ok(None);
         }
-        if s < CAN_OK {
-            return Err(format!("canReadWait failed: {}", canlib_err(s)));
-        }
-        if flags & (CAN_MSG_RTR | CAN_MSG_TXACK | CAN_MSG_LOCAL_TXACK) != 0 {
-            return Ok(None);
-        }
-        let abs_ms = self.1.timestamp(timestamp as u64, Instant::now(), now_ms);
+        let at = Instant::now();
         let fd = flags & CAN_FD_MSG_FDF != 0;
         let len = (dlc as usize).min(if fd { 64 } else { 8 });
-        if flags & CAN_MSG_ERROR_FRAME != 0 {
-            // CANlib gives no per-frame error detail beyond the flag; counters
-            // and bus state come from poll_status.
-            return Ok(Some(CanFrame {
-                metadata: Default::default(),
-                can_id: 0,
-                is_extended: false,
-                data: data[..len].to_vec(),
-                timestamp_ms: Some(abs_ms),
-                error: Some("Bus error frame".to_string()),
-            }));
-        }
-        Ok(Some(CanFrame {
-            metadata: if fd {
+        let error = flags & CAN_MSG_ERROR_FRAME != 0;
+        let mut frame = CanFrame {
+            metadata: if fd && !error {
                 FrameMetadata::fd(flags & CAN_FD_MSG_BRS != 0, flags & CAN_FD_MSG_ESI != 0)
             } else { FrameMetadata::default() },
-            can_id: id as u32,
-            is_extended: (flags & CAN_MSG_EXT) != 0,
+            can_id: if error { 0 } else { id as u32 },
+            is_extended: !error && flags & CAN_MSG_EXT != 0,
             data: data[..len].to_vec(),
-            timestamp_ms: Some(abs_ms),
-            error: None,
-        }))
+            timestamp_ms: None,
+            error: error.then(|| "Bus error frame".to_string()),
+        };
+        h.stamp(&mut frame, h.tracker.clock.enabled().then_some(timestamp as u32), at);
+        Ok(Some(frame))
     }
 
     fn poll_status(&mut self) -> Option<BusStatus> {
@@ -766,23 +860,56 @@ impl CanBackend for KvaserBackend {
         calculated_options(settings, clock, self.lib.bus_param_limits(i32::from(index)).as_ref())
     }
 
-    fn open_channel(
-        &mut self,
-        index: u8,
-        settings: ChannelSettings,
-        _admin_password: Option<&str>,
-    ) -> Result<(Box<dyn TxHandle>, Box<dyn RxHandle>), CanOpenError> {
+    fn worker_openers(&self, index: u8, settings: ChannelSettings) -> Option<WorkerOpeners> {
+        let tracker = TxTracker::new(true, None);
+        let tx = Arc::new(KvaserChannel {
+            lib: self.lib.clone(), index, settings,
+            clock: Arc::new(Mutex::new(KvaserClock::new(tracker.clock.host))), tracker,
+        });
+        let rx = tx.clone();
+        Some((
+            Box::new(move || Ok(Box::new(KvaserTxHandle { os: tx.open(true)?, confirmation: None, last_write: None }))),
+            Box::new(move || Ok(Box::new(KvaserRxHandle(rx.open(false)?)))),
+        ))
+    }
+
+    fn reinitialize(&self) {
+        // canUnloadLibrary() resets CANlib's internal "already initialised" flag
+        // and device list. The subsequent canInitializeLibrary() then performs a
+        // true fresh enumeration and picks up hardware connected since the last
+        // call. This is the documented API path for hot-plug support within a
+        // running process; see Kvaser CANlib user guide, "Initialization" chapter.
+        // Must only be called when all channel handles are closed.
+        unsafe {
+            (self.lib.unload)();
+            (self.lib.init)();
+        }
+    }
+}
+
+struct KvaserChannel {
+    lib: Arc<CanLib>,
+    index: u8,
+    settings: ChannelSettings,
+    clock: Arc<Mutex<KvaserClock>>,
+    tracker: Arc<TxTracker>,
+}
+
+impl KvaserChannel {
+    fn open(&self, tx: bool) -> Result<KvaserOsHandle, CanOpenError> {
+        let settings = self.settings;
+        let index = self.index;
         let bitrate = settings.bitrate;
         let listen_only = settings.listen_only;
         let lib = &self.lib;
         let idx = i32::from(index);
         let fd = settings.mode == FrameFormat::Fd;
-        let clock = if settings.timing.is_auto() || settings.timing.calculated.is_some() {
+        let clock = if !tx || settings.timing.is_auto() || settings.timing.calculated.is_some() {
             None
         } else {
             lib.clock_hz(idx, fd).ok()
         };
-        let limits = (!settings.timing.is_auto()).then(|| lib.bus_param_limits(idx)).flatten();
+        let limits = (tx && !settings.timing.is_auto()).then(|| lib.bus_param_limits(idx)).flatten();
         let nominal_limits = limits.as_ref().and_then(|limits| limits.phase(false));
         let data_bitrate = fd.then(|| settings.data_bitrate()).transpose()?;
         let configure = |handle| -> Result<(), String> {
@@ -841,6 +968,14 @@ impl CanBackend for KvaserBackend {
             }
         };
 
+        // CANlib normally zeroes each handle's timer independently at bus-on.
+        // Keep the channel clock running and request microsecond ticks on both.
+        let set_option = |h, option, mut value: u32| {
+            unsafe { (lib.ioctl)(h, option, (&mut value as *mut u32).cast(), 4) == CAN_OK }
+        };
+        let configure_clock = |h| set_option(h, CANIOCTL_SET_BUSON_TIME_AUTO_RESET, 0)
+            && set_option(h, CANIOCTL_SET_TIMER_SCALE, 1);
+
         // Selects normal vs. silent transceiver mode. Must be called before canBusOn().
         let set_driver_mode = |h: i32| -> Result<(), CanOpenError> {
             let mode = if listen_only { CAN_DRIVER_SILENT } else { CAN_DRIVER_NORMAL };
@@ -853,73 +988,166 @@ impl CanBackend for KvaserBackend {
             Ok(())
         };
 
-        // TX handle: has init access and sets the bitrate.
-        let tx_raw = unsafe { (lib.open)(idx, open_flags | CAN_OPEN_REQUIRE_INIT_ACCESS) };
-        if tx_raw < 0 {
-            return Err(format!("Failed to open Kvaser channel {idx} (TX, {:?}): {}", settings.mode, canlib_err(tx_raw)).into());
+        let access = if tx { CAN_OPEN_REQUIRE_INIT_ACCESS } else { CAN_OPEN_NO_INIT_ACCESS };
+        let direction = if tx { "TX" } else { "RX" };
+        let handle = unsafe { (lib.open)(idx, open_flags | access) };
+        if handle < 0 {
+            return Err(format!("Failed to open Kvaser channel {idx} ({direction}, {:?}): {}", settings.mode, canlib_err(handle)).into());
         }
-        if let Err(error) = configure(tx_raw) {
-            unsafe { (lib.close)(tx_raw) };
-            return Err(error.into());
-        }
-        set_echo_off(tx_raw);
-        if let Err(error) = set_driver_mode(tx_raw) {
-            unsafe { (lib.close)(tx_raw) };
+        let start = || -> Result<(), CanOpenError> {
+            if tx { configure(handle)?; }
+            set_echo_off(handle);
+            if !(tx && listen_only) && self.tracker.clock.enabled()
+                && (!configure_clock(handle) || (tx && !set_option(handle, CANIOCTL_SET_TXACK, 1)))
+            {
+                log::warn!("Kvaser channel {idx} cannot share CANlib timestamps, using monotonic host timing for TX and RX");
+                self.tracker.fallback();
+            }
+            if tx { set_driver_mode(handle)?; }
+            let status = unsafe { (lib.bus_on)(handle) };
+            if status < CAN_OK {
+                return Err(format!("canBusOn ({direction}) failed: {}", canlib_err(status)).into());
+            }
+            Ok(())
+        };
+        if let Err(error) = start() {
+            unsafe { (lib.close)(handle) };
             return Err(error);
         }
-        let s = unsafe { (lib.bus_on)(tx_raw) };
-        if s < CAN_OK {
-            unsafe { (lib.close)(tx_raw) };
-            return Err(format!("canBusOn (TX) failed: {}", canlib_err(s)).into());
-        }
-
-        // RX handle: separate OS handle per CANlib threading requirements.
-        // canBusOn must be called once per handle even on the same physical channel.
-        let rx_raw = unsafe { (lib.open)(idx, open_flags | CAN_OPEN_NO_INIT_ACCESS) };
-        if rx_raw < 0 {
-            unsafe { (lib.bus_off)(tx_raw); (lib.close)(tx_raw) };
-            return Err(format!("Failed to open Kvaser channel {idx} (RX): {}", canlib_err(rx_raw)).into());
-        }
-        // The RX handle is the one that would receive the echo — see set_echo_off.
-        set_echo_off(rx_raw);
-        let s = unsafe { (lib.bus_on)(rx_raw) };
-        if s < CAN_OK {
-            unsafe { (lib.bus_off)(tx_raw); (lib.close)(tx_raw); (lib.close)(rx_raw) };
-            return Err(format!("canBusOn (RX) failed: {}", canlib_err(s)).into());
-        }
-
-        let lib = Arc::clone(lib);
-        Ok((
-            Box::new(KvaserTxHandle(KvaserOsHandle { lib: Arc::clone(&lib), handle: tx_raw })),
-            Box::new(KvaserRxHandle(KvaserOsHandle { lib, handle: rx_raw }, KvaserRxClock::default())),
-        ))
-    }
-
-    fn reinitialize(&self) {
-        // canUnloadLibrary() resets CANlib's internal "already initialised" flag
-        // and device list. The subsequent canInitializeLibrary() then performs a
-        // true fresh enumeration and picks up hardware connected since the last
-        // call. This is the documented API path for hot-plug support within a
-        // running process; see Kvaser CANlib user guide, "Initialization" chapter.
-        // Must only be called when all channel handles are closed.
-        unsafe {
-            (self.lib.unload)();
-            (self.lib.init)();
-        }
+        Ok(KvaserOsHandle {
+            lib: lib.clone(), handle, clock: self.clock.clone(), tracker: self.tracker.clone(), last_us: 0,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    fn test_clock() -> KvaserClock {
+        KvaserClock::new(HostClock { start: Instant::now(), epoch_us: 1_000_000 })
+    }
+
+    #[test]
+    fn only_a_matching_tx_ack_supplies_the_send_time() {
+        let frame = CanFrame {
+            metadata: FrameMetadata::fd(true, false), can_id: 0x123, is_extended: true,
+            data: vec![42; 12], timestamp_ms: None, error: None,
+        };
+        let flags = CAN_MSG_EXT | CAN_FD_MSG_FDF | CAN_FD_MSG_BRS;
+        let message = |id, extra, byte, timestamp| CanlibMessage {
+            id, flags: flags ^ extra, data: [byte; 64], dlc: 12, timestamp,
+        };
+        let tracker = TxTracker::new(true, None);
+        let clock = Mutex::new(test_clock());
+        let at = clock.lock().unwrap().at;
+        let first = tracker.register(&frame).unwrap();
+        let second = tracker.register(&frame).unwrap();
+        let other = tracker.register(&CanFrame { can_id: 0x125, ..frame.clone() }).unwrap();
+        for msg in [
+            message(0x123, 0, 42, 10),
+            message(0x123, CAN_MSG_LOCAL_TXACK, 42, 20),
+            message(0x123, CAN_MSG_TXACK | CAN_MSG_LOCAL_TXACK, 42, 21),
+            message(0x123, CAN_MSG_TXACK | CAN_MSG_TXNACK, 42, 22),
+            message(0x123, CAN_MSG_TXRQ, 42, 23),
+            message(0x124, CAN_MSG_TXACK, 42, 30),
+            message(0x123, CAN_MSG_TXACK | CAN_MSG_EXT, 42, 40),
+            message(0x123, CAN_MSG_TXACK, 13, 50),
+        ] {
+            acknowledge(&tracker, &clock, msg, at);
+        }
+        assert!(clock.lock().unwrap().tick.is_none());
+        let reply = clock.lock().unwrap().timestamp(Some(500), at, 0);
+        acknowledge(&tracker, &clock, message(0x125, CAN_MSG_TXACK, 42, 60), at);
+        acknowledge(&tracker, &clock, message(0x123, CAN_MSG_TXACK, 42, 100), at);
+        assert!(!second.resolve(&mut frame.clone(), false));
+        acknowledge(&tracker, &clock, message(0x123, CAN_MSG_TXACK, 42, 450), at);
+        for (confirmation, offset) in [(first, 400), (second, 50), (other, 440)] {
+            assert_eq!(confirmation.stamp.timestamp.get().copied(), Some(reply - offset));
+        }
+        assert!(tracker.pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn kvaser_lost_ack_does_not_shift_identical_transmits() {
+        for overrun in [false, true] {
+            let tracker = TxTracker::new(true, None);
+            let clock = Mutex::new(test_clock());
+            let at = clock.lock().unwrap().at;
+            let mut frame = CanFrame {
+                metadata: Default::default(), can_id: 0x123, is_extended: false,
+                data: vec![42], timestamp_ms: Some(999), error: None,
+            };
+            let ack = |flags| CanlibMessage { id: 0x123, flags, data: [42; 64], dlc: 1, timestamp: 55 };
+            let first = tracker.register(&frame).unwrap();
+            let second = tracker.register(&frame).unwrap();
+            if overrun { acknowledge(&tracker, &clock, ack(CAN_MSGERR_OVERRUN | CAN_MSG_TXACK), at); }
+            assert!(first.resolve(&mut frame, !overrun));
+            acknowledge(&tracker, &clock, ack(CAN_MSG_TXACK), at);
+            assert!(second.resolve(&mut frame, false));
+            assert_eq!(frame.timestamp_ms, Some(999));
+            assert!(tracker.register(&frame).is_none());
+            assert!(clock.lock().unwrap().tick.is_none());
+        }
+    }
+
+    #[test]
+    fn late_tx_ack_keeps_its_device_time_before_the_reply() {
+        let mut clock = test_clock();
+        let started = clock.at;
+        let reply = clock.timestamp(Some(150_000), started, 0);
+        let request = clock.timestamp(Some(149_330), started + Duration::from_millis(5), 0);
+        assert_eq!(request, reply - 670);
+        assert_eq!(clock.timestamp(Some(150_100), started + Duration::from_millis(6), reply), reply + 100);
+    }
+
+    #[test]
+    fn shared_timer_wraps_across_handles_and_long_idle_periods() {
+        let mut clock = test_clock();
+        let started = clock.at;
+        let request = clock.timestamp(Some(u32::MAX - 99), started, 0);
+        let reply = clock.timestamp(Some(200), started + Duration::from_millis(1), 0);
+        assert_eq!(reply, request + 300);
+        let idle = 2 * (1u64 << 32) + 10;
+        assert_eq!(clock.timestamp(Some(210), started + Duration::from_micros(idle), request), reply + idle);
+    }
+
+    #[test]
+    fn buffered_rx_does_not_move_unconfirmed_writes_backwards() {
+        let mut clock = test_clock();
+        let start = clock.at;
+        let first = clock.timestamp(Some(1000), start, 0);
+        let write = clock.timestamp(None, start + Duration::from_millis(10), 0);
+        // The adapter queued this frame 1 ms after the first but delivered it 10 ms late.
+        let rx = clock.timestamp(Some(2000), start + Duration::from_millis(11), first);
+        assert_eq!(rx, first + 1000);
+        let next_write = clock.timestamp(None, start + Duration::from_millis(12), 0);
+        assert_eq!(next_write, write + 2000);
+    }
+
+    #[test]
+    fn missing_ack_estimates_send_start_on_the_same_timeline() {
+        let mut clock = test_clock();
+        let started = clock.at;
+        let reply = clock.timestamp(Some(4500), started + Duration::from_millis(2), 0);
+        assert_eq!(clock.timestamp(None, started, 0), reply - 2000);
+        assert_eq!(clock.timestamp(Some(5000), started + Duration::from_millis(4), reply), reply + 500);
+    }
+
+    fn rx_timestamps() -> impl FnMut(u32, u64) -> u64 {
+        let mut clock = test_clock();
+        let started = clock.at;
+        let mut last_us = 0;
+        move |hardware_ms, elapsed_ms| {
+            last_us = clock.timestamp(Some(hardware_ms * 1000), started + Duration::from_millis(elapsed_ms), last_us);
+            last_us / 1000
+        }
+    }
 
     #[test]
     fn stalled_rx_clock_uses_receipt_time_and_resumes_hardware_timing() {
-        let mut clock = KvaserRxClock::default();
-        let started = Instant::now();
-        let mut timestamp = |hardware_ms, elapsed_ms| {
-            clock.timestamp(hardware_ms, started + Duration::from_millis(elapsed_ms), || 1000)
-        };
+        let mut timestamp = rx_timestamps();
         assert_eq!(timestamp(150, 0), 1000);
         assert_eq!(timestamp(150, 1), 1000);
         assert_eq!(timestamp(150, 40), 1040);
@@ -930,11 +1158,7 @@ mod tests {
 
     #[test]
     fn rx_clock_reanchors_after_the_device_timer_moves_backward() {
-        let mut clock = KvaserRxClock::default();
-        let started = Instant::now();
-        let mut timestamp = |hardware_ms, elapsed_ms| {
-            clock.timestamp(hardware_ms, started + Duration::from_millis(elapsed_ms), || 1000)
-        };
+        let mut timestamp = rx_timestamps();
         assert_eq!(timestamp(10_000, 0), 1000);
         assert_eq!(timestamp(10_010, 10), 1010);
         assert_eq!(timestamp(1, 15), 1015);

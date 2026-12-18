@@ -31,6 +31,7 @@ type Message = {
 type Snapshot = { targets: Target[]; history: Message[]; reads: ReadResult[] };
 type SnapshotUpdate = Snapshot & { history_pairings: [number, Message["pairing"]][]; settled_read_ids: number[] };
 export type SourceFrame = {
+    timestamp_sub_ms_us?: number;
     sequence: number; timestamp_ms: number; direction: string; can_id: number; is_extended: boolean; format: LinkFormat; data: number[];
 };
 type SavedTarget = Omit<TargetConfig, "channel"> & { channel: string };
@@ -77,10 +78,11 @@ const hex = (n: number, width = 2) => n.toString(16).toUpperCase().padStart(widt
 const bytes = (data: number[]) => data.map(n => hex(n)).join(" ");
 const idLabel = (endpoint: Endpoint) => `0x${hex(endpoint.id, endpoint.extended ? 8 : 3)} · ${endpoint.extended ? 29 : 11}-bit`;
 const formatLabel = (format: LinkFormat) => format === "fd" ? "CAN FD" : "Classical CAN";
-const dateLabel = (ms: number) => {
+const dateLabel = (ms: number, subMsUs?: number) => {
     const date = new Date(ms);
     const time = date.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
-    return `${time}.${String(date.getMilliseconds()).padStart(3, "0")}`;
+    const fraction = subMsUs == null ? "" : String(subMsUs).padStart(3, "0");
+    return `${time}.${String(date.getMilliseconds()).padStart(3, "0")}${fraction}`;
 };
 
 function describeBits(mask: number) {
@@ -375,7 +377,7 @@ export async function setupDiagnostics(
                 const row = rows.insertRow();
                 row.dataset.sequence = String(frame.sequence);
                 cell(row, String(frame.sequence));
-                cell(row, dateLabel(frame.timestamp_ms));
+                cell(row, dateLabel(frame.timestamp_ms, frame.timestamp_sub_ms_us ?? 0));
                 cell(row, frame.direction.toUpperCase());
                 cell(row, idLabel({ id: frame.can_id, extended: frame.is_extended }));
                 cell(row, frame.data.length > 8 && frame.format === "classical" ? "J1939 TP" : formatLabel(frame.format));

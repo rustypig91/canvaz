@@ -100,6 +100,7 @@ interface FrameSignal {
 
 interface FrameInfo {
     sequence: number;
+    timestamp_sub_ms_us?: number;
     format?: FrameFormat;
     brs?: boolean;
     esi?: boolean;
@@ -125,6 +126,9 @@ interface FrameInfo {
 
 interface CanFrameEvent {
     sequence: number;
+    timestamp_sub_ms_us?: number;
+    sample_timestamp_ms?: number;
+    sample_sub_ms_us?: number;
     format?: FrameFormat;
     brs?: boolean;
     esi?: boolean;
@@ -308,6 +312,7 @@ function updatePlotTheme(chart: Chart, colorIndices: readonly number[]) {
 interface SignalSample {
     sequence: number;
     timestamp_ms: number;
+    timestamp_sub_ms_us?: number;
     value: number;
 }
 
@@ -1270,7 +1275,7 @@ function appendPlotPoint(samples: PlotSamples, sequence: number, x: number, y: n
         return true;
     }
     // RX and TX timestamps can arrive out of order. Keep the chart sorted
-    // and use the capture sequence to distinguish samples in the same millisecond.
+    // and use the capture sequence to distinguish samples with identical timestamps.
     let start = 0;
     let end = data.length;
     while (start < end) {
@@ -1291,7 +1296,7 @@ function mergePlotHistory(samples: PlotSamples, history: SignalSample[], capture
         if (sample.sequence < firstSequence || liveSequences.has(sample.sequence)) continue;
         points.push({
             sequence: sample.sequence,
-            x: (sample.timestamp_ms - captureStart) / 1000,
+            x: ((sample.timestamp_ms - captureStart) * 1000 + (sample.timestamp_sub_ms_us ?? 0)) / 1_000_000,
             y: sample.value,
         });
     }
@@ -3065,7 +3070,7 @@ function setupViewInteractions(doc: Document) {
     doc.addEventListener("click", () => { if (ctxMenu) { ctxMenu.remove(); ctxMenu = null; } });
     doc.addEventListener("keydown", (e) => { if (e.key === "Escape" && ctxMenu) { ctxMenu.remove(); ctxMenu = null; } });
     const textFields = "textarea, input:not([type]), input:is([type=text], [type=search], [type=number], [type=password], [type=email], [type=tel], [type=url])";
-    const tabStops = `${textFields}, .sim-group, #j1939-footer-action,
+    const tabStops = `${textFields}, .sim-group, #j1939-footer-action, .range-filter-menu select,
         #btn-enable-trace-filters, #btn-disable-trace-filters, #btn-clear-filters, .trace-filter-chip > button, #trace-empty-action`;
     const nonTextStops = `:is(a[href], area[href], button, select, summary, input, iframe, audio[controls], video[controls], [contenteditable]:not([contenteditable=false]), [tabindex]):not(:is(${tabStops}))`;
     const removeTabStop = (element: Element) => {
@@ -3249,7 +3254,7 @@ function showFilterMenu(
 
 function showRangeFilterMenu(
     x: number, y: number,
-    label: string,
+    column: "dlc" | "cycle",
     initMin: number | null, initMax: number | null,
     onChange: (min: number | null, max: number | null) => void,
 ) {
@@ -3258,6 +3263,7 @@ function showRangeFilterMenu(
     menu.className = "ctx-menu range-filter-menu";
     menu.addEventListener("click", ev => ev.stopPropagation());
 
+    const label = TRACE_COL_DEFS.find(def => def.key === column)!.label;
     const state = { min: initMin, max: initMax };
 
     const title = document.createElement("div");
@@ -3273,6 +3279,7 @@ function showRangeFilterMenu(
         lbl.textContent = key === "min" ? "Min:" : "Max:";
         const inp = document.createElement("input");
         inp.type = "number"; inp.min = "0";
+        if (column === "cycle") inp.step = "0.001";
         inp.setAttribute("aria-label", `${label} ${key === "min" ? "minimum" : "maximum"}`);
         inp.className = "control range-filter-inp";
         inp.placeholder = "—";
@@ -3283,6 +3290,30 @@ function showRangeFilterMenu(
             onChange(state.min, state.max);
         });
         row.append(lbl, inp);
+        menu.appendChild(row);
+    }
+
+    if (column === "cycle") {
+        const row = document.createElement("label");
+        row.className = "range-filter-row";
+        row.textContent = "Display precision";
+        const precision = document.createElement("select");
+        precision.className = "control range-filter-inp";
+        precision.title = "Changes the Cycle column only. Filtering and sorting use the full measured interval.";
+        for (const [digits, step] of ["1", "0.1", "0.01", "0.001"].entries()) {
+            precision.add(new Option(`${step} ms`, String(digits)));
+        }
+        precision.value = String(preferences.traceCycleDecimals ?? 1);
+        precision.addEventListener("change", () => {
+            preferences.traceCycleDecimals = Number(precision.value);
+            void savePreferences();
+            // Refresh mounted rows in place, including a paused or detached Trace.
+            for (const value of viewElements<HTMLElement>("#trace-tbody .td-cycle")) {
+                const raw = value.closest("tr")!.dataset.cycle;
+                value.textContent = fmtCycleMs(raw ? Number(raw) : null);
+            }
+        });
+        row.appendChild(precision);
         menu.appendChild(row);
     }
 
@@ -5715,6 +5746,7 @@ type Theme = "light" | "dark" | "system";
 
 interface Preferences {
     theme?: Theme;
+    traceCycleDecimals?: number;
     sidebarWidth?: number;
     quickSendExpanded?: boolean;
     interfaceZoomPercent?: number;
@@ -5736,6 +5768,7 @@ async function loadPreferences() {
         const raw = await invoke<string>("read_text_file", { path: preferencesPath });
         const saved = JSON.parse(raw);
         if (saved && typeof saved === "object" && !Array.isArray(saved)) preferences = saved;
+        if (![0, 1, 2, 3].includes(preferences.traceCycleDecimals ?? 0)) delete preferences.traceCycleDecimals;
     } catch {
         // No saved preferences yet — keep defaults.
     }
@@ -6430,7 +6463,7 @@ let traceHeaderEls: HTMLTableCellElement[] = [];
 
 interface TraceColDef { key: string; label: string; defaultWidth: number; }
 const TRACE_COL_DEFS: TraceColDef[] = [
-    { key: "ts", label: "Timestamp", defaultWidth: 100 },
+    { key: "ts", label: "Timestamp", defaultWidth: 124 },
     { key: "dir", label: "Dir", defaultWidth: 56 },
     { key: "channel", label: "Channel", defaultWidth: 80 },
     { key: "canId", label: "CAN ID", defaultWidth: 90 },
@@ -6444,6 +6477,25 @@ const TRACE_COL_DEFS: TraceColDef[] = [
     { key: "data", label: "Data", defaultWidth: 220 },
     { key: "cycle", label: "Cycle (ms)", defaultWidth: 90 },
 ];
+
+function traceHeaderTooltip(key: string): string {
+    switch (key) {
+        case "ts": return "Time when the frame was captured.";
+        case "dir": return "Whether the frame was received or transmitted.";
+        case "channel": return "CAN channel that captured or sent the frame.";
+        case "canId": return "CAN identifier (11-bit or 29-bit).";
+        case "pgn": return "J1939 Parameter Group Number.";
+        case "prio": return "J1939 message priority.";
+        case "sa": return "J1939 source address.";
+        case "da": return "J1939 destination address.";
+        case "msg": return "DBC message name decoded from the CAN identifier.";
+        case "format": return "CAN 2.0 or CAN FD frame format.";
+        case "dlc": return "Data length code: number of payload bytes.";
+        case "data": return "Raw payload bytes carried by the frame.";
+        case "cycle": return "Time since the previous frame with the same identifier, in milliseconds.";
+        default: return "";
+    }
+}
 // Columns that only carry data on J1939 channels; they exist in the table
 // (order, widths, hidden state all persist) but are only rendered while at
 // least one configured channel uses the J1939 protocol.
@@ -6538,13 +6590,17 @@ function fmtData(data: number[]): string {
 }
 
 function fmtElapsed(ts: number): string {
-    const elapsed = Math.max(0, ts - appStartTime);
-    const h = Math.floor(elapsed / 3600000);
-    const m = Math.floor((elapsed % 3600000) / 60000);
-    const s = Math.floor((elapsed % 60000) / 1000);
-    const ms = elapsed % 1000;
-    const hPart = h > 0 ? `${h}:` : "";
-    return `${hPart}${m.toString().padStart(2, "0")}:${s.toString().padStart(2, "0")}.${ms.toString().padStart(3, "0")}`;
+    // Round after subtracting the epoch so fractional milliseconds render
+    // as the original microseconds, without floating-point noise.
+    // Socketcand can deliver frames during the handshake, before capture starts.
+    const offsetUs = Math.round((ts - appStartTime) * 1000);
+    const us = Math.abs(offsetUs);
+    const seconds = Math.floor(us / 1_000_000);
+    const h = String(Math.floor(seconds / 3600)).padStart(2, "0");
+    const m = String(Math.floor(seconds / 60) % 60).padStart(2, "0");
+    const s = String(seconds % 60).padStart(2, "0");
+    const fraction = String(us % 1_000_000).padStart(6, "0");
+    return `${offsetUs < 0 ? "-" : ""}${h}:${m}:${s}.${fraction}`;
 }
 
 function parseByte(s: string): number | null {
@@ -6709,7 +6765,7 @@ function applyTraceFilter({ save = true, preserveScroll = false } = {}) {
 type TraceSortKey = number | string | number[];
 function traceRowSortKey(tr: HTMLTableRowElement, col: Exclude<TraceSortCol, null>): TraceSortKey {
     switch (col) {
-        case "ts": return parseInt(tr.dataset.ts ?? "0");
+        case "ts": return Number(tr.dataset.ts ?? "0");
         case "dir": return tr.dataset.dir ?? "";
         case "channel": return channelName(parseInt(tr.dataset.channelHandle ?? "0"));
         case "canId": return parseInt(tr.dataset.canid ?? "0");
@@ -6803,6 +6859,16 @@ function updateTraceDataCell(cell: HTMLTableCellElement, data: number[]) {
     }
 }
 
+function fmtCycleMs(ms: number | null): string {
+    if (ms == null) return "—";
+    const digits = preferences.traceCycleDecimals ?? 1;
+    if (digits === 0) return String(Math.round(ms));
+    // Round from integer microseconds so decimal ties such as 1.005 round up.
+    const us = Math.round(ms * 1000);
+    const rounded = Math.round(us / 10 ** (3 - digits)) / 10 ** digits;
+    return rounded.toFixed(digits);
+}
+
 function buildTraceCellHtml(key: string, entry: Omit<TraceEntry, "sequence">): string {
     const dirClass = entry.direction === "tx" ? "dir-tx" : entry.direction === "err" ? "dir-err" : "dir-rx";
     const j = entry.j1939;
@@ -6824,7 +6890,7 @@ function buildTraceCellHtml(key: string, entry: Omit<TraceEntry, "sequence">): s
         }
         case "dlc": return `<td data-col="dlc">${entry.dlc}</td>`;
         case "data": return `<td data-col="data" class="td-data">${escapeHtml(fmtData(entry.data))}</td>`;
-        case "cycle": return `<td data-col="cycle" class="td-cycle">${entry.cycleTimeMs != null ? entry.cycleTimeMs.toFixed(1) : "—"}</td>`;
+        case "cycle": return `<td data-col="cycle"><span class="td-cycle">${fmtCycleMs(entry.cycleTimeMs)}</span></td>`;
         default: return `<td data-col="${key}"></td>`;
     }
 }
@@ -6841,7 +6907,7 @@ function entryFromRow(tr: HTMLTableRowElement): Omit<TraceEntry, "sequence"> {
         esi: tr.dataset.esi === "1",
         dbcMessage: decoded?.dbcMessage ?? null,
         dbcRevision: decoded?.dbcRevision,
-        timestampMs: parseInt(tr.dataset.ts ?? "0"),
+        timestampMs: Number(tr.dataset.ts ?? "0"),
         direction: (tr.dataset.dir as "rx" | "tx" | "err") ?? "rx",
         messageName: tr.dataset.msg || null,
         dlc: parseInt(tr.dataset.dlc ?? "0"),
@@ -6938,7 +7004,7 @@ function updateTraceRowEl(tr: HTMLTableRowElement, entry: TraceEntry) {
     }
     const dlcCell = gc("dlc"); if (dlcCell) dlcCell.textContent = String(entry.dlc);
     const dataCell = gc("data"); if (dataCell) updateTraceDataCell(dataCell, entry.data);
-    const cycleCell = gc("cycle"); if (cycleCell) cycleCell.textContent = entry.cycleTimeMs != null ? entry.cycleTimeMs.toFixed(1) : "—";
+    const cycle = tr.querySelector(".td-cycle"); if (cycle) cycle.textContent = fmtCycleMs(entry.cycleTimeMs);
     // The CAN ID and its transport badge are part of the overwrite key.
     if (messageChanged) {
         const msgCell = gc("msg");
@@ -7060,7 +7126,9 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
         // pause state (frozen charts display a snapshot, data keeps flowing).
         if (msg && ev.signals.length > 0) {
             const keys = sigKeysFor(ev.channel_handle, msg, ev.dbc_revision);
-            const x = (ev.timestamp_ms - appStartTime) / 1000;
+            const ms = ev.sample_timestamp_ms ?? ev.timestamp_ms;
+            const fraction = ev.sample_timestamp_ms == null ? ev.timestamp_sub_ms_us : ev.sample_sub_ms_us;
+            const x = ((ms - appStartTime) * 1000 + (fraction ?? 0)) / 1_000_000;
             const n = Math.min(keys.length, ev.signals.length >>> 1);
             for (let i = 0; i < n; i++) {
                 const value = ev.signals[2 * i];
@@ -7100,7 +7168,7 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
             dlc: ev.dlc,
             data: ev.data,
             messageName,
-            timestampMs: ev.timestamp_ms,
+            timestampMs: ev.timestamp_ms + (ev.timestamp_sub_ms_us ?? 0) / 1000,
             cycleTimeMs: ev.cycle_time_ms,
             direction: ev.direction ?? "rx",
             j1939: ev.j1939 ?? null,
@@ -7574,7 +7642,7 @@ async function loadTraceFrames() {
             dlc: f.dlc,
             data: f.data,
             messageName: f.message_name,
-            timestampMs: f.timestamp_ms,
+            timestampMs: f.timestamp_ms + (f.timestamp_sub_ms_us ?? 0) / 1000,
             cycleTimeMs: f.cycle_time_ms,
             direction: f.direction,
             j1939: f.j1939 ?? null,
@@ -7912,7 +7980,7 @@ function setupTraceHeaders() {
             th.appendChild(handle);
         }
 
-        th.title = "Click to sort ascending, click again for descending, then click a third time to restore arrival order.";
+        th.title = traceHeaderTooltip(key);
         th.addEventListener("click", () => {
             if (traceSortCol !== key) {
                 traceSortCol = key as TraceSortCol;
@@ -8213,14 +8281,14 @@ function setupTraceHeaders() {
         } else if (key === "dlc") {
             onFilterOpen((e) => {
                 e.preventDefault();
-                showRangeFilterMenu(e.clientX, e.clientY, "Bytes", traceFilterDlcMin, traceFilterDlcMax, (mn, mx) => {
+                showRangeFilterMenu(e.clientX, e.clientY, "dlc", traceFilterDlcMin, traceFilterDlcMax, (mn, mx) => {
                     traceFilterDlcMin = mn; traceFilterDlcMax = mx; applyTraceFilter();
                 });
             });
         } else if (key === "cycle") {
             onFilterOpen((e) => {
                 e.preventDefault();
-                showRangeFilterMenu(e.clientX, e.clientY, "Cycle (ms)", traceFilterCycleMin, traceFilterCycleMax, (mn, mx) => {
+                showRangeFilterMenu(e.clientX, e.clientY, "cycle", traceFilterCycleMin, traceFilterCycleMax, (mn, mx) => {
                     traceFilterCycleMin = mn; traceFilterCycleMax = mx; applyTraceFilter();
                 });
             });

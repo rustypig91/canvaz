@@ -1505,7 +1505,8 @@ body.col-resizing { cursor: col-resize !important; user-select: none; }
 }
 .td-canid { font-family: monospace; font-size: 11px; color: var(--text-strong); }
 .td-data  { font-family: monospace; font-size: 11px; letter-spacing: 0.05em; color: var(--text-muted); }
-.td-cycle { font-family: monospace; font-size: 11px; }
+/* Align decimals near the header even when Cycle fills the remaining table width. */
+.td-cycle { display: inline-block; min-width: 9ch; font-family: monospace; font-size: 11px; text-align: right; }
 .td-ts    { font-family: monospace; font-size: 11px; color: var(--text-muted); }
 
 .dir-badge {

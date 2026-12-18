@@ -50,7 +50,7 @@ fn demo_channel(dbc: ParsedDbc, start_ms: u64) -> ChannelData {
                 format: FrameFormat::Classical,
                 direction,
                 reassembled: false,
-            }, timestamp_ms);
+            }, timestamp_ms * 1000);
             channel.frames.push_back(StoredFrame {
                 sequence: channel.frames.len() as u64 + 1,
                 captured_at: captured_from + Duration::from_millis(tick * 100),

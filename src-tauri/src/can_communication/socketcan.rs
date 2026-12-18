@@ -1,13 +1,20 @@
-use std::io::Write as _;
+use std::io::{IoSliceMut, Write as _};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use socketcan::frame::FdFlags;
+use nix::libc;
+#[cfg(test)]
+use nix::poll::{poll, PollFd, PollFlags};
+use nix::sys::socket::{recvmsg, ControlMessageOwned, MsgFlags};
+use nix::sys::time::TimeSpec;
 use socketcan::embedded_can::{ExtendedId, Id, StandardId};
+use socketcan::frame::FdFlags;
 use socketcan::nl::InterfaceCanParams;
+use socketcan::{SOF_TIMESTAMPING_OPT_CMSG, SOF_TIMESTAMPING_RAW_HARDWARE, SOF_TIMESTAMPING_RX_HARDWARE, SOF_TIMESTAMPING_TX_HARDWARE};
 use socketcan::{CanAnyFrame, CanDataFrame, CanError, CanFdFrame, CanFdSocket, CanInterface, CanSocket, EmbeddedFrame, Frame, Socket, SocketOptions};
 
-use super::{rank_timing_options, timing_candidates, BitTiming, BusState, BusStatus, CalculatedTiming, CanBackend, CanFrame, CanOpenError, ChannelCapabilities, ChannelSettings, FrameFormat, FrameMetadata, PhaseTiming, RankedTiming, RxHandle, TimingLimits, TxHandle};
+use super::{rank_timing_options, timing_candidates, BitTiming, BusState, BusStatus, CalculatedTiming, CanBackend, CanFrame, CanOpenError, ChannelCapabilities, ChannelSettings, FrameFormat, FrameMetadata, TxConfirmation, TxRecords, TxTracker, PhaseTiming, RankedTiming, RxHandle, TimingLimits, TxHandle};
 
 const CAN_FD_MTU: u32 = 72;
 
@@ -17,10 +24,25 @@ enum SocketCanSocket {
 }
 
 impl SocketCanSocket {
-    fn read_frame(&self) -> std::io::Result<CanAnyFrame> {
+    fn read_frame(&self) -> std::io::Result<(CanAnyFrame, Option<u64>)> {
+        let (frame, stamps) = match self {
+            Self::Classical(socket) => socket.read_frame_with_timestamps().map(|(frame, ts)| (frame.into(), ts)),
+            Self::Fd(socket) => socket.read_frame_with_timestamps(),
+        }?;
+        Ok((frame, stamps.hw.map(|ts| ts.as_micros() as u64)))
+    }
+
+    fn set_timestamping(&self, flags: u32) -> std::io::Result<()> {
         match self {
-            Self::Classical(socket) => socket.read_frame().map(Into::into),
-            Self::Fd(socket) => socket.read_frame(),
+            Self::Classical(socket) => socket.set_timestamping(flags),
+            Self::Fd(socket) => socket.set_timestamping(flags),
+        }
+    }
+
+    fn fd(&self) -> BorrowedFd<'_> {
+        match self {
+            Self::Classical(socket) => socket.as_fd(),
+            Self::Fd(socket) => socket.as_fd(),
         }
     }
 
@@ -31,6 +53,78 @@ impl SocketCanSocket {
             _ => Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "SocketCAN channel requires Classical CAN data frames")),
         }
     }
+}
+
+// Linux returns the original CAN packet with a TX timestamp on the socket's
+// error queue. Ignore padding, the kernel's FDF bit and the controller's ESI.
+fn matches_tx(packet: &[u8], frame: &CanFrame) -> bool {
+    let fd = frame.metadata.format == FrameFormat::Fd;
+    let id = frame.can_id | if frame.is_extended { socketcan::frame::CAN_EFF_FLAG } else { 0 };
+    packet.len() == (if fd { CAN_FD_MTU as usize } else { 16 })
+        && packet[..4] == id.to_ne_bytes()
+        && usize::from(packet[4]) == frame.data.len()
+        && (!fd || (packet[5] & FdFlags::BRS.bits() != 0) == frame.metadata.brs)
+        && packet.get(8..8 + frame.data.len()) == Some(frame.data.as_slice())
+}
+
+impl TxRecords for SocketCanSocket {
+    fn drain(&self, tracker: &TxTracker) {
+        let mut packet = [0; CAN_FD_MTU as usize];
+        // Never block a capture callback or touch the normal RX queue.
+        for _ in 0..super::MAX_TX_CONFIRMATIONS {
+            let Some((bytes, raw, id)) = read_tx_record(self.fd(), &mut packet) else { break };
+            let Some(us) = hardware_us(raw) else {
+                tracker.fallback();
+                break;
+            };
+            tracker.confirm(Some(id), |sent| matches_tx(&packet[..bytes], sent), us, Instant::now());
+        }
+    }
+
+    fn disable(&self) {
+        let _ = self.set_timestamping(0);
+    }
+}
+
+// nix exposes SCM_CAN_RAW_ERRQUEUE as an opaque unknown message. Walk the
+// aligned Linux control headers to read sock_extended_err.ee_data safely.
+fn tx_record_id(mut control: &[u8]) -> Option<u32> {
+    const SCM_CAN_RAW_ERRQUEUE: i32 = 1;
+    let header = size_of::<libc::cmsghdr>();
+    let word = size_of::<usize>();
+    while control.len() >= header {
+        let len = usize::from_ne_bytes(control[..word].try_into().ok()?);
+        let data = control.get(header..len)?;
+        let level = i32::from_ne_bytes(control[word..word + 4].try_into().ok()?);
+        let kind = i32::from_ne_bytes(control[word + 4..word + 8].try_into().ok()?);
+        if level == socketcan::socket::SOL_CAN_RAW && kind == SCM_CAN_RAW_ERRQUEUE {
+            if *data.get(std::mem::offset_of!(libc::sock_extended_err, ee_origin))? != libc::SO_EE_ORIGIN_TIMESTAMPING {
+                return None;
+            }
+            let offset = std::mem::offset_of!(libc::sock_extended_err, ee_data);
+            return Some(u32::from_ne_bytes(data.get(offset..offset + 4)?.try_into().ok()?));
+        }
+        control = control.get(len.next_multiple_of(word)..)?;
+    }
+    None
+}
+
+fn read_tx_record(fd: BorrowedFd<'_>, packet: &mut [u8]) -> Option<(usize, TimeSpec, u32)> {
+    let mut control = vec![0; 128];
+    let mut iov = [IoSliceMut::new(packet)];
+    let msg = recvmsg::<()>(fd.as_raw_fd(), &mut iov, Some(&mut control),
+        MsgFlags::MSG_ERRQUEUE | MsgFlags::MSG_DONTWAIT).ok()?;
+    let bytes = msg.bytes;
+    let raw = msg.cmsgs().ok()?.find_map(|cmsg| match cmsg {
+        ControlMessageOwned::ScmTimestampsns(ts) => Some(ts.hw_raw),
+        _ => None,
+    })?;
+    Some((bytes, raw, tx_record_id(&control)?))
+}
+
+fn hardware_us(raw: TimeSpec) -> Option<u64> {
+    let time = Duration::new(raw.tv_sec().try_into().ok()?, raw.tv_nsec().try_into().ok()?);
+    (!time.is_zero()).then_some(time.as_micros() as u64)
 }
 
 // Error-frame class bits in the error frame's CAN id (linux/can/error.h).
@@ -50,6 +144,7 @@ const CAN_ERR_CRTL_ACTIVE: u8 = 0x40;
 
 pub(crate) struct SocketCanRxHandle {
     socket: Arc<SocketCanSocket>,
+    timing: Arc<TxTracker>,
     configured_timeout_ms: u64,
     /// Latest controller state gleaned from kernel error frames. SocketCAN has
     /// no polling API for this on a plain RAW socket, so the state is only as
@@ -68,41 +163,54 @@ impl RxHandle for SocketCanRxHandle {
             }.map_err(|e| format!("set_read_timeout failed: {e}"))?;
             self.configured_timeout_ms = timeout_ms;
         }
-        match self.socket.read_frame() {
-            Ok(CanAnyFrame::Normal(df)) => Ok(Some(CanFrame {
+        let received = self.socket.read_frame();
+        let at = Instant::now();
+        let (received, hw_us) = match received {
+            Ok(pair) => pair,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
+        let mut frame = match received {
+            CanAnyFrame::Normal(df) => CanFrame {
                 metadata: Default::default(),
                 can_id: df.raw_id(),
                 is_extended: df.is_extended(),
                 data: df.data().to_vec(),
                 timestamp_ms: None,
                 error: None,
-            })),
-            Ok(CanAnyFrame::Fd(fd)) => Ok(Some(CanFrame {
+            },
+            CanAnyFrame::Fd(fd) => CanFrame {
                 metadata: FrameMetadata::fd(fd.is_brs(), fd.is_esi()),
                 can_id: fd.raw_id(),
                 is_extended: fd.is_extended(),
                 data: fd.data().to_vec(),
                 timestamp_ms: None,
                 error: None,
-            })),
-            Ok(CanAnyFrame::Error(ef)) => {
+            },
+            CanAnyFrame::Error(ef) => {
                 let bits = ef.error_bits();
                 let data = ef.data().to_vec();
                 self.update_status(bits, &data);
                 let desc = format!("{}", CanError::from(ef));
-                Ok(Some(CanFrame {
+                CanFrame {
                     metadata: Default::default(),
                     can_id: 0,
                     is_extended: false,
                     data,
                     timestamp_ms: None,
                     error: Some(desc),
-                }))
+                }
             }
-            Ok(_) => Ok(None),
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => Ok(None),
-            Err(e) => Err(e.to_string()),
+            _ => return Ok(None),
+        };
+        if let Some(us) = hw_us {
+            self.timing.clock.stamp_rx(&mut frame, us, at);
+        } else {
+            // Kernel-generated controller notices may have no device time.
+            if frame.error.is_none() { self.timing.fallback(); }
+            self.timing.clock.host.stamp(&mut frame, at);
         }
+        Ok(Some(frame))
     }
 
     fn poll_status(&mut self) -> Option<BusStatus> {
@@ -143,6 +251,8 @@ impl SocketCanRxHandle {
 
 pub(crate) struct SocketCanTxHandle {
     socket: Arc<SocketCanSocket>,
+    timing: Arc<TxTracker>,
+    confirmation: Option<TxConfirmation>,
 }
 
 impl TxHandle for SocketCanTxHandle {
@@ -159,12 +269,19 @@ impl TxHandle for SocketCanTxHandle {
                 CanFdFrame::with_flags(id, &frame.data, flags).map(CanAnyFrame::Fd)
             }
         }.ok_or("Failed to build SocketCAN frame")?;
-        self.socket.write_frame(&native).map_err(|e| format!("Write failed: {e}"))?;
-        frame.timestamp_ms = Some(std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64);
+        self.confirmation = self.timing.register(frame);
+        let started = Instant::now();
+        if let Err(e) = self.socket.write_frame(&native) {
+            // A failed send may or may not have consumed a kernel timestamp ID.
+            if self.confirmation.take().is_some() { self.timing.fallback(); }
+            return Err(format!("Write failed: {e}"));
+        }
+        self.timing.clock.host.stamp(frame, started);
         Ok(())
+    }
+
+    fn take_confirmation(&mut self) -> Option<TxConfirmation> {
+        self.confirmation.take()
     }
 
     fn close(&mut self) {}
@@ -290,11 +407,17 @@ impl CanBackend for SocketCanBackend {
             open_inactive_socket(&name, run_ip, open_socket)?
         };
         let socket = Arc::new(socket);
+        let flags = SOF_TIMESTAMPING_RAW_HARDWARE | SOF_TIMESTAMPING_RX_HARDWARE | SOF_TIMESTAMPING_OPT_CMSG
+            | if settings.listen_only { 0 } else { SOF_TIMESTAMPING_TX_HARDWARE | libc::SOF_TIMESTAMPING_OPT_ID };
+        // Drivers may support timestamps without implementing ethtool queries.
+        // Verify actual records on first use, leaving interface settings alone.
+        let timing = TxTracker::new(!virtual_link && socket.set_timestamping(flags).is_ok(), Some(socket.clone()));
 
         Ok((
-            Box::new(SocketCanTxHandle { socket: Arc::clone(&socket) }),
+            Box::new(SocketCanTxHandle { socket: Arc::clone(&socket), timing: timing.clone(), confirmation: None }),
             Box::new(SocketCanRxHandle {
                 socket,
+                timing,
                 configured_timeout_ms: 0,
                 last_status: BusStatus::default(),
             }),
@@ -912,6 +1035,103 @@ mod tests {
     }
 
     #[test]
+    fn socketcan_only_accepts_matching_raw_hardware_confirmations() {
+        use socketcan::frame::AsPtr;
+        for fd in [false, true] {
+            let id = ExtendedId::new(0x123).unwrap();
+            let mut sent = CanFrame {
+                can_id: 0x123, is_extended: true, data: vec![42; 8],
+                metadata: if fd { FrameMetadata::fd(true, false) } else { FrameMetadata::default() },
+                timestamp_ms: None, error: None,
+            };
+            let native = if fd {
+                CanAnyFrame::Fd(CanFdFrame::with_flags(id, &sent.data, FdFlags::BRS).unwrap())
+            } else {
+                CanAnyFrame::Normal(CanDataFrame::new(id, &sent.data).unwrap())
+            };
+            let packet = native.as_bytes();
+            let raw = TimeSpec::new(1, 123_456_789);
+            assert_eq!(hardware_us(TimeSpec::new(0, 0)), None);
+            assert!(matches_tx(packet, &sent));
+            let tx_us = hardware_us(raw).unwrap();
+            assert_eq!(tx_us, 1_123_456);
+            let clock = super::super::HardwareClock::new(true);
+            let mut reply = sent.clone();
+            clock.stamp_rx(&mut reply, tx_us + 53, clock.host.start);
+            assert_eq!(clock.map(tx_us, Instant::now()) + 53, clock.host.epoch_us);
+            sent.is_extended = false;
+            assert!(!matches_tx(packet, &sent));
+            sent.is_extended = true;
+            sent.data[1] = 4;
+            assert!(!matches_tx(packet, &sent));
+        }
+    }
+
+    #[test]
+    fn socketcan_reads_and_writes_share_the_channel_clock() {
+        // A datagram pair exercises the native frame reads/writes without
+        // configuring a CAN interface or transmitting on a real bus.
+        use std::os::{fd::OwnedFd, unix::net::UnixDatagram};
+        for fd in [false, true] {
+            let (local, peer) = UnixDatagram::pair().unwrap();
+            let socket = Arc::new(if fd {
+                SocketCanSocket::Fd(CanFdSocket::from(OwnedFd::from(local)))
+            } else {
+                SocketCanSocket::Classical(CanSocket::from(OwnedFd::from(local)))
+            });
+            let timing = TxTracker::new(true, Some(socket.clone()));
+            let host = timing.clock.host;
+            let mut tx = SocketCanTxHandle { socket: socket.clone(), timing: timing.clone(), confirmation: None };
+            let mut rx = SocketCanRxHandle { socket, timing, configured_timeout_ms: 0, last_status: BusStatus::default() };
+            let mut sent = CanFrame {
+                can_id: 0x123, is_extended: false, data: vec![42; if fd { 12 } else { 8 }],
+                metadata: if fd { FrameMetadata::fd(true, false) } else { FrameMetadata::default() },
+                timestamp_ms: None, error: None,
+            };
+            tx.send(&mut sent).unwrap();
+            let mut bytes = [0; 72];
+            let count = peer.recv(&mut bytes).unwrap();
+            peer.send(&bytes[..count]).unwrap();
+            let reply = rx.receive(100).unwrap().unwrap();
+            let us = |f: &CanFrame| f.timestamp_ms.unwrap() * 1000 + u64::from(f.metadata.timestamp_sub_ms_us.unwrap());
+            assert!(tx.take_confirmation().unwrap().resolve(&mut sent, false));
+            assert!(!tx.timing.clock.enabled());
+            assert!((host.epoch_us..=us(&reply)).contains(&us(&sent)));
+            assert!(us(&reply) <= host.timestamp_us(Instant::now()));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires vcan with kernel TX software timestamp support and MTU of at least 72"]
+    fn socketcan_vcan_tx_queue_keeps_software_time_out_of_hardware_clock() {
+        let _bus = super::super::lock_vcan_test_bus();
+        let name = std::env::var("CANVAZ_TEST_VCAN").unwrap();
+        let socket = Arc::new(SocketCanSocket::Fd(CanFdSocket::open(&name).unwrap()));
+        socket.set_timestamping(socketcan::SOF_TIMESTAMPING_TX_SOFTWARE | socketcan::SOF_TIMESTAMPING_SOFTWARE
+            | SOF_TIMESTAMPING_OPT_CMSG | libc::SOF_TIMESTAMPING_OPT_ID).unwrap();
+        let mut tx = SocketCanTxHandle { timing: TxTracker::new(true, Some(socket.clone())), socket, confirmation: None };
+        let mut writes = Vec::new();
+        for fd in [false, true, false, true] {
+            let mut frame = CanFrame {
+                can_id: 0x123, is_extended: fd, data: vec![42; if fd { 12 } else { 8 }],
+                metadata: if fd { FrameMetadata::fd(true, false) } else { FrameMetadata::default() },
+                timestamp_ms: None, error: None,
+            };
+            tx.send(&mut frame).unwrap();
+            writes.push((frame, tx.take_confirmation().unwrap()));
+        }
+        for (frame, confirmation) in writes {
+            let mut packet = [0; CAN_FD_MTU as usize];
+            let mut fds = [PollFd::new(tx.socket.fd(), PollFlags::POLLERR)];
+            assert_eq!(poll(&mut fds, 100u16).unwrap(), 1);
+            let (len, raw, id) = read_tx_record(tx.socket.fd(), &mut packet).expect("TX timestamp record");
+            assert_eq!(id, confirmation.stamp.id);
+            assert!(matches_tx(&packet[..len], &frame));
+            assert_eq!(hardware_us(raw), None);
+        }
+    }
+
+    #[test]
     #[ignore = "requires a configured vcan interface with MTU of at least 72"]
     fn socketcan_vcan_mixed_classical_and_fd() {
         let _bus = super::super::lock_vcan_test_bus();
@@ -948,6 +1168,8 @@ mod tests {
                 peer.write_frame(&CanDataFrame::new(id, &frame.data).unwrap()).unwrap();
             }
             let received = rx.receive(1_000).unwrap().unwrap();
+            let time = |f: &CanFrame| (f.timestamp_ms.unwrap(), f.metadata.timestamp_sub_ms_us.unwrap());
+            assert!(time(&frame) <= time(&received));
             assert_eq!(received.can_id, frame.can_id);
             assert!(received.is_extended);
             assert_eq!(received.metadata.format, frame.metadata.format);
@@ -957,7 +1179,7 @@ mod tests {
         }
         drop((tx, rx));
 
-        let mut channel = super::super::Can::new(backend, |_, _, _| {}, |_, _, _| {}, |_, _, _, _| {}, |_, _| {}, |_, _| {});
+        let mut channel = super::super::Can::new(backend, |_, _, _| {}, |_, _, _, _| {}, |_, _, _, _| {}, |_, _| {}, |_, _| {});
         channel.open(index, settings, None).unwrap();
         let outgoing = CanFrame {
             metadata: FrameMetadata::fd(true, false),

@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 
 use app_state::AppState;
 use can_communication::{CalculatedTiming, ChannelCapabilities, ChannelSettings, ChannelTiming, FrameFormat, FrameUpdate, TxFormat};
-use can_manager::{CanManager, ChannelInfo, FrameInfo, ManagerState, SignalSample};
+use can_manager::{CanManager, ChannelInfo, FrameInfo, ManagerShared, ManagerState, SignalSample};
 use dbc_parser::ParsedDbc;
 use project::Project;
 use serde::{Deserialize, Serialize};
@@ -481,8 +481,11 @@ fn j1939_request(request: j1939::Request, state: State<'_, TauriState>) -> Resul
 }
 
 #[tauri::command]
-fn j1939_trace_frame(channel: u32, sequence: u64, state: State<'_, TauriState>) -> Result<Option<can_manager::TraceSourceFrame>, String> {
-    Ok(state.capture_state.lock().map_err(|error| error.to_string())?.j1939_trace_frame(channel, sequence))
+async fn j1939_trace_frame(channel: u32, sequence: u64, state: State<'_, TauriState>) -> Result<Option<can_manager::TraceSourceFrame>, String> {
+    let capture = Arc::clone(&state.capture_state);
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(ManagerShared::published_snapshot(&capture, Some(sequence))?.j1939_trace_frame(channel, sequence))
+    }).await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -525,7 +528,8 @@ fn isotp_stop_periodic(id: u64, state: State<'_, TauriState>) -> Result<(), Stri
 async fn uds_trace_frames(channel: u32, sequences: Vec<u64>, state: State<'_, TauriState>) -> Result<Vec<can_manager::TraceSourceFrame>, String> {
     let capture = Arc::clone(&state.capture_state);
     tauri::async_runtime::spawn_blocking(move || {
-        capture.lock().map_err(|error| error.to_string())?.uds_trace_frames(channel, sequences)
+        let through = sequences.iter().copied().max().unwrap_or(0);
+        ManagerShared::published_snapshot(&capture, Some(through))?.uds_trace_frames(channel, sequences)
     }).await.map_err(|error| error.to_string())?
 }
 

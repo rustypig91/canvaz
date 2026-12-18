@@ -123,6 +123,45 @@ are unavailable on FD channels.
 ESI reporting depends on the adapter driver. PCAN-Basic 5.0.2.14 for Linux
 drops the received ESI flag before exposing the frame to applications.
 
+### Trace timestamps
+
+Trace uses one clock for both directions on each channel. Kvaser uses CANlib
+receive timestamps and matching transmit acknowledgements. The TX worker
+queues writes with `canWrite` and polls its own handle without blocking.
+Only channel shutdown may wait up to 100 ms for queued writes to finish.
+
+PCAN uses PCAN-Basic timestamps for received frames and matching TX echoes.
+SocketCAN requests raw hardware timestamps from the Linux driver for RX and
+TX. Some interfaces require hardware timestamping to be enabled separately.
+Canvaz leaves that interface setting unchanged. Both backends preserve
+microsecond timing for Classical CAN and CAN FD. Listen-only channels only
+need RX timestamp support.
+
+Kvaser, PCAN and SocketCAN handle TX confirmations asynchronously. Subsequent writes
+and diagnostic timers proceed as soon as the driver accepts a frame. Trace
+and recording briefly buffer frames in capture order while timestamps arrive.
+SocketCAN matches confirmations by kernel send ID and frame data. Kvaser
+and PCAN match identical confirmations to outstanding writes in send order.
+
+If either direction lacks timestamps, a confirmation is still missing after
+25 ms, or the pending queue fills, both directions fall back to the host clock
+until the channel is reopened. Stopping capture or changing recording state
+publishes outstanding frames using the best timestamp available.
+Frame and signal CSV exports and live recordings keep `timestamp_ms` in whole
+milliseconds and preserve microseconds in `elapsed_s` with up to six decimal places.
+
+Virtual SocketCAN interfaces and send-enabled Socketcand use host time from
+the start. Host timestamps mark the start of a successful write and the read
+that delivered a frame. Driver queues and network delays can affect these
+times. Several Socketcand frames in one TCP read can share a timestamp.
+Listen-only Socketcand preserves the server's microsecond intervals in Trace.
+Plots and signal exports use the same microsecond timestamps, including
+source timing for PCAN and Socketcand RX samples when Trace uses host time.
+Trace shows timestamps as `HH:MM:SS.ffffff` and rounds cycle times to whole
+milliseconds by default. In the **Cycle (ms)** filter menu, choose **Display
+precision** to show up to three decimal places. Canvaz remembers this choice.
+Filtering and sorting always use the full microsecond precision.
+
 ### Verification
 
 Mixed Classical CAN and FD RX/TX passed on Linux SocketCAN with virtual
@@ -135,6 +174,9 @@ received ESI. Rerun it on a Linux host with the `vcan` module available.
 sudo ip link add dev vcan0 type vcan
 sudo ip link set dev vcan0 mtu 72 up
 CANVAZ_TEST_VCAN=vcan0 cargo test --locked --manifest-path src-tauri/Cargo.toml socketcan_vcan_mixed_classical_and_fd -- --ignored
+# On kernels with vcan TX software timestamp support, verify the error queue
+# and check that software timestamps are never used as hardware timestamps.
+CANVAZ_TEST_VCAN=vcan0 cargo test --locked --manifest-path src-tauri/Cargo.toml socketcan_vcan_tx_queue -- --ignored
 ```
 
 Mixed Classical CAN and FD RX/TX also passed on both virtual MTUs through
@@ -243,8 +285,8 @@ uses Continue To Send with block size 0 and STmin 0. It has up to one second
 to transmit, subject to the overall deadline. ISO-TP payloads are capped at
 65,536 bytes.
 
-P2 and N_Cr use successful backend send boundaries. The Kvaser boundary is
-CANlib `canWriteWait` success, which waits for transmission. SocketCAN uses
+P2 and N_Cr use successful backend send boundaries. Kvaser uses CANlib
+`canWrite` acceptance into the driver queue. SocketCAN uses
 a successful raw socket write. PCAN uses `CAN_Write` or `CAN_WriteFD` acceptance
 into the transmit path. Socketcand RAW uses successful local TCP send
 acceptance. Remote bus transmission confirmation is unavailable in RAW mode.
@@ -502,15 +544,13 @@ Socketcand works over TCP on all platforms and carries standard and extended
 identifiers, plus reported bus errors. **Classical CAN** mode skips received FD
 frames so Classical CAN capture continues on mixed buses. **CAN FD (ISO)**
 mode sends and receives both frame formats with a compatible server and bus.
-Sending uses the same connection as capture. Received timestamps are
-anchored to the local clock on the first frame, preserving server-relative
-timing even when the server clock is not synchronized with this computer.
+Sending uses the same connection as capture. See [Trace timestamps](#trace-timestamps)
+for how Canvaz handles server time.
 The server configures the bitrate, so the remote channel has no bitrate control
 or bus load estimate. **Listen-only** blocks sending from this client and leaves
 the server's physical listen-only and ACK settings alone. Socketcand channels
 from older projects open in Listen-only mode. To enable sending, stop
-capture, clear **Listen-only**, and restart. TX timestamps indicate when the
-client wrote the command to TCP.
+capture, clear **Listen-only**, and restart.
 If a reloaded DBC omits a simulated message, its settings and armed state are
 retained and restored when that message definition becomes available again.
 Values and generators for individual missing signals are also retained across

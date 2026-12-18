@@ -1,11 +1,11 @@
 //! Classical CAN and CAN FD over Socketcand RAW mode. The server configures the bus.
-use super::{CanBackend, CanFrame, CanOpenError, ChannelCapabilities, ChannelSettings, FrameFormat, FrameMetadata, RxHandle, TxHandle};
+use super::{CanBackend, CanFrame, CanOpenError, ChannelCapabilities, ChannelSettings, FrameFormat, FrameMetadata, HostClock, ReceiveClock, RxHandle, TxHandle};
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Default)]
 pub struct SocketcandBackend {
@@ -166,10 +166,12 @@ impl SocketcandBackend {
         let (host, port, bus) = endpoint(name)?;
         let addresses = (host.as_str(), port).to_socket_addrs().map_err(|e| e.to_string())?;
         let mut rx = Self::connect_addresses(addresses, &bus, settings.mode, opening)?;
+        rx.clock.listen_only = settings.listen_only;
         // Keep reads independent of writes. Serialize writes so an echo
         // cannot interleave with a send command.
         let writer = Arc::new(Mutex::new(rx.stream.try_clone().map_err(|e| e.to_string())?));
         let tx = SocketcandTx {
+            clock: rx.clock.host,
             writer: Arc::clone(&writer),
             settings,
             fd_tx_rejected: Arc::clone(&rx.fd_tx_rejected),
@@ -214,17 +216,20 @@ impl SocketcandBackend {
         Ok(rx)
     }
 }
-fn write_command(writer: &Mutex<TcpStream>, command: &[u8]) -> Result<(), String> {
+fn write_command(writer: &Mutex<TcpStream>, command: &[u8]) -> Result<Instant, String> {
     let mut stream = writer.lock().map_err(|e| e.to_string())?;
+    let started = Instant::now();
     stream.write_all(command).map_err(|error| {
         // A failed write may leave a partial command. Close both halves so
         // RX reports a fatal failure and the channel can reconnect.
         let _ = stream.shutdown(Shutdown::Both);
         error.to_string()
-    })
+    })?;
+    Ok(started)
 }
 
 struct SocketcandTx {
+    clock: HostClock,
     writer: Arc<Mutex<TcpStream>>,
     settings: ChannelSettings,
     fd_tx_rejected: Arc<AtomicBool>,
@@ -252,10 +257,10 @@ impl TxHandle for SocketcandTx {
             write!(command, " {byte:x}").unwrap();
         }
         command.push_str(" >");
-        write_command(&self.writer, command.as_bytes())?;
-        // RAW mode has no positive send acknowledgement: this is the time the
-        // command was written, not confirmation of delivery on the remote bus.
-        frame.timestamp_ms = Some(now_ms());
+        // RAW mode has no positive send acknowledgement. Timestamp the start
+        // of the successful TCP write, after waiting for any heartbeat write.
+        let started = write_command(&self.writer, command.as_bytes())?;
+        self.clock.stamp(frame, started);
         Ok(())
     }
     // RX owns shutdown. Dropping this clone must not interrupt an in-flight
@@ -268,7 +273,7 @@ struct SocketcandRx {
     pending: Vec<u8>,
     pending_received_at: Instant,
     early_frames: VecDeque<(CanFrame, Instant)>,
-    clock_anchor: Option<(u64, u64)>,
+    clock: ReceiveClock,
     heartbeat: Option<Heartbeat>,
     fd_tx_rejected: Arc<AtomicBool>,
 }
@@ -297,25 +302,16 @@ impl Heartbeat {
 
 impl SocketcandRx {
     fn new(stream: TcpStream) -> Self {
+        let host = HostClock::new();
         Self {
             stream,
             mode: FrameFormat::Classical,
             pending: Vec::new(),
-            pending_received_at: Instant::now(),
+            pending_received_at: host.start,
             early_frames: VecDeque::new(),
-            clock_anchor: None,
+            clock: ReceiveClock::new(host, true),
             heartbeat: None,
             fd_tx_rejected: Arc::default(),
-        }
-    }
-    fn local_timestamp(&mut self, server_ms: u64, local_ms: u64) -> u64 {
-        // Match the hardware backends: anchor the first sample to this host's
-        // clock, retaining server-relative timing for plots and cycle times.
-        let (server_base, local_base) = *self.clock_anchor.get_or_insert((server_ms, local_ms));
-        if server_ms >= server_base {
-            local_base.saturating_add(server_ms - server_base)
-        } else {
-            local_base.saturating_sub(server_base - server_ms)
         }
     }
     fn buffered_message_end(&self) -> Option<usize> {
@@ -391,9 +387,7 @@ impl SocketcandRx {
             Some("fdframe") if self.mode == FrameFormat::Classical => return Ok(None),
             _ => {}
         }
-        let mut frame = parse_frame(message)?;
-        frame.timestamp_ms = frame.timestamp_ms.map(|ts| self.local_timestamp(ts, now_ms()));
-        Ok(Some(frame))
+        parse_frame(message).map(Some)
     }
 }
 impl RxHandle for SocketcandRx {
@@ -402,7 +396,10 @@ impl RxHandle for SocketcandRx {
     }
 
     fn receive_timed(&mut self, timeout_ms: u64) -> Result<Option<(CanFrame, Instant)>, String> {
-        if let Some(frame) = self.early_frames.pop_front() { return Ok(Some(frame)); }
+        if let Some((mut frame, at)) = self.early_frames.pop_front() {
+            self.clock.stamp(&mut frame, at);
+            return Ok(Some((frame, at)));
+        }
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         loop {
             let read_deadline = if let Some(heartbeat) = &mut self.heartbeat {
@@ -420,7 +417,8 @@ impl RxHandle for SocketcandRx {
                 if !self.fd_tx_rejected.swap(true, Ordering::Relaxed) {
                     log::warn!("{FD_TX_REJECTED}");
                 }
-            } else if let Some(frame) = self.decode_message(&message)? {
+            } else if let Some(mut frame) = self.decode_message(&message)? {
+                self.clock.stamp(&mut frame, self.pending_received_at);
                 return Ok(Some((frame, self.pending_received_at)));
             }
             // Ignored messages must not keep the RX worker from stopping.
@@ -436,9 +434,6 @@ impl RxHandle for SocketcandRx {
 
     fn close(&mut self) { let _ = self.stream.shutdown(Shutdown::Both); }
 }
-fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
-}
 fn parse_frame(message: &str) -> Result<CanFrame, String> {
     let invalid = || format!("Invalid socketcand frame: {message}");
     let parts: Vec<_> = message.split_whitespace().collect();
@@ -446,12 +441,15 @@ fn parse_frame(message: &str) -> Result<CanFrame, String> {
         if let ["error", class, timestamp @ ..] = parts.as_slice() {
             if timestamp.len() <= 1 && class.bytes().all(|b| b.is_ascii_hexdigit()) {
                 let class = u32::from_str_radix(class, 16).map_err(|_| invalid())?;
-                let timestamp_ms = timestamp.first().map(|ts| parse_timestamp(ts).ok_or_else(invalid)).transpose()?;
-                return Ok(CanFrame {
+                let mut frame = CanFrame {
                     metadata: Default::default(),
-                    can_id: 0, is_extended: false, data: Vec::new(), timestamp_ms,
+                    can_id: 0, is_extended: false, data: Vec::new(), timestamp_ms: None,
                     error: Some(format!("SocketCAN bus error 0x{class:X}")),
-                });
+                };
+                if let Some(ts) = timestamp.first() {
+                    frame.set_timestamp_us(parse_timestamp_us(ts).ok_or_else(invalid)?);
+                }
+                return Ok(frame);
             }
         }
         return Err(format!("Socketcand server reported: {message}"));
@@ -471,22 +469,28 @@ fn parse_frame(message: &str) -> Result<CanFrame, String> {
     let is_extended = id.len() == 8;
     if !(id.len() == 3 || is_extended) || !id.bytes().all(|b| b.is_ascii_hexdigit())
         || can_id > if is_extended { 0x1fffffff } else { 0x7ff } { return Err(invalid()); }
-    let timestamp_ms = parse_timestamp(timestamp).ok_or_else(invalid)?;
+    let timestamp_us = parse_timestamp_us(timestamp).ok_or_else(invalid)?;
     let payload = payload.first().copied().unwrap_or("");
     if payload.len() > 2 * max_bytes || payload.len() % 2 != 0 || !payload.bytes().all(|b| b.is_ascii_hexdigit()) { return Err(invalid()); }
     let data = (0..payload.len()).step_by(2).map(|i| u8::from_str_radix(&payload[i..i+2], 16).map_err(|_| invalid())).collect::<Result<_, _>>()?;
-    Ok(CanFrame { metadata, can_id, is_extended, data, timestamp_ms: Some(timestamp_ms), error: None })
+    let mut frame = CanFrame { metadata, can_id, is_extended, data, timestamp_ms: None, error: None };
+    frame.set_timestamp_us(timestamp_us);
+    Ok(frame)
 }
 
-fn parse_timestamp(timestamp: &str) -> Option<u64> {
+fn parse_timestamp_us(timestamp: &str) -> Option<u64> {
     let (seconds, micros) = timestamp.split_once('.')?;
     if micros.len() != 6 || !micros.bytes().all(|b| b.is_ascii_digit()) { return None; }
-    seconds.parse::<u64>().ok()?.checked_mul(1000)?.checked_add(micros.parse::<u64>().ok()? / 1000)
+    seconds.parse::<u64>().ok()?.checked_mul(1_000_000)?.checked_add(micros.parse::<u64>().ok()?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn now_ms() -> u64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+    }
 
     impl SocketcandRx {
         fn expect(&mut self, expected: &str) -> Result<(), String> {
@@ -507,8 +511,10 @@ mod tests {
         assert!(f.is_extended);
         assert_eq!(f.data, [1,255]);
         assert_eq!(f.timestamp_ms, Some(1700000000123));
+        assert_eq!(f.metadata.timestamp_sub_ms_us, Some(456));
         assert!(parse_frame("frame 123 1.000000").unwrap().data.is_empty());
-        assert_eq!(parse_frame("fdframe 123 02 1.000000").unwrap().metadata, FrameMetadata::fd(false, true));
+        assert_eq!(parse_frame("fdframe 123 02 1.000000").unwrap().metadata,
+            FrameMetadata { timestamp_sub_ms_us: Some(0), ..FrameMetadata::fd(false, true) });
         for bad in [
             "frame 800 1.000000 FF", "frame 123 1.000000 F", "frame 123 NaN FF", "error denied",
             "fdframe +12 01 1.000000", "fdframe 123 0100 1.000000", "fdframe 123 03 1.000000 F",
@@ -846,7 +852,7 @@ mod tests {
         let (stream, _) = listener.accept().unwrap();
         let mut rx = SocketcandRx::new(stream);
         rx.pending = b"< fdframe 123 01 1.000000 AABB >< frame 123 1.000000 AA >< fdframe 123 00 1.500000 FF >< error 004 2.000000 >< frame 00000123 2.250000 BB >".to_vec();
-        let before = now_ms();
+        let before = rx.clock.host.epoch_us / 1000;
         let first = rx.receive(100).unwrap().unwrap();
         let first_ts = first.timestamp_ms.unwrap();
         assert!((before..=now_ms()).contains(&first_ts));
@@ -863,17 +869,34 @@ mod tests {
     }
 
     #[test]
+    fn listen_only_preserves_server_microseconds_across_a_millisecond_boundary() {
+        let host = HostClock { start: Instant::now(), epoch_us: 1_700_000_000_000_000 };
+        let mut clock = ReceiveClock::new(host, true);
+        let mut receive = |message| {
+            let mut frame = parse_frame(message).unwrap();
+            clock.stamp(&mut frame, host.start);
+            frame.timestamp_ms.unwrap() * 1000 + u64::from(frame.metadata.timestamp_sub_ms_us.unwrap_or(0))
+        };
+        let first = receive("frame 123 1.000990 AA");
+        assert_eq!(receive("fdframe 123 01 1.001020 BB") - first, 30);
+        assert_eq!(receive("error 004 1.001125") - first, 135);
+    }
+
+    #[test]
     fn clock_anchor_handles_servers_ahead_of_and_behind_the_client() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (stream, _) = listener.accept().unwrap();
-        let mut rx = SocketcandRx::new(stream);
+        let host = HostClock { start: Instant::now(), epoch_us: 1_700_000_000_000_000 };
         for server_base in [1000, 1_800_000_000_000] {
-            rx.clock_anchor = None;
-            assert_eq!(rx.local_timestamp(server_base, 1_700_000_000_000), 1_700_000_000_000);
+            let mut clock = ReceiveClock::new(host, true);
+            let mut receive = |server_ms, elapsed_ms| {
+                let mut rx = frame(0x123, false, vec![]);
+                rx.timestamp_ms = Some(server_ms);
+                clock.stamp(&mut rx, host.start + Duration::from_millis(elapsed_ms));
+                rx.timestamp_ms.unwrap()
+            };
+            assert_eq!(receive(server_base, 0), 1_700_000_000_000);
             // Network jitter does not change the interval between samples.
-            assert_eq!(rx.local_timestamp(server_base + 125, 1_700_000_005_000), 1_700_000_000_125);
-            assert_eq!(rx.local_timestamp(server_base - 125, 1_700_000_005_100), 1_699_999_999_875);
+            assert_eq!(receive(server_base + 125, 5000), 1_700_000_000_125);
+            assert_eq!(receive(server_base - 125, 5100), 1_699_999_999_875);
         }
     }
 
@@ -898,8 +921,11 @@ mod tests {
             peer.expect("send 123 2 1 ff").unwrap();
             peer.expect("send 00000123 0").unwrap();
             peer.expect("send 1FFFFFFF 8 0 1 2 3 4 5 6 ff").unwrap();
-            peer.stream.write_all(b"< frame 124 1.100000 BB >").unwrap();
+            // The server clock stepped backwards after the handshake. The
+            // response still arrived after the client's successful writes.
+            peer.stream.write_all(b"< frame 124 0.100000 BB >< error 004 >").unwrap();
         });
+        let before = now_ms();
         let mut backend = SocketcandBackend::default();
         backend.register_channel(&format!("can://{address}/vcan0")).unwrap();
         let (mut tx, mut rx) = backend.open_channel(0, ChannelSettings { mode: FrameFormat::Classical, bitrate: 0, data_bitrate: None, timing: Default::default(), listen_only: false }, None).unwrap();
@@ -907,13 +933,22 @@ mod tests {
             assert!(tx.send(&mut invalid).is_err());
             assert!(invalid.timestamp_ms.is_none());
         }
+        let mut writes = Vec::new();
         for mut valid in [frame(0x123, false, vec![1, 255]), frame(0x123, true, vec![]), frame(0x1FFF_FFFF, true, vec![0, 1, 2, 3, 4, 5, 6, 255])] {
-            let before = now_ms();
             tx.send(&mut valid).unwrap();
             assert!((before..=now_ms()).contains(&valid.timestamp_ms.unwrap()));
+            writes.push(valid);
         }
-        assert_eq!(rx.receive(1000).unwrap().unwrap().data, [0xAA]);
-        assert_eq!(rx.receive(1000).unwrap().unwrap().data, [0xBB]);
+        let early = rx.receive(1000).unwrap().unwrap();
+        let reply = rx.receive(1000).unwrap().unwrap();
+        let error = rx.receive(1000).unwrap().unwrap();
+        assert_eq!(early.data, [0xAA]);
+        assert_eq!(reply.data, [0xBB]);
+        assert!(error.error.is_some());
+        let time = |f: &CanFrame| (f.timestamp_ms.unwrap(), f.metadata.timestamp_sub_ms_us.unwrap());
+        assert!(time(&early) <= time(&writes[0]));
+        assert!(time(writes.last().unwrap()) <= time(&reply));
+        assert!(time(&reply) <= time(&error));
         assert!(rx.receive(1000).is_err());
         tx.close();
         rx.close();
@@ -959,7 +994,7 @@ mod tests {
         let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (peer, _) = listener.accept().unwrap();
         let settings = ChannelSettings { mode: FrameFormat::Fd, bitrate: 0, data_bitrate: None, timing: Default::default(), listen_only: true };
-        let mut tx = SocketcandTx { writer: Arc::new(Mutex::new(stream)), settings, fd_tx_rejected: Arc::default() };
+        let mut tx = SocketcandTx { clock: HostClock::new(), writer: Arc::new(Mutex::new(stream)), settings, fd_tx_rejected: Arc::default() };
         let mut f = frame(0x123, false, vec![1]);
         assert!(tx.send(&mut f).unwrap_err().contains("receive-only"));
         f.metadata = FrameMetadata::fd(true, false);
@@ -1014,7 +1049,7 @@ mod tests {
         let mut can = Can::new(
             SocketcandBackend::default(),
             move |_, frame, _| { received.send(frame).unwrap(); },
-            move |_, frame, boundary| {
+            move |_, frame, boundary, _| {
                 if boundary.diagnostic.is_some() {
                     sent.send((frame, boundary)).unwrap();
                 }
@@ -1037,16 +1072,18 @@ mod tests {
         let classic = events.recv_timeout(Duration::from_secs(3)).unwrap();
         let short = events.recv_timeout(Duration::from_secs(3)).unwrap();
         let long = events.recv_timeout(Duration::from_secs(3)).unwrap();
-        assert_eq!(classic.metadata, FrameMetadata::default());
-        assert_eq!(short.metadata, FrameMetadata::fd(true, true));
-        assert_eq!(long.metadata, FrameMetadata::fd(false, false));
+        for (frame, expected) in [(&classic, FrameMetadata::default()), (&short, FrameMetadata::fd(true, true)), (&long, FrameMetadata::fd(false, false))] {
+            assert_eq!((frame.metadata.format, frame.metadata.brs, frame.metadata.esi), (expected.format, expected.brs, expected.esi));
+            assert!(frame.metadata.timestamp_sub_ms_us.is_some());
+        }
         for f in [&classic, &short] {
             assert_eq!(f.can_id, 0x123);
             assert!(f.is_extended);
             assert_eq!(f.data, [0xFF]);
         }
-        assert_eq!(short.timestamp_ms, classic.timestamp_ms.map(|ts| ts + 125));
-        assert_eq!(long.timestamp_ms, classic.timestamp_ms.map(|ts| ts + 250));
+        let first = classic.metadata.sample_timestamp_ms.unwrap();
+        assert_eq!(short.metadata.sample_timestamp_ms, Some(first + 125));
+        assert_eq!(long.metadata.sample_timestamp_ms, Some(first + 250));
         assert_eq!(long.data, [0xAB; 64]);
         // Wait for observed commands rather than relying on a scheduling delay.
         transmitted.recv_timeout(Duration::from_secs(3)).unwrap();

@@ -1,6 +1,6 @@
 [package]
 name = "canvaz"
-version = "1.7.0"
+version = "1.8.0"
 description = "Rusty's Canvaz - CAN Analyzer: view, decode, plot, and simulate CAN bus traffic"
 authors = ["Christoffer Zakrisson"]
 edition = "2021"
@@ -20,7 +20,8 @@ tauri-plugin-fs = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 can-dbc = "9"
-socketcan = { version = "3", optional = true }
+socketcan = { version = "3.6.2", optional = true }
+nix = { version = "0.29", features = ["socket", "uio", "poll"], optional = true }
 libloading = { version = "0.8", optional = true }
 thiserror = "1"
 log = "0.4"
@@ -46,7 +47,8 @@ rfd = { version = "0.16", default-features = false }
 windows = { version = "0.61", features = ["Win32_Graphics_Dwm"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-socketcan = { version = "3" }
+socketcan = { version = "3.6.2" }
+nix = { version = "0.29", features = ["socket", "uio", "poll"] }
 
 [features]
 default = ["kvaser", "pcan"]
@@ -56,7 +58,7 @@ demo = []
 microsoft-store = []
 kvaser = ["dep:libloading"]
 pcan = ["dep:libloading"]
-linux-can = ["dep:socketcan"]
+linux-can = ["dep:socketcan", "dep:nix"]
 
 [profile.release]
 codegen-units = 1
