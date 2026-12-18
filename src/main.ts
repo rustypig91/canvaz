@@ -3303,7 +3303,7 @@ function showRangeFilterMenu(
         for (const [digits, step] of ["1", "0.1", "0.01", "0.001"].entries()) {
             precision.add(new Option(`${step} ms`, String(digits)));
         }
-        precision.value = String(preferences.traceCycleDecimals ?? 0);
+        precision.value = String(preferences.traceCycleDecimals ?? 1);
         precision.addEventListener("change", () => {
             preferences.traceCycleDecimals = Number(precision.value);
             void savePreferences();
@@ -6842,7 +6842,7 @@ function updateTraceDataCell(cell: HTMLTableCellElement, data: number[]) {
 
 function fmtCycleMs(ms: number | null): string {
     if (ms == null) return "—";
-    const digits = preferences.traceCycleDecimals ?? 0;
+    const digits = preferences.traceCycleDecimals ?? 1;
     if (digits === 0) return String(Math.round(ms));
     // Round from integer microseconds so decimal ties such as 1.005 round up.
     const us = Math.round(ms * 1000);

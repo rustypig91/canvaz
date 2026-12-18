@@ -1242,13 +1242,13 @@ try {
     const precision = page.getByRole("combobox", { name: "Display precision" });
     const cycleCell = seq => frame(seq).locator(".td-cycle");
     assert.match(await frame(updated).locator(".td-ts").innerText(), /^\d{2}:\d{2}:\d{2}\.\d{3}000$/);
-    assert.equal(await cycleCell(updated).innerText(), "2");
+    assert.equal(await cycleCell(updated).innerText(), "2.0");
     await cycleFilter.click();
-    assert.equal(await precision.inputValue(), "0");
+    assert.equal(await precision.inputValue(), "1");
     await page.keyboard.press("Tab");
     await page.keyboard.press("Tab");
     assert.ok(await precision.evaluate(select => select === document.activeElement));
-    // Both rows display 2 ms, but the filter still compares the original intervals.
+    // Both rows display 2.0 ms, but the filter still compares the original intervals.
     await page.getByLabel("Cycle (ms) minimum").fill("1.993");
     assert.equal(await frame(updated).isVisible(), false);
     assert.equal(await frame(thirdId).isVisible(), true);

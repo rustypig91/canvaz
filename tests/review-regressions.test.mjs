@@ -635,8 +635,9 @@ test("Trace rounds Cycle for display only and pads the selected decimal places o
         traceRowDecoded: new WeakMap(), traceRowVisible: () => true, preferences: {},
     });
     for (const [digits, cycleTimeMs, expected] of [
-        [undefined, null, "—"], [undefined, 2, "2"], [undefined, 0.03, "0"], [undefined, 3.992, "4"],
-        [1, 2, "2.0"], [2, 1.005, "1.01"], [3, 0.03, "0.030"], [3, 3.992, "3.992"], [3, 0, "0.000"],
+        [undefined, null, "—"], [undefined, 2, "2.0"], [undefined, 0.03, "0.0"], [undefined, 3.992, "4.0"],
+        [undefined, 10.123, "10.1"], [0, 3.992, "4"], [1, 2, "2.0"], [2, 1.005, "1.01"],
+        [3, 0.03, "0.030"], [3, 3.992, "3.992"], [3, 0, "0.000"],
     ]) {
         ctx.preferences.traceCycleDecimals = digits;
         const entry = { cycleTimeMs, data: [], direction: "rx", messageName: null };
