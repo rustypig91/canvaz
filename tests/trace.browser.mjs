@@ -176,6 +176,13 @@ try {
     await summary.waitFor();
     const startup = await summary.textContent();
     assert.match(startup, /^Startup completed in \d+ ms\nWindow visible: 250 ms\nUI ready: \d+ ms\nCapture ready: \d+ ms/);
+    const paint = await page.evaluate(() => performance.getEntriesByName("first-contentful-paint", "paint")[0].startTime);
+    const navigation = Number(startup.match(/Navigation started: (\d+) ms/)[1]);
+    const firstContent = Number(startup.match(/First content: (\d+) ms/)[1]);
+    const blankTime = Number(startup.match(/Window to first content: (\d+) ms/)[1]);
+    assert.ok(Math.abs(firstContent - navigation - paint) <= 1, "First content uses the browser paint time relative to launch");
+    assert.equal(blankTime, Math.max(0, firstContent - 250));
+    assert.match(startup, /HTML received: \d+ ms\nCSS received: \d+ ms\nJavaScript received: \d+ ms\nDOM ready: \d+ ms/);
     assert.match(startup, /Kvaser initialization: 124 ms/);
     assert.match(startup, /Session restoration: \d+ ms\n  DBC load · mock.dbc: \d+ ms/);
     assert.match(startup, /Hardware rediscovery: \d+ ms\nOpen socketcan · vcan0: \d+ ms/);
@@ -550,7 +557,10 @@ try {
     });
     await page.reload();
     await page.getByRole("button", { name: "Stop", exact: true }).waitFor();
-    assert.match(await summary.textContent(), /^Page load completed in \d+ ms\nUI ready:/);
+    const reloaded = await summary.textContent();
+    assert.match(reloaded, /^Page load completed in \d+ ms\nUI ready:/);
+    assert.match(reloaded, /First content: \d+ ms/);
+    assert.doesNotMatch(reloaded, /Window to first content|Navigation started/);
     assert.equal(await quickSend.getAttribute("aria-expanded"), "true");
     await dbcRow.getByText('Request "status"', { exact: true }).waitFor();
     await rawRow.getByText("Wake up", { exact: true }).waitFor();
