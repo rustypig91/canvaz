@@ -12,6 +12,7 @@ mod j1939;
 mod linux_environment;
 mod logger;
 mod project;
+mod startup;
 mod sim_generator;
 mod updater;
 mod tab_windows;
@@ -783,6 +784,7 @@ fn has_native_window_resize(state: State<'_, TauriState>) -> bool {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let mut startup = startup::Startup::new();
     #[cfg(target_os = "linux")]
     linux_environment::prepare();
     logger::init();
@@ -798,8 +800,9 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
-        .setup(|app| {
-            tab_windows::create_main_window(app)?;
+        .setup(move |app| {
+            let window = startup.measure("WebView initialization", || tab_windows::create_main_window(app))?;
+            startup.window_created(window.is_visible().unwrap_or(false));
             #[cfg(windows)]
             let native_window_resize = if let Some(window) = app.get_webview_window("main") {
                 windows_runtime::configure_main_window(&window)?
@@ -814,7 +817,8 @@ pub fn run() {
             }
             logger::set_app(app.handle().clone());
             let app_state = AppState::new(app.handle().clone());
-            let manager = CanManager::new(Arc::clone(&app_state));
+            let manager = CanManager::new(Arc::clone(&app_state), &mut startup);
+            app.manage(Mutex::new(Some(startup)));
             app.manage(TauriState {
                 native_window_resize,
                 #[cfg(feature = "demo")]
@@ -829,6 +833,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             has_native_window_resize,
+            startup::take_startup_timings,
             updater::update_channel,
             updater::open_store_updates,
             updater::update_support,

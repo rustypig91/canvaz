@@ -572,13 +572,13 @@ const FLUSH_INTERVAL_MS: u64 = 33;
 
 // BTreeMap so the fallback search in `create_channel` visits backends in a
 // deterministic (alphabetical) order when a channel name exists in several.
-fn build_cans(shared: &Arc<Mutex<ManagerShared>>, app: &AppHandle) -> BTreeMap<String, Can> {
+fn build_cans(shared: &Arc<Mutex<ManagerShared>>, app: &AppHandle, _startup: &mut crate::startup::Startup) -> BTreeMap<String, Can> {
     let mut cans: BTreeMap<String, Can> = BTreeMap::new();
     // Demo builds never load vendor libraries or discover hardware.
     if cfg!(feature = "demo") { return cans; }
 
     #[cfg(feature = "kvaser")]
-    match KvaserBackend::new() {
+    match _startup.measure("Kvaser initialization", KvaserBackend::new) {
         Ok(backend) => {
             cans.insert(
                 "kvaser".to_string(),
@@ -597,7 +597,7 @@ fn build_cans(shared: &Arc<Mutex<ManagerShared>>, app: &AppHandle) -> BTreeMap<S
     }
 
     #[cfg(feature = "pcan")]
-    match PcanBackend::new() {
+    match _startup.measure("PCAN initialization", PcanBackend::new) {
         Ok(backend) => {
             cans.insert(
                 "pcan".to_string(),
@@ -659,7 +659,7 @@ struct OpeningSocketcand {
 }
 
 impl CanManager {
-    pub fn new(app_state: Arc<AppState>) -> Self {
+    pub fn new(app_state: Arc<AppState>, startup: &mut crate::startup::Startup) -> Self {
         let (wake_dispatcher, dispatch_ready) = sync_channel(1);
         let mut state = ManagerShared::new();
         state.uds.set_dispatch_wake(wake_dispatcher.clone());
@@ -707,7 +707,7 @@ impl CanManager {
             }
         });
 
-        let cans = build_cans(&shared, &app_state.app);
+        let cans = build_cans(&shared, &app_state.app, startup);
         Self {
             app_state, shared, cans, capture_start_ms: None,
             opening_socketcand: HashMap::new(), cancelled_socketcand: HashMap::new(),
