@@ -13,7 +13,7 @@ const code = ts.transpileModule(source.statements.filter(n => ts.isFunctionDecla
 function harness(channel, { policyError = false, storeError = false } = {}) {
     const elements = new Map();
     const action = {};
-    const calls = [], requests = [], opened = [], logs = [];
+    const calls = [], requests = [], opened = [];
     function element(id) {
         if (!elements.has(id)) elements.set(id, {
             style: {}, disabled: false, hidden: false, textContent: "", open: false,
@@ -43,10 +43,10 @@ function harness(channel, { policyError = false, storeError = false } = {}) {
         },
         openUrl: async url => opened.push(url),
         listen: async () => () => {}, buildProject: () => ({}),
-        performance, log: (...args) => logs.push(args), savePreferences: () => calls.push(["savePreferences"]),
+        log() {}, savePreferences: () => calls.push(["savePreferences"]),
     });
     vm.runInContext(code, context);
-    return { context, action, element, calls, requests, opened, logs };
+    return { context, action, element, calls, requests, opened };
 }
 
 test("Store startup skips GitHub even with an imported skipped-version preference", async () => {
@@ -54,7 +54,6 @@ test("Store startup skips GitHub even with an imported skipped-version preferenc
     await h.context.initializeUpdates();
     await h.context.checkForUpdates(false);
     assert.equal(h.requests.length, 0);
-    assert.deepEqual(h.logs, []);
     assert.equal(h.element("dialog-update").open, false);
     assert.equal(h.action.textContent, "Microsoft Store updates…");
     assert.equal(h.action.disabled, false);
@@ -119,17 +118,6 @@ for (const [label, channel, options] of [
     });
 }
 
-test("offline startup reports background update duration without an error dialog", async () => {
-    const h = harness("github");
-    await h.context.initializeUpdates();
-    h.context.fetch = async () => { throw new Error("offline"); };
-    await h.context.checkForUpdates(false);
-    assert.equal(h.element("dialog-update").open, false);
-    assert.equal(h.logs.length, 1);
-    assert.equal(h.logs[0][0], "info");
-    assert.match(h.logs[0][1], /^Update check failed after \d+ ms \(background\)$/);
-});
-
 test("direct downloads retain startup checks, skipped notices, and manual installation", async () => {
     const h = harness("github");
     await h.context.initializeUpdates();
@@ -137,7 +125,6 @@ test("direct downloads retain startup checks, skipped notices, and manual instal
     assert.equal(h.element("about-update-channel").hidden, true);
     await h.context.checkForUpdates(false);
     assert.equal(h.requests.length, 1);
-    assert.match(h.logs[0][1], /^Update check completed in \d+ ms \(background\)$/);
     assert.equal(h.element("dialog-update").open, false);
     await h.context.checkForUpdates(true);
     assert.equal(h.requests.length, 2);

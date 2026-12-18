@@ -8,7 +8,6 @@ import { applyUdsSettings, clearTraceSourceFrames, getUdsSettings, resetDiagnost
 import { setupJ1939 } from "./j1939";
 import { applyIsoTpSettings, disarmIsoTpSchedules, getIsoTpPeriodicSummaries, getIsoTpQuickSend, getIsoTpSettings, pauseIsoTpChannel, resumeIsoTpChannel, remapIsoTpChannel, setupIsoTp, type IsoTpQuickSendEntry, type IsoTpSettings } from "./isotp";
 import { applyDetachedTheme, setupTabs, viewDocument, viewElement, viewElements, viewQuery } from "./tabs";
-import { StartupTimings, type NativeStartup } from "./startup";
 import {
     Chart,
     LineController,
@@ -2501,7 +2500,7 @@ interface RegisterResult { handle?: number; error?: string; notFound?: boolean; 
 // it can differ from the hint), the Channel shape, and the DBC preload. The
 // same config object is stored on the channel, so ghost promotion keeps its
 // saved settings.
-async function registerChannel(config: ChannelConfig, startup?: StartupTimings): Promise<RegisterResult> {
+async function registerChannel(config: ChannelConfig): Promise<RegisterResult> {
     let created: CreatedChannel;
     try {
         created = await invoke<CreatedChannel>("create_channel", { backendName: config.backend, channelName: config.name });
@@ -2522,9 +2521,7 @@ async function registerChannel(config: ChannelConfig, startup?: StartupTimings):
         await invoke("set_channel_display_name", { channelHandle: created.handle, displayName: config.display_name })
             .catch(e => log("error", `Failed to set channel name: ${e}`));
     }
-    const dbcLoaded = config.dbc_path && startup?.begin(`  DBC load · ${config.dbc_path.split(/[/\\]/).pop()}`);
     await loadChannelDbc(created.handle);
-    if (dbcLoaded) dbcLoaded();
     return { handle: created.handle };
 }
 
@@ -4848,7 +4845,7 @@ async function openProject() {
     } catch (e) { log("error", `Load error: ${e}`); }
 }
 
-async function applyProject(project: Project, startup?: StartupTimings) {
+async function applyProject(project: Project) {
     ++channelDialogGeneration;
     // Stop any active capture before applying a new project.
     if (appRunning || startingCapture || stoppingCapture) await stopApp();
@@ -4879,7 +4876,7 @@ async function applyProject(project: Project, startup?: StartupTimings) {
         // currently resolves to an already-added channel (a duplicate ghost
         // recovers under its own backend once that hardware appears, since
         // create_channel searches the hinted backend first).
-        const res = await registerChannel(config, startup);
+        const res = await registerChannel(config);
         if (res.handle === undefined) {
             console.warn(`Channel ${ch.name} (${backend}) inactive: ${res.error}`);
             ghostChannels.push({ config, error: res.error! });
@@ -5197,11 +5194,8 @@ async function refreshHardware(startCapture = false): Promise<boolean> {
 }
 
 // Explicit Start reports missing interfaces; automatic startup stays quiet.
-async function openConfiguredChannels(reportMissing: boolean, startup?: StartupTimings): Promise<boolean> {
-    const refreshed = startup?.begin("Hardware rediscovery");
-    const ready = await refreshHardware(true);
-    refreshed?.();
-    if (!ready) return false;
+async function openConfiguredChannels(reportMissing: boolean): Promise<boolean> {
+    if (!await refreshHardware(true)) return false;
     if (reportMissing) {
         for (const ghost of ghostChannels) {
             if (ghost.config.enabled === false) continue;
@@ -5217,13 +5211,7 @@ async function openConfiguredChannels(reportMissing: boolean, startup?: StartupT
         }
         // Remote channels connect once the capture view is ready so a slow
         // server cannot delay local capture or swallow early remote frames.
-        if (ch.info.backend === "socketcand") {
-            opened = true;
-            continue;
-        }
-        const channelOpened = startup?.begin(`Open ${ch.info.backend} · ${ch.info.name}`);
-        if (await openChannelByHandle(handle)) opened = true;
-        channelOpened?.();
+        if (ch.info.backend === "socketcand" || await openChannelByHandle(handle)) opened = true;
     }
     renderChannelList();
     // Remote servers can come online after capture starts, even when there is
@@ -5231,14 +5219,14 @@ async function openConfiguredChannels(reportMissing: boolean, startup?: StartupT
     return opened;
 }
 
-async function startApp(reportMissing = true, startup?: StartupTimings) {
+async function startApp(reportMissing = true) {
     if (channelToggleTasks.size) await Promise.all(channelToggleTasks.values());
     if (stoppingCapture) await stoppingCapture;
     if (startingCapture) return startingCapture;
     if (appRunning) return;
     const previousChannels = new Map(channels);
     startupPreviousChannels = previousChannels;
-    startingCapture = finishStartingCapture(reportMissing, startup);
+    startingCapture = finishStartingCapture(reportMissing);
     try {
         await startingCapture;
     } finally {
@@ -5306,9 +5294,9 @@ function reconcileSimMessages(handle: number) {
     updateQuickSend();
 }
 
-async function finishStartingCapture(reportMissing: boolean, startup?: StartupTimings) {
+async function finishStartingCapture(reportMissing: boolean) {
     const requestedStartMs = Date.now();
-    if (!await openConfiguredChannels(reportMissing, startup)) return;
+    if (!await openConfiguredChannels(reportMissing)) return;
 
     for (const [handle, ch] of channels) {
         if (ch.info.backend !== "socketcand") reconcileSimMessages(handle);
@@ -6112,19 +6100,14 @@ async function performUpdateCheck(manual: boolean) {
     if (updateChannel !== "github") return;
     if (manual) log("info", "Checking for updates…");
 
-    const started = performance.now();
-    let latest: LatestRelease | undefined;
+    let latest: LatestRelease;
     try {
         latest = await fetchLatestRelease();
     } catch (e) {
         if (manual) openUpdateDialog({ title: "Update check failed", message: `Could not reach GitHub: ${e}`, downloadUrl: null, skipVersion: null });
         return;
-    } finally {
-        if (!manual) {
-            const outcome = latest?.version ? "completed in" : "failed after";
-            log("info", `Update check ${outcome} ${Math.round(performance.now() - started)} ms (background)`);
-        }
     }
+
     if (!latest.version) {
         if (manual) openUpdateDialog({ title: "Update check failed", message: "Could not determine the latest version.", downloadUrl: null, skipVersion: null });
         return;
@@ -8883,7 +8866,7 @@ function resumeFromPause() {
 // ── Utilities ─────────────────────────────────────────────────────────────────
 
 type LogLevel = "debug" | "info" | "warn" | "error";
-interface LogEntry { ts: string; text: string; level: LogLevel; copyable?: boolean; }
+interface LogEntry { ts: string; text: string; level: LogLevel; }
 const messageLog: LogEntry[] = [];
 // Oldest entries are dropped past this point so a long session can't grow the
 // log (array + DOM) without bound.
@@ -8974,10 +8957,10 @@ function escapeHtml(s: string): string {
 // warnings and errors rotate through the status bar unless suppressed.
 // `ts` defaults to now; the rust-log relay passes the backend timestamp, writes
 // its own console line, and suppresses the status bar when replaying the backlog.
-function log(level: LogLevel, message: string, opts?: { ts?: string; toConsole?: boolean; toStatus?: boolean; copyable?: boolean }) {
+function log(level: LogLevel, message: string, opts?: { ts?: string; toConsole?: boolean; toStatus?: boolean }) {
     // Debug messages are for development only — dropped entirely in release builds.
     if (level === "debug" && !import.meta.env.DEV) return;
-    const entry: LogEntry = { ts: opts?.ts ?? new Date().toLocaleTimeString(), text: message, level, copyable: opts?.copyable };
+    const entry: LogEntry = { ts: opts?.ts ?? new Date().toLocaleTimeString(), text: message, level };
     messageLog.push(entry);
     if (messageLog.length > MAX_LOG_ENTRIES) messageLog.shift();
     appendLogEntry(entry);
@@ -9167,10 +9150,6 @@ function appendLogEntry(entry: LogEntry) {
     ts.textContent = entry.ts;
     const text = document.createElement("span");
     text.textContent = entry.text;
-    if (entry.copyable) {
-        text.className = "log-summary";
-        text.title = "Click to select the summary, then press Ctrl+C to copy";
-    }
     div.appendChild(ts);
     div.appendChild(text);
     container.appendChild(div);
@@ -9192,8 +9171,6 @@ window.addEventListener("unhandledrejection", (e) => {
 // ── Boot ──────────────────────────────────────────────────────────────────────
 
 window.addEventListener("DOMContentLoaded", async () => {
-    const startup = new StartupTimings(invoke<NativeStartup | null>("take_startup_timings"));
-    const frontendReady = startup.begin("Frontend initialization");
     // Pipe Rust log output into the message-log panel and the devtools
     // console (the console line also carries the module name; the panel just
     // shows the message). The backend keeps the full (ring-buffered) history,
@@ -9489,13 +9466,10 @@ window.addEventListener("DOMContentLoaded", async () => {
         await invoke("provide_admin_password", { password: pw ?? null }).catch(() => { });
     });
 
-    frontendReady();
     if (demo) {
         await showDemoScene(demo);
     } else {
-        const restored = startup.begin("Session restoration");
-        await restoreLastSession(startup);
-        restored();
+        await restoreLastSession();
         document.querySelectorAll<HTMLButtonElement>("#btn-app-run, #btn-add-channel, #btn-reload-backends")
             .forEach(button => { button.disabled = false; });
     }
@@ -9503,14 +9477,10 @@ window.addEventListener("DOMContentLoaded", async () => {
     document.querySelectorAll<HTMLButtonElement>("#menu-project .menu-action:disabled").forEach(button => { button.disabled = false; });
 
     // Auto-start only when at least one channel has been configured.
-    if (!demo) {
-        const uiReady = performance.now();
-        if (channels.size > 0) await startApp(false, startup);
-        log("info", await startup.summary(uiReady, appRunning), { copyable: true, toStatus: false });
-    }
+    if (!demo && channels.size > 0) await startApp(false);
 });
 
-async function restoreLastSession(startup: StartupTimings) {
+async function restoreLastSession() {
     // Resolve paths
     const dir = await invoke<string>("get_app_data_dir");
     const sess = `${dir}/last-session.canvaz`;
@@ -9524,7 +9494,7 @@ async function restoreLastSession(startup: StartupTimings) {
 
     if (sessionProject) {
         // Apply session without triggering auto-save or dirty tracking during restore
-        await applyProject(sessionProject, startup);
+        await applyProject(sessionProject);
         sessionFilePath = sess;
 
         if (lastPathExists) {

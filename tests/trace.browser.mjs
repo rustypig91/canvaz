@@ -20,11 +20,6 @@ try {
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
     await page.addInitScript(() => {
-        // Hold the first automatic check open until the UI and capture are ready.
-        const firstLaunch = !sessionStorage.getItem("launched");
-        window.fetch = () => new Promise(resolve => {
-            window.finishUpdate = () => resolve(Response.json({ tag_name: "v1.7.0" }));
-        });
         const callbacks = new Map(), listeners = new Map();
         const canId = sequence => 0x120 + sequence % 2;
         const signal = { name: "Speed", start_bit: 0, length: 16, little_endian: true, signed: false,
@@ -78,12 +73,7 @@ try {
                     case "plugin:window|destroy": detachedWindows.get(args.label)?.close(); return null;
                     case "plugin:webview|set_webview_zoom": window.webviewZooms[args.label] = args.value; return null;
                     case "reset_backend": window.backendResets++; return null;
-                    case "take_startup_timings":
-                        if (!firstLaunch) return null;
-                        sessionStorage.setItem("launched", "yes");
-                        return { elapsed_ms: 500, window_ms: 250, window_visible: true,
-                            phases: [["WebView initialization", 200], ["Kvaser initialization", 123.6]] };
-                    case "get_version": return firstLaunch ? "v1.7.0" : "dev";
+                    case "get_version": return "dev";
                     case "update_channel": return "github";
                     case "get_app_data_dir": return "/mock";
                     case "read_text_file": {
@@ -171,28 +161,6 @@ try {
     }, point);
     const run = page.locator("#btn-app-run");
     await page.getByRole("button", { name: "Stop", exact: true }).waitFor();
-    await page.locator("#btn-show-log").click();
-    const summary = page.locator(".log-summary");
-    await summary.waitFor();
-    const startup = await summary.textContent();
-    assert.match(startup, /^Startup completed in \d+ ms\nWindow visible: 250 ms\nUI ready: \d+ ms\nCapture ready: \d+ ms/);
-    const paint = await page.evaluate(() => performance.getEntriesByName("first-contentful-paint", "paint")[0].startTime);
-    const navigation = Number(startup.match(/Navigation started: (\d+) ms/)[1]);
-    const firstContent = Number(startup.match(/First content: (\d+) ms/)[1]);
-    const blankTime = Number(startup.match(/Window to first content: (\d+) ms/)[1]);
-    assert.ok(Math.abs(firstContent - navigation - paint) <= 1, "First content uses the browser paint time relative to launch");
-    assert.equal(blankTime, Math.max(0, firstContent - 250));
-    assert.match(startup, /HTML received: \d+ ms\nCSS received: \d+ ms\nJavaScript received: \d+ ms\nDOM ready: \d+ ms/);
-    assert.match(startup, /Kvaser initialization: 124 ms/);
-    assert.match(startup, /Session restoration: \d+ ms\n  DBC load · mock.dbc: \d+ ms/);
-    assert.match(startup, /Hardware rediscovery: \d+ ms\nOpen socketcan · vcan0: \d+ ms/);
-    await summary.click();
-    assert.equal(await page.evaluate(() => getSelection().toString()), startup);
-    const updateLog = page.locator(".log-info").filter({ hasText: /Update check .*\(background\)/ });
-    assert.equal(await updateLog.count(), 0);
-    await page.evaluate(() => window.finishUpdate());
-    await updateLog.waitFor();
-    await page.locator("#btn-close-log").click();
     await page.evaluate(() => window.addFrames(9998));
     await waitForFrame(9998);
     const retainedFrame = await frame(9998).innerText();
@@ -557,10 +525,6 @@ try {
     });
     await page.reload();
     await page.getByRole("button", { name: "Stop", exact: true }).waitFor();
-    const reloaded = await summary.textContent();
-    assert.match(reloaded, /^Page load completed in \d+ ms\nUI ready:/);
-    assert.match(reloaded, /First content: \d+ ms/);
-    assert.doesNotMatch(reloaded, /Window to first content|Navigation started/);
     assert.equal(await quickSend.getAttribute("aria-expanded"), "true");
     await dbcRow.getByText('Request "status"', { exact: true }).waitFor();
     await rawRow.getByText("Wake up", { exact: true }).waitFor();
@@ -1265,13 +1229,6 @@ try {
     assert.equal(await frame(updated).locator("+ tr[data-expand]").count(), 1);
     await idHeader.click();
     assert.deepEqual(await displayedSequences(), [updated, thirdId, secondId]);
-
-    assert.equal(await summary.count(), 1, "Manual capture restarts do not repeat startup diagnostics");
-    await page.evaluate(() => sessionStorage.setItem("/mock/last-session.canvaz", JSON.stringify({ channels: [], plot_panes: [] })));
-    await page.reload();
-    const emptySession = await summary.textContent();
-    assert.match(emptySession, /UI ready: \d+ ms\nCapture not started/);
-    assert.doesNotMatch(emptySession, /Hardware rediscovery|Capture ready|DBC load/);
 
     assert.deepEqual(errors, []);
     console.log("Quick Send, drag feedback, split resizing, context-menu detach, detached view state, and layout reset passed.");

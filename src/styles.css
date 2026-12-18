@@ -507,13 +507,6 @@ kbd {
 .log-entry.log-warn { color: var(--warning); }
 .log-entry.log-debug { color: var(--text-muted); }
 .log-entry .log-ts { flex-shrink: 0; color: var(--text-muted); }
-.log-summary {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  -webkit-user-select: all;
-  user-select: all;
-  cursor: text;
-}
 
 .btn,
 .control,

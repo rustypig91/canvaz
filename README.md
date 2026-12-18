@@ -387,29 +387,6 @@ package manager.
 - Backend: Rust (Tauri v2)
 - CAN decoding: custom DBC parser + signal codec, J1939 ID decoding and TP reassembly in `src-tauri/src/j1939.rs`
 
-## Diagnosing slow startup
-
-Open **Log** and click the **Startup completed** entry to select the whole
-summary. Press **Ctrl+C** to copy it. Review channel names and DBC filenames
-before sharing it.
-
-The first lines show elapsed time from launch. **Window visible** means the
-operating system reported the window as visible. **UI ready** means session
-restoration finished and the controls are enabled. **Capture ready** means
-automatic capture started. Remote Socketcand connections can finish later.
-
-For a blank window, check **Window to first content**. This estimates the time
-between the window becoming visible and the browser first painting content
-such as text or an image. The page timings show when navigation started, when
-the HTML, CSS and JavaScript arrived, and when frontend setup began (**DOM
-ready**). These milestones can overlap. **First content** can precede DOM
-ready or follow it. Browsers without paint timing report it as unavailable.
-
-The phase durations help locate delays. DBC loads are included in session
-restoration, and opening a channel includes reloading its DBC. An automatic
-GitHub update check runs in the background and logs its time separately.
-Reloading the UI produces a **Page load** summary measured from navigation.
-
 ## Updates
 
 The Microsoft Store edition receives updates through Microsoft Store. Its
