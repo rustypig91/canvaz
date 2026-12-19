@@ -101,7 +101,11 @@ try {
                             await new Promise(resolve => { network.finishStartupRestoration = resolve; });
                         }
                         return 1;
-                    case "get_logs": case "get_signal_history": case "get_frames": case "get_bus_stats": return [];
+                    case "get_frames": return network.frames ?? [];
+                    case "trace_history_page":
+                        network.traceFilter = args.query.filter;
+                        return { frames: network.frames ?? [], latest_sequence: null, next_before_sequence: null };
+                    case "get_logs": case "get_signal_history": case "get_bus_stats": return [];
                     case "uds_snapshot": {
                         const snapshot = structuredClone({
                             targets: network.targets.map(target => ({ ...target, live: network.live, can_read: network.transmit && network.live })),
@@ -220,7 +224,33 @@ try {
         ]);
     });
     await page.locator("#trace-tbody tr[data-sequence='11']").click({ button: "right" });
-    assert.equal(await page.locator(".ctx-menu").count(), 0);
+    assert.equal(await page.locator(".ctx-menu:visible").count(), 0);
+    const typeHeader = page.locator('#trace-table th[data-col="udsType"]');
+    const typeCell = sequence => page.locator(`#trace-tbody tr[data-sequence="${sequence}"] td[data-col="udsType"]`);
+    const columns = page.locator("#btn-trace-cols");
+    const typeCheckbox = page.getByRole("checkbox", { name: "UDS frame type" });
+    assert.equal(await typeHeader.count(), 0);
+    await columns.click();
+    await typeCheckbox.check();
+    await columns.click();
+    assert.equal(await typeCell(11).innerText(), "—", "A plausible header alone is not a configured target");
+    const typeFilter = typeHeader.getByRole("button");
+    const typeMenu = page.getByRole("dialog", { name: "UDS frame type filter" });
+    const scope = typeMenu.getByRole("combobox", { name: "Show types for" });
+    const chooseType = async name => {
+        await typeMenu.getByRole("button", { name: "None", exact: true }).click();
+        await typeMenu.getByRole("checkbox", { name, exact: true }).check();
+    };
+    await typeFilter.click();
+    assert.equal(await scope.inputValue(), "targets");
+    await chooseType("Single frame");
+    assert.equal(await typeCell(11).isVisible(), false);
+    await scope.selectOption("all");
+    assert.equal(await typeCell(11).innerText(), "Single frame");
+    assert.equal(await typeCell(11).isVisible(), true);
+    await scope.selectOption("targets");
+    assert.equal(await typeCell(11).isVisible(), false);
+    await page.keyboard.press("Escape");
     await page.getByRole("tab", { name: "Diagnostics" }).click();
     await page.getByRole("button", { name: "Add target…" }).click();
     const targetDialog = page.getByRole("dialog", { name: "Add UDS target" });
@@ -259,7 +289,7 @@ try {
         window.testUds.releaseSave();
         delete window.testUds.releaseSave;
     });
-    await page.getByText("Waiting for traffic on these IDs").waitFor();
+    await page.getByTitle("Waiting for traffic on these IDs").waitFor();
     assert.equal(await page.locator("#uds-name").inputValue(), "Example ECU");
     assert.equal(await page.locator("#uds-save-target").innerText(), "Save target");
     await page.getByRole("button", { name: "Save target" }).click();
@@ -268,45 +298,178 @@ try {
     const targetPicker = page.locator("#uds-read-target");
     assert.deepEqual(await targetPicker.locator("option").allTextContents(), ["Example ECU · vcan0"]);
     assert.equal(await targetPicker.inputValue(), "0");
+    await page.getByRole("tab", { name: "Trace" }).click();
+    assert.equal(await typeCell(11).innerText(), "Single frame", "Saving a target updates existing rows");
+    assert.equal(await typeCell(11).isVisible(), true);
+    const typeChip = page.locator('[data-criterion="udsType"] .trace-filter-chip-toggle');
+    assert.equal(await typeChip.innerText(), "UDS frame type: Single frame");
+    await page.evaluate(() => {
+        const frame = (sequence, data, overrides = {}) => ({
+            sequence, channel_handle: 1, can_id: 0x7e8, is_extended: false, format: "classical", dlc: data.length,
+            timestamp_ms: Date.now() + sequence, direction: "rx", signals: [], message_name: null, cycle_time_ms: null, data, ...overrides,
+        });
+        const frames = window.testUds.frames = [
+            frame(12, [3, 0x22, 0xf1, 0x90], { can_id: 0x7e0, direction: "tx" }),
+            frame(13, [0x10, 9, 0x62, 0xf1, 0x90, 1, 2, 3]),
+            frame(14, [0x30, 0, 0], { can_id: 0x7e0, direction: "tx" }),
+            frame(15, [0x21, 4, 5, 6]),
+            frame(16, [0x21, 4], { channel_handle: 2 }),
+            frame(17, [0x21, 4], { is_extended: true }),
+            frame(18, [0x21, 4], { format: "fd" }),
+            frame(19, [0x21, 4], { can_id: 0x7e9 }),
+            frame(20, []),
+            frame(21, [0x40]),
+            frame(22, [0x21, 4], { direction: "err", error: "Bus error" }),
+            frame(23, [0x21, 4], { reassembled: true }),
+        ];
+        window.testUds.emit("can-frame-batch", frames.slice(0, 4));
+    });
+    assert.equal(await typeCell(15).isVisible(), false, "Latest per ID reapplies the type filter on overwrite");
+    await typeChip.click();
+    assert.equal(await typeCell(15).isVisible(), true);
+    assert.equal(await typeCell(15).innerText(), "Consecutive frame");
+    assert.equal(await typeCell(14).innerText(), "Flow control");
+    await page.locator('[data-criterion="udsType"] .trace-filter-chip-remove').click();
+    await page.locator("#btn-trace-all").click();
+    await typeCell(12).waitFor();
+    for (const [i, label] of ["Single frame", "First frame", "Flow control", "Consecutive frame"].entries()) {
+        assert.equal(await typeCell(12 + i).innerText(), label);
+    }
+    for (let sequence = 16; sequence <= 23; sequence++) assert.equal(await typeCell(sequence).innerText(), "—");
+    await typeHeader.click();
+    const types = page.locator('#trace-tbody td[data-col="udsType"]');
+    assert.deepEqual((await types.allTextContents()).slice(-4), ["Consecutive frame", "First frame", "Flow control", "Single frame"]);
+    await typeHeader.click();
+    await typeHeader.click();
+    await typeHeader.click({ button: "right" });
+    await chooseType("Consecutive frame");
+    assert.deepEqual(await types.allTextContents(), ["Consecutive frame"]);
+    assert.deepEqual(await page.evaluate(() => window.testUds.traceFilter.uds), {
+        types: [2], endpoints: [[1, "classical", 0x7e0, false], [1, "classical", 0x7e8, false]],
+    });
+    await scope.selectOption("all");
+    await typeCell(19).waitFor();
+    assert.deepEqual(await types.allTextContents(), Array(5).fill("Consecutive frame"));
+    assert.equal(await page.evaluate(() => window.testUds.traceFilter.uds.endpoints), undefined);
+    await chooseType("No frame type");
+    await typeCell(23).waitFor();
+    assert.deepEqual(await types.allTextContents(), Array(4).fill("—"));
+    await scope.selectOption("targets");
+    await typeCell(16).waitFor();
+    assert.deepEqual(await types.allTextContents(), Array(8).fill("—"));
+    await typeMenu.getByRole("button", { name: "All", exact: true }).click();
+    await page.keyboard.press("Escape");
+    await typeCell(12).waitFor();
+    await page.locator("#btn-trace-latest").click();
+    await page.evaluate(() => {
+        window.testUds.frames = [];
+        window.testUds.emit("can-frame-batch", [{ sequence: 11, channel_handle: 1, can_id: 0x7e8, is_extended: false,
+            format: "classical", dlc: 5, timestamp_ms: Date.now(), direction: "rx", signals: [], data: [4, 0x62, 0xf1, 0x90, 0x42] }]);
+    });
+    await page.getByRole("tab", { name: "Diagnostics" }).click();
+    const targetActions = page.locator("#uds-target-actions");
     await page.locator("#uds-read-service").focus();
     await page.keyboard.press("Shift+Tab");
-    assert.equal(await page.evaluate(() => document.activeElement?.id), "uds-remove-target");
-    await page.keyboard.press("Shift+Tab");
-    assert.equal(await page.evaluate(() => document.activeElement?.id), "uds-edit-target");
-    await page.keyboard.press("Shift+Tab");
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "uds-target-actions");
+    await page.keyboard.press("Enter");
     assert.equal(await page.evaluate(() => document.activeElement?.id), "uds-add-target");
+    await page.keyboard.press("Escape");
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "uds-target-actions");
     await page.keyboard.press("Shift+Tab");
     assert.equal(await page.evaluate(() => document.activeElement?.id), "uds-read-target");
     assert.equal(await page.evaluate(() => window.testUds.calls.filter(([cmd]) => cmd === "uds_read").length), 0);
-    const editTarget = page.getByRole("button", { name: "Edit target…" });
+    const setFilter = async (name, value) => {
+        await page.getByRole("button", { name: "Filter by " + name, exact: true }).click();
+        await page.locator("#uds-filter-" + name).selectOption(value);
+        await page.locator("#uds-filter-menu").waitFor({ state: "hidden" });
+    };
+    const history = page.locator("#uds-history");
+    // Match by backend ID, including zero, and retain every pending response.
+    await page.evaluate(() => {
+        const bus = window.testUds;
+        const request = { id: 0, target: 1, target_name: "Example ECU", channel: 1, channel_name: "vcan0", timestamp_ms: 100,
+            direction: "request", local: true, request_id: null, latency_ms: null, detail: null, endpoint: { id: 0x7e0, extended: false },
+            sid: 0x22, service: "ReadDataByIdentifier", service_sid: 0x22, result: "request", pairing: "awaiting",
+            decoded: { kind: "did_request", dids: [0xf190] }, payload: [0x22, 0xf1, 0x90], sequences: [1] };
+        bus.history = [request];
+        bus.changed();
+    });
+    await history.locator(".uds-toggle").click();
+    await history.getByText("Awaiting response").waitFor();
+    await page.evaluate(() => {
+        const bus = window.testUds;
+        const request = bus.history[0];
+        request.pairing = "matched";
+        bus.history.unshift({ ...request, id: 1, request_id: 0, direction: "response", local: false, latency_ms: 1,
+            endpoint: { id: 0x7e8, extended: false }, sid: 0x7f, result: "pending", payload: [0x7f, 0x22, 0x78],
+            decoded: { kind: "negative", code: 0x78, name: "Response pending" }, sequences: [2] });
+        bus.changed();
+    });
+    await history.getByText("NRC 0x78 · Response pending").waitFor();
+    await page.evaluate(() => {
+        const bus = window.testUds;
+        bus.history.unshift({ ...bus.history[0], id: 2, latency_ms: 8.4, result: "negative", payload: [0x7f, 0x22, 0x31],
+            decoded: { kind: "negative", code: 0x31, name: "Request out of range" }, sequences: [3] });
+        bus.changed();
+    });
+    await history.getByText("NRC 0x31 · Request out of range").waitFor();
+    assert.equal(await history.locator(".uds-toggle").count(), 1);
+    assert.deepEqual(await history.locator(".td-canid").allTextContents(), ["0x7E0", "0x7E8", "0x7E8"]);
+    assert.equal(await history.locator(".uds-latency").innerText(), "8.40");
+    assert.equal(await history.getByRole("button", { name: "Show in Trace" }).count(), 3);
+    await page.setViewportSize({ width: 900, height: 700 });
+    const scroll = page.locator("#uds-history-scroll");
+    assert.equal(await scroll.evaluate(panel => panel.scrollWidth <= panel.clientWidth), true);
+    assert.equal((await history.locator(".uds-detail-latency").last().innerText()).trim(), "· 8.40 ms");
+    assert.equal(await history.locator(".uds-latency").isVisible(), false);
+    assert.equal(await scroll.locator("th[data-filter]").evaluateAll(headers =>
+        headers.every(header => header.scrollWidth <= header.clientWidth)), true);
+    await page.setViewportSize({ width: 1220, height: 900 });
+    await setFilter("result", "pending");
+    assert.equal(await history.locator(".uds-detail-line").count(), 3);
+    await page.locator("#uds-messages").click();
+    assert.equal(await history.locator("tr").count(), 1);
+    await page.locator("#uds-active-filters button:visible").click();
+    assert.equal(await history.locator("tr").count(), 3);
+    await page.locator("#uds-exchanges").click();
+    await page.locator("#uds-collapse").click();
+    assert.equal(await history.locator(".uds-detail-line").count(), 0);
+    await page.evaluate(() => { window.testUds.history.pop(); window.testUds.changed(); });
+    await page.getByText("2 exchanges").waitFor();
+    assert.equal(await history.locator(".uds-toggle").count(), 2, "Expired request must not merge retained replies");
+
+    const editTarget = page.locator("#uds-edit-target");
+    await targetActions.click();
     await editTarget.focus();
 
     await page.evaluate(() => {
         const bus = window.testUds;
         const base = { target: 1, target_name: "Example ECU", channel: 1, channel_name: "vcan0", timestamp_ms: 100,
-            direction: "response", local: false, request_id: null, latency_ms: null, detail: null };
+            endpoint: { id: 0x7e8, extended: false }, direction: "response", local: false, request_id: null, latency_ms: null, detail: null };
         bus.targets[0].seen = true;
         bus.history = [
             { ...base, id: 8, sid: 0x62, service: "ReadDataByIdentifier", service_sid: 0x22, result: "positive", pairing: "unmatched",
                 decoded: { kind: "did_header", did: 0xf190 }, payload: [0x62, 0xf1, 0x90, 0x42], sequences: [11, 12] },
             { ...base, id: 7, sid: 0xaa, service: null, service_sid: null, result: "unknown", pairing: "uncertain",
                 decoded: null, payload: [0xaa, 0x53], sequences: [10] },
-            { ...base, id: 6, sid: 0x3e, service: "TesterPresent", service_sid: 0x3e, direction: "request", result: "request",
+            { ...base, id: 6, endpoint: { id: 0x7e0, extended: false }, sid: 0x3e, service: "TesterPresent", service_sid: 0x3e, direction: "request", result: "request",
                 pairing: "suppressed", decoded: null, payload: [0x3e, 0x80], sequences: [9] },
         ];
         bus.changed();
     });
     await page.locator("#uds-history tr").nth(1).waitFor();
-    await page.getByText("Observing traffic", { exact: false }).waitFor();
+    await page.getByTitle("Observing traffic").waitFor();
     assert.equal(await editTarget.evaluate(button => button === document.activeElement), true);
+    await page.keyboard.press("Escape");
+    await page.locator("#uds-messages").click();
     await page.getByText("Positive response suppression requested", { exact: false }).waitFor();
-    await page.locator("#uds-filter-channel").selectOption("1");
-    await page.locator("#uds-filter-target").selectOption("1");
-    await page.locator("#uds-filter-result").selectOption("uncertain");
+    await setFilter("channel", "1");
+    await setFilter("target", "1");
+    await setFilter("result", "uncertain");
     assert.equal(await page.locator("#uds-history tr").count(), 1);
     assert.match(await page.locator("#uds-history").innerText(), /Unknown service.*0xAA/s);
-    await page.locator("#uds-filter-result").selectOption("");
-    await page.locator("#uds-filter-service").selectOption("34");
+    await setFilter("result", "");
+    await setFilter("service", "34");
     assert.equal(await page.locator("#uds-history tr").count(), 1);
     await page.getByRole("tab", { name: "Trace" }).click();
     await page.locator('#trace-table th[data-col="canId"] button').click();
@@ -332,6 +495,16 @@ try {
     assert.deepEqual(await page.locator("#trace-uds-rows tr").evaluateAll(rows => rows.map(row => row.dataset.sequence)), ["11"]);
     assert.match(await page.locator("#trace-uds-rows td").nth(1).innerText(), /\.100007$/);
     assert.match(await page.locator("#trace-uds-rows").innerText(), /04 62 F1 90 42/);
+    const sourceType = page.locator("#trace-uds-rows .uds-frame-type");
+    assert.equal(await sourceType.innerText(), "Single frame");
+    await columns.click();
+    await page.getByRole("button", { name: "Reset columns" }).click();
+    assert.equal(await typeHeader.count(), 0);
+    assert.equal(await sourceType.isVisible(), false);
+    await columns.click();
+    await typeCheckbox.check();
+    await columns.click();
+    assert.equal(await sourceType.isVisible(), true);
     assert.deepEqual(await page.evaluate(() => window.testUds.calls.find(([cmd]) => cmd === "uds_trace_frames")[1]), { channel: 1, sequences: [11, 12] });
 
     await page.getByRole("tab", { name: "Diagnostics" }).click();
@@ -339,10 +512,11 @@ try {
     await page.getByText("This channel is listen-only.", { exact: true }).waitFor();
     assert.equal(await page.getByRole("button", { name: "Send request" }).isDisabled(), true);
     await page.evaluate(() => { window.testUds.live = false; window.testUds.changed(); });
-    await page.getByText("Waiting for a compatible live channel").waitFor();
+    await page.getByText("Waiting for a compatible Classical CAN link on this channel.").waitFor();
     await page.evaluate(() => { window.testUds.live = true; window.testUds.transmit = true; window.testUds.changed(); });
     await page.locator("#uds-read-service").selectOption("dtcs");
     await page.locator("#uds-mask").fill("08");
+    assert.match(await page.locator("#uds-selected-request").innerText(), /19 02 08/);
     await page.getByText("DTC status bits").click();
     assert.equal(await page.getByLabel("Bit 3 · Confirmed DTC").isChecked(), true);
     assert.equal(await page.getByLabel("Bit 0 · Test failed", { exact: true }).isChecked(), false);
@@ -375,6 +549,13 @@ try {
     await page.getByRole("button", { name: "Start", exact: true }).click();
     await page.getByRole("button", { name: "Stop", exact: true }).waitFor();
     await sourcePanel.waitFor({ state: "hidden", timeout: 2000 });
+    await page.evaluate(() => {
+        const base = { channel_handle: 1, is_extended: false, format: "classical", dlc: 2, timestamp_ms: Date.now(),
+            direction: "rx", signals: [], data: [0x21, 4] };
+        window.testUds.emit("can-frame-batch", [{ ...base, can_id: 0x7e8, sequence: 24 }, { ...base, can_id: 0x7e9, sequence: 25 }]);
+    });
+    assert.equal(await typeCell(24).textContent(), "Consecutive frame");
+    assert.equal(await typeCell(25).textContent(), "—");
     await page.getByRole("tab", { name: "Diagnostics" }).click();
     await sourceButton.click();
     await page.getByText("2 expired from Trace", { exact: false }).waitFor();
@@ -384,12 +565,14 @@ try {
     await page.getByRole("button", { name: "Start", exact: true }).waitFor();
 
     // Completing a target save must leave a newer draft in the same project alone.
+    await targetActions.click();
     await editTarget.click();
     await page.locator("#uds-name").fill("Renamed ECU");
     await page.evaluate(() => { window.testUds.holdSave = true; });
     await page.getByRole("button", { name: "Save target" }).click();
     await page.waitForFunction(() => window.testUds.releaseSave);
     await page.getByRole("button", { name: "Cancel", exact: true }).click();
+    await targetActions.click();
     await page.getByRole("button", { name: "Add target…" }).click();
     await page.locator("#uds-name").fill("Another ECU");
     await page.evaluate(() => {
@@ -402,6 +585,7 @@ try {
     await page.keyboard.press("Escape");
 
     // Saving changed endpoints replaces the target ID while the draft is still open.
+    await targetActions.click();
     await editTarget.click();
     await page.locator("#uds-response-id").fill("7E9");
     await page.evaluate(() => { window.testUds.holdSave = true; });
@@ -417,16 +601,19 @@ try {
         return window.testUds.targets[0].id;
     });
     assert.notEqual(replacementId, 1);
-    await page.getByText("0x7E0 · 11-bit → 0x7E9 · 11-bit · Classical CAN", { exact: false }).waitFor();
+    await page.getByText("0x7E0 → 0x7E9 · 11-bit · Classical CAN", { exact: false }).waitFor();
     await page.waitForFunction(() => !document.getElementById("uds-save-target").disabled);
     assert.equal(await page.locator("#uds-name").inputValue(), "Updated ECU");
     await page.getByRole("button", { name: "Save target" }).click();
     assert.equal(await page.evaluate(() => window.testUds.calls.findLast(([command]) => command === "uds_save_target")[1].id), replacementId);
     await page.locator("#uds-target-dialog").waitFor({ state: "hidden" });
     assert.equal(await page.locator("#uds-read-target option:checked").innerText(), "Updated ECU · vcan0");
+    assert.equal(await typeCell(24).textContent(), "—");
+    assert.equal(await typeCell(25).textContent(), "Consecutive frame");
 
     // Requests for the old project can complete after the reset.
-    await page.locator("#uds-filter-result").selectOption("positive");
+    await setFilter("result", "positive");
+    await targetActions.click();
     await editTarget.click();
     await page.evaluate(() => { window.testUds.holdSave = true; window.testUds.holdSnapshot = true; window.testUds.changed(); });
     await page.getByRole("button", { name: "Save target" }).click();
@@ -464,10 +651,15 @@ try {
     await page.evaluate(() => {
         sessionStorage.setItem("test-project", JSON.stringify({
             channels: [{ name: "vcan0", backend: "socketcan", dbc_path: null, mode: "fd" }], plot_panes: [],
+            trace_columns: { order: ["canId", "data", "format"], hidden: [] },
         }));
     });
     await page.reload();
     await page.getByRole("button", { name: "Stop", exact: true }).waitFor();
+    assert.equal(await typeHeader.count(), 0, "Opening an older layout keeps the optional column hidden");
+    await columns.click();
+    await typeCheckbox.check();
+    await columns.click();
     await page.getByRole("tab", { name: "Diagnostics" }).click();
     await page.getByRole("button", { name: "Add target…" }).click();
     await page.locator("#uds-name").fill("CAN FD ECU");
@@ -502,9 +694,11 @@ try {
     await page.locator("#uds-target-dialog").waitFor({ state: "hidden" });
     const requestDialog = page.getByRole("dialog", { name: /custom request/i });
     const serviceDropdown = page.locator("#uds-read-service");
-    const addRequest = page.getByRole("button", { name: "Add custom request…" });
-    const editRequest = page.getByRole("button", { name: "Edit request…" });
+    const requestActions = page.locator("#uds-request-actions");
+    const addRequest = page.locator("#uds-add-request");
+    const editRequest = page.locator("#uds-edit-request");
     await page.locator("#uds-did").fill("F190");
+    assert.match(await page.locator("#uds-selected-request").innerText(), /22 F1 90/);
     await sendRead.click();
     await page.getByText("Reply 62 F1 90 42", { exact: true }).waitFor();
     assert.deepEqual(await page.evaluate(() => window.testUds.calls.findLast(([command]) => command === "uds_read")[1].read),
@@ -512,7 +706,9 @@ try {
     assert.equal(await requestDialog.isVisible(), false);
     assert.equal(await editRequest.isDisabled(), true);
     await page.locator("#uds-did").focus();
-    await page.keyboard.press("Tab");
+    await page.keyboard.press("Shift+Tab");
+    assert.equal(await page.evaluate(() => document.activeElement.id), "uds-request-actions");
+    await page.keyboard.press("Enter");
     assert.equal(await page.evaluate(() => document.activeElement.id), "uds-add-request");
     await page.keyboard.press("Enter");
     await page.getByRole("dialog", { name: "Add custom request" }).waitFor();
@@ -559,6 +755,7 @@ try {
     assert.equal(await page.locator("#uds-selected-request").innerText(), "10 bytes · B2 01 F1 8C F1 90 AA BB CC 00");
     assert.equal(await serviceDropdown.evaluate(select => select === document.activeElement), true);
 
+    await requestActions.click();
     await addRequest.click();
     await page.locator("#uds-template-name").fill("Custom ECU query");
     await page.locator("#uds-custom-payload").fill("B2 02");
@@ -567,6 +764,7 @@ try {
     await requestDialog.getByRole("button", { name: "Cancel", exact: true }).click();
     assert.equal(await serviceDropdown.locator("option:checked").innerText(), "Custom ECU query");
 
+    await requestActions.click();
     await editRequest.click();
     await page.getByRole("dialog", { name: "Edit custom request" }).waitFor();
     assert.equal(await page.locator("#uds-custom-payload").inputValue(), "B2 01 F1 8C F1 90 AA BB CC 00");
@@ -576,12 +774,12 @@ try {
     assert.equal(await serviceDropdown.locator("option:checked").innerText(), "ECU version query");
     assert.equal(await serviceDropdown.getByRole("option", { name: "Custom ECU query" }).count(), 0);
 
+    await requestActions.click();
     await editRequest.click();
     await page.locator("#uds-custom-payload").fill("00");
     await page.keyboard.press("Escape");
     assert.equal(await requestDialog.isVisible(), false);
-    await page.keyboard.press("Tab");
-    assert.equal(await page.evaluate(() => document.activeElement.id), "uds-remove-request");
+    assert.equal(await page.evaluate(() => document.activeElement.id), "uds-request-actions");
     await page.keyboard.press("Tab");
     assert.equal(await page.evaluate(() => document.activeElement.id), "uds-send");
     await page.keyboard.press("Enter");
@@ -589,6 +787,7 @@ try {
     const sent = await page.evaluate(() => window.testUds.calls.findLast(([command]) => command === "uds_read")[1].read);
     assert.deepEqual(sent, { service: "custom", payload: [0xb2, 1, 0xf1, 0x8c, 0xf1, 0x90, 0xaa, 0xbb, 0xcc, 0],
         response_prefix: [0xab], send_only: false });
+    await requestActions.click();
     await addRequest.click();
     await page.locator("#uds-template-name").fill("Tester Present");
     await page.locator("#uds-custom-payload").fill("3E 00");
@@ -599,6 +798,7 @@ try {
     assert.deepEqual(await page.evaluate(() => window.testUds.calls.findLast(([command]) => command === "uds_read")[1].read),
         { service: "custom", payload: [0x3e, 0], response_prefix: [], send_only: false });
     await serviceDropdown.selectOption({ label: "ECU version query" });
+    await requestActions.click();
     await addRequest.click();
     await page.evaluate(async () => {
         sessionStorage.setItem("test-handle", "7");
@@ -610,20 +810,29 @@ try {
     });
     await page.reload();
     await page.getByRole("button", { name: "Stop", exact: true }).waitFor();
+    assert.equal(await typeHeader.count(), 1, "The project restores the selected column");
+    await page.evaluate(() => window.testUds.emit("can-frame-batch", [{
+        channel_handle: 7, sequence: 1, can_id: 0x7e8, is_extended: false, format: "fd", dlc: 12, timestamp_ms: Date.now(),
+        direction: "rx", signals: [], data: [0, 10, 0x62, 0xf1, 0x90, 1, 2, 3, 4, 5, 6, 7],
+    }]));
+    assert.equal(await typeCell(1).innerText(), "Single frame");
     await page.getByRole("tab", { name: "Diagnostics" }).click();
     assert.equal(await page.locator("#uds-target-dialog").isVisible(), false);
     assert.equal(await requestDialog.isVisible(), false);
     assert.equal(await page.locator("#uds-read-target option:checked").innerText(), "CAN FD ECU · vcan0");
     assert.equal(await serviceDropdown.locator("option:checked").innerText(), "ECU version query");
+    await requestActions.click();
     await editRequest.click();
     assert.equal(await page.locator("#uds-custom-prefix").inputValue(), "AB");
     assert.equal(await page.locator("#uds-custom-payload").inputValue(), "B2 01 F1 8C F1 90 AA BB CC 00");
     await requestDialog.getByRole("button", { name: "Cancel", exact: true }).click();
     await serviceDropdown.selectOption({ label: "Custom request draft" });
+    await requestActions.click();
     await editRequest.click();
     assert.equal(await page.locator("#uds-custom-payload").inputValue(), "B2 02");
     await requestDialog.getByRole("button", { name: "Cancel", exact: true }).click();
     await serviceDropdown.selectOption({ label: "ECU version query" });
+    await requestActions.click();
     await page.getByRole("button", { name: "Remove request" }).click();
     assert.equal(await serviceDropdown.getByRole("option", { name: "ECU version query" }).count(), 0);
     const calls = await page.evaluate(() => window.testUds.calls);
@@ -680,6 +889,7 @@ try {
     assert.equal(await targetPicker.inputValue(), "0");
     assert.equal(await sendRead.isDisabled(), true);
     assert.equal(await page.locator("#uds-settings-error").textContent(), "");
+    await targetActions.click();
     await editTarget.click();
     assert.equal(await page.locator("#uds-channel option:checked").innerText(), "Unassigned");
     assert.equal(await udsTxDl.inputValue(), "24");
@@ -697,16 +907,17 @@ try {
     await page.waitForFunction(() => !document.getElementById("uds-send").disabled);
     assert.deepEqual(await targetPicker.locator("option").allTextContents(), ["Offline CAN FD ECU · vcan0"]);
     assert.equal(await targetPicker.inputValue(), "0");
+    await targetActions.click();
     await page.getByRole("button", { name: "Remove target" }).click();
     await emptyTargets.waitFor();
     assert.equal(await targetPicker.isDisabled(), true);
     assert.deepEqual(await targetPicker.locator("option").allTextContents(), ["No UDS targets yet"]);
     for (const control of [editTarget, disableTarget]) {
-        assert.equal(await control.isVisible(), true);
+        assert.equal(await control.isVisible(), false);
         assert.equal(await control.isDisabled(), true);
     }
     assert.equal(await addRequest.isEnabled(), true);
-    assert.equal(await page.evaluate(() => document.activeElement?.id), "uds-add-target");
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "uds-first-target");
 
     await page.getByRole("tab", { name: "Transmit" }).click();
     const addIsoTp = page.getByRole("button", { name: "+ ISO-TP Frame", exact: true });
@@ -1048,7 +1259,7 @@ try {
     await page.reload();
     await page.waitForFunction(() => window.testUds.finishStartupCapture);
     await page.getByRole("tab", { name: "Diagnostics" }).click();
-    await page.getByText("Waiting for traffic on these IDs", { exact: false }).waitFor();
+    await page.getByTitle("Waiting for traffic on these IDs").waitFor();
     assert.equal(await sendRead.isDisabled(), true, "Requests wait until automatic capture has started");
     await page.evaluate(() => window.testUds.finishStartupCapture());
     await page.waitForFunction(() => window.testUds.finishStartupRestoration);
@@ -1070,9 +1281,8 @@ try {
     await page.getByRole("tab", { name: "Diagnostics" }).click();
     await page.waitForFunction(count => window.testUds.calls.filter(([command]) => command === "uds_snapshot").length > count,
         snapshotsBeforeOpen);
-    await page.getByText("Waiting for a compatible live channel", { exact: false }).waitFor();
+    await page.getByText("Waiting for a compatible Classical CAN link on this channel.").waitFor();
     assert.equal(await sendRead.isDisabled(), true);
-    await page.getByText("Waiting for a compatible Classical CAN link on this channel.", { exact: true }).waitFor();
     // The link becomes ready after the first snapshot, with no new UI or IPC event.
     await page.evaluate(() => { window.testUds.live = true; });
     await page.waitForFunction(() => !document.getElementById("uds-send").disabled, undefined, { timeout: 5000 });

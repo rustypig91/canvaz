@@ -233,6 +233,10 @@ pub struct TraceFiltersConfig {
     pub dir: Option<Vec<String>>,
     #[serde(default)]
     pub formats: Option<Vec<String>>,
+    #[serde(default)]
+    pub uds_types: Option<Vec<String>>,
+    #[serde(default)]
+    pub uds_all_frames: bool,
     /// J1939 column filters; -1 stands for frames without J1939 info.
     #[serde(default)]
     pub pgns: Option<Vec<i64>>,
@@ -467,14 +471,20 @@ mod tests {
     fn trace_format_filters_round_trip_and_default_for_older_projects() {
         let legacy: TraceFiltersConfig = serde_json::from_str("{}").unwrap();
         assert!(legacy.formats.is_none());
+        assert!(legacy.uds_types.is_none());
+        assert!(!legacy.uds_all_frames);
         for formats in [vec![], vec!["FD · BRS".to_string(), "J1939 TP".to_string()]] {
             let filters = TraceFiltersConfig {
                 formats: Some(formats.clone()),
+                uds_types: Some(vec!["First frame".into(), "".into()]),
+                uds_all_frames: true,
                 ..Default::default()
             };
             let json = serde_json::to_string(&filters).unwrap();
             let restored: TraceFiltersConfig = serde_json::from_str(&json).unwrap();
             assert_eq!(restored.formats, Some(formats));
+            assert_eq!(restored.uds_types, filters.uds_types);
+            assert!(restored.uds_all_frames);
         }
     }
 

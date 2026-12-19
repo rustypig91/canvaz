@@ -35,8 +35,17 @@ impl From<&StoredFrame> for TraceSourceFrame {
 }
 
 impl ManagerShared {
+    // Keep report freshness and UDS retention at the end of the fixed demo trace.
+    pub(super) fn diagnostic_time(&self, now: Instant) -> Instant {
+        #[cfg(feature = "demo")]
+        if let Some(end) = self.demo_time {
+            return end;
+        }
+        now
+    }
+
     pub(crate) fn j1939_snapshot(&self) -> Vec<j1939::ChannelSnapshot> {
-        let now = Instant::now();
+        let now = self.diagnostic_time(Instant::now());
         self.channels.iter().filter(|(_, channel)| channel.protocol == Protocol::J1939)
             .map(|(&handle, channel)| channel.j1939.snapshot(handle, now)).collect()
     }

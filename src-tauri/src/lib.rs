@@ -758,7 +758,7 @@ fn demo_scene(state: State<'_, TauriState>) -> Result<Option<serde_json::Value>,
         std::fs::write(&path, include_str!("../../demo/powertrain.dbc")).map_err(|e| e.to_string())?;
         let dbc = ParsedDbc::new(&path.to_string_lossy())?;
         let start_ms = 1_700_000_000_000u64;
-        state.can_manager.lock().map_err(|e| e.to_string())?.seed_demo(dbc.clone(), start_ms);
+        state.can_manager.lock().map_err(|e| e.to_string())?.seed_demo(dbc.clone(), start_ms)?;
         Ok(Some(serde_json::json!({ "dbc": dbc, "start_ms": start_ms, "duration_ms": 30_000 })))
     }
     #[cfg(not(feature = "demo"))]

@@ -22,7 +22,7 @@ function harness(names, globals = {}) {
     const context = vm.createContext({
         channelToggleTasks: new Map(), selectedGhost: null, resumeIsoTpChannel: async () => {},
         log() {}, clearTraceSourceFrames() {}, updateUdsCaptureState() {}, firstCaptureFrameSequence: 0, startupFirstFrameSequence: null, startupPreviousChannels: null,
-        channelDialogGeneration: 0,
+        channelDialogGeneration: 0, traceColHidden: new Set(),
         nextChannelOpenAttempt: 0, traceAppendRenderPending: false, tracePendingAppend: [], traceSeenNoMsg: false,
         lastTraceSequence: 0, clearedTraceSequence: 0, pendingTraceClear: null, viewPaused: false, signalLastSequences: new Map(),
         appStartTime: 0, stoppedPlotWindowEnd: 0, plotPanes: [], tracePlots: new Map(), tracePlotPause: null,
@@ -193,6 +193,7 @@ test("New Project keeps session saving and dirty tracking active for subsequent 
         invoke: async (command, args) => { writes.push({ command, ...args }); },
     });
     await ctx.newProject();
+    assert.ok(ctx.traceColHidden.has("udsType"));
     assert.equal(ctx.channelDialogGeneration, 1);
     assert.equal(ctx.sessionFilePath, "session.canvaz");
     assert.equal(ctx.projectPath, null);
@@ -386,6 +387,7 @@ test("opening an older project resets backend registrations, cached traffic, and
         },
     });
     await ctx.applyProject({ channels: [{ name: "new" }], plot_panes: [] });
+    assert.ok(ctx.traceColHidden.has("udsType"));
     assert.equal(ctx.channelDialogGeneration, 1);
     assert.deepEqual(calls, ["stop", "reset", "clear trace", "reset diagnostics", "register new", "restore default filters"]);
 });

@@ -784,6 +784,7 @@ body.resizing {
 .filter-menu, .data-filter-menu, .range-filter-menu, .columns-menu { max-height: 100vh; max-width: 100vw; overflow: auto; }
 .filter-menu { padding: 6px; min-width: 160px; max-height: min(320px, 100vh); }
 .filter-controls { display: flex; gap: 4px; margin-bottom: 6px; padding-bottom: 6px; border-bottom: 1px solid var(--border); }
+.uds-type-scope { align-items: center; gap: 8px; font-size: 12px; }
 .filter-ctrl-btn { flex: 1; }
 .filter-row {
   display: flex; align-items: center; gap: 6px; padding: 3px 4px;
@@ -1271,7 +1272,7 @@ body.resizing {
   overflow-y: auto;
   overflow-x: auto;
 }
-#trace-table {
+#trace-table, #uds-history-table, #j1939-table {
   width: 100%;
   border-collapse: collapse;
   font-size: 12px;
@@ -1318,7 +1319,7 @@ body.resizing {
 .ctx-col-item input[type="checkbox"] { cursor: pointer; }
 /* Scoped to the direct header row so these do not leak into the nested
    signal-expansion table's <thead> (which must not look clickable). */
-#trace-table > thead th {
+:is(#trace-table, #uds-history-table, #j1939-table) > thead th {
   position: sticky;
   top: 0;
   white-space: nowrap;
@@ -1337,7 +1338,7 @@ body.resizing {
 }
 #trace-table > thead th { cursor: pointer; user-select: none; }
 #trace-table > thead th:hover { color: var(--text); }
-#trace-table > thead th.th-filtered { color: var(--accent-text); }
+:is(#trace-table, #uds-history-table, #j1939-table) th.th-filtered { color: var(--accent-text); }
 #trace-table > thead th.th-filterable { padding-right: 24px; }
 #trace-table > thead th.th-filterable:last-child { padding-right: calc(24px + var(--window-resize-gutter)); }
 .trace-filter-button {
@@ -1427,8 +1428,8 @@ body.col-resizing { cursor: col-resize !important; user-select: none; }
   flex: 1;
   font-family: monospace;
 }
-#trace-table tbody tr { border-bottom: 1px solid rgba(var(--overlay-rgb), 0.04); }
-#trace-table tbody tr:nth-child(even) td { background: rgba(var(--overlay-rgb), 0.018); }
+#trace-table tbody tr, #uds-history tr { border-bottom: 1px solid rgba(var(--overlay-rgb), 0.04); }
+#trace-table tbody tr:nth-child(even) td, #uds-history tr:nth-child(even) td { background: rgba(var(--overlay-rgb), 0.018); }
 #trace-table #trace-tbody > tr.trace-row-hovered:hover > td { background: var(--bg3); }
 #trace-table tbody tr.dbc-match td[data-col="msg"] { color: var(--accent-text); }
 #trace-table tbody tr.dbc-match { cursor: pointer; }

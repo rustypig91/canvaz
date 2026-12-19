@@ -295,7 +295,7 @@
             </header>
             <div class="uds-table-scroll">
               <table class="uds-table">
-                <thead><tr><th>Sequence</th><th>Time</th><th>Direction</th><th>CAN ID</th><th>Format</th><th>Data</th></tr></thead>
+                <thead><tr><th>Sequence</th><th>Time</th><th>Direction</th><th>CAN ID</th><th>Format</th><th id="trace-uds-type" class="uds-frame-type">UDS frame type</th><th>Data</th></tr></thead>
                 <tbody id="trace-uds-rows"></tbody>
               </table>
             </div>
@@ -406,103 +406,162 @@
                   <p id="uds-request-error" role="status"></p>
                 </form>
               </dialog>
-              <section class="uds-card" aria-labelledby="uds-read-heading">
-                <h2 id="uds-read-heading">Send a UDS request</h2>
-                <div class="uds-target-toolbar">
-                  <label for="uds-read-target">Target</label>
-                  <select id="uds-read-target" form="uds-read-form" required disabled>
-                    <option value="">No UDS targets yet</option>
-                  </select>
-                  <button class="btn" type="button" id="uds-add-target">Add target…</button>
-                  <button class="btn" type="button" id="uds-edit-target" disabled>Edit target…</button>
-                  <button class="btn" type="button" id="uds-remove-target" disabled>Remove target</button>
+              <form id="uds-read-form" aria-label="Send a UDS request">
+                <div class="uds-composer">
+                  <div class="uds-picker">
+                    <label for="uds-read-target">Target</label>
+                    <div class="toolbar-group">
+                      <select id="uds-read-target" class="control" required disabled title="Choose the ECU and CAN channel for this request.">
+                        <option value="">No UDS targets yet</option>
+                      </select>
+                      <button class="btn btn-icon" type="button" id="uds-target-actions" title="Manage targets" aria-label="Manage targets" aria-expanded="false" aria-controls="uds-target-menu" hidden>…</button>
+                      <div class="ctx-menu" id="uds-target-menu" hidden>
+                        <button class="ctx-menu-item" type="button" id="uds-add-target">Add target…</button>
+                        <button class="ctx-menu-item" type="button" id="uds-edit-target" disabled>Edit target…</button>
+                        <button class="ctx-menu-item danger" type="button" id="uds-remove-target" disabled>Remove target</button>
+                      </div>
+                      <button class="btn" type="button" id="uds-first-target">Add target…</button>
+                    </div>
+                    <span id="uds-target-status" class="label-muted"></span>
+                  </div>
+                  <div class="uds-picker">
+                    <label for="uds-read-service">Service</label>
+                    <div class="toolbar-group">
+                      <select id="uds-read-service" class="control" title="Choose a built-in service or a saved custom request.">
+                        <option value="did">Read data identifier (0x22)</option>
+                        <option value="dtcs">Read DTCs by status mask (0x19 0x02)</option>
+                      </select>
+                      <button class="btn btn-icon" type="button" id="uds-request-actions" title="Manage custom requests" aria-label="Manage custom requests" aria-expanded="false" aria-controls="uds-request-menu">…</button>
+                      <div class="ctx-menu" id="uds-request-menu" hidden>
+                        <button class="ctx-menu-item" type="button" id="uds-add-request">Add custom request…</button>
+                        <button class="ctx-menu-item" type="button" id="uds-edit-request" disabled>Edit request…</button>
+                        <button class="ctx-menu-item danger" type="button" id="uds-remove-request" disabled>Remove request</button>
+                      </div>
+                    </div>
+                    <span id="uds-selected-request" class="label-muted uds-bytes"></span>
+                  </div>
+                  <div class="uds-submit">
+                    <label id="uds-did-field" title="16-bit data identifier in hexadecimal.">DID (hex)<input class="control" id="uds-did" type="text" placeholder="e.g. F190" spellcheck="false"></label>
+                    <label id="uds-mask-field" title="8-bit DTC status mask in hexadecimal." hidden>Status mask (hex)<input class="control" id="uds-mask" type="text" value="FF" spellcheck="false"></label>
+                    <div>
+                      <button class="btn btn-primary" type="submit" id="uds-send" disabled>Send request</button>
+                      <button class="btn" type="button" id="uds-cancel-read" hidden>Cancel request</button>
+                      <span class="label-muted" id="uds-ready"></span>
+                    </div>
+                  </div>
                 </div>
-                <p id="uds-target-status" role="status"></p>
+                <details id="uds-mask-bits" hidden>
+                  <summary>DTC status bits</summary>
+                  <div id="uds-mask-options" class="uds-fields"></div>
+                </details>
+                <p id="uds-read-eligibility" class="label-muted" role="status"></p>
                 <p id="uds-settings-error" role="status"></p>
-                <form id="uds-read-form">
-                  <div class="uds-fields">
-                    <label>Service<select id="uds-read-service">
-                      <option value="did">Read data identifier (0x22)</option>
-                      <option value="dtcs">Read DTCs by status mask (0x19 0x02)</option>
-                    </select></label>
-                    <label id="uds-did-field">DID (hex)<input id="uds-did" type="text" placeholder="e.g. F190" spellcheck="false"></label>
-                    <label id="uds-mask-field" hidden>Status mask (hex)<input id="uds-mask" type="text" value="FF" spellcheck="false"></label>
-                  </div>
-                  <div class="uds-actions">
-                    <button class="btn" type="button" id="uds-add-request">Add custom request…</button>
-                    <button class="btn" type="button" id="uds-edit-request" disabled>Edit request…</button>
-                    <button class="btn" type="button" id="uds-remove-request" disabled>Remove request</button>
-                  </div>
-                  <p id="uds-selected-request" class="uds-bytes"></p>
-                  <details id="uds-mask-bits" hidden>
-                    <summary>DTC status bits</summary>
-                    <div id="uds-mask-options" class="uds-fields"></div>
-                  </details>
-                  <div class="uds-actions">
-                    <button class="btn" type="submit" id="uds-send" disabled>Send request</button>
-                    <button class="btn" type="button" id="uds-cancel-read" hidden>Cancel request</button>
-                  </div>
-                </form>
-                <p id="uds-read-eligibility"></p>
                 <p id="uds-read-error" role="status"></p>
                 <div id="uds-read-result" role="status"></div>
-              </section>
+              </form>
             </div>
-            <section class="uds-card" aria-labelledby="uds-history-heading">
-              <h2 id="uds-history-heading">UDS history</h2>
-              <div class="uds-fields uds-filters">
-                <label>Channel<select id="uds-filter-channel"><option value="">All channels</option></select></label>
-                <label>Target<select id="uds-filter-target"><option value="">All targets</option></select></label>
-                <label>Service<select id="uds-filter-service"><option value="">All services</option></select></label>
-                <label>Result<select id="uds-filter-result">
-                  <option value="">All results</option><option value="request">Request</option>
-                  <option value="positive">Positive response</option><option value="negative">Negative response</option>
-                  <option value="pending">Response pending</option><option value="incomplete">Incomplete or malformed</option>
-                  <option value="unknown">Unknown response</option><option value="unmatched">Unmatched</option><option value="uncertain">Uncertain pairing</option>
-                </select></label>
+            <div class="toolbar uds-history-toolbar">
+              <strong>History</strong>
+              <div class="segmented-control" role="group" aria-label="UDS history view">
+                <button class="btn active" id="uds-exchanges" type="button" aria-pressed="true" title="Group requests with their matched responses.">Exchanges</button>
+                <button class="btn" id="uds-messages" type="button" aria-pressed="false" title="Show each captured UDS request and response separately.">All messages</button>
               </div>
-              <p id="uds-history-empty">Enable a target to start observing new frames.</p>
-              <div class="uds-table-scroll">
-                <table class="uds-table" aria-label="Captured UDS messages">
-                  <thead><tr><th>Time</th><th>Channel / target</th><th>Direction / source</th><th>Service</th><th>Result / pairing</th><th>UDS payload</th><th>Raw frames</th></tr></thead>
-                  <tbody id="uds-history"></tbody>
-                </table>
-              </div>
-            </section>
+              <span class="label-muted" id="uds-count"></span>
+              <div id="uds-active-filters"></div>
+              <button class="btn" type="button" id="uds-collapse" disabled>Collapse all</button>
+            </div>
+            <div id="uds-history-scroll" class="uds-table-scroll">
+              <table id="uds-history-table" aria-label="UDS history">
+                <thead><tr>
+                  <th>Time</th>
+                  <th data-filter="channel">Channel</th>
+                  <th data-filter="target">Target</th>
+                  <th data-filter="service">Service</th>
+                  <th class="uds-message-only uds-origin">Direction / source</th>
+                  <th id="uds-payload-heading">Request</th>
+                  <th data-filter="result">Result</th>
+                  <th class="uds-latency-heading" title="Time from the end of the request to the start of the response, in milliseconds.">Latency (ms)</th>
+                  <th class="uds-message-only">Raw frames</th>
+                </tr></thead>
+                <tbody id="uds-history"></tbody>
+              </table>
+              <p id="uds-history-empty">No UDS messages captured yet.</p>
+            </div>
+            <div class="ctx-menu" id="uds-filter-menu" hidden>
+              <label>Channel<select class="control" id="uds-filter-channel"><option value="">All channels</option></select></label>
+              <label>Target<select class="control" id="uds-filter-target"><option value="">All targets</option></select></label>
+              <label>Service<select class="control" id="uds-filter-service"><option value="">All services</option></select></label>
+              <label>Result<select class="control" id="uds-filter-result">
+                <option value="">All results</option><option value="request">Request</option>
+                <option value="positive">Positive response</option><option value="negative">Negative response</option>
+                <option value="pending">Response pending</option><option value="incomplete">Incomplete or malformed</option>
+                <option value="unknown">Unknown response</option><option value="unmatched">Unmatched</option><option value="uncertain">Uncertain pairing</option>
+              </select></label>
+            </div>
           </section>
           <section id="diagnostics-j1939" aria-label="J1939 diagnostics" hidden>
-            <div class="j1939-workspace">
+            <div id="j1939-empty" hidden>
+              <h3>Set up J1939 monitoring</h3>
+              <p class="label-muted">Choose SAE J1939 under Protocol in the channel editor, then start capture. No DBC is required.</p>
+              <button type="button" class="btn btn-primary" id="j1939-edit-channel">Edit channel…</button>
+              <button type="button" class="btn" id="j1939-add-channel">Add channel…</button>
+            </div>
+            <div class="j1939-workspace" id="j1939-workspace" hidden>
               <div class="j1939-controls">
-                <div class="j1939-reports" role="group" aria-label="Fault reports">
-                  <button type="button" id="j1939-dm1" class="btn active" aria-pressed="true">Active faults (DM1)</button>
-                  <button type="button" id="j1939-dm2" class="btn" aria-pressed="false">Previously active faults (DM2)</button>
+                <div class="j1939-picker">
+                  <label for="j1939-channel">Channel</label>
+                  <select class="control" id="j1939-channel" title="Choose the channel for requests. The table shows reports from all channels."></select>
+                  <span class="label-muted" id="j1939-channel-info"></span>
                 </div>
+                <label title="Choose a reporting ECU or enter a source address from 00 to FD.">ECU address (hex)
+                  <input class="control" id="j1939-target" list="j1939-targets" placeholder="00" maxlength="4" spellcheck="false" autocomplete="off">
+                  <datalist id="j1939-targets"></datalist>
+                </label>
+                <span id="j1939-request-action"><button type="button" id="j1939-request" class="btn btn-primary">Request DM1</button></span>
                 <details id="j1939-tester">
                   <summary>Tester settings</summary>
                   <div class="j1939-tester-fields">
                     <label title="Source address Canvaz uses to send the request. F9 is a preferred address for an off-board service tool.">Tester address (hex)
-                      <input id="j1939-source" value="F9" maxlength="4" spellcheck="false" autocomplete="off">
+                      <input class="control" id="j1939-source" value="F9" maxlength="4" spellcheck="false" autocomplete="off">
                     </label>
                     <label title="Leave blank to send from the tester address directly. Enter an assigned J1939 NAME to claim the address first.">Tester NAME (hex, optional)
-                      <input id="j1939-name" placeholder="e.g. 0011223344556677" maxlength="18" spellcheck="false" autocomplete="off">
+                      <input class="control" id="j1939-name" placeholder="e.g. 0011223344556677" maxlength="18" spellcheck="false" autocomplete="off">
                     </label>
                   </div>
                 </details>
-                <div class="j1939-request">
-                  <label>Channel<select id="j1939-channel"></select></label>
-                  <label title="Choose a reporting ECU or enter a source address from 00 to FD.">ECU address (hex)
-                    <input id="j1939-target" list="j1939-targets" placeholder="00" maxlength="4" spellcheck="false" autocomplete="off">
-                    <datalist id="j1939-targets"></datalist>
-                  </label>
-                  <div class="j1939-request-actions">
-                    <span id="j1939-dm1-action"><button type="button" id="j1939-request-dm1" class="btn">Request DM1</button></span>
-                    <span id="j1939-dm2-action"><button type="button" id="j1939-request-dm2" class="btn">Request DM2</button></span>
-                  </div>
-                </div>
-                <p id="j1939-status" role="status" hidden></p>
+                <p id="j1939-eligibility" class="label-muted"></p>
+                <p id="j1939-status" class="label-muted" role="status" hidden></p>
               </div>
-              <div id="j1939-groups" aria-label="Reports by channel"></div>
-              <p id="j1939-empty" class="j1939-empty">Set a channel’s protocol to SAE J1939 to monitor fault reports.</p>
+              <div class="toolbar j1939-toolbar">
+                <strong>Fault reports</strong>
+                <div class="segmented-control" role="group" aria-label="Fault reports">
+                  <button type="button" id="j1939-dm1" class="btn active" aria-pressed="true" title="Show the latest active fault reports.">Active (DM1)</button>
+                  <button type="button" id="j1939-dm2" class="btn" aria-pressed="false" title="Show the latest reports of previously active faults.">Previously active (DM2)</button>
+                </div>
+                <span id="j1939-count" class="label-muted"></span>
+                <div id="j1939-active-filters"></div>
+                <button type="button" id="j1939-collapse" class="btn" disabled>Collapse all</button>
+              </div>
+              <div id="j1939-scroll">
+                <table id="j1939-table" aria-label="J1939 fault reports">
+                  <thead><tr>
+                    <th data-filter="ecu" title="Electronic control unit source address">ECU</th>
+                    <th data-filter="channel">Channel</th>
+                    <th data-filter="status">Status</th>
+                    <th title="Diagnostic trouble codes">DTCs</th>
+                    <th data-filter="lamps">Lamps</th>
+                    <th title="Local time of the latest report">Last report</th>
+                  </tr></thead>
+                  <tbody id="j1939-rows"></tbody>
+                </table>
+                <p id="j1939-no-match" class="label-muted" hidden>No reports match these filters.</p>
+              </div>
+              <div class="ctx-menu" id="j1939-filter-menu" hidden>
+                <label>ECU<select class="control" id="j1939-filter-ecu"></select></label>
+                <label>Channel<select class="control" id="j1939-filter-channel"></select></label>
+                <label>Status<select class="control" id="j1939-filter-status"></select></label>
+                <label>Lamps<select class="control" id="j1939-filter-lamps"></select></label>
+              </div>
             </div>
           </section>
         </div>

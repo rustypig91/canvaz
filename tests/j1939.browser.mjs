@@ -5,7 +5,7 @@ import { chromium } from "playwright";
 
 const server = createServer(async (req, res) => {
     try {
-        const path = req.url === "/" ? "index.html" : req.url.slice(1);
+        const path = req.url.slice(1).split("?")[0] || "index.html";
         const data = await readFile(new URL(`../dist/${path}`, import.meta.url));
         res.setHeader("Content-Type", path.endsWith(".js") ? "text/javascript" : path.endsWith(".css") ? "text/css" : "text/html");
         res.end(data);
@@ -22,7 +22,7 @@ try {
         const callbacks = new Map();
         const channels = ["vcan0", "vcan1"].map((name, index) => ({
             name, display_name: index ? "Chassis" : "Powertrain", backend: "socketcan",
-            bitrate: 250000, dbc_path: null, protocol: "j1939", listen_only: !!index,
+            bitrate: 250000, dbc_path: null, protocol: location.search === "?empty" ? null : "j1939", listen_only: !!index,
         }));
         const network = window.j1939Test = {
             reports: [], calls: [], retained: true, live: false,
@@ -84,7 +84,14 @@ try {
     await footer.getByText("J1939 · 2 waiting", { exact: true }).waitFor();
     await page.evaluate(() => window.j1939Test.setReport());
     await footer.getByText("1 active J1939 fault · 1 waiting", { exact: true }).waitFor();
-    const first = page.locator(".j1939-card").first();
+    const first = page.locator(".j1939-detail").first();
+    const rows = page.locator(".j1939-row");
+    const filters = page.locator("#j1939-active-filters");
+    const filter = async (column, value) => {
+        await page.locator(`#j1939-table th[data-filter="${column}"] button`).click();
+        await page.locator(`#j1939-filter-${column}`).selectOption(value);
+        await page.locator("#j1939-filter-menu").waitFor({ state: "hidden" });
+    };
     for (const tab of ["Trace", "Plot", "Transmit"]) {
         await page.getByRole("tab", { name: tab }).click();
         await footer.hover();
@@ -94,12 +101,19 @@ try {
         await tooltip.waitFor();
         await footer.press("Enter");
         assert.equal(await page.locator("#j1939-dm1").getAttribute("aria-pressed"), "true");
-        assert.equal(await first.getAttribute("open"), "");
+        assert.equal(await rows.first().locator("button").getAttribute("aria-expanded"), "true");
         assert.equal(await page.evaluate(() => window.j1939Test.calls.length), 0);
     }
 
     await first.getByRole("cell", { name: "110", exact: true }).waitFor();
     await first.getByRole("cell", { name: "92", exact: true }).waitFor();
+    await first.getByRole("cell", { name: "6E 00 03 5C", exact: true }).waitFor();
+    await rows.last().getByText("Waiting for DM1").waitFor();
+    assert.equal(await rows.last().getByRole("button").isDisabled(), true);
+    await page.locator("#j1939-collapse").click();
+    assert.equal(await first.count(), 0);
+    await rows.first().getByRole("button").press("Enter");
+    await first.waitFor();
     assert.match(await first.getByRole("columnheader", { name: "SPN" }).getAttribute("title") ?? "", /Suspect Parameter Number/);
     assert.match(await page.getByLabel("ECU address (hex)").locator("..").getAttribute("title") ?? "", /source address/);
     assert.equal(await page.locator("#diagnostics-j1939 [data-tip]").count(), 0, "Routine help uses the same native tooltips as UDS");
@@ -119,22 +133,52 @@ try {
     await page.evaluate(() => window.j1939Test.setReport({ stale: true, multiple: true }));
     await footer.getByText("1 active J1939 fault · 1 stale", { exact: true }).waitFor();
     await footer.click();
-    await first.getByText("DM1 stale · 1 fault last reported").waitFor();
-    assert.equal(await page.locator(".j1939-group[data-highlight=true] h3").textContent(), "Powertrain");
+    await rows.first().getByText("Stale", { exact: true }).waitFor();
+    await rows.first().getByText("1 last reported").waitFor();
+    assert.equal(await page.locator("#j1939-count").textContent(), "2 ECUs · 1 active fault · 1 stale report");
+    await filter("channel", "2");
+    assert.equal(await rows.count(), 1);
+    await rows.first().getByText("Chassis").waitFor();
+    await filter("status", "Stale");
+    await page.locator("#j1939-no-match").waitFor();
+    assert.equal(await page.locator("#j1939-collapse").isDisabled(), true);
+    await filters.getByRole("button", { name: /Channel/ }).click();
+    await rows.first().getByText("Powertrain").waitFor();
+    await filter("ecu", "00");
+    await filter("lamps", "Amber warning");
+    assert.equal(await rows.count(), 1);
+    await footer.click();
+    assert.equal(await rows.count(), 2);
+    assert.equal(await filters.getByRole("button").count(), 0);
+    await page.locator("#j1939-collapse").click();
+    await rows.first().click();
+    assert.equal(await page.locator(".j1939-detail").count(), 1, "The same address on a second bus stays collapsed");
     await page.evaluate(() => window.j1939Test.setReport({ fault: false, multiple: true }));
     await footer.getByText("0 active J1939 faults", { exact: true }).waitFor();
     await page.locator("#j1939-dm2").click();
-    assert.equal(await first.getByText("1 fault", { exact: true }).count(), 1);
+    await first.getByRole("cell", { name: "190", exact: true }).waitFor();
+    await rows.last().getByText("No DM2 received").waitFor();
+    assert.equal(await page.evaluate(() => window.j1939Test.calls.length), 0);
+    assert.equal(await page.getByRole("button", { name: "Request DM1" }).count(), 0);
+    await page.evaluate(() => { window.j1939Test.retained = true; });
+    await first.getByRole("button", { name: "Show in Trace" }).click();
+    await page.getByText("DM2 source frame", { exact: true }).waitFor();
+    await page.locator("#trace-uds-rows tr").first().waitFor();
+    assert.deepEqual(await page.evaluate(() => window.j1939Test.trace), { channel: 1, sequence: 10 });
+    await page.locator("#trace-uds-close").click();
+    await page.locator("#view-diagnostics").click();
 
     await page.locator("#j1939-channel").selectOption("2");
     assert.equal(await page.getByRole("button", { name: "Request DM2" }).isDisabled(), true);
-    assert.equal(await page.locator("#j1939-dm2-action").getAttribute("title"), "This channel is listen-only.");
+    assert.equal(await page.locator("#j1939-request-action").getAttribute("title"), "This channel is listen-only.");
+    await page.locator("#j1939-eligibility").getByText(/listen-only/).waitFor();
     await page.locator("#j1939-channel").selectOption("1");
     await page.getByLabel("ECU address (hex)").fill("25");
     await page.getByRole("button", { name: "Request DM2" }).click();
     await page.getByText(/ECU 0x25.*DM2 received/).waitFor();
     const [automatic] = await page.evaluate(() => window.j1939Test.calls);
     assert.deepEqual(automatic, { channel: 1, kind: "dm2", source: 249, target: 37, name: "" });
+    await page.locator("#j1939-dm1").click();
     await page.getByRole("button", { name: "Request DM1" }).click();
     await page.getByText(/ECU 0x25.*DM1 received/).waitFor();
     assert.deepEqual(await page.evaluate(() => window.j1939Test.calls),
@@ -142,9 +186,12 @@ try {
     await page.getByRole("button", { name: "Stop", exact: true }).click();
     await footer.waitFor({ state: "hidden" });
     await page.getByText("Capture stopped · last reports").first().waitFor();
+    assert.equal(await page.locator("#j1939-request").isDisabled(), true);
+    await rows.first().getByText("Stopped").waitFor();
 
     await page.getByRole("button", { name: "Start", exact: true }).click();
     await page.getByRole("button", { name: "Stop", exact: true }).waitFor();
+    await page.locator("#j1939-dm2").click();
     await page.getByLabel("ECU address (hex)").fill("25");
     await page.getByText("Tester settings", { exact: true }).click();
     const tester = page.getByLabel("Tester NAME (hex, optional)");
@@ -158,6 +205,19 @@ try {
     await page.getByText(/ECU 0x25.*DM2 received/).waitFor();
     assert.deepEqual(await page.evaluate(() => window.j1939Test.calls.at(-1)),
         { channel: 1, kind: "dm2", source: 249, target: 37, name: "0000000000001005" });
+    await page.goto(`http://127.0.0.1:${server.address().port}/index.html?empty`);
+    await page.getByRole("button", { name: "Stop", exact: true }).waitFor();
+    await page.locator("#view-diagnostics").click();
+    await page.locator("#diagnostics-show-j1939").click();
+    await page.getByText("Set up J1939 monitoring").waitFor();
+    assert.equal(await page.locator("#j1939-request").isVisible(), false);
+    if (process.env.CANVAZ_J1939_EMPTY_SCREENSHOT) await page.screenshot({ path: process.env.CANVAZ_J1939_EMPTY_SCREENSHOT });
+    await page.locator("#j1939-edit-channel").click();
+    await page.locator("#btn-confirm-ok").click();
+    await page.locator("#dialog-channel").waitFor();
+    await page.locator("#dialog-channel").press("Escape");
+    await page.locator("#j1939-add-channel").click();
+    await page.locator("#dialog-channel-title").getByText("Add CAN channel").waitFor();
     assert.deepEqual(errors, []);
     console.log("J1939 reports, trace lookup, request controls and global footer passed with mocked Tauri IPC");
 } finally {
