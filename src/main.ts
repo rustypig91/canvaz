@@ -7,8 +7,9 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import {
     applyUdsSettings, clearTraceSourceFrames, getUdsSettings, resetDiagnostics, restoreUdsTargets, setupDiagnostics,
-    setUdsAllFrames, udsAllFrames, udsFrameType, udsFrameTypes, udsHistoryFilter, udsTraceTooltip, updateUdsCaptureState, type SourceFrame, type UdsSettings,
+    setUdsAllFrames, udsAllFrames, udsFrameType, udsHistoryFilter, updateUdsCaptureState, type SourceFrame, type UdsSettings,
 } from "./uds";
+import { udsFrameTooltip, udsFrameTypes } from "./uds-format";
 import { setupJ1939 } from "./j1939";
 import { applyIsoTpSettings, disarmIsoTpSchedules, getIsoTpPeriodicSummaries, getIsoTpQuickSend, getIsoTpSettings, pauseIsoTpChannel, resumeIsoTpChannel, remapIsoTpChannel, setupIsoTp, type IsoTpQuickSendEntry, type IsoTpSettings } from "./isotp";
 import { applyDetachedTheme, setupTabs, viewDocument, viewElement, viewElements, viewQuery } from "./tabs";
@@ -8697,7 +8698,7 @@ function setupTraceFrameHover(tbody: HTMLElement) {
             if (tipTarget === cell) hideTooltip();
             return;
         }
-        const tip = udsTraceTooltip(entry.channelHandle, entry.format, entry.canId, entry.isExtended, entry.data);
+        const tip = udsFrameTooltip(entry.format, entry.data);
         if (tipTarget === cell && cell.dataset.tip === tip) return;
         cell.dataset.tip = tip;
         showTooltip(cell);

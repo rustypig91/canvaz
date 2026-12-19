@@ -87,7 +87,6 @@ export let getUdsSettings = (): UdsSettings | undefined => undefined;
 export let applyUdsSettings = async (_settings?: UdsSettings, _renamedChannels?: ReadonlyMap<string, string>) => {};
 export let restoreUdsTargets = async (_renamedChannels?: ReadonlyMap<string, string>) => {};
 
-export { udsFrameTypes };
 export let udsAllFrames = false;
 type TraceEndpoint = [channel: number, format: LinkFormat, id: number, extended: boolean];
 let traceEndpoints = new Map<string, TraceEndpoint>();
@@ -97,7 +96,7 @@ function updateSourceTypes() {
     for (const [td, { channel, frame }] of sourceTypes) {
         const type = udsFrameType(channel, frame.format, frame.can_id, frame.is_extended, frame.data);
         td.textContent = type || "—";
-        if (type) td.dataset.tip = udsTraceTooltip(channel, frame.format, frame.can_id, frame.is_extended, frame.data);
+        if (type) td.dataset.tip = udsFrameTooltip(frame.format, frame.data);
         else delete td.dataset.tip;
     }
 }
@@ -123,12 +122,6 @@ function endpointKey(channel: number, format: LinkFormat, id: number, extended: 
 export function udsFrameType(channel: number, format: LinkFormat, id: number, extended: boolean, data: number[]): string {
     if (!data.length || (!udsAllFrames && !traceEndpoints.has(endpointKey(channel, format, id, extended)))) return "";
     return udsFrameTypes[data[0] >> 4] ?? "";
-}
-
-export function udsTraceTooltip(channel: number, format: LinkFormat, id: number, extended: boolean, data: number[]) {
-    const tip = udsFrameTooltip(format, data);
-    return traceEndpoints.has(endpointKey(channel, format, id, extended))
-        ? tip : tip + "\nInferred from data outside configured UDS targets.";
 }
 
 export async function setupDiagnostics(
