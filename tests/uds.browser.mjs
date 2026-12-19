@@ -253,7 +253,8 @@ try {
     assert.equal(await typeCell(11).isVisible(), true);
     await page.keyboard.press("Escape");
     await typeCell(11).hover();
-    assert.equal(await frameTip.innerText(), "Single frame · 5 bytes\nPayload 4 B · Header 1 B");
+    const singleFrameTip = "SingleFrame (SF)\nCAN_DL (CAN data length) = 5 B\nN_PCI (header) = 1 B\nSF_DL (message length) = 4 B";
+    assert.equal(await frameTip.innerText(), singleFrameTip);
     await typeFilter.click();
     await scope.selectOption("targets");
     assert.equal(await typeCell(11).isVisible(), false);
@@ -339,14 +340,14 @@ try {
     await page.locator('[data-criterion="udsType"] .trace-filter-chip-remove').click();
     await typeCell(15).hover();
     assert.equal(await frameTip.isVisible(), true, "Trace shows frame details immediately");
-    assert.match(await frameTip.innerText(), /Sequence number 1 · 3 B after header/);
+    assert.match(await frameTip.innerText(), /SN \(sequence number\) = 1\nN_Data \+ padding = 3 B/);
     const overwrite = (sequence, data) => page.evaluate(({ sequence, data }) => {
         window.testUds.emit("can-frame-batch", [{ ...window.testUds.frames[3], sequence, data, dlc: data.length }]);
     }, { sequence, data });
     await overwrite(16, [0x22, 7, 8]);
-    assert.match(await frameTip.innerText(), /Sequence number 2 · 2 B after header/);
+    assert.match(await frameTip.innerText(), /SN \(sequence number\) = 2\nN_Data \+ padding = 2 B/);
     await overwrite(17, [0x30, 4, 0xf3]);
-    assert.match(await frameTip.innerText(), /Block size 4 · STmin 300 µs/);
+    assert.match(await frameTip.innerText(), /BS .* = 4\nSTmin .* = 300 µs/);
     await overwrite(18, [0x40]);
     assert.equal(await frameTip.isVisible(), false);
     await page.locator("#btn-trace-all").click();
@@ -356,11 +357,11 @@ try {
     }
     for (let sequence = 16; sequence <= 23; sequence++) assert.equal(await typeCell(sequence).innerText(), "—");
     await typeCell(12).hover();
-    assert.equal(await frameTip.innerText(), "Single frame · 4 bytes\nPayload 3 B · Header 1 B");
+    assert.match(await frameTip.innerText(), /N_PCI .* = 1 B\nSF_DL .* = 3 B$/);
     await typeCell(13).hover();
-    assert.match(await frameTip.innerText(), /Message 9 B · Payload here 6 B · Header 2 B/);
+    assert.match(await frameTip.innerText(), /N_PCI .* = 2 B\nFF_DL .* = 9 B\nN_Data .* = 6 B/);
     await typeCell(14).hover();
-    assert.match(await frameTip.innerText(), /Continue to send · Block size 0 · STmin 0 ms/);
+    assert.match(await frameTip.innerText(), /FS .* = ContinueToSend \(CTS\)\nBS .* = 0\nSTmin .* = 0 ms/);
     await typeCell(16).hover();
     assert.equal(await frameTip.isVisible(), false);
     await typeHeader.click();
@@ -525,7 +526,7 @@ try {
     const sourceType = page.locator("#trace-uds-rows .uds-frame-type");
     assert.equal(await sourceType.innerText(), "Single frame");
     await sourceType.hover();
-    assert.equal(await frameTip.innerText(), "Single frame · 5 bytes\nPayload 4 B · Header 1 B");
+    assert.equal(await frameTip.innerText(), singleFrameTip);
     await columns.click();
     await page.getByRole("button", { name: "Reset columns" }).click();
     assert.equal(await typeHeader.count(), 0);
@@ -846,7 +847,7 @@ try {
     }]));
     assert.equal(await typeCell(1).innerText(), "Single frame");
     await typeCell(1).hover();
-    assert.match(await frameTip.innerText(), /Payload 10 B · Header 2 B/);
+    assert.match(await frameTip.innerText(), /N_PCI .* = 2 B\nSF_DL .* = 10 B/);
     await page.getByRole("tab", { name: "Diagnostics" }).click();
     assert.equal(await page.locator("#uds-target-dialog").isVisible(), false);
     assert.equal(await requestDialog.isVisible(), false);

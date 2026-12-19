@@ -31,46 +31,81 @@ function separationTime(value: number) {
     return `reserved 0x${hex(value)}`;
 }
 
-// Normal addressing, as in isotp::parse. Describe only what this frame establishes.
+// ISO 15765-2 normal addressing, as in isotp::parse. Keep the saved filter labels separate.
+const isoTpNames = ["SingleFrame (SF)", "FirstFrame (FF)", "ConsecutiveFrame (CF)", "FlowControl (FC)"];
+const flowStatuses = ["ContinueToSend (CTS)", "Wait (WAIT)", "Overflow (OVFLW)"];
+
 export function udsFrameTooltip(format: "classical" | "fd", data: number[]): string {
     const size = data.length;
     const type = data[0] >> 4;
-    if (!size || !udsFrameTypes[type]) return "";
+    if (!size || !isoTpNames[type]) return "";
     const low = data[0] & 15;
-    const title = `${udsFrameTypes[type]} · ${size} byte${size === 1 ? "" : "s"}\n`;
-    const padding = (count: number) => count ? ` · Padding ${count} B` : "";
+    const lines = [isoTpNames[type], `CAN_DL (CAN data length) = ${size} B`];
+    const headerSize = (count: number) => lines.push(`N_PCI (header) = ${count} B`);
+    const padding = (count: number) => {
+        if (count > 0) lines.push(`Padding = ${count} B`);
+    };
     switch (type) {
         case 0: {
             const extended = format === "fd" && size > 8;
             const header = extended ? 2 : 1;
             const length = extended ? data[1] : low;
-            if (extended && low !== 0) return title + "Missing CAN FD length escape (0x00)";
-            if (length < (extended ? 8 : 1) || length > size - header) {
-                return title + `Invalid length ${length} B · Available ${size - header} B`;
+            if (extended && low !== 0) {
+                lines.push("Missing SF_DL escape (0x00)");
+                break;
             }
-            return title + `Payload ${length} B · Header ${header} B${padding(size - header - length)}`;
+            headerSize(header);
+            if (length < (extended ? 8 : 1) || length > size - header) {
+                lines.push(`Invalid SF_DL = ${length} B`, `Available after N_PCI = ${size - header} B`);
+                break;
+            }
+            lines.push(`SF_DL (message length) = ${length} B`);
+            padding(size - header - length);
+            break;
         }
         case 1: {
-            if (size < 2) return title + "Missing second length byte";
+            if (size < 2) {
+                lines.push("Missing second FF_DL byte");
+                break;
+            }
             const shortLength = (low << 8) | data[1];
             const header = shortLength ? 2 : 6;
-            if (size < header) return title + "Incomplete 32-bit message length";
-            const total = shortLength || data.slice(2, 6).reduce((n, byte) => n * 256 + byte, 0);
-            if (size < 8 || total <= size - (size > 8 ? 2 : 1) || (!shortLength && total <= 4095)) {
-                return title + `Invalid first frame · Message ${total} B`;
+            if (size < header) {
+                lines.push("Incomplete 32-bit FF_DL");
+                break;
             }
-            return title + `Message ${total} B · Payload here ${size - header} B · Header ${header} B`;
+            const total = shortLength || data.slice(2, 6).reduce((n, byte) => n * 256 + byte, 0);
+            headerSize(header);
+            lines.push(`FF_DL (message length) = ${total} B`);
+            if (size < 8 || total <= size - (size > 8 ? 2 : 1) || (!shortLength && total <= 4095)) {
+                lines.push("Invalid FirstFrame length");
+                break;
+            }
+            lines.push(`N_Data (this frame) = ${size - header} B`);
+            break;
         }
         case 2:
-            return title + `Sequence number ${low} · ` + (size === 1 ? "Missing data" : `${size - 1} B after header`);
+            headerSize(1);
+            lines.push(`SN (sequence number) = ${low}`);
+            // A CF alone does not establish how much of the last frame is padding.
+            lines.push(size === 1 ? "Missing N_Data" : `N_Data + padding = ${size - 1} B`);
+            break;
         case 3: {
-            if (size < 3) return title + "Incomplete flow control header";
-            const status = low === 0 ? `Continue to send · Block size ${data[1]} · STmin ${separationTime(data[2])}`
-                : low === 1 ? "Wait" : low === 2 ? "Overflow" : `Reserved flow status 0x${hex(low, 1)}`;
-            return title + status + padding(size - 3);
+            if (size < 3) {
+                lines.push("Incomplete FlowControl N_PCI");
+                break;
+            }
+            headerSize(3);
+            const status = flowStatuses[low] ?? `reserved 0x${hex(low, 1)}`;
+            lines.push(`FS (flow status) = ${status}`);
+            if (low === 0) {
+                lines.push(`BS (block size) = ${data[1]}`, `STmin (minimum separation time) = ${separationTime(data[2])}`);
+            }
+            padding(size - 3);
+            break;
         }
-        default: return "";
     }
+    return lines.join("\n");
 }
 
 export const canId = (endpoint: Endpoint) => `0x${hex(endpoint.id, endpoint.extended ? 8 : 3)}`;
