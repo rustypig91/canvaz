@@ -1,3 +1,5 @@
+import { maxPayload } from "./can-hex";
+
 export type Endpoint = { id: number; extended: boolean };
 export type Decoded =
     | { kind: "did_request"; dids: number[] }
@@ -34,6 +36,10 @@ function separationTime(value: number) {
 // ISO 15765-2 normal addressing, as in isotp::parse. Keep the saved filter labels separate.
 const isoTpNames = ["SingleFrame (SF)", "FirstFrame (FF)", "ConsecutiveFrame (CF)", "FlowControl (FC)"];
 const flowStatuses = ["ContinueToSend (CTS)", "Wait (WAIT)", "Overflow (OVFLW)"];
+// Smallest SF_DL that needs each extended CAN_DL, matching the monitor parser.
+const fdSingleFrameMinimum: ReadonlyMap<number, number> = new Map([
+    [12, 8], [16, 11], [20, 15], [24, 19], [32, 23], [48, 31], [64, 47],
+]);
 
 export function udsFrameTooltip(format: "classical" | "fd", data: number[]): string {
     const size = data.length;
@@ -41,13 +47,17 @@ export function udsFrameTooltip(format: "classical" | "fd", data: number[]): str
     if (!size || !isoTpNames[type]) return "";
     const low = data[0] & 15;
     const lines = [isoTpNames[type], `CAN_DL (CAN data length) = ${size} B`];
+    const extendedMinimum = fdSingleFrameMinimum.get(size);
+    if (size > 8 && (format !== "fd" || extendedMinimum === undefined)) {
+        return [...lines, "Invalid ISO-TP link-layer length"].join("\n");
+    }
     const headerSize = (count: number) => lines.push(`N_PCI (header) = ${count} B`);
     const padding = (count: number) => {
         if (count > 0) lines.push(`Padding = ${count} B`);
     };
     switch (type) {
         case 0: {
-            const extended = format === "fd" && size > 8;
+            const extended = extendedMinimum !== undefined;
             const header = extended ? 2 : 1;
             const length = extended ? data[1] : low;
             if (extended && low !== 0) {
@@ -55,7 +65,7 @@ export function udsFrameTooltip(format: "classical" | "fd", data: number[]): str
                 break;
             }
             headerSize(header);
-            if (length < (extended ? 8 : 1) || length > size - header) {
+            if (length < (extendedMinimum ?? 1) || length > size - header) {
                 lines.push(`Invalid SF_DL = ${length} B`, `Available after N_PCI = ${size - header} B`);
                 break;
             }
@@ -77,6 +87,10 @@ export function udsFrameTooltip(format: "classical" | "fd", data: number[]): str
             const total = shortLength || data.slice(2, 6).reduce((n, byte) => n * 256 + byte, 0);
             headerSize(header);
             lines.push(`FF_DL (message length) = ${total} B`);
+            if (total > maxPayload) {
+                lines.push(`FF_DL exceeds the ${maxPayload} B limit`);
+                break;
+            }
             if (size < 8 || total <= size - (size > 8 ? 2 : 1) || (!shortLength && total <= 4095)) {
                 lines.push("Invalid FirstFrame length");
                 break;

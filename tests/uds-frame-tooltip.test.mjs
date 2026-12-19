@@ -4,13 +4,16 @@ import test from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
 
-const source = readFileSync(new URL("../src/uds-format.ts", import.meta.url), "utf8");
-const { outputText } = ts.transpileModule(source, {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
-});
-const context = { exports: {} };
-vm.runInNewContext(outputText, context);
-const { udsFrameTooltip: tip } = context.exports;
+function loadModule(name, dependencies = {}) {
+    const source = readFileSync(new URL(`../src/${name}.ts`, import.meta.url), "utf8");
+    const { outputText } = ts.transpileModule(source, {
+        compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+    });
+    const exports = {};
+    vm.runInNewContext(outputText, { exports, require: path => dependencies[path] });
+    return exports;
+}
+const { udsFrameTooltip: tip } = loadModule("uds-format", { "./can-hex": loadModule("can-hex") });
 
 test("single frames show one ISO-TP field per line independent of the UDS payload", () => {
     for (const payload of [[0x22, 0xf1, 0x90], [0x62, 1, 2], [0x7f, 0x22, 0x13], [0x7f, 0x22, 0x78]]) {
@@ -46,6 +49,23 @@ test("first frames distinguish FF_DL from N_Data, including 32-bit lengths", () 
         "FF_DL (message length) = 65536 B",
         "N_Data (this frame) = 6 B",
     ]);
+});
+
+test("escaped CAN FD single frames require the smallest link length that fits", () => {
+    for (const [size, minimum] of [[12, 8], [16, 11], [20, 15], [24, 19], [32, 23], [48, 31], [64, 47]]) {
+        const frame = length => [0, length, ...Array(size - 2).fill(0)];
+        assert.match(tip("fd", frame(minimum)), new RegExp(`SF_DL \\(message length\\) = ${minimum} B`));
+        assert.match(tip("fd", frame(minimum - 1)), /Invalid SF_DL/);
+    }
+});
+
+test("malformed link lengths and unsupported first-frame lengths are identified", () => {
+    assert.match(tip("fd", [0x21, ...Array(8).fill(0)]), /Invalid ISO-TP link-layer length/);
+    assert.match(tip("classical", [0x21, ...Array(11).fill(0)]), /Invalid ISO-TP link-layer length/);
+    const oversized = tip("fd", [0x10, 0, 0, 1, 0, 1, ...Array(6).fill(0)]);
+    assert.match(oversized, /FF_DL \(message length\) = 65537 B/);
+    assert.match(oversized, /exceeds the .* limit/);
+    assert.doesNotMatch(oversized, /N_Data/);
 });
 
 test("consecutive frames show SN and leave padding unspecified", () => {
