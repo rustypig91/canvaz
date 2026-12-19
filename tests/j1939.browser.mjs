@@ -130,6 +130,27 @@ try {
     await first.getByRole("button", { name: "Show in Trace" }).click();
     await page.getByText(/1 expired from Trace/).waitFor();
 
+    await page.evaluate(() => {
+        const bus = window.j1939Test;
+        bus.setReport({ multiple: true });
+        bus.reports[0] = [];
+        bus.retained = true;
+    });
+    await page.locator("#view-diagnostics").click();
+    await rows.first().getByText("Waiting for DM1").waitFor();
+    await rows.last().getByText("Chassis").waitFor();
+    await rows.last().getByRole("button").click();
+    const chassisTrace = first.getByRole("button", { name: "Show in Trace" });
+    await chassisTrace.focus();
+    await page.evaluate(() => window.j1939Test.setReport({ multiple: true }));
+    await rows.first().getByText("Active", { exact: true }).waitFor();
+    assert.equal(await chassisTrace.evaluate(button => button === document.activeElement), true,
+        "A channel's first report does not move focus from another channel's expanded report");
+    await page.keyboard.press("Enter");
+    await page.locator("#trace-uds-rows tr").first().waitFor();
+    assert.deepEqual(await page.evaluate(() => window.j1939Test.trace), { channel: 2, sequence: 7 });
+    await page.locator("#trace-uds-close").click();
+
     await page.evaluate(() => window.j1939Test.setReport({ stale: true, multiple: true }));
     await footer.getByText("1 active J1939 fault · 1 stale", { exact: true }).waitFor();
     await footer.click();

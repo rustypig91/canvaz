@@ -31,11 +31,16 @@ function readSettings(): Record<string, { source: string; name: string }> {
 }
 
 function reconcile(parent: HTMLElement, elements: HTMLElement[]) {
+    // Drop obsolete rows before positioning the survivors so a replaced
+    // waiting row doesn't move another ECU's focused controls.
+    const retained = new Set<Element>(elements);
+    for (const child of Array.from(parent.children)) {
+        if (!retained.has(child)) child.remove();
+    }
     for (const [index, element] of elements.entries()) {
         const current = parent.children[index];
         if (element !== current) parent.insertBefore(element, current ?? null);
     }
-    while (parent.children.length > elements.length) parent.lastElementChild!.remove();
 }
 
 function renderReport(body: HTMLElement, report: Report) {
