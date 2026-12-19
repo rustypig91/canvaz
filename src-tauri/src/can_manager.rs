@@ -447,6 +447,8 @@ impl ChannelData {
 // ── Shared state (accessed from RX/TX callbacks without holding the CanManager lock) ──
 
 pub(crate) struct ManagerShared {
+    #[cfg(feature = "demo")]
+    demo_time: Option<Instant>,
     window_ms: u64,
     channels: HashMap<u32, ChannelData>,
     /// (backend_name, hw_index) → channel handle
@@ -470,6 +472,8 @@ pub(crate) struct ManagerShared {
 impl ManagerShared {
     fn new() -> Self {
         Self {
+            #[cfg(feature = "demo")]
+            demo_time: None,
             window_ms: DEFAULT_WINDOW_MS,
             channels: HashMap::new(),
             index_to_handle: HashMap::new(),
@@ -700,7 +704,8 @@ impl CanManager {
                 lock.publish_captures(now, false);
                 let (batch, mut sends, uds_changed) = if now >= next_flush {
                     next_flush = now + interval;
-                    let (sends, uds_changed) = lock.uds.tick(now);
+                    let diagnostic_time = lock.diagnostic_time(now);
+                    let (sends, uds_changed) = lock.uds.tick(diagnostic_time);
                     let batch = std::mem::take(&mut lock.pending_events);
                     (batch, sends, uds_changed)
                 } else {
@@ -1138,6 +1143,8 @@ impl CanManager {
         if let Ok(mut lock) = self.shared.lock() {
             lock.publish_captures(Instant::now(), true);
             if !keep_history {
+                #[cfg(feature = "demo")]
+                { lock.demo_time = None; }
                 lock.channels.clear();
                 lock.pending_events.clear();
             }

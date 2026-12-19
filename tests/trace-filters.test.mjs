@@ -12,7 +12,9 @@ function harness() {
     const context = vm.createContext({
         ctxMenu: null, traceMenuAnchors: new WeakMap(), traceDisabledFilters: new Set(),
         traceFilterChannels: null, traceFilterCanIds: null, traceFilterMsgNames: null, traceFilterDir: null,
-        traceFilterFormats: null,
+        traceFilterFormats: null, traceFilterUdsTypes: null, udsAllFrames: false,
+        udsFrameTypes: ["Single frame", "First frame", "Consecutive frame", "Flow control"],
+        setUdsAllFrames(enabled) { context.udsAllFrames = enabled; },
         traceFilterPgns: null, traceFilterPrios: null, traceFilterSas: null, traceFilterDas: null,
         traceFilterBroadcast: null, traceFilterDlcMin: null, traceFilterDlcMax: null,
         traceFilterCycleMin: null, traceFilterCycleMax: null, traceFilterData: Array(64).fill(null),
@@ -53,10 +55,12 @@ test("summaries include empty selections, unnamed messages, J1939 and each range
 test("clear all removes every criterion and preserves byte count", () => {
     const h = harness();
     h.traceFilterDir = new Set(); h.traceFilterBroadcast = true; h.traceFilterFormats = new Set(["FD"]);
+    h.traceFilterUdsTypes = new Set(["First frame"]); h.udsAllFrames = true;
     h.traceFilterDlcMax = 8; h.traceFilterData[63] = 1;
     h.clearAllFilters();
     assert.equal(h.traceFilterCriteria().length, 0);
     assert.equal(h.traceFilterData.length, 64);
+    assert.equal(h.udsAllFrames, true, "Clear filters preserves the display scope");
 });
 
 test("History backfill sends only enabled criteria, including zero and empty selections", () => {
@@ -136,6 +140,15 @@ test("Format selections survive project save and restore, including empty select
     });
     const rowLimit = { value: "" };
     h.document.getElementById = () => rowLimit;
+    h.traceFilterUdsTypes = new Set(["First frame", ""]);
+    h.udsAllFrames = true;
+    const udsSettings = JSON.parse(JSON.stringify(h.buildProject())).trace_filters;
+    h.restoreTraceFilters({});
+    assert.equal(h.traceFilterUdsTypes, null);
+    assert.equal(h.udsAllFrames, false);
+    h.restoreTraceFilters(udsSettings);
+    assert.equal(h.udsAllFrames, true);
+    assert.deepEqual([...h.traceFilterUdsTypes], ["First frame", ""]);
     for (const selection of [null, [], ["FD · BRS", "J1939 TP"]]) {
         h.traceFilterFormats = selection === null ? null : new Set(selection);
         const saved = JSON.parse(JSON.stringify(h.buildProject())).trace_filters;

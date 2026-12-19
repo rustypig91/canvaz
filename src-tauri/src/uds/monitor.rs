@@ -63,6 +63,7 @@ pub(super) struct Message {
     channel: u32,
     channel_name: String,
     timestamp_ms: u64,
+    endpoint: Endpoint,
     direction: Direction,
     local: bool,
     sid: Option<u8>,
@@ -495,6 +496,10 @@ impl Target {
             channel: self.config.channel,
             channel_name: self.channel_name.clone(),
             timestamp_ms: start.timestamp_ms,
+            endpoint: match direction {
+                Direction::Request => self.config.request,
+                Direction::Response => self.config.response,
+            },
             direction,
             local: start.local,
             sid,

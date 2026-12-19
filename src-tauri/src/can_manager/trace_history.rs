@@ -23,6 +23,7 @@ struct TraceHistoryFilter {
     msg_names: Option<HashSet<String>>,
     dir: Option<HashSet<String>>,
     formats: Option<HashSet<String>>,
+    uds: Option<UdsFrameFilter>,
     pgns: Option<HashSet<i64>>,
     prios: Option<HashSet<i64>>,
     sas: Option<HashSet<i64>>,
@@ -33,6 +34,26 @@ struct TraceHistoryFilter {
     cycle_min: Option<f64>,
     cycle_max: Option<f64>,
     data: Vec<(usize, u8)>,
+}
+
+#[derive(Deserialize)]
+struct UdsFrameFilter {
+    // ISO-TP PCI high nibble (0–3), or -1 for an unlabeled frame.
+    types: HashSet<i8>,
+    // Omitted for all frames. An empty set means no UDS targets are configured.
+    endpoints: Option<HashSet<(u32, FrameFormat, u32, bool)>>,
+}
+
+impl UdsFrameFilter {
+    fn matches(&self, handle: u32, frame: &StoredFrame) -> bool {
+        let endpoint = (handle, frame.metadata.format, frame.can_id, frame.is_extended);
+        let in_scope = self.endpoints.as_ref().is_none_or(|targets| targets.contains(&endpoint));
+        let kind = match frame.data.first() {
+            Some(&pci) if in_scope && !frame.reassembled && frame.direction != "err" && pci < 0x40 => (pci >> 4) as i8,
+            _ => -1,
+        };
+        self.types.contains(&kind)
+    }
 }
 
 impl TraceHistoryFilter {
@@ -47,6 +68,7 @@ impl TraceHistoryFilter {
                 .is_none_or(|values| values.contains(frame.message_name.as_deref().unwrap_or("")))
             && self.dir.as_ref().is_none_or(|values| values.contains(frame.direction))
             && self.formats.as_ref().is_none_or(|values| values.contains(trace_format(frame)))
+            && self.uds.as_ref().is_none_or(|uds| uds.matches(handle, frame))
             && self
                 .pgns
                 .as_ref()
@@ -83,6 +105,7 @@ impl TraceHistoryFilter {
             || self.msg_names.as_ref().is_some_and(HashSet::is_empty)
             || self.dir.as_ref().is_some_and(HashSet::is_empty)
             || self.formats.as_ref().is_some_and(HashSet::is_empty)
+            || self.uds.as_ref().is_some_and(|uds| uds.types.is_empty())
             || [&self.pgns, &self.prios, &self.sas, &self.das]
                 .into_iter()
                 .any(|values| values.as_ref().is_some_and(HashSet::is_empty))
@@ -223,6 +246,38 @@ mod tests {
         let last = capture.trace_history_page(query(second.next_before_sequence));
         assert_eq!(last.frames.iter().map(|f| f.sequence).collect::<Vec<_>>(), [5, 4]);
         assert_eq!(last.next_before_sequence, None);
+    }
+
+    #[test]
+    fn uds_type_matches_only_selected_endpoints_unless_scope_is_all_frames() {
+        let filter = |uds| serde_json::from_value::<TraceHistoryFilter>(json!({ "uds": uds })).unwrap();
+        let targets = filter(json!({ "types": [2], "endpoints": [[1, "fd", 7, false]] }));
+        let all = filter(json!({ "types": [2] }));
+        let unlabeled = filter(json!({ "types": [-1] }));
+        let mut candidate = frame(1, 7);
+        candidate.data[0] = 0x2F;
+        assert!(targets.matches(1, &candidate));
+        assert!(!targets.matches(2, &candidate));
+        assert!(all.matches(2, &candidate));
+        assert!(!filter(json!({ "types": [2], "endpoints": [] })).matches(1, &candidate));
+        assert!(filter(json!({ "types": [-1], "endpoints": [] })).matches(1, &candidate));
+        assert!(filter(json!({ "types": [] })).matches_nothing());
+        candidate.is_extended = true;
+        assert!(!targets.matches(1, &candidate));
+        assert!(all.matches(1, &candidate));
+        candidate.is_extended = false;
+        candidate.metadata.format = FrameFormat::Classical;
+        assert!(!targets.matches(1, &candidate));
+        candidate.reassembled = true;
+        assert!(unlabeled.matches(1, &candidate));
+        candidate.reassembled = false;
+        candidate.direction = "err";
+        assert!(unlabeled.matches(1, &candidate));
+        candidate.direction = "rx";
+        candidate.data[0] = 0x40;
+        assert!(unlabeled.matches(1, &candidate));
+        candidate.data.clear();
+        assert!(unlabeled.matches(1, &candidate));
     }
 
     #[test]

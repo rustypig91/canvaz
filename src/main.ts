@@ -5,7 +5,11 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
-import { applyUdsSettings, clearTraceSourceFrames, getUdsSettings, resetDiagnostics, restoreUdsTargets, setupDiagnostics, updateUdsCaptureState, type SourceFrame, type UdsSettings } from "./uds";
+import {
+    applyUdsSettings, clearTraceSourceFrames, getUdsSettings, resetDiagnostics, restoreUdsTargets, setupDiagnostics,
+    setUdsAllFrames, udsAllFrames, udsFrameType, udsHistoryFilter, updateUdsCaptureState, type SourceFrame, type UdsSettings,
+} from "./uds";
+import { udsFrameTooltip, udsFrameTypes } from "./uds-format";
 import { setupJ1939 } from "./j1939";
 import { applyIsoTpSettings, disarmIsoTpSchedules, getIsoTpPeriodicSummaries, getIsoTpQuickSend, getIsoTpSettings, pauseIsoTpChannel, resumeIsoTpChannel, remapIsoTpChannel, setupIsoTp, type IsoTpQuickSendEntry, type IsoTpSettings } from "./isotp";
 import { applyDetachedTheme, setupTabs, viewDocument, viewElement, viewElements, viewQuery } from "./tabs";
@@ -224,6 +228,8 @@ interface TraceFiltersConfig {
     msg_names?: string[] | null;
     dir?: string[] | null;
     formats?: string[] | null;
+    uds_types?: string[] | null;
+    uds_all_frames?: boolean;
     // J1939 column filters; -1 stands for frames without J1939 info.
     pgns?: number[] | null;
     prios?: number[] | null;
@@ -3035,8 +3041,8 @@ function positionTooltip(x: number, y: number) {
     tooltipEl.style.left = `${x + 12}px`;
     tooltipEl.style.top = `${y + 16}px`;
     const r = tooltipEl.getBoundingClientRect();
-    if (r.right > tooltipEl.ownerDocument.defaultView!.innerWidth) tooltipEl.style.left = `${x - r.width - 4}px`;
-    if (r.bottom > tooltipEl.ownerDocument.defaultView!.innerHeight) tooltipEl.style.top = `${y - r.height - 4}px`;
+    if (r.right > tooltipEl.ownerDocument.defaultView!.innerWidth) tooltipEl.style.left = `${Math.max(0, x - r.width - 4)}px`;
+    if (r.bottom > tooltipEl.ownerDocument.defaultView!.innerHeight) tooltipEl.style.top = `${Math.max(0, y - r.height - 4)}px`;
 }
 function showTooltip(target: HTMLElement) {
     tipTarget = target;
@@ -3047,6 +3053,7 @@ function showTooltip(target: HTMLElement) {
     if (tooltipEl.ownerDocument !== target.ownerDocument || !tooltipEl.isConnected) {
         target.ownerDocument.body.appendChild(tooltipEl);
     }
+    tooltipEl.classList.toggle("uds-frame-tooltip", target.matches('[data-col="udsType"], .uds-frame-type'));
     tooltipEl.textContent = target.dataset.tip ?? "";
     tooltipEl.style.display = "block";
 }
@@ -4746,6 +4753,8 @@ function buildProject(): Project {
             msg_names: traceFilterMsgNames ? [...traceFilterMsgNames] : null,
             dir: traceFilterDir ? [...traceFilterDir] : null,
             formats: traceFilterFormats ? [...traceFilterFormats] : null,
+            uds_types: traceFilterUdsTypes ? [...traceFilterUdsTypes] : null,
+            uds_all_frames: udsAllFrames,
             pgns: traceFilterPgns ? [...traceFilterPgns] : null,
             prios: traceFilterPrios ? [...traceFilterPrios] : null,
             sas: traceFilterSas ? [...traceFilterSas] : null,
@@ -4807,6 +4816,7 @@ async function newProject() {
         persistLastProjectPath("");
         updateWindowTitle();
         refreshChannelList();
+        traceColHidden.add("udsType");
         rebuildTraceColumns();
         restoreTraceFilters({});
         renderDbcTree();
@@ -4919,6 +4929,7 @@ async function applyProject(project: Project) {
 
     refreshChannelList();
     renderDbcTree();
+    traceColHidden.add("udsType");
     rebuildTraceColumns(); // J1939 columns follow the loaded channels' protocols
     await applyUdsSettings(project.uds, renamedIds);
 
@@ -4988,6 +4999,10 @@ async function applyProject(project: Project) {
             traceColOrder = [...saved, ...missing];
         }
         if (tc.hidden) traceColHidden = new Set(tc.hidden.filter(k => validKeys.has(k)));
+        // A column missing from an older project's order keeps its default visibility.
+        for (const key of DEFAULT_HIDDEN_TRACE_COLS) {
+            if (!tc.order?.includes(key)) traceColHidden.add(key);
+        }
         rebuildTraceColumns();
     }
 
@@ -5030,6 +5045,8 @@ function restoreTraceFilters(f: TraceFiltersConfig) {
     traceFilterMsgNames = f.msg_names ? new Set(f.msg_names) : null;
     traceFilterDir = f.dir ? new Set(f.dir) : null;
     traceFilterFormats = f.formats ? new Set(f.formats) : null;
+    traceFilterUdsTypes = f.uds_types ? new Set(f.uds_types.filter(type => type === "" || udsFrameTypes.includes(type))) : null;
+    setUdsAllFrames(f.uds_all_frames === true);
     traceFilterPgns = f.pgns ? new Set(f.pgns) : null;
     traceFilterPrios = f.prios ? new Set(f.prios) : null;
     traceFilterSas = f.sas ? new Set(f.sas) : null;
@@ -6488,6 +6505,7 @@ const TRACE_COL_DEFS: TraceColDef[] = [
     { key: "da", label: "Dst", defaultWidth: 52 },
     { key: "msg", label: "Message", defaultWidth: 160 },
     { key: "format", label: "Format", defaultWidth: 118 },
+    { key: "udsType", label: "UDS frame type", defaultWidth: 156 },
     { key: "dlc", label: "Bytes", defaultWidth: 56 },
     { key: "data", label: "Data", defaultWidth: 220 },
     { key: "cycle", label: "Cycle (ms)", defaultWidth: 90 },
@@ -6505,6 +6523,7 @@ function traceHeaderTooltip(key: string): string {
         case "da": return "J1939 destination address.";
         case "msg": return "DBC message name decoded from the CAN identifier.";
         case "format": return "CAN 2.0 or CAN FD frame format.";
+        case "udsType": return "ISO-TP type from the first data byte. Use the filter menu to label UDS targets only or all frames.";
         case "dlc": return "Data length code: number of payload bytes.";
         case "data": return "Raw payload bytes carried by the frame.";
         case "cycle": return "Time since the previous frame with the same identifier, in milliseconds.";
@@ -6528,7 +6547,8 @@ function visibleTraceCols(): string[] {
     return traceColOrder.filter(k => !traceColHidden.has(k) && (j1939 || !J1939_COL_KEYS.has(k)));
 }
 let traceColOrder: string[] = TRACE_COL_DEFS.map(d => d.key);
-let traceColHidden = new Set<string>();
+const DEFAULT_HIDDEN_TRACE_COLS = ["udsType"];
+let traceColHidden = new Set(DEFAULT_HIDDEN_TRACE_COLS);
 let traceColWidths: Record<string, number> = {};
 let colDropIndicator: HTMLDivElement | null = null;
 let cancelTraceColumnDrag: (() => void) | undefined;
@@ -6566,7 +6586,8 @@ let traceFilterDlcMin: number | null = null;
 let traceFilterDlcMax: number | null = null;
 let traceFilterDir: Set<string> | null = null;
 let traceFilterFormats: Set<string> | null = null;
-type TraceSortCol = "ts" | "dir" | "channel" | "canId" | "pgn" | "prio" | "sa" | "da" | "msg" | "format" | "dlc" | "data" | "cycle" | null;
+let traceFilterUdsTypes: Set<string> | null = null;
+type TraceSortCol = "ts" | "dir" | "channel" | "canId" | "pgn" | "prio" | "sa" | "da" | "msg" | "format" | "udsType" | "dlc" | "data" | "cycle" | null;
 // All frames starts in timestamp order. Clearing a column sort explicitly
 // selects arrival order, even when timestamps differ from capture sequence.
 let traceSortCol: TraceSortCol | "arrival" = null;
@@ -6627,12 +6648,16 @@ function parseByte(s: string): number | null {
     return /^(?:0x)?[0-9a-f]{1,2}$/i.test(s) ? parseInt(s, 16) : null;
 }
 
-function traceRowVisible(channelHandle: number, canId: number, bytes: number[], dir: string, cycleMs: number | null, dlc: number, msgName: string | null = null, j1939: J1939Info | null = null, frame?: Pick<TraceEntry, "format" | "brs" | "esi" | "reassembled" | "direction">): boolean {
+type TraceFrameIdentity = Pick<TraceEntry, "channelHandle" | "canId" | "isExtended" | "data" | "format" | "brs" | "esi" | "reassembled" | "direction">;
+
+function traceRowVisible(channelHandle: number, canId: number, bytes: number[], dir: string, cycleMs: number | null, dlc: number, msgName: string | null = null, j1939: J1939Info | null = null, frame?: TraceFrameIdentity): boolean {
     if (traceFilterChannels !== null && !traceDisabledFilters.has("channel") && !traceFilterChannels.has(channelHandle)) return false;
     if (traceFilterCanIds !== null && !traceDisabledFilters.has("canId") && !traceFilterCanIds.has(canId)) return false;
     if (traceFilterDir !== null && !traceDisabledFilters.has("dir") && !traceFilterDir.has(dir)) return false;
     if (traceFilterFormats !== null && !traceDisabledFilters.has("format")
         && (!frame || !traceFilterFormats.has(traceFormatLabel(frame)[0]))) return false;
+    if (traceFilterUdsTypes !== null && !traceDisabledFilters.has("udsType")
+        && (!frame || !traceFilterUdsTypes.has(traceUdsFrameType(frame)))) return false;
     if (traceFilterMsgNames !== null && !traceDisabledFilters.has("msg") && !traceFilterMsgNames.has(msgName ?? "")) return false;
     // J1939 filters: frames without J1939 info match the -1 "(non-J1939)" key.
     if (traceFilterPgns !== null && !traceDisabledFilters.has("pgn") && !traceFilterPgns.has(j1939 ? j1939.pgn : -1)) return false;
@@ -6758,6 +6783,7 @@ function applyTraceFilter({ save = true, preserveScroll = false } = {}) {
             }
             : null;
         const visible = traceRowVisible(ch, id, bytes, dir, cycleMs, dlc, msgName, j1939, {
+            channelHandle: ch, canId: id, data: bytes, isExtended: tr.dataset.ext === "1",
             format: tr.dataset.format === "fd" ? "fd" : "classical",
             brs: tr.dataset.brs === "1",
             esi: tr.dataset.esi === "1",
@@ -6789,6 +6815,7 @@ function traceRowSortKey(tr: HTMLTableRowElement, col: Exclude<TraceSortCol, nul
         case "sa": return parseInt(tr.dataset.sa ?? "-1");
         case "da": return parseInt(tr.dataset.da ?? "-1");
         case "msg": return tr.dataset.msg ?? "";
+        case "udsType": return traceUdsFrameType(entryFromRow(tr));
         case "format": return traceFormatLabel({
             format: tr.dataset.format === "fd" ? "fd" : "classical",
             brs: tr.dataset.brs === "1",
@@ -6864,6 +6891,31 @@ function traceFormatLabel(entry: Pick<TraceEntry, "format" | "brs" | "esi" | "re
     return [label, tip];
 }
 
+function traceUdsFrameType(entry: TraceFrameIdentity): string {
+    if (entry.direction === "err" || entry.reassembled) return "";
+    return udsFrameType(entry.channelHandle, entry.format, entry.canId, entry.isExtended, entry.data);
+}
+
+function updateTraceUdsCell(cell: HTMLTableCellElement, entry: TraceFrameIdentity) {
+    const label = traceUdsFrameType(entry) || "—";
+    if (cell.textContent !== label) cell.textContent = label;
+    refreshHoveredUdsTip?.(cell, entry);
+}
+
+function refreshTraceUdsTypes() {
+    if (!traceColHidden.has("udsType")) {
+        for (const cell of viewElements<HTMLTableCellElement>('#trace-tbody td[data-col="udsType"]')) {
+            updateTraceUdsCell(cell, entryFromRow(cell.parentElement as HTMLTableRowElement));
+        }
+    }
+    if (!restoringProject && traceFilterUdsTypes !== null && !traceDisabledFilters.has("udsType")) {
+        applyTraceFilter({ save: false, preserveScroll: true });
+    } else if (traceSortCol === "udsType" && traceMode === "append") {
+        renderAppendTrace(true);
+    }
+    if (traceSortCol === "udsType" && traceMode === "overwrite") applyTraceSort();
+}
+
 function updateTraceDataCell(cell: HTMLTableCellElement, data: number[]) {
     const text = fmtData(data);
     if (cell.textContent === text) return;
@@ -6903,6 +6955,7 @@ function buildTraceCellHtml(key: string, entry: Omit<TraceEntry, "sequence">): s
             const [label, tip] = traceFormatLabel(entry);
             return `<td data-col="format" data-tip="${tip}">${label}</td>`;
         }
+        case "udsType": return `<td data-col="udsType">${traceUdsFrameType(entry) || "—"}</td>`;
         case "dlc": return `<td data-col="dlc">${entry.dlc}</td>`;
         case "data": return `<td data-col="data" class="td-data">${escapeHtml(fmtData(entry.data))}</td>`;
         case "cycle": return `<td data-col="cycle"><span class="td-cycle">${fmtCycleMs(entry.cycleTimeMs)}</span></td>`;
@@ -7017,6 +7070,8 @@ function updateTraceRowEl(tr: HTMLTableRowElement, entry: TraceEntry) {
             if (tipTarget === formatCell && tooltipEl) tooltipEl.textContent = tip;
         }
     }
+    const udsCell = gc("udsType");
+    if (udsCell) updateTraceUdsCell(udsCell, entry);
     const dlcCell = gc("dlc"); if (dlcCell) dlcCell.textContent = String(entry.dlc);
     const dataCell = gc("data"); if (dataCell) updateTraceDataCell(dataCell, entry.data);
     const cycle = tr.querySelector(".td-cycle"); if (cycle) cycle.textContent = fmtCycleMs(entry.cycleTimeMs);
@@ -7291,6 +7346,7 @@ function traceEntrySortKey(entry: TraceEntry, col: Exclude<TraceSortCol, null>):
         case "da": return entry.j1939?.da ?? -1;
         case "msg": return entry.messageName ?? "";
         case "format": return traceFormatLabel(entry)[0];
+        case "udsType": return traceUdsFrameType(entry);
         case "dlc": return entry.dlc;
         case "data": return entry.data;
         case "cycle": return entry.cycleTimeMs ?? Infinity;
@@ -7546,6 +7602,7 @@ function traceHistoryFilter() {
         msg_names: selection("msg", traceFilterMsgNames),
         dir: selection("dir", traceFilterDir),
         formats: selection("format", traceFilterFormats),
+        uds: active("udsType") && traceFilterUdsTypes !== null ? udsHistoryFilter(traceFilterUdsTypes) : undefined,
         pgns: selection("pgn", traceFilterPgns),
         prios: selection("prio", traceFilterPrios),
         sas: selection("sa", traceFilterSas),
@@ -7733,6 +7790,7 @@ function traceFilterCriteria(): TraceFilterCriterion[] {
     addSet("msg", "Message", traceFilterMsgNames, name => name || "(no message)", () => { traceFilterMsgNames = null; });
     addSet("dir", "Direction", traceFilterDir, dir => dir.toUpperCase(), () => { traceFilterDir = null; });
     addSet("format", "Format", traceFilterFormats, String, () => { traceFilterFormats = null; });
+    addSet("udsType", "UDS frame type", traceFilterUdsTypes, type => type || "No frame type", () => { traceFilterUdsTypes = null; });
     const j1939 = (format: (v: number) => string) => (v: number) => v === -1 ? "(non-J1939)" : format(v);
     addSet("pgn", "PGN", traceFilterPgns, j1939(fmtPgn), () => { traceFilterPgns = null; });
     addSet("prio", "Priority", traceFilterPrios, j1939(String), () => { traceFilterPrios = null; });
@@ -7815,6 +7873,7 @@ function clearAllFilters() {
     traceFilterMsgNames = null;
     traceFilterDir = null;
     traceFilterFormats = null;
+    traceFilterUdsTypes = null;
     traceFilterPgns = null;
     traceFilterPrios = null;
     traceFilterSas = null;
@@ -7911,6 +7970,7 @@ function updateTraceTableMinWidth() {
 function rebuildTraceColumns() {
     const visible = visibleTraceCols();
     const absorber = traceAbsorberCol(visible);
+    viewElement("trace-uds-source")!.classList.toggle("show-uds-type", visible.includes("udsType"));
 
     const colgroup = viewQuery("#trace-table colgroup")!;
     colgroup.innerHTML = visible.map(k => {
@@ -8082,7 +8142,7 @@ function setupTraceHeaders() {
                         menu.remove(); ctxMenu = null; button.focus();
                     }
                 });
-                menu.querySelector<HTMLElement>("input, button")?.focus();
+                menu.querySelector<HTMLElement>("input, select, button")?.focus();
             };
             button.addEventListener("click", e => {
                 e.stopPropagation();
@@ -8292,6 +8352,30 @@ function setupTraceHeaders() {
                 showFilterMenu(e.clientX, e.clientY, items, traceFilterFormats, (active) => {
                     traceFilterFormats = active; applyTraceFilter();
                 });
+            });
+        } else if (key === "udsType") {
+            onFilterOpen(e => {
+                const row = document.createElement("label");
+                row.className = "filter-controls uds-type-scope";
+                row.textContent = "Show types for";
+                const scope = document.createElement("select");
+                scope.className = "control";
+                scope.title = "With All frames selected, unrelated CAN data can look like an ISO-TP header.";
+                scope.add(new Option("UDS targets only", "targets"));
+                scope.add(new Option("All frames", "all"));
+                scope.value = udsAllFrames ? "all" : "targets";
+                scope.addEventListener("change", () => {
+                    setUdsAllFrames(scope.value === "all");
+                    refreshTraceUdsTypes();
+                    scheduleAutoSave("UDS frame type scope changed");
+                });
+                row.appendChild(scope);
+                const items = udsFrameTypes.map(label => ({ label, key: label }));
+                items.push({ label: "No frame type", key: "" });
+                showFilterMenu(e.clientX, e.clientY, items, traceFilterUdsTypes, active => {
+                    traceFilterUdsTypes = active;
+                    applyTraceFilter();
+                }, row);
             });
         } else if (key === "dlc") {
             onFilterOpen((e) => {
@@ -8596,6 +8680,7 @@ function setupAppendTraceViewport() {
 }
 
 let cleanupTraceFrameHover: (() => void) | undefined;
+let refreshHoveredUdsTip: ((cell: HTMLTableCellElement, entry: TraceFrameIdentity) => void) | undefined;
 
 function setupTraceFrameHover(tbody: HTMLElement) {
     cleanupTraceFrameHover?.();
@@ -8604,6 +8689,21 @@ function setupTraceFrameHover(tbody: HTMLElement) {
     let hoveredCell: HTMLTableCellElement | null = null;
     let lastX: number | undefined;
     let lastY: number | undefined;
+    // Decode details only under the pointer. Latest per ID can change the
+    // sequence number or length without changing the displayed frame type.
+    refreshHoveredUdsTip = (cell, entry) => {
+        if (cell !== hoveredCell || lastX === undefined || lastY === undefined) return;
+        if (cell.textContent === "—" || cell.parentElement?.style.display === "none") {
+            delete cell.dataset.tip;
+            if (tipTarget === cell) hideTooltip();
+            return;
+        }
+        const tip = udsFrameTooltip(entry.format, entry.data);
+        if (tipTarget === cell && cell.dataset.tip === tip) return;
+        cell.dataset.tip = tip;
+        showTooltip(cell);
+        positionTooltip(lastX, lastY);
+    };
     const setHoveredRow = (row: HTMLTableRowElement | null) => {
         if (row === hoveredRow) return;
         if (tipTarget && hoveredRow?.contains(tipTarget)) hideTooltip();
@@ -8626,6 +8726,13 @@ function setupTraceFrameHover(tbody: HTMLElement) {
         if (!row) return;
 
         const cell = target.closest<HTMLTableCellElement>("td[data-col]");
+        if (cell?.dataset.col === "udsType") {
+            if (cell !== hoveredCell) {
+                hoveredCell = cell;
+                refreshHoveredUdsTip?.(cell, entryFromRow(row));
+            }
+            return;
+        }
         if (cell && cell !== hoveredCell && (cell.dataset.tip === undefined || cell.dataset.clipTip !== undefined)) {
             // Show clipped data in full. Keep static tips for things like CAN format.
             if (cell.scrollWidth > cell.clientWidth) {
@@ -8650,6 +8757,7 @@ function setupTraceFrameHover(tbody: HTMLElement) {
     }, { signal: listeners.signal });
     cleanupTraceFrameHover = () => {
         listeners.abort();
+        refreshHoveredUdsTip = undefined;
         setHoveredRow(null);
     };
 }
@@ -8734,6 +8842,7 @@ function setupTrace() {
             if (!showJ1939 && J1939_COL_KEYS.has(def.key)) continue;
             const item = document.createElement("label");
             item.className = "ctx-col-item";
+            item.title = traceHeaderTooltip(def.key);
             const cb = document.createElement("input");
             cb.type = "checkbox";
             cb.checked = !traceColHidden.has(def.key);
@@ -8755,7 +8864,7 @@ function setupTrace() {
         resetBtn.style.cssText = "width:100%;margin:0";
         resetBtn.addEventListener("click", () => {
             traceColOrder = TRACE_COL_DEFS.map(d => d.key);
-            traceColHidden = new Set();
+            traceColHidden = new Set(DEFAULT_HIDDEN_TRACE_COLS);
             traceColWidths = {};
             rebuildTraceColumns();
             scheduleAutoSave("trace columns reset");
@@ -9518,17 +9627,22 @@ window.addEventListener("DOMContentLoaded", async () => {
         showContextMenu,
         updateSimTxStatus,
     );
-    await setupDiagnostics(
+    const loadDemoDiagnostics = await setupDiagnostics(
         () => [...channels.keys()].map(handle => [handle, channelName(handle)]),
         () => appRunning && !stoppingCapture,
         handleToId,
         idToHandle,
         () => scheduleAutoSave("UDS settings"),
+        refreshTraceUdsTypes,
     );
     setupJ1939(
         () => [...channels].filter(([, channel]) => channel.config.protocol === "j1939" && channel.config.enabled !== false)
-            .map(([handle]) => ({ handle, id: handleToId(handle), name: channelName(handle) })),
+            .map(([handle, { config }]) => ({
+                handle, id: handleToId(handle), name: channelName(handle),
+                bitrate: config.bitrate, listenOnly: config.listen_only,
+            })),
         () => appRunning && !stoppingCapture,
+        () => document.querySelector<HTMLButtonElement>(".channel-item.selected .btn-edit-ch"),
         async (channel, sequence) => {
             if (sequence <= clearedTraceSequence || sequence < firstCaptureFrameSequence) return null;
             const frame = await invoke<SourceFrame | null>("j1939_trace_frame", { channel, sequence });
@@ -9551,6 +9665,8 @@ window.addEventListener("DOMContentLoaded", async () => {
 
     if (demo) {
         await showDemoScene(demo);
+        await loadDemoDiagnostics();
+        await invoke("demo_ready");
     } else {
         await restoreLastSession();
         document.querySelectorAll<HTMLButtonElement>("#btn-app-run, #btn-add-channel, #btn-reload-backends")
@@ -9611,9 +9727,12 @@ async function showDemoScene(scene: { dbc: ParsedDbc; start_ms: number; duration
     reflectWindowSize();
     channels.set(1, {
         info: { backend: "CAN", name: "Powertrain CAN" },
-        config: { name: "Powertrain CAN", backend: "CAN", dbc_path: scene.dbc.path, bitrate: 500000, protocol: null, listen_only: true },
+        config: { name: "Powertrain CAN", backend: "CAN", dbc_path: scene.dbc.path, bitrate: 500000, protocol: "j1939", listen_only: true },
         dbc: scene.dbc, open: true, available: true,
     });
+    // Keep the original plot width. J1939 columns are available under Columns.
+    traceColHidden = new Set([...DEFAULT_HIDDEN_TRACE_COLS, ...J1939_COL_KEYS]);
+    rebuildTraceColumns();
     appRunning = true;
     const runButton = document.getElementById("btn-app-run")!;
     runButton.textContent = "Stop";
@@ -9649,5 +9768,4 @@ async function showDemoScene(scene: { dbc: ParsedDbc; start_ms: number; duration
         button.disabled = true;
     }
     await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
-    await invoke("demo_ready");
 }

@@ -1395,6 +1395,7 @@ fn snapshots_send_new_payloads_and_keep_pairing_and_retention_current() {
 
     let initial = bus.uds.snapshot_since(None, &[read]);
     assert_eq!(initial.history[0].id, 0);
+    assert_eq!(serde_json::to_value(&initial.history[0]).unwrap()["endpoint"], json!(target.request));
     assert_eq!(initial.reads[0].id, read, "active reads are always included");
     assert!(initial.settled_read_ids.is_empty());
 
@@ -1403,6 +1404,7 @@ fn snapshots_send_new_payloads_and_keep_pairing_and_retention_current() {
     let update = serde_json::to_value(bus.uds.snapshot_since(Some(0), &[])).unwrap();
     assert_eq!(update["history"].as_array().unwrap().len(), 1);
     assert_eq!(update["history"][0]["id"], 1);
+    assert_eq!(update["history"][0]["endpoint"], json!(target.response));
     assert_eq!(update["history_pairings"], json!([[1, "matched"], [0, "matched"]]));
     assert_eq!(update["reads"][0]["id"], read);
     assert_eq!(update["settled_read_ids"], json!([read]));

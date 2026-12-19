@@ -3,9 +3,11 @@ import { listen } from "@tauri-apps/api/event";
 import { maxPayload, parseBytes, parseHex } from "./can-hex";
 import { setupBrsCheckbox, setupTxDlSelect } from "./isotp";
 import { viewElement, viewTabButton } from "./tabs";
+import { bytes, canId, dateLabel, describe, dtcBits, hex, idLabel, labels, udsFrameTooltip, udsFrameTypes, type Decoded, type Endpoint } from "./uds-format";
+import { bindMenu } from "./diagnostic-filters";
+import { setupUdsHistory, type Message } from "./uds-history";
 
 type LinkFormat = "classical" | "fd";
-type Endpoint = { id: number; extended: boolean };
 type Timing = { p2_ms: number; p2_star_ms: number; n_cr_ms: number; overall_ms: number; padding: number | null };
 type TargetConfig = { name: string; channel: number; request: Endpoint; response: Endpoint; format: LinkFormat; brs: boolean; tx_dl?: number; timing: Timing };
 type Target = { id: number; config: TargetConfig; channel_name: string; live: boolean; can_read: boolean; busy: boolean; seen: boolean };
@@ -14,19 +16,6 @@ type Read = { service: "did"; did: number } | { service: "dtcs"; mask: number } 
 type ReadResult = {
     id: number; target: number; channel: number; instance: number; read: Read | { service: "custom" }; requested: number[];
     status: string; done: boolean; sent: boolean; reply: number[]; decoded: Decoded | null; detail: string | null;
-};
-type Decoded =
-    | { kind: "did_request"; dids: number[] }
-    | { kind: "did_header"; did: number }
-    | { kind: "did_data"; did: number; data: number[] }
-    | { kind: "dtc_request"; mask: number; subfunction: number }
-    | { kind: "dtc_data"; availability: number; subfunction: number; records: { code: number; status: number }[] }
-    | { kind: "negative"; code: number; name: string };
-type Message = {
-    id: number; target: number; target_name: string; channel: number; channel_name: string; timestamp_ms: number;
-    direction: "request" | "response"; local: boolean; sid: number | null; service: string | null; service_sid: number | null;
-    result: string; pairing: string; request_id: number | null; latency_ms: number | null;
-    detail: string | null; decoded: Decoded | null; payload: number[]; sequences: number[];
 };
 type Snapshot = { targets: Target[]; history: Message[]; reads: ReadResult[] };
 type SnapshotUpdate = Snapshot & { history_pairings: [number, Message["pairing"]][]; settled_read_ids: number[] };
@@ -53,20 +42,6 @@ export type UdsSettings = {
     templates: Template[];
 };
 
-const dtcBits = [
-    "Test failed", "Test failed this operation cycle", "Pending DTC", "Confirmed DTC",
-    "Test not completed since last clear", "Test failed since last clear",
-    "Test not completed this operation cycle", "Warning indicator requested",
-];
-const labels: Record<string, string> = {
-    request: "Request", positive: "Positive response", negative: "Negative response", pending: "Response pending",
-    incomplete: "Incomplete or malformed", unknown: "Unknown response", queued: "Queued", sending: "Sending",
-    waiting: "Waiting for response", response_pending: "Response pending", flow_control_queued: "Flow Control queued",
-    receiving: "Receiving segmented response", response_timeout: "Response-start timeout", stalled: "ISO-TP transfer stalled",
-    overall_expired: "Overall timeout", tx_failure: "Transmit failed", malformed: "Malformed reply",
-    cancelled: "Cancelled", disconnected: "Disconnected",
-    waiting_flow_control: "Waiting for ECU Flow Control", sent: "Sent",
-};
 const el = <T extends HTMLElement = HTMLElement>(id: string) => viewElement(id) as T;
 const setText = (id: string, text: string) => {
     const element = viewElement(id);
@@ -74,44 +49,7 @@ const setText = (id: string, text: string) => {
 };
 const field = (id: string) => el<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(id);
 const value = (id: string) => field(id).value;
-const hex = (n: number, width = 2) => n.toString(16).toUpperCase().padStart(width, "0");
-const bytes = (data: number[]) => data.map(n => hex(n)).join(" ");
-const idLabel = (endpoint: Endpoint) => `0x${hex(endpoint.id, endpoint.extended ? 8 : 3)} · ${endpoint.extended ? 29 : 11}-bit`;
 const formatLabel = (format: LinkFormat) => format === "fd" ? "CAN FD" : "Classical CAN";
-const dateLabel = (ms: number, subMsUs?: number) => {
-    const date = new Date(ms);
-    const time = date.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
-    const fraction = subMsUs == null ? "" : String(subMsUs).padStart(3, "0");
-    return `${time}.${String(date.getMilliseconds()).padStart(3, "0")}${fraction}`;
-};
-
-function describeBits(mask: number) {
-    return dtcBits.filter((_, bit) => mask & (1 << bit)).join(", ") || "No status bits";
-}
-
-function describe(decoded: Decoded | null) {
-    switch (decoded?.kind) {
-        case "did_request": return `DID${decoded.dids.length === 1 ? "" : "s"} ${decoded.dids.map(did => `0x${hex(did, 4)}`).join(", ")}`;
-        case "did_header": return `First DID 0x${hex(decoded.did, 4)} · Raw data boundaries unknown`;
-        case "did_data": return `DID 0x${hex(decoded.did, 4)} · Data ${bytes(decoded.data)}`;
-        case "dtc_request": return `Subfunction 0x${hex(decoded.subfunction)} · Mask 0x${hex(decoded.mask)} · ${describeBits(decoded.mask)}`;
-        case "dtc_data": {
-            const list = decoded.records.map(dtc => `0x${hex(dtc.code, 6)} · Status 0x${hex(dtc.status)} · ${describeBits(dtc.status)}`).join("\n");
-            return `Subfunction 0x${hex(decoded.subfunction)} · Status availability 0x${hex(decoded.availability)}\n${list || "No DTCs returned"}`;
-        }
-        case "negative": return `NRC 0x${hex(decoded.code)} · ${decoded.name}`;
-        default: return "";
-    }
-}
-
-function button(text: string, action: () => void) {
-    const element = document.createElement("button");
-    element.type = "button";
-    element.className = "btn btn-sm";
-    element.textContent = text;
-    element.addEventListener("click", action);
-    return element;
-}
 
 function cell(row: HTMLTableRowElement, text: string, className = "") {
     const element = row.insertCell();
@@ -142,11 +80,49 @@ export let resetDiagnostics = () => {};
 export let updateUdsCaptureState = () => {};
 export let clearTraceSourceFrames = () => {};
 export let showTraceSourceFrames = async (
-    _heading: string, _channel: string, _count: number, _load: () => Promise<SourceFrame[]>, _selectExact = false,
+    _heading: string, _channel: string, _count: number, _load: () => Promise<SourceFrame[]>,
+    _options: { selectExact?: boolean; udsChannel?: number },
 ) => {};
 export let getUdsSettings = (): UdsSettings | undefined => undefined;
 export let applyUdsSettings = async (_settings?: UdsSettings, _renamedChannels?: ReadonlyMap<string, string>) => {};
 export let restoreUdsTargets = async (_renamedChannels?: ReadonlyMap<string, string>) => {};
+
+export let udsAllFrames = false;
+type TraceEndpoint = [channel: number, format: LinkFormat, id: number, extended: boolean];
+let traceEndpoints = new Map<string, TraceEndpoint>();
+const sourceTypes = new Map<HTMLTableCellElement, { channel: number; frame: SourceFrame }>();
+
+function updateSourceTypes() {
+    for (const [td, { channel, frame }] of sourceTypes) {
+        const type = udsFrameType(channel, frame.format, frame.can_id, frame.is_extended, frame.data);
+        td.textContent = type || "—";
+        if (type) td.dataset.tip = udsFrameTooltip(frame.format, frame.data);
+        else delete td.dataset.tip;
+    }
+}
+
+export function setUdsAllFrames(enabled: boolean) {
+    udsAllFrames = enabled;
+    updateSourceTypes();
+}
+
+export function udsHistoryFilter(selection: Set<string>) {
+    return {
+        types: [...selection].map(label => udsFrameTypes.indexOf(label)),
+        endpoints: udsAllFrames ? undefined : [...traceEndpoints.values()],
+    };
+}
+
+function endpointKey(channel: number, format: LinkFormat, id: number, extended: boolean) {
+    return `${channel}:${format}:${id}:${extended}`;
+}
+
+// Normal addressing puts the ISO-TP type in the high nibble of the first byte.
+// Show the declared type even when the monitor reports a malformed transfer.
+export function udsFrameType(channel: number, format: LinkFormat, id: number, extended: boolean, data: number[]): string {
+    if (!data.length || (!udsAllFrames && !traceEndpoints.has(endpointKey(channel, format, id, extended)))) return "";
+    return udsFrameTypes[data[0] >> 4] ?? "";
+}
 
 export async function setupDiagnostics(
     channels: () => [number, string][],
@@ -154,6 +130,7 @@ export async function setupDiagnostics(
     handleToId: (handle: number) => string,
     idToHandle: (id: string) => number | undefined,
     settingsChanged: () => void,
+    traceTargetsChanged: () => void,
 ) {
     let snapshot: Snapshot = { targets: [], history: [], reads: [] };
     let settledReadIds: number[] = [];
@@ -178,7 +155,9 @@ export async function setupDiagnostics(
     let draftGeneration = 0;
     let draftRevision = 0;
     const panel = el("tab-diagnostics");
-    const table = el<HTMLTableSectionElement>("uds-history");
+    const historyView = setupUdsHistory(showInTrace);
+    bindMenu(el("uds-target-actions"), el("uds-target-menu"));
+    bindMenu(el("uds-request-actions"), el("uds-request-menu"));
     const targetForm = el<HTMLFormElement>("uds-target-form");
     const targetDialog = el<HTMLDialogElement>("uds-target-dialog");
     const brs = el<HTMLInputElement>("uds-brs");
@@ -188,7 +167,23 @@ export async function setupDiagnostics(
     const requestDialog = el<HTMLDialogElement>("uds-request-dialog");
     const requestForm = el<HTMLFormElement>("uds-request-form");
     const statusBits: HTMLInputElement[] = [];
-    const filters = ["channel", "target", "service", "result"];
+
+    function updateTraceEndpoints() {
+        const next = new Map<string, TraceEndpoint>();
+        for (const target of savedTargets) {
+            const channel = idToHandle(target.channel);
+            if (channel === undefined) continue;
+            for (const endpoint of [target.request, target.response]) {
+                const address: TraceEndpoint = [channel, target.format, endpoint.id, endpoint.extended];
+                next.set(endpointKey(...address), address);
+            }
+        }
+        if (next.size === traceEndpoints.size && [...next.keys()].every(key => traceEndpoints.has(key))) return;
+        traceEndpoints = next;
+        if (udsAllFrames) return;
+        updateSourceTypes();
+        traceTargetsChanged();
+    }
 
     const refreshChannels = () => {
         options("uds-channel", channels().map(([id, name]) => [String(id), name]), "Choose a channel");
@@ -217,6 +212,7 @@ export async function setupDiagnostics(
     };
     clearTraceSourceFrames = () => {
         ++traceSelection;
+        sourceTypes.clear();
         el("trace-uds-source").hidden = true;
         setText("trace-uds-status", "");
         el("trace-uds-rows").replaceChildren();
@@ -229,6 +225,7 @@ export async function setupDiagnostics(
         lastRead = null;
         selected = null;
         savedTargets = [];
+        traceEndpoints.clear();
         liveIds.clear();
         restoring.clear();
         templates = [];
@@ -245,7 +242,7 @@ export async function setupDiagnostics(
         setText("uds-target-error", "");
         setText("uds-settings-error", "");
         setText("uds-read-error", "");
-        for (const filter of filters) field(`uds-filter-${filter}`).value = "";
+        historyView.reset();
         clearTraceSourceFrames();
         render();
     };
@@ -293,6 +290,7 @@ export async function setupDiagnostics(
             }
         }
         if (channelChanged) settingsChanged();
+        updateTraceEndpoints();
         refreshChannels();
         const generation = projectGeneration;
         for (const saved of savedTargets) {
@@ -344,19 +342,24 @@ export async function setupDiagnostics(
         }), hasTargets ? undefined : "No UDS targets yet");
         picker.value = selected ? String(savedTargets.indexOf(selected)) : "";
         picker.disabled = !hasTargets;
+        el("uds-first-target").hidden = hasTargets;
+        el("uds-target-actions").hidden = !hasTargets;
         const target = selected ? snapshot.targets.find(item => item.id === liveIds.get(selected!)) : undefined;
         const updating = saving || (selected !== null && restoring.has(selected));
         el<HTMLButtonElement>("uds-edit-target").disabled = !selected || updating;
         el<HTMLButtonElement>("uds-remove-target").disabled = !selected || updating;
         el<HTMLButtonElement>("uds-save-target").disabled = saving;
-        setText("uds-target-status", selected
-            ? `${idLabel(selected.request)} → ${idLabel(selected.response)} · ${formatLabel(selected.format)} · ${
-                !target?.live ? "Waiting for a compatible live channel" : target.seen ? "Observing traffic" : "Waiting for traffic on these IDs"
-            }` : "");
+        const addresses = selected && selected.request.extended === selected.response.extended
+            ? `${canId(selected.request)} → ${idLabel(selected.response)}`
+            : selected ? `${idLabel(selected.request)} → ${idLabel(selected.response)}` : "";
+        setText("uds-target-status", selected ? `${addresses} · ${formatLabel(selected.format)}` : "");
+        el("uds-target-status").title = !target?.live ? "" : target.seen ? "Observing traffic" : "Waiting for traffic on these IDs";
     }
 
-    showTraceSourceFrames = async (heading, channel, count, load, selectExact = false) => {
+    showTraceSourceFrames = async (heading, channel, count, load, { selectExact, udsChannel }) => {
         const selection = ++traceSelection;
+        sourceTypes.clear();
+        el("trace-uds-type").hidden = udsChannel === undefined;
         viewTabButton("trace").click();
         el("trace-uds-source").hidden = false;
         setText("trace-uds-heading", heading);
@@ -381,6 +384,9 @@ export async function setupDiagnostics(
                 cell(row, frame.direction.toUpperCase());
                 cell(row, idLabel({ id: frame.can_id, extended: frame.is_extended }));
                 cell(row, frame.data.length > 8 && frame.format === "classical" ? "J1939 TP" : formatLabel(frame.format));
+                if (udsChannel !== undefined) {
+                    sourceTypes.set(cell(row, "", "uds-frame-type"), { channel: udsChannel, frame });
+                }
                 cell(row, bytes(frame.data), "uds-bytes");
                 if (selectExact) {
                     const traceRow = rows.ownerDocument.querySelector<HTMLTableRowElement>(`#trace-tbody > tr[data-sequence="${frame.sequence}"]`);
@@ -391,6 +397,7 @@ export async function setupDiagnostics(
                     selected.scrollIntoView({ block: "nearest" });
                 }
             }
+            updateSourceTypes();
         } catch (error) {
             if (traceSelection === selection) setText("trace-uds-status", String(error));
         }
@@ -398,65 +405,8 @@ export async function setupDiagnostics(
 
     function showInTrace(message: Message) {
         return showTraceSourceFrames("UDS source frames", message.channel_name, message.sequences.length,
-            () => invoke<SourceFrame[]>("uds_trace_frames", { channel: message.channel, sequences: message.sequences }));
-    }
-
-    function renderHistory() {
-        const filter = {
-            channel: value("uds-filter-channel"), target: value("uds-filter-target"),
-            sid: value("uds-filter-service"), result: value("uds-filter-result"),
-        };
-        const visible = snapshot.history.filter(message =>
-            (!filter.channel || String(message.channel) === filter.channel)
-            && (!filter.target || String(message.target) === filter.target)
-            && (!filter.sid || String(message.service_sid ?? message.sid) === filter.sid)
-            && (!filter.result || message.result === filter.result || message.pairing === filter.result),
-        );
-        const empty = el("uds-history-empty");
-        if (empty) empty.hidden = visible.length > 0;
-        setText("uds-history-empty", snapshot.history.length ? "No messages match these filters." : "No UDS messages captured yet.");
-        const visibleIds = new Set(visible.map(entry => String(entry.id)));
-        const rows = new Map<string, HTMLTableRowElement>();
-        for (const row of Array.from(table.rows)) {
-            const id = row.dataset.messageId!;
-            if (visibleIds.has(id)) rows.set(id, row);
-            else row.remove();
-        }
-        let next = table.firstElementChild;
-        for (const entry of visible) {
-            const id = String(entry.id);
-            let row = rows.get(id);
-            if (!row) {
-                row = document.createElement("tr");
-                row.dataset.messageId = id;
-                cell(row, dateLabel(entry.timestamp_ms));
-                cell(row, `${entry.channel_name} / ${entry.target_name}`);
-                cell(row, `${entry.direction === "request" ? "Request" : "Response"} · ${entry.local ? "Sent by Canvaz" : "Observed"}`);
-                cell(row, [entry.service ?? "Unknown service", entry.sid === null ? "" : `0x${hex(entry.sid)}`].filter(Boolean).join(" · "));
-                row.insertCell();
-                const payload = cell(row, bytes(entry.payload) || "—", "uds-bytes");
-                const decoded = describe(entry.decoded);
-                if (decoded) payload.append(paragraph(decoded, "uds-decoded"));
-                row.insertCell().append(button("Show in Trace", () => void showInTrace(entry)));
-            }
-            // The backend can revise a recorded request's pairing as replies arrive.
-            if (row.dataset.pairing !== entry.pairing) {
-                row.dataset.pairing = entry.pairing;
-                const pairing = entry.pairing === "matched" ? (entry.request_id === null ? "Matched" : `Matched to request #${entry.request_id}`)
-                    : entry.pairing === "uncertain" ? "Pairing uncertain"
-                    : entry.pairing === "suppressed" ? "Positive response suppression requested"
-                    : entry.pairing === "send_only" ? "No reply expected"
-                    : entry.pairing === "awaiting" ? "Awaiting response" : "Unmatched";
-                const summary = row.cells[4];
-                summary.textContent = [
-                    labels[entry.result], entry.direction === "request" ? `#${entry.id}` : "",
-                    pairing, entry.latency_ms === null ? "" : `${entry.latency_ms.toFixed(2)} ms`,
-                ].filter(Boolean).join(" · ");
-                if (entry.detail) summary.append(paragraph(entry.detail));
-            }
-            if (row === next) next = row.nextElementSibling;
-            else table.insertBefore(row, next);
-        }
+            () => invoke<SourceFrame[]>("uds_trace_frames", { channel: message.channel, sequences: message.sequences }),
+            { udsChannel: message.channel });
     }
 
     function renderRead() {
@@ -471,6 +421,7 @@ export async function setupDiagnostics(
             else if (target.busy && (!result || result.done || result.target !== id)) eligibility = "This channel or endpoint pair is busy.";
         } else if (selected) eligibility = "Assign a CAN channel to this target.";
         setText("uds-read-eligibility", eligibility);
+        setText("uds-ready", target && !eligibility && !target.busy && !sending ? "Ready to send" : "");
         el<HTMLButtonElement>("uds-send").disabled = !target || !!eligibility || target.busy || sending;
         const cancel = el<HTMLButtonElement>("uds-cancel-read");
         cancel.hidden = !result || result.done;
@@ -513,7 +464,7 @@ export async function setupDiagnostics(
         options("uds-filter-target", targetOptions, "All targets");
         options("uds-filter-service", services, "All services");
         renderRead();
-        renderHistory();
+        historyView.update(snapshot.history);
     }
 
     function refresh(): Promise<void> {
@@ -590,18 +541,20 @@ export async function setupDiagnostics(
     });
     targetForm.addEventListener("input", () => { ++draftRevision; });
     el("uds-format").addEventListener("change", () => syncLinkFormat());
-    el("uds-add-target").addEventListener("click", () => {
+    function addTarget() {
         resetDraft();
         refreshChannels();
         const available = channels();
         if (available.length === 1) field("uds-channel").value = String(available[0][0]);
         targetDialog.showModal();
-    });
+    }
+    el("uds-first-target").addEventListener("click", addTarget);
+    el("uds-add-target").addEventListener("click", addTarget);
     el("uds-edit-target").addEventListener("click", () => { if (selected) edit(selected); });
     el("uds-remove-target").addEventListener("click", () => void runAction("uds-settings-error", async generation => {
         const saved = selected;
         if (!saved || saving) return;
-        const remove = el("uds-remove-target");
+        const remove = el("uds-target-actions");
         const owner = remove.ownerDocument;
         const wasFocused = owner.activeElement === remove;
         saving = true;
@@ -612,10 +565,11 @@ export async function setupDiagnostics(
             if (generation !== projectGeneration) return;
             liveIds.delete(saved);
             savedTargets = savedTargets.filter(item => item !== saved);
+            updateTraceEndpoints();
             if (selected === saved) selected = savedTargets[0] ?? null;
             const restoreFocus = !selected && wasFocused && (owner.activeElement === remove || owner.activeElement === owner.body);
             renderTargets();
-            if (restoreFocus) el("uds-add-target").focus();
+            if (restoreFocus) el("uds-first-target").focus();
             settingsChanged();
         } finally {
             if (generation === projectGeneration) {
@@ -660,6 +614,7 @@ export async function setupDiagnostics(
             }
             liveIds.set(saved, id);
             selected = saved;
+            updateTraceEndpoints();
             settingsChanged();
             if (draft !== draftGeneration || revision !== draftRevision) {
                 if (draft === draftGeneration) {
@@ -707,15 +662,23 @@ export async function setupDiagnostics(
         const custom = service === "custom" || service.startsWith("template:");
         el<HTMLButtonElement>("uds-edit-request").disabled = !custom;
         el<HTMLButtonElement>("uds-remove-request").disabled = !custom;
-        setText("uds-selected-request", "");
-        if (custom) {
-            try {
-                const payload = parseBytes((selectedTemplate()?.draft ?? unnamedDraft).payload, "Request");
+        renderPayload();
+    }
+
+    function renderPayload() {
+        try {
+            const read = selectedRead();
+            if (read.service === "custom") {
+                const payload = read.payload;
                 const limit = 16;
                 setText("uds-selected-request", `${payload.length.toLocaleString()} bytes · ${bytes(payload.slice(0, limit))}${payload.length > limit ? " …" : ""}`);
-            } catch (error) {
-                setText("uds-selected-request", (error as Error).message);
+            } else {
+                const data = read.service === "did" ? [0x22, read.did >> 8, read.did & 255] : [0x19, 2, read.mask];
+                setText("uds-selected-request", `Payload  ${bytes(data)}`);
             }
+        } catch (error) {
+            const editingHex = ["did", "dtcs"].includes(value("uds-read-service"));
+            setText("uds-selected-request", editingHex ? "" : (error as Error).message);
         }
     }
 
@@ -836,7 +799,11 @@ export async function setupDiagnostics(
         if (!editingRequest) settingsChanged();
     });
     el("uds-read-form").addEventListener("input", event => {
-        if (event.target !== el("uds-read-service")) settingsChanged();
+        if (event.target === el("uds-did") || event.target === el("uds-mask")) {
+            setText("uds-read-error", "");
+            renderPayload();
+            settingsChanged();
+        }
     });
     for (const [bit, label] of dtcBits.entries()) {
         const item = document.createElement("label");
@@ -847,6 +814,7 @@ export async function setupDiagnostics(
         statusBits.push(input);
         input.addEventListener("change", () => {
             field("uds-mask").value = hex(statusBits.reduce((mask, input, bit) => mask | (input.checked ? 1 << bit : 0), 0));
+            renderPayload();
             settingsChanged();
         });
         item.append(input, `Bit ${bit} · ${label}`);
@@ -857,6 +825,12 @@ export async function setupDiagnostics(
         try { mask = parseHex(value("uds-mask"), 255, "DTC status mask"); } catch { return; }
         statusBits.forEach((input, bit) => { input.checked = !!(mask & (1 << bit)); });
     }
+    function selectedRead(): Read {
+        const service = value("uds-read-service");
+        if (service === "dtcs") return { service, mask: parseHex(value("uds-mask"), 255, "DTC status mask") };
+        if (service === "did") return { service, did: parseHex(value("uds-did"), 0xFFFF, "DID") };
+        return customRead(selectedTemplate()?.draft ?? unnamedDraft);
+    }
     el("uds-mask").addEventListener("input", syncMaskBits);
     el("uds-read-form").addEventListener("submit", event => {
         event.preventDefault();
@@ -865,11 +839,7 @@ export async function setupDiagnostics(
         sending = true;
         renderRead();
         void runAction("uds-read-error", async () => {
-            const service = value("uds-read-service");
-            const read: Read = service === "dtcs"
-                ? { service: "dtcs", mask: parseHex(value("uds-mask"), 255, "DTC status mask") }
-                : service === "did" ? { service: "did", did: parseHex(value("uds-did"), 0xFFFF, "DID") }
-                : customRead(selectedTemplate()?.draft ?? unnamedDraft);
+            const read = selectedRead();
             const target = selected ? liveIds.get(selected) : undefined;
             if (target === undefined) throw new Error("Choose a UDS target.");
             const id = await invoke<number>("uds_read", { id: target, read });
@@ -884,9 +854,7 @@ export async function setupDiagnostics(
         const id = Number(el("uds-cancel-read").dataset.transactionId);
         if (id) await invoke("uds_cancel", { id });
     }));
-    for (const filter of filters) {
-        el(`uds-filter-${filter}`).addEventListener("change", renderHistory);
-    }
+    renderReadService();
     const channelChanges = new MutationObserver(scheduleRefresh);
     channelChanges.observe(el("channel-list"), { childList: true });
     await listen<{ revision: number }>("uds-changed", scheduleRefresh);
@@ -895,4 +863,22 @@ export async function setupDiagnostics(
         const id = liveIds.get(selected);
         if (id !== undefined && !snapshot.targets.some(target => target.id === id && target.live)) scheduleRefresh();
     }, 500);
+
+    // The demo monitor has already captured these targets. Adopt their IDs
+    // instead of registering another copy through project restoration.
+    return async function loadDemoDiagnostics() {
+        await refresh();
+        savedTargets = snapshot.targets.map(({ config, id }) => {
+            const saved = { ...config, channel: handleToId(config.channel) };
+            liveIds.set(saved, id);
+            return saved;
+        });
+        selected = savedTargets[0] ?? null;
+        updateTraceEndpoints();
+        field("uds-did").value = "F191";
+        templates = [{ name: "Tester present", draft: { ...emptyCustomDraft, payload: "3E 00" } }];
+        renderReadService("did");
+        render();
+        historyView.expandLatest();
+    };
 }

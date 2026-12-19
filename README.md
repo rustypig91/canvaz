@@ -203,9 +203,11 @@ capture also ends the schedule. The period is saved with the project.
 ## J1939 fault reports without a DBC
 
 Set the channel protocol to **SAE J1939**, start capture, and open **Diagnostics → J1939**.
-**Active faults (DM1)** follows periodic reports. **Previously active faults (DM2)** shows
+**Active (DM1)** follows periodic reports. **Previously active (DM2)** shows
 the latest history report received from each ECU, including replies seen while monitoring
-another tester. Expand an ECU to see lamp states and fault codes. **Show in Trace** opens
+another tester. Filter the table by ECU, channel, status or lamp. Select a filter above
+the table to remove it. Expand a row to see lamp states, SPN, FMI, occurrence counts
+and raw DTC bytes. **Show in Trace** opens
 the retained source frame, including a reassembled transport message when applicable.
 
 The footer action counts faults from fresh DM1 reports. It opens the active fault list and
@@ -215,7 +217,8 @@ the legacy SAE all-ones empty encoding. Stopping capture keeps reports available
 inspection. Reopening a channel starts a new monitoring session.
 
 To request a report, select the channel and choose or enter an ECU address in hexadecimal.
-Select **Request DM1** or **Request DM2** to send one request. With **Tester NAME**
+Switching report views does not transmit anything. The request button follows the selected
+view. Click **Request DM1** or **Request DM2** to send one request. With **Tester NAME**
 blank, Canvaz sends directly from the tester address, which defaults to `F9`.
 Use an address available to your tester. Enter an assigned NAME in **Tester settings**
 if the network requires address claiming. Restart capture to replace an already
@@ -230,7 +233,8 @@ A broadcast DM1 received after a request may be the ECU’s periodic update.
    response ID. The tester sends on the request ID. The ECU sends on the
    response ID. Obtain the pair from your network configuration or existing tester.
    **Example only:** request `0x7E0`, response `0x7E8`, both 11-bit Classical CAN.
-2. Select **Save target**. To monitor an existing tester, run it while capture
+2. Select **Save target**. The **…** button beside **Target** lets you add,
+   edit or remove targets. To monitor an existing tester, run it while capture
    is active. The monitor observes new frames from multiple targets and channels, including listen-only
    channels. It supports point-to-point ISO-TP with the address entirely in
    the CAN ID, including configured 29-bit normal-fixed pairs. Select
@@ -238,23 +242,39 @@ A broadcast DM1 received after a request may be the ECU’s periodic update.
    FD-enabled channels. The monitor sends zero requests and Flow Control.
    Adapter and channel listen-only settings determine physical bus silence
    and ACK behavior.
-3. Filter **UDS history** by channel, target, service, or result. History shows
-   the raw payload, known services, negative responses, response pending,
-   incomplete transfers and pairing. A DID response with unknown boundaries
+
+   In **Trace → Columns**, enable **UDS frame type** to see Single frame,
+   First frame, Consecutive frame, or Flow control. Hover over a type for
+   message and header sizes, the sequence counter, or the receiver’s flow
+   control instructions. A consecutive frame alone cannot tell you how many
+   of its trailing bytes are padding. Open the column filter
+   to choose which types to keep. **No frame type** matches rows with a dash.
+   **Show types for** defaults to **UDS targets only**, matching the configured
+   channel, request or response ID, ID width, and link format. Choose **All frames**
+   in this menu to interpret the first byte of any CAN data frame as an ISO-TP
+   header. Unrelated traffic can then receive a label. The project saves both
+   settings. **Show in Trace** also uses the selected scope for UDS source frames.
+3. In **History**, expand an **Exchanges** row to inspect the request, pending
+   responses and final reply. Unmatched messages and uncertain pairings appear
+   separately. Select **All messages** to inspect each message individually.
+   Use the column filters for channel, target, service or result. A matching
+   message keeps its entire exchange visible in **Exchanges**. Select an active
+   filter above the table to remove it. A DID response with unknown boundaries
    keeps its original bytes. **Show in Trace** looks up each source frame by
    capture sequence, including frames hidden by the current display filters.
    For long transfers, up to 1280 source frames are linked.
    Expired frames are counted in the source panel. Trace display pause leaves
    the monitor and live CSV recording running. Targets and custom requests
    are saved with the project and restored by session autosave.
-   History keeps the latest 256 entries for up to five minutes, including
+   History keeps the latest 256 messages for up to five minutes, including
    after you stop. The raw Trace retention window is configured separately.
 4. To test a service, select a target on a live, writable Classical CAN or
    CAN FD channel. **Read data identifier** takes a 16-bit DID and
    **Read DTCs by status mask** takes an 8-bit mask. These built-in services
    show decoded fields alongside the raw reply, including a valid empty
    DTC list.
-5. For other standard services or OEM services, choose **Add custom request…**.
+5. For other standard services or OEM services, open **…** beside **Service**
+   and choose **Add custom request…**.
    Name the request and enter the UDS payload starting with the service ID,
    or build it from fields and copy the bytes into the request. Canvaz adds
    the ISO-TP framing. **Standard UDS reply** matches the positive SID and
@@ -514,7 +534,12 @@ creating installers.
 Build a hardware-free demo with `npm run tauri -- build --no-bundle --features demo`.
 Run `src-tauri/target/release/canvaz` to open a fixed Powertrain CAN trace with
 `demo/powertrain.dbc` active, decoded enum labels, and expanded RPM and throttle
-plots covering 30 seconds. The demo uses a temporary data directory, skips hardware
+plots covering 30 seconds. Open **Diagnostics → UDS** for 20 exchanges from
+two targets, including a segmented VIN, a pending reply and a rejected read.
+**Diagnostics → J1939** shows active and previous fault reports from four ECUs,
+including one stale DM1. Expand an exchange or ECU and use **Show in Trace**
+to find the original frames. The demo is listen-only and report ages stay fixed
+at the end of the trace. It uses a temporary data directory, skips hardware
 discovery and session restore, and disables updates.
 
 On Linux, install `xvfb xauth xdotool imagemagick`, then capture the native window:

@@ -946,9 +946,15 @@ try {
         openedWindows.push(popup);
     }
     for (const [index, name] of ["Trace", "Diagnostics"].entries()) {
+        if (name === "Diagnostics") {
+            await openedWindows[index].getByRole("button", { name: "Manage custom requests", exact: true }).click();
+            await openedWindows[index].locator("#uds-request-menu").waitFor();
+        }
         await openedWindows[index].close();
         await page.getByRole("tab", { name, exact: true }).waitFor();
     }
+    assert.equal(await page.locator("#uds-request-menu").isVisible(), false,
+        "docking Diagnostics dismisses the menu from the detached window");
     assert.deepEqual(await page.getByRole("tab").allTextContents(), ["Trace", "Diagnostics", "Plot", "Transmit"],
         "multiple detached tabs return to their original positions when closed in opening order");
 

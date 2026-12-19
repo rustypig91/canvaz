@@ -1,7 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
 import { parseHex } from "./can-hex";
+import { setupColumnFilters } from "./diagnostic-filters";
 import { viewElement, viewTabButton } from "./tabs";
 import { showTraceSourceFrames, type SourceFrame } from "./uds";
+import { bytes, dateLabel } from "./uds-format";
 
 type Kind = "dm1" | "dm2";
 type Dtc = { spn: number | null; fmi: number | null; occurrence_count: number | null; raw: number[] };
@@ -14,12 +16,11 @@ type Snapshot = {
     ecus: Ecu[];
     request: { kind: Kind; target: number; pending: boolean; message: string; error: string | null } | null;
 };
-type Channel = { handle: number; id: string; name: string };
+type Channel = { handle: number; id: string; name: string; bitrate: number | null; listenOnly: boolean };
 type Reports = Channel & Partial<Snapshot>;
 
 const address = (source: number) => source.toString(16).toUpperCase().padStart(2, "0");
 const faultCount = (count: number) => `${count} fault${count === 1 ? "" : "s"}`;
-const displayTime = new Intl.DateTimeFormat(undefined, { timeStyle: "medium" });
 const el = <T extends HTMLElement = HTMLElement>(id: string) => viewElement(id) as T;
 const kinds: Kind[] = ["dm1", "dm2"];
 const lampNames = ["Malfunction indicator", "Red stop", "Amber warning", "Protect"];
@@ -30,11 +31,16 @@ function readSettings(): Record<string, { source: string; name: string }> {
 }
 
 function reconcile(parent: HTMLElement, elements: HTMLElement[]) {
+    // Drop obsolete rows before positioning the survivors so a replaced
+    // waiting row doesn't move another ECU's focused controls.
+    const retained = new Set<Element>(elements);
+    for (const child of Array.from(parent.children)) {
+        if (!retained.has(child)) child.remove();
+    }
     for (const [index, element] of elements.entries()) {
         const current = parent.children[index];
         if (element !== current) parent.insertBefore(element, current ?? null);
     }
-    while (parent.children.length > elements.length) parent.lastElementChild!.remove();
 }
 
 function renderReport(body: HTMLElement, report: Report) {
@@ -56,8 +62,10 @@ function renderReport(body: HTMLElement, report: Report) {
         entry.append(term, description);
         lamps.append(entry);
     }
-    body.append(lamps);
-    if (!report.dtcs.length) return;
+    if (!report.dtcs.length) {
+        body.append(lamps);
+        return;
+    }
 
     const wrap = doc.createElement("div");
     wrap.className = "j1939-table-wrap";
@@ -69,6 +77,7 @@ function renderReport(body: HTMLElement, report: Report) {
         ["SPN", "Suspect Parameter Number"],
         ["FMI", "Failure Mode Identifier"],
         ["Occurrences", "ECU-reported occurrence count for this fault"],
+        ["Raw DTC", "Four bytes of the diagnostic trouble code in transmission order"],
     ];
     for (const [label, explanation] of columns) {
         const cell = doc.createElement("th");
@@ -85,90 +94,132 @@ function renderReport(body: HTMLElement, report: Report) {
         if (dtc.spn === null) spn.title = `The ECU uses a legacy SPN conversion method. Raw DTC ${dtc.raw.map(address).join(" ")}`;
         row.insertCell().textContent = dtc.fmi === null ? "—" : String(dtc.fmi);
         row.insertCell().textContent = dtc.occurrence_count === null ? "Unavailable" : String(dtc.occurrence_count);
+        row.insertCell().textContent = bytes(dtc.raw);
     }
     wrap.append(table);
-    body.append(wrap);
+    body.append(wrap, lamps);
 }
 
-function makeCard(doc: Document, channel: Channel, source: number, traceFrame: (handle: number, seq: number) => Promise<SourceFrame | null>) {
-    const card = doc.createElement("details");
-    card.className = "j1939-card";
-    card.dataset.source = String(source);
-    const summary = doc.createElement("summary");
-    const title = doc.createElement("span");
-    title.className = "j1939-address";
-    title.textContent = `ECU 0x${address(source)}`;
-    const state = doc.createElement("span");
-    state.className = "j1939-card-state";
-    const time = doc.createElement("time");
-    time.title = "Time the latest report was captured";
-    summary.append(title, state, time);
+function lampSummary(report: Report) {
+    const on = lampNames.filter((_, i) => ((report.lamps >> ((3 - i) * 2)) & 3) === 1);
+    return on.length ? on : [report.lamps === 0 ? "All off" : "Unknown"];
+}
+
+function reportRow(channel: Reports, ecu: Ecu | undefined, kind: Kind, running: boolean) {
+    const report = ecu?.[kind];
+    const monitored = running && channel.live;
+    const stale = kind === "dm1" && monitored && ecu?.stale;
+    const count = report?.dtcs.length ?? 0;
+    const status = !monitored ? "Stopped" : !report ? (kind === "dm1" ? "Waiting for DM1" : "No DM2 received")
+        : stale ? "Stale" : !count ? "Clear" : kind === "dm1" ? "Active" : "Previously active";
+    const dtcs = !report ? "—" : stale || !monitored ? `${count} last reported` : String(count);
+    const lamps = report ? lampSummary(report) : [];
+    const key = `${channel.handle}:${ecu?.source ?? "waiting"}`;
+    return { key, channel, ecu, kind, report, status, dtcs, lamps, count };
+}
+
+type ReportRow = ReturnType<typeof reportRow>;
+type TraceLookup = (handle: number, seq: number) => Promise<SourceFrame | null>;
+
+function reportSummary(visible: ReportRow[], kind: Kind) {
+    const ecus = visible.filter(item => item.ecu).length;
+    const stale = visible.filter(item => item.status === "Stale").length;
+    const stopped = visible.filter(item => item.status === "Stopped").length;
+    const parts = [`${ecus} ECU${ecus === 1 ? "" : "s"}`];
+    if (stopped) parts.push(stopped === visible.length ? "Capture stopped · last reports" : "Some channels stopped");
+    const current = visible.filter(item => item.report && item.status !== "Stopped" && item.status !== "Stale");
+    if (current.length) {
+        const faults = current.reduce((sum, item) => sum + item.count, 0);
+        parts.push(`${faults} ${kind === "dm1" ? "active" : "previously active"} fault${faults === 1 ? "" : "s"}`);
+    }
+    if (stale) parts.push(`${stale} stale report${stale === 1 ? "" : "s"}`);
+    return parts.join(" · ");
+}
+
+function makeRow(doc: Document, toggle: () => void, traceFrame: TraceLookup) {
+    const row = doc.createElement("tr");
+    row.className = "j1939-row";
+    const button = doc.createElement("button");
+    button.type = "button";
+    button.className = "j1939-toggle";
+    row.insertCell().append(button);
+    const channelCell = row.insertCell();
+    const status = row.insertCell();
+    const count = row.insertCell();
+    const lamps = row.insertCell();
+    const time = row.insertCell();
+    time.className = "td-ts";
+    button.addEventListener("click", toggle);
+    row.addEventListener("click", event => {
+        if (!(event.target as Element).closest("button") && row.ownerDocument.getSelection()?.isCollapsed) button.click();
+    });
+
+    const detail = doc.createElement("tr");
+    const cell = detail.insertCell();
+    cell.className = "trace-expand-cell";
+    cell.colSpan = 6;
     const body = doc.createElement("div");
-    body.className = "j1939-card-body";
+    body.className = "j1939-detail";
     const content = doc.createElement("div");
     const trace = doc.createElement("button");
     trace.type = "button";
     trace.className = "btn btn-sm";
     trace.textContent = "Show in Trace";
     body.append(content, trace);
-    card.append(summary, body);
-
-    let report: Report | null = null;
-    let kind: Kind = "dm1";
-    let payload: string | undefined;
-    let channelName = channel.name;
+    cell.append(body);
+    let current: ReportRow;
+    let payload = "";
     trace.addEventListener("click", () => {
-        if (!report) return;
-        const sequence = report.sequence;
-        void showTraceSourceFrames(`${kind.toUpperCase()} source frame`, `${channelName} · ${title.textContent}`, 1, async () => {
-            const frame = await traceFrame(channel.handle, sequence);
+        const { report, channel, kind, ecu } = current;
+        if (!report || !ecu) return;
+        void showTraceSourceFrames(`${kind.toUpperCase()} source frame`, `${channel.name} · ECU 0x${address(ecu.source)}`, 1, async () => {
+            const frame = await traceFrame(channel.handle, report.sequence);
             return frame ? [frame] : [];
-        }, true);
+        }, { selectExact: true });
     });
 
     return {
-        card,
-        update(ecu: Ecu, reportKind: Kind, monitored: boolean, name: string) {
-            channelName = name;
-            kind = reportKind;
-            report = ecu[kind];
-            const stale = kind === "dm1" && ecu.stale && monitored;
-            const count = report?.dtcs.length ?? 0;
-            state.textContent = report
-                ? (stale ? `DM1 stale · ${faultCount(count)} last reported` : faultCount(count))
-                : kind === "dm1" && monitored ? "Waiting for DM1" : `No ${kind.toUpperCase()} received`;
-            state.title = stale ? "The latest DM1 is at least five seconds old. Its faults are shown as last reported." : "";
-            card.dataset.state = report && count && !stale && monitored && kind === "dm1" ? "fault" : "";
-            const nextTime = report ? new Date(report.timestamp_ms).toISOString() : "";
-            if (nextTime !== time.dateTime) {
-                time.dateTime = nextTime;
-                time.textContent = report ? displayTime.format(report.timestamp_ms) : "";
+        row, detail,
+        update(item: ReportRow, open: boolean) {
+            const { channel, ecu, report } = item;
+            if (current?.report?.timestamp_ms !== report?.timestamp_ms || !current) {
+                time.textContent = report ? dateLabel(report.timestamp_ms) : "—";
             }
-            trace.hidden = !report;
-            const nextPayload = report ? JSON.stringify([report.lamps, report.flash, report.dtcs]) : undefined;
-            if (payload !== nextPayload) {
-                payload = nextPayload;
-                if (report) renderReport(content, report);
-                else content.replaceChildren();
+            current = item;
+            const label = ecu ? `0x${address(ecu.source)}` : "—";
+            if (button.textContent !== label || channelCell.textContent !== channel.name) {
+                button.textContent = label;
+                button.setAttribute("aria-label", `ECU ${label} on ${channel.name}`);
+                channelCell.textContent = channelCell.title = channel.name;
+            }
+            button.disabled = !report;
+            button.setAttribute("aria-expanded", String(open));
+            row.dataset.status = item.status;
+            row.classList.toggle("expanded", open);
+            row.classList.toggle("expandable", !!report);
+            if (status.textContent !== item.status) {
+                status.textContent = item.status;
+                status.title = item.status === "Stale" ? "The latest DM1 is at least five seconds old. Faults are shown as last reported."
+                    : item.status === "Stopped" ? "Capture stopped. Start capture to monitor this channel." : "";
+            }
+            if (count.textContent !== item.dtcs) count.textContent = item.dtcs;
+            const summary = item.lamps.join(", ") || "—";
+            if (lamps.textContent !== summary) {
+                lamps.textContent = lamps.title = summary;
+                lamps.classList.toggle("lit", item.lamps.some(lamp => lampNames.includes(lamp)));
+            }
+            if (open && report) {
+                const next = JSON.stringify([report.lamps, report.flash, report.dtcs]);
+                if (payload !== next) renderReport(content, report);
+                payload = next;
             }
         },
     };
 }
 
-function makeGroup(doc: Document) {
-    const section = doc.createElement("section");
-    section.className = "j1939-group";
-    const heading = doc.createElement("h3");
-    const status = doc.createElement("p");
-    status.className = "j1939-channel-status";
-    const list = doc.createElement("div");
-    section.append(heading, status, list);
-    return { section, heading, status, list, cards: new Map<number, ReturnType<typeof makeCard>>() };
-}
-
 export function setupJ1939(
     channels: () => Channel[], captureRunning: () => boolean,
-    traceFrame: (handle: number, seq: number) => Promise<SourceFrame | null>,
+    editChannel: () => HTMLButtonElement | null, traceFrame: TraceLookup,
 ) {
     const panel = el("diagnostics-j1939");
     const select = el<HTMLSelectElement>("j1939-channel");
@@ -178,10 +229,13 @@ export function setupJ1939(
     const status = el("j1939-status");
     const footer = el("j1939-footer");
     const footerAction = el<HTMLButtonElement>("j1939-footer-action");
-    const list = el("j1939-groups");
-    const groups = new Map<number, ReturnType<typeof makeGroup>>();
+    const list = el("j1939-rows");
+    const rows = new Map<string, ReturnType<typeof makeRow>>();
+    const expanded = new Set<string>();
+    const collapse = el<HTMLButtonElement>("j1939-collapse");
+    const send = el<HTMLButtonElement>("j1939-request");
     const settings = readSettings();
-    const highlighted = new Set<number>();
+    const { filters, renderFilters } = setupColumnFilters("j1939", el("j1939-table"), renderReports);
     let snapshots: Snapshot[] = [];
     let reports: Reports[] = [];
     let kind: Kind = "dm1";
@@ -205,7 +259,9 @@ export function setupJ1939(
     }
 
     function selectKind(report: Kind) {
+        if (kind !== report) el<HTMLSelectElement>("j1939-filter-status").value = "";
         kind = report;
+        send.textContent = `Request ${kind.toUpperCase()}`;
         for (const button of kinds) {
             el(`j1939-${button}`).classList.toggle("active", button === kind);
             el(`j1939-${button}`).setAttribute("aria-pressed", String(button === kind));
@@ -246,10 +302,14 @@ export function setupJ1939(
         const disabled = !channel || !captureRunning() || !channel.live ? "Start capture on the selected J1939 channel."
             : !channel.can_request ? "This channel is listen-only."
             : submitting || channel.request?.pending ? "A request is in progress on this channel." : "";
-        for (const message of kinds) {
-            el<HTMLButtonElement>(`j1939-request-${message}`).disabled = !!disabled;
-            el(`j1939-${message}-action`).title = disabled;
-        }
+        send.disabled = !!disabled;
+        el("j1939-request-action").title = disabled || "Request the selected report from this ECU.";
+        const info = ["SAE J1939", channel?.bitrate ? `${channel.bitrate / 1000} kbit/s` : "",
+            channel?.listenOnly ? "Listen-only" : ""].filter(Boolean).join(" · ");
+        if (el("j1939-channel-info").textContent !== info) el("j1939-channel-info").textContent = info;
+        const reason = channel?.live && captureRunning() && !channel.can_request
+            ? "Monitoring broadcasts. Requests are disabled on listen-only channels." : disabled;
+        if (el("j1939-eligibility").textContent !== reason) el("j1939-eligibility").textContent = reason;
         const recent = channel?.request;
         const message = submitError || (recent && `${recent.kind.toUpperCase()} · ECU 0x${address(recent.target)} · ${recent.error ?? recent.message}`) || "";
         status.hidden = !message;
@@ -257,38 +317,82 @@ export function setupJ1939(
         if (status.textContent !== message) status.textContent = message;
     }
 
+    function filterOptions(field: string, label: string, choices: [string, string][]) {
+        const input = el<HTMLSelectElement>(`j1939-filter-${field}`);
+        const signature = JSON.stringify(choices);
+        if (input.dataset.choices === signature) return;
+        input.dataset.choices = signature;
+        const value = input.value;
+        input.replaceChildren(new Option(label, ""), ...choices.map(([key, text]) => new Option(text, key)));
+        if (choices.some(([key]) => key === value)) input.value = value;
+    }
+
     function renderReports() {
         el("j1939-empty").hidden = !!reports.length;
-        const doc = list.ownerDocument;
-        const sections = [];
-        for (const channel of reports) {
-            const group = groups.get(channel.handle) ?? makeGroup(doc);
-            groups.set(channel.handle, group);
-            if (group.heading.textContent !== channel.name) group.heading.textContent = channel.name;
-            group.section.dataset.highlight = String(highlighted.has(channel.handle));
-            const monitored = captureRunning() && !!channel.live;
-            const ecus = channel.ecus ?? [];
-            const cards = [];
-            const label = monitored ? (kind === "dm1" ? "Waiting for DM1" : "No DM2 received")
-                : ecus.length ? "Capture stopped · last reports" : "Start capture to monitor this channel";
-            const note = ecus.length && monitored ? "" : label;
-            if (group.status.textContent !== note) group.status.textContent = note;
-            for (const ecu of ecus) {
-                let entry = group.cards.get(ecu.source);
-                if (!entry) {
-                    entry = makeCard(doc, channel, ecu.source, traceFrame);
-                    group.cards.set(ecu.source, entry);
-                    entry.card.open = kind === "dm1" && ecus.length === 1 && !!ecu.dm1?.dtcs.length;
-                }
-                entry.update(ecu, kind, monitored, channel.name);
-                cards.push(entry.card);
-            }
-            for (const source of group.cards.keys()) if (!ecus.some(ecu => ecu.source === source)) group.cards.delete(source);
-            reconcile(group.list, cards);
-            sections.push(group.section);
+        el("j1939-workspace").hidden = !reports.length;
+        if (!reports.length) {
+            const edit = editChannel();
+            const action = el<HTMLButtonElement>("j1939-edit-channel");
+            action.hidden = !edit;
+            action.disabled = !!edit?.disabled;
+            action.title = edit?.getAttribute("aria-label") ?? "";
+            el("j1939-add-channel").classList.toggle("btn-primary", !edit);
+            expanded.clear();
+            rows.clear();
+            list.replaceChildren();
+            for (const { select } of filters) select.value = "";
+            return;
         }
-        for (const handle of groups.keys()) if (!reports.some(channel => channel.handle === handle)) groups.delete(handle);
-        reconcile(list, sections);
+        const running = captureRunning();
+        const all = reports.flatMap(channel => channel.ecus?.length
+            ? channel.ecus.map(ecu => reportRow(channel, ecu, kind, running))
+            : [reportRow(channel, undefined, kind, running)]);
+        const ecus = new Set(all.flatMap(item => item.ecu ? [address(item.ecu.source)] : []));
+        filterOptions("ecu", "All ECUs", [...ecus].sort().map(id => [id, `0x${id}`]));
+        filterOptions("channel", "All channels", reports.map(channel => [String(channel.handle), channel.name]));
+        const states = kind === "dm1" ? ["Active", "Clear", "Stale", "Waiting for DM1", "Stopped"]
+            : ["Previously active", "Clear", "No DM2 received", "Stopped"];
+        filterOptions("status", "All statuses", states.map(state => [state, state]));
+        filterOptions("lamps", "All lamps", [...lampNames, "All off", "Unknown"].map(lamp => [lamp, lamp]));
+        renderFilters();
+        const active = filters.filter(filter => filter.select.value);
+        const visible = all.filter(item => active.every(({ name, select }) => {
+            if (name === "channel") return String(item.channel.handle) === select.value;
+            if (name === "ecu") return item.ecu && address(item.ecu.source) === select.value;
+            if (name === "status") return item.status === select.value;
+            return item.lamps.includes(select.value);
+        }));
+        const summary = reportSummary(visible, kind);
+        if (el("j1939-count").textContent !== summary) el("j1939-count").textContent = summary;
+        el("j1939-no-match").hidden = !!visible.length;
+
+        // An address can occur on several buses. Retain expansion and focus across
+        // new broadcasts, but discard rows when the ECU leaves the snapshot.
+        const retained = new Set(all.map(item => item.key));
+        for (const key of rows.keys()) if (!retained.has(key)) {
+            rows.delete(key);
+            expanded.delete(key);
+        }
+        const elements = [];
+        for (const item of visible) {
+            const { key } = item;
+            let entry = rows.get(key);
+            if (!entry) {
+                entry = makeRow(list.ownerDocument, () => {
+                    if (expanded.has(key)) expanded.delete(key);
+                    else expanded.add(key);
+                    renderReports();
+                }, traceFrame);
+                rows.set(key, entry);
+                if (all.length === 1 && item.status === "Active") expanded.add(key);
+            }
+            const open = !!item.report && expanded.has(key);
+            entry.update(item, open);
+            elements.push(entry.row);
+            if (open) elements.push(entry.detail);
+        }
+        collapse.disabled = elements.length === visible.length;
+        reconcile(list, elements);
     }
 
     function coverage() {
@@ -369,7 +473,6 @@ export function setupJ1939(
                 throw new Error("Enter a 16-digit hexadecimal tester NAME or leave the field blank.");
             }
             submitting = true;
-            selectKind(report);
             syncFields();
             await invoke("j1939_request", { request: { channel: channel.handle, kind: report, source: tester, target: ecu, name: override } });
             settings[channel.id] = { source: address(tester), name: override };
@@ -390,33 +493,33 @@ export function setupJ1939(
 
     el("diagnostics-show-uds").addEventListener("click", () => showView(false));
     el("diagnostics-show-j1939").addEventListener("click", () => {
-        highlighted.clear();
         showView(true);
         renderReports();
     });
+    el("j1939-edit-channel").addEventListener("click", () => editChannel()?.click());
+    el("j1939-add-channel").addEventListener("click", () => document.getElementById("btn-add-channel")!.click());
+    collapse.addEventListener("click", () => {
+        expanded.clear();
+        renderReports();
+    });
+    send.addEventListener("click", () => void request(kind));
     select.addEventListener("change", syncFields);
     for (const field of [source, target, name]) field.addEventListener("input", () => { submitError = ""; syncFields(); });
     for (const report of kinds) {
-        el(`j1939-${report}`).addEventListener("click", () => {
-            highlighted.clear();
-            selectKind(report);
-        });
-        el(`j1939-request-${report}`).addEventListener("click", () => void request(report));
+        el(`j1939-${report}`).addEventListener("click", () => selectKind(report));
     }
     footerAction.addEventListener("click", () => {
-        const { affected, waitingChannels, active } = coverage();
-        highlighted.clear();
-        for (const { channel, ecu } of affected) if (!ecu.dm1 || ecu.stale) highlighted.add(channel.handle);
-        for (const { handle } of waitingChannels) highlighted.add(handle);
+        const { active } = coverage();
+        for (const { select } of filters) select.value = "";
         viewTabButton("diagnostics").click();
         showView(true);
+        const first = active[0];
+        const key = first && `${first.channel.handle}:${first.ecu.source}`;
+        if (active.length === 1) expanded.add(key);
         selectKind("dm1");
-        if (active.length === 1) {
-            const item = active[0];
-            const card = groups.get(item.channel.handle)?.cards.get(item.ecu.source)?.card;
-            if (card) card.open = true;
-        }
         el("j1939-dm1").focus();
+        if (key) rows.get(key)?.row.scrollIntoView({ block: "nearest" });
+        else el("j1939-scroll").scrollTop = 0;
     });
     footerAction.addEventListener("keydown", event => {
         if (event.key === "Escape") footer.dataset.dismissed = "";
