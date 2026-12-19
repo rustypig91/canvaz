@@ -7,7 +7,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import {
     applyUdsSettings, clearTraceSourceFrames, getUdsSettings, resetDiagnostics, restoreUdsTargets, setupDiagnostics,
-    setUdsAllFrames, udsAllFrames, udsFrameType, udsFrameTypes, udsHistoryFilter, updateUdsCaptureState, type SourceFrame, type UdsSettings,
+    setUdsAllFrames, udsAllFrames, udsFrameType, udsFrameTypes, udsHistoryFilter, udsTraceTooltip, updateUdsCaptureState, type SourceFrame, type UdsSettings,
 } from "./uds";
 import { setupJ1939 } from "./j1939";
 import { applyIsoTpSettings, disarmIsoTpSchedules, getIsoTpPeriodicSummaries, getIsoTpQuickSend, getIsoTpSettings, pauseIsoTpChannel, resumeIsoTpChannel, remapIsoTpChannel, setupIsoTp, type IsoTpQuickSendEntry, type IsoTpSettings } from "./isotp";
@@ -3040,8 +3040,8 @@ function positionTooltip(x: number, y: number) {
     tooltipEl.style.left = `${x + 12}px`;
     tooltipEl.style.top = `${y + 16}px`;
     const r = tooltipEl.getBoundingClientRect();
-    if (r.right > tooltipEl.ownerDocument.defaultView!.innerWidth) tooltipEl.style.left = `${x - r.width - 4}px`;
-    if (r.bottom > tooltipEl.ownerDocument.defaultView!.innerHeight) tooltipEl.style.top = `${y - r.height - 4}px`;
+    if (r.right > tooltipEl.ownerDocument.defaultView!.innerWidth) tooltipEl.style.left = `${Math.max(0, x - r.width - 4)}px`;
+    if (r.bottom > tooltipEl.ownerDocument.defaultView!.innerHeight) tooltipEl.style.top = `${Math.max(0, y - r.height - 4)}px`;
 }
 function showTooltip(target: HTMLElement) {
     tipTarget = target;
@@ -3052,6 +3052,7 @@ function showTooltip(target: HTMLElement) {
     if (tooltipEl.ownerDocument !== target.ownerDocument || !tooltipEl.isConnected) {
         target.ownerDocument.body.appendChild(tooltipEl);
     }
+    tooltipEl.classList.toggle("uds-frame-tooltip", target.matches('[data-col="udsType"], .uds-frame-type'));
     tooltipEl.textContent = target.dataset.tip ?? "";
     tooltipEl.style.display = "block";
 }
@@ -6894,10 +6895,16 @@ function traceUdsFrameType(entry: TraceFrameIdentity): string {
     return udsFrameType(entry.channelHandle, entry.format, entry.canId, entry.isExtended, entry.data);
 }
 
+function updateTraceUdsCell(cell: HTMLTableCellElement, entry: TraceFrameIdentity) {
+    const label = traceUdsFrameType(entry) || "—";
+    if (cell.textContent !== label) cell.textContent = label;
+    refreshHoveredUdsTip?.(cell, entry);
+}
+
 function refreshTraceUdsTypes() {
     if (!traceColHidden.has("udsType")) {
         for (const cell of viewElements<HTMLTableCellElement>('#trace-tbody td[data-col="udsType"]')) {
-            cell.textContent = traceUdsFrameType(entryFromRow(cell.parentElement as HTMLTableRowElement)) || "—";
+            updateTraceUdsCell(cell, entryFromRow(cell.parentElement as HTMLTableRowElement));
         }
     }
     if (!restoringProject && traceFilterUdsTypes !== null && !traceDisabledFilters.has("udsType")) {
@@ -7063,7 +7070,7 @@ function updateTraceRowEl(tr: HTMLTableRowElement, entry: TraceEntry) {
         }
     }
     const udsCell = gc("udsType");
-    if (udsCell) udsCell.textContent = traceUdsFrameType(entry) || "—";
+    if (udsCell) updateTraceUdsCell(udsCell, entry);
     const dlcCell = gc("dlc"); if (dlcCell) dlcCell.textContent = String(entry.dlc);
     const dataCell = gc("data"); if (dataCell) updateTraceDataCell(dataCell, entry.data);
     const cycle = tr.querySelector(".td-cycle"); if (cycle) cycle.textContent = fmtCycleMs(entry.cycleTimeMs);
@@ -8672,6 +8679,7 @@ function setupAppendTraceViewport() {
 }
 
 let cleanupTraceFrameHover: (() => void) | undefined;
+let refreshHoveredUdsTip: ((cell: HTMLTableCellElement, entry: TraceFrameIdentity) => void) | undefined;
 
 function setupTraceFrameHover(tbody: HTMLElement) {
     cleanupTraceFrameHover?.();
@@ -8680,6 +8688,21 @@ function setupTraceFrameHover(tbody: HTMLElement) {
     let hoveredCell: HTMLTableCellElement | null = null;
     let lastX: number | undefined;
     let lastY: number | undefined;
+    // Decode details only under the pointer. Latest per ID can change the
+    // sequence number or length without changing the displayed frame type.
+    refreshHoveredUdsTip = (cell, entry) => {
+        if (cell !== hoveredCell || lastX === undefined || lastY === undefined) return;
+        if (cell.textContent === "—" || cell.parentElement?.style.display === "none") {
+            delete cell.dataset.tip;
+            if (tipTarget === cell) hideTooltip();
+            return;
+        }
+        const tip = udsTraceTooltip(entry.channelHandle, entry.format, entry.canId, entry.isExtended, entry.data);
+        if (tipTarget === cell && cell.dataset.tip === tip) return;
+        cell.dataset.tip = tip;
+        showTooltip(cell);
+        positionTooltip(lastX, lastY);
+    };
     const setHoveredRow = (row: HTMLTableRowElement | null) => {
         if (row === hoveredRow) return;
         if (tipTarget && hoveredRow?.contains(tipTarget)) hideTooltip();
@@ -8702,6 +8725,13 @@ function setupTraceFrameHover(tbody: HTMLElement) {
         if (!row) return;
 
         const cell = target.closest<HTMLTableCellElement>("td[data-col]");
+        if (cell?.dataset.col === "udsType") {
+            if (cell !== hoveredCell) {
+                hoveredCell = cell;
+                refreshHoveredUdsTip?.(cell, entryFromRow(row));
+            }
+            return;
+        }
         if (cell && cell !== hoveredCell && (cell.dataset.tip === undefined || cell.dataset.clipTip !== undefined)) {
             // Show clipped data in full. Keep static tips for things like CAN format.
             if (cell.scrollWidth > cell.clientWidth) {
@@ -8726,6 +8756,7 @@ function setupTraceFrameHover(tbody: HTMLElement) {
     }, { signal: listeners.signal });
     cleanupTraceFrameHover = () => {
         listeners.abort();
+        refreshHoveredUdsTip = undefined;
         setHoveredRow(null);
     };
 }

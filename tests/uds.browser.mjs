@@ -234,6 +234,9 @@ try {
     await typeCheckbox.check();
     await columns.click();
     assert.equal(await typeCell(11).innerText(), "—", "A plausible header alone is not a configured target");
+    const frameTip = page.locator(".app-tooltip");
+    await typeCell(11).hover();
+    assert.equal(await frameTip.isVisible(), false);
     const typeFilter = typeHeader.getByRole("button");
     const typeMenu = page.getByRole("dialog", { name: "UDS frame type filter" });
     const scope = typeMenu.getByRole("combobox", { name: "Show types for" });
@@ -248,6 +251,10 @@ try {
     await scope.selectOption("all");
     assert.equal(await typeCell(11).innerText(), "Single frame");
     assert.equal(await typeCell(11).isVisible(), true);
+    await page.keyboard.press("Escape");
+    await typeCell(11).hover();
+    assert.match(await frameTip.innerText(), /Inferred from data/);
+    await typeFilter.click();
     await scope.selectOption("targets");
     assert.equal(await typeCell(11).isVisible(), false);
     await page.keyboard.press("Escape");
@@ -330,12 +337,32 @@ try {
     assert.equal(await typeCell(15).innerText(), "Consecutive frame");
     assert.equal(await typeCell(14).innerText(), "Flow control");
     await page.locator('[data-criterion="udsType"] .trace-filter-chip-remove').click();
+    await typeCell(15).hover();
+    assert.equal(await frameTip.isVisible(), true, "Trace shows frame details immediately");
+    assert.match(await frameTip.innerText(), /Sequence number 1 · Next if needed 2/);
+    const overwrite = (sequence, data) => page.evaluate(({ sequence, data }) => {
+        window.testUds.emit("can-frame-batch", [{ ...window.testUds.frames[3], sequence, data, dlc: data.length }]);
+    }, { sequence, data });
+    await overwrite(16, [0x22, 7, 8]);
+    assert.match(await frameTip.innerText(), /Sequence number 2 · Next if needed 3/);
+    await overwrite(17, [0x30, 4, 0xf3]);
+    assert.match(await frameTip.innerText(), /Block size 4.*\n.*300 µs/);
+    await overwrite(18, [0x40]);
+    assert.equal(await frameTip.isVisible(), false);
     await page.locator("#btn-trace-all").click();
     await typeCell(12).waitFor();
     for (const [i, label] of ["Single frame", "First frame", "Flow control", "Consecutive frame"].entries()) {
         assert.equal(await typeCell(12 + i).innerText(), label);
     }
     for (let sequence = 16; sequence <= 23; sequence++) assert.equal(await typeCell(sequence).innerText(), "—");
+    await typeCell(12).hover();
+    assert.match(await frameTip.innerText(), /Request 0x22/);
+    await typeCell(13).hover();
+    assert.match(await frameTip.innerText(), /9-byte message.*3 bytes remain/);
+    await typeCell(14).hover();
+    assert.match(await frameTip.innerText(), /Send all remaining frames/);
+    await typeCell(16).hover();
+    assert.equal(await frameTip.isVisible(), false);
     await typeHeader.click();
     const types = page.locator('#trace-tbody td[data-col="udsType"]');
     assert.deepEqual((await types.allTextContents()).slice(-4), ["Consecutive frame", "First frame", "Flow control", "Single frame"]);
@@ -497,6 +524,8 @@ try {
     assert.match(await page.locator("#trace-uds-rows").innerText(), /04 62 F1 90 42/);
     const sourceType = page.locator("#trace-uds-rows .uds-frame-type");
     assert.equal(await sourceType.innerText(), "Single frame");
+    await sourceType.hover();
+    assert.match(await frameTip.innerText(), /Positive response 0x62/);
     await columns.click();
     await page.getByRole("button", { name: "Reset columns" }).click();
     assert.equal(await typeHeader.count(), 0);
@@ -816,6 +845,8 @@ try {
         direction: "rx", signals: [], data: [0, 10, 0x62, 0xf1, 0x90, 1, 2, 3, 4, 5, 6, 7],
     }]));
     assert.equal(await typeCell(1).innerText(), "Single frame");
+    await typeCell(1).hover();
+    assert.match(await frameTip.innerText(), /entire 10-byte message.*\nHeader 2 bytes/);
     await page.getByRole("tab", { name: "Diagnostics" }).click();
     assert.equal(await page.locator("#uds-target-dialog").isVisible(), false);
     assert.equal(await requestDialog.isVisible(), false);

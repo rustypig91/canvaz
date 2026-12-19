@@ -244,7 +244,10 @@ A broadcast DM1 received after a request may be the ECU’s periodic update.
    and ACK behavior.
 
    In **Trace → Columns**, enable **UDS frame type** to see Single frame,
-   First frame, Consecutive frame, or Flow control. Open the column filter
+   First frame, Consecutive frame, or Flow control. Hover over a type for
+   message and header sizes, the sequence counter, or the receiver’s flow
+   control instructions. A consecutive frame alone cannot tell you how many
+   of its trailing bytes are padding. Open the column filter
    to choose which types to keep. **No frame type** matches rows with a dash.
    **Show types for** defaults to **UDS targets only**, matching the configured
    channel, request or response ID, ID width, and link format. Choose **All frames**

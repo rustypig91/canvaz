@@ -1497,6 +1497,11 @@ body.col-resizing { cursor: col-resize !important; user-select: none; }
   overflow-wrap: break-word;
   box-shadow: 0 2px 8px var(--menu-shadow);
 }
+.app-tooltip.uds-frame-tooltip {
+  padding: 7px 10px;
+  font: 12px/1.5 'Inter', system-ui, sans-serif;
+}
+.app-tooltip.uds-frame-tooltip::first-line { font-weight: 700; }
 .trace-expand-table .te-enum { color: var(--text); font-style: italic; }
 #trace-table td {
   padding: 3px 8px;
