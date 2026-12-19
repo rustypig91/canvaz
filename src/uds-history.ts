@@ -35,14 +35,16 @@ function outcome(message: Message) {
 function exchanges(history: Message[]) {
     const requests = new Set(history.filter(m => m.direction === "request" && m.pairing === "matched").map(m => m.id));
     const groups = new Map<number, Message[]>();
-    for (const message of history) {
+    // Anchor each exchange to its first message so new replies leave it in place.
+    for (let index = history.length - 1; index >= 0; index--) {
+        const message = history[index];
         const key = message.pairing === "matched" && message.request_id !== null && requests.has(message.request_id)
             ? message.request_id : message.id;
         const group = groups.get(key);
         if (group) group.push(message);
         else groups.set(key, [message]);
     }
-    return Array.from(groups.values(), group => group.reverse());
+    return Array.from(groups.values()).reverse();
 }
 
 function direction(entry: Message) {

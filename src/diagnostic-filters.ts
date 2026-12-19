@@ -32,6 +32,7 @@ export function bindMenu(trigger: HTMLButtonElement, menu: HTMLElement, prepare?
             if (event.key === "Escape") { event.preventDefault(); close(true); }
         }, { signal });
         win.addEventListener("resize", () => close(false), { signal });
+        win.addEventListener("pagehide", () => close(false), { signal });
         doc.addEventListener("scroll", event => {
             if ((event.target as Node).contains(trigger)) close(false);
         }, { signal, capture: true });

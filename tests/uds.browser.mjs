@@ -436,11 +436,31 @@ try {
     await history.getByText("NRC 0x78 · Response pending").waitFor();
     await page.evaluate(() => {
         const bus = window.testUds;
-        bus.history.unshift({ ...bus.history[0], id: 2, latency_ms: 8.4, result: "negative", payload: [0x7f, 0x22, 0x31],
-            decoded: { kind: "negative", code: 0x31, name: "Request out of range" }, sequences: [3] });
+        bus.history.unshift({ ...bus.history[1], id: 2, target: 2, target_name: "Another ECU", pairing: "awaiting",
+            endpoint: { id: 0x7e1, extended: false }, sequences: [3] });
+        bus.changed();
+    });
+    await history.getByText("Another ECU", { exact: true }).waitFor();
+    const pendingSource = history.getByRole("button", { name: "Show in Trace" }).last();
+    await pendingSource.focus();
+    await page.evaluate(() => {
+        const bus = window.testUds;
+        bus.history.unshift({ ...bus.history[1], id: 3, latency_ms: 8.4, result: "negative", payload: [0x7f, 0x22, 0x31],
+            decoded: { kind: "negative", code: 0x31, name: "Request out of range" }, sequences: [4] });
         bus.changed();
     });
     await history.getByText("NRC 0x31 · Request out of range").waitFor();
+    assert.equal(await history.getByRole("button", { name: "Show in Trace" }).nth(1)
+        .evaluate(button => button === button.ownerDocument.activeElement), true,
+        "A reply keeps the pending source button focused");
+    assert.equal(await history.locator("tr[data-message-id]").first().getAttribute("data-message-id"), "2",
+        "A reply keeps the existing exchange in request order");
+    await page.evaluate(() => {
+        const bus = window.testUds;
+        bus.history = bus.history.filter(message => message.id !== 2);
+        bus.changed();
+    });
+    await history.getByText("Another ECU", { exact: true }).waitFor({ state: "detached" });
     assert.equal(await history.locator(".uds-toggle").count(), 1);
     assert.deepEqual(await history.locator(".td-canid").allTextContents(), ["0x7E0", "0x7E8", "0x7E8"]);
     assert.equal(await history.locator(".uds-latency").innerText(), "8.40");
