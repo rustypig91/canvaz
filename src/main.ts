@@ -3082,7 +3082,7 @@ function setupViewInteractions(doc: Document) {
     doc.addEventListener("keydown", (e) => { if (e.key === "Escape" && ctxMenu) { ctxMenu.remove(); ctxMenu = null; } });
     const textFields = "textarea, input:not([type]), input:is([type=text], [type=search], [type=number], [type=password], [type=email], [type=tel], [type=url])";
     const tabStops = `${textFields}, .sim-group, #j1939-footer-action, .range-filter-menu select,
-        .can-id-mask input, .data-filter-menu input[type=checkbox],
+        .can-id-mask input, .data-filter-menu input[type=checkbox], .trace-disclosure, .trace-chart,
         #btn-enable-trace-filters, #btn-disable-trace-filters, #btn-clear-filters, .trace-filter-chip > button, #trace-empty-action`;
     const nonTextStops = `:is(a[href], area[href], button, select, summary, input, iframe, audio[controls], video[controls], [contenteditable]:not([contenteditable=false]), [tabindex]):not(:is(${tabStops}))`;
     const removeTabStop = (element: Element) => {
@@ -5657,7 +5657,7 @@ function showConfirm(message: string, actionLabel: string, cancelLabel = "Cancel
 
 // Shows a confirm dialog if running, stops capture, then returns true so the caller can proceed.
 async function confirmAndStop(prompt: string, actionLabel: string): Promise<boolean> {
-    if (restoringProject) return false;
+    if (restoringProject || demoMode) return false;
     if (startingCapture) await startingCapture;
     if (stoppingCapture) await stoppingCapture;
     if (!appRunning) return !restoringProject;
@@ -5701,7 +5701,7 @@ async function removeGhostChannel(ghost: GhostChannel) {
 const channelToggleTasks = new Map<number, Promise<void>>();
 
 async function setChannelEnabled(handle: number, enabled: boolean) {
-    if (restoringProject) return;
+    if (restoringProject || demoMode) return;
     if (startingCapture) await startingCapture;
     if (stoppingCapture) await stoppingCapture;
     const ch = channels.get(handle);
@@ -6981,6 +6981,8 @@ function applyTraceSort() {
 
 function moveTraceRows(rows: Iterable<HTMLTableRowElement>) {
     const tbody = viewElement("trace-tbody") as HTMLTableSectionElement;
+    const active = tbody.ownerDocument.activeElement as HTMLElement | null;
+    const focused = active?.matches(".trace-disclosure, .trace-chart") && tbody.contains(active) ? active : null;
     // Capture parent → expansion pairs before moving anything; the sibling
     // relationships change as rows are re-appended.
     const expansions = new Map<HTMLTableRowElement, HTMLTableRowElement>();
@@ -6995,6 +6997,7 @@ function moveTraceRows(rows: Iterable<HTMLTableRowElement>) {
         if (exp) frag.appendChild(exp);
     }
     tbody.appendChild(frag);
+    focused?.focus({ preventScroll: true });
 }
 
 // Preserve filter keys used by saved projects and the history API.
@@ -9774,7 +9777,7 @@ window.addEventListener("DOMContentLoaded", async () => {
     // Play / Stop
     const runButton = document.getElementById("btn-app-run") as HTMLButtonElement;
     runButton.addEventListener("click", async () => {
-        if (restoringProject) return;
+        if (restoringProject || demoMode) return;
         runButton.disabled = true;
         try {
             if (appRunning) await stopApp();
@@ -9785,7 +9788,7 @@ window.addEventListener("DOMContentLoaded", async () => {
     });
 
     document.getElementById("btn-pause-view")!.addEventListener("click", () => {
-        if (!appRunning) return; // button is disabled while stopped; belt & braces
+        if (!appRunning || demoMode) return;
         viewPaused = !viewPaused;
         updatePauseViewBtn();
         if (viewPaused) snapshotPlotPanes();
@@ -9933,16 +9936,15 @@ window.addEventListener("DOMContentLoaded", async () => {
         await invoke("provide_admin_password", { password: pw ?? null }).catch(() => { });
     });
 
+    if (!demo) await restoreLastSession();
+    restoringProject = false;
+    document.querySelectorAll<HTMLButtonElement>("#btn-app-run, #btn-add-channel, #btn-reload-backends")
+        .forEach(button => { button.disabled = false; });
     if (demo) {
         await showDemoScene(demo);
         await loadDemoDiagnostics();
         await invoke("demo_ready");
-    } else {
-        await restoreLastSession();
-        document.querySelectorAll<HTMLButtonElement>("#btn-app-run, #btn-add-channel, #btn-reload-backends")
-            .forEach(button => { button.disabled = false; });
     }
-    restoringProject = false;
     document.querySelectorAll<HTMLButtonElement>("#menu-project .menu-action:disabled").forEach(button => { button.disabled = false; });
 
     // Auto-start only when at least one channel has been configured.
@@ -10031,13 +10033,6 @@ async function showDemoScene(scene: { dbc: ParsedDbc; start_ms: number; duration
         axis.min = 0;
         axis.max = windowSizeSec;
         tp.chart.update("none");
-    }
-    // Lock the fixed scene without dimming controls that are active during capture.
-    for (const button of document.querySelectorAll<HTMLButtonElement>(
-        "#btn-app-run, #btn-pause-view, #btn-add-channel, #btn-reload-backends, #btn-remove-channel, #channel-list .btn-toggle-ch",
-    )) {
-        button.disabled = true;
-        button.style.opacity = "1";
     }
     await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
 }

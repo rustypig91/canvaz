@@ -30,7 +30,7 @@ function harness(kind = "raw", invoke = async () => 42) {
     const footer = element(), count = element();
     const row = { querySelector: selector => controls[selector] };
     const ctx = vm.createContext({
-        channels: new Map([[1, ch]]), simEntries: new Map([["entry", entry]]), appRunning: true,
+        channels: new Map([[1, ch]]), simEntries: new Map([["entry", entry]]), appRunning: true, demoMode: false,
         firstCaptureFrameSequence: 0, startupFirstFrameSequence: null, startupPreviousChannels: null,
         appStartTime: 0, stoppedPlotWindowEnd: 0, tracePlots: new Map(),
         startingCapture: null, startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(), stoppingCapture: null, nextChannelOpenAttempt: 0, traceMode: "overwrite",

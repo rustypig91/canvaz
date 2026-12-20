@@ -6,7 +6,7 @@ import { chromium } from "playwright";
 // Run with node tests/trace.browser.mjs after npm run build and Playwright's Chromium install.
 const server = createServer(async (req, res) => {
     try {
-        const path = req.url === "/" ? "index.html" : req.url.slice(1);
+        const path = new URL(req.url, "http://localhost").pathname.slice(1) || "index.html";
         const body = await readFile(new URL(`../dist/${path}`, import.meta.url));
         res.setHeader("Content-Type", path.endsWith(".js") ? "text/javascript" : path.endsWith(".css") ? "text/css" : "text/html");
         res.end(body);
@@ -21,6 +21,7 @@ try {
     page.on("pageerror", error => errors.push(error.message));
     await page.addInitScript(() => {
         const callbacks = new Map(), listeners = new Map();
+        const demo = new URLSearchParams(location.search).has("demo");
         const canId = sequence => 0x120 + sequence % 2;
         const signal = { name: "Speed", start_bit: 0, length: 16, little_endian: true, signed: false,
             factor: 1, offset: 0, min: 0, max: 65535, unit: "km/h", enum_values: [] };
@@ -75,7 +76,17 @@ try {
                     case "plugin:webview|set_webview_zoom": window.webviewZooms[args.label] = args.value; return null;
                     case "reset_backend": window.backendResets++; return null;
                     case "get_version": return "dev";
-                    case "update_channel": return "github";
+                    case "update_channel": return demo ? "demo" : "github";
+                    case "demo_scene": {
+                        if (!demo) return null;
+                        const engine = { ...dbc.messages[288], id: 256, key: 256, name: "Engine",
+                            signals: ["EngineRPM", "ThrottlePercent"].map(name => ({ ...signal, name })) };
+                        history = [{ sequence: 1, channel_handle: 1, can_id: 256, dbc_message_id: 256,
+                            message_name: "Engine", is_extended: false, format: "classical", dlc: 2,
+                            timestamp_ms: start, data: [50, 20], direction: "rx", signals: [50, 50, 20, 20] }];
+                        return { dbc: { ...dbc, path: "powertrain.dbc", messages: { 256: engine } }, start_ms: start, duration_ms: 30000 };
+                    }
+                    case "demo_ready": window.demoReady = true; return null;
                     case "get_app_data_dir": return "/mock";
                     case "read_text_file": {
                         const content = sessionStorage.getItem(args.path);
@@ -133,7 +144,8 @@ try {
                             next_before_sequence: scanned < candidates.length ? candidates[scanned - 1].sequence : null,
                         };
                     }
-                    case "get_logs": case "get_signal_history": case "get_bus_stats": return [];
+                    case "get_signal_history": return demo ? [{ sequence: 1, timestamp_ms: start, value: 50 }] : [];
+                    case "get_logs": case "get_bus_stats": return [];
                     case "uds_snapshot": return { targets: [], history: [], history_pairings: [], reads: [], settled_read_ids: [] };
                     default: return null;
                 }
@@ -180,10 +192,14 @@ try {
     await countOption.uncheck();
     await columns.click();
     const disclosure = frame(9998).locator(".trace-disclosure");
-    await disclosure.click();
+    await columns.press("Tab");
+    assert.equal(await disclosure.evaluate(button => button === document.activeElement), true);
+    await page.keyboard.press("Enter");
     assert.equal(await disclosure.getAttribute("aria-expanded"), "true");
     const chart = page.getByRole("button", { name: "Plot Speed inline" });
-    await chart.click();
+    await page.keyboard.press("Tab");
+    assert.equal(await chart.evaluate(button => button === document.activeElement), true);
+    await page.keyboard.press("Space");
     assert.equal(await chart.getAttribute("aria-pressed"), "true");
     await chart.click();
     assert.equal(await chart.getAttribute("aria-pressed"), "false");
@@ -1332,6 +1348,12 @@ try {
     await page.locator("#btn-pause-view").click();
     assert.equal(await countCell.textContent(), "13");
     await page.evaluate(() => window.addFrames(1, { id: 0x132 }));
+    const latestDisclosure = latestRow.locator(".trace-disclosure");
+    await latestDisclosure.focus();
+    await page.locator('th[data-col="count"]').evaluate(header => header.click());
+    assert.equal(await frames.first().getAttribute("data-canid"), "306");
+    assert.equal(await latestDisclosure.evaluate(button => button === document.activeElement), true,
+        "sorting by Count keeps keyboard focus on the same Trace control");
     await page.setViewportSize({ width: 1600, height: 900 });
     await settle();
     await idHeader.locator("button").click();
@@ -1399,6 +1421,36 @@ try {
     assert.equal(await countCell.textContent(), "2", "Count visibility persists, capture totals reset");
     assert.equal(await latestRow.locator(".td-data span").count(), 0);
     assert.equal(await latestRow.evaluate(row => row.offsetHeight), 32);
+
+    const captureControls = "#btn-app-run, #btn-pause-view, #btn-add-channel, #btn-reload-backends, #btn-remove-channel, .btn-edit-ch, .btn-toggle-ch";
+    const controlStyles = () => page.locator(captureControls).evaluateAll(controls => controls.map(button => {
+        const style = getComputedStyle(button);
+        return [style.opacity, style.cursor, style.color, style.backgroundColor, style.borderColor];
+    }));
+    await page.locator("#btn-pause-view").click();
+    await page.mouse.move(0, 0);
+    const liveControlStyles = await controlStyles();
+    assert.equal(await page.locator("#capture-status").textContent(), "Capturing");
+    assert.equal(await page.locator("#pause-status").textContent(), "View paused");
+    assert.equal(await page.locator("#pause-status").isVisible(), true);
+    await page.goto(`http://127.0.0.1:${server.address().port}/?demo`);
+    await page.waitForFunction(() => window.demoReady, null, { timeout: 5000 }).catch(error => {
+        assert.deepEqual(errors, [], "the demo scene should initialize");
+        throw error;
+    });
+    assert.equal(await page.locator("#capture-status").textContent(), "Capturing");
+    assert.equal(await page.locator("#pause-status").textContent(), "View paused");
+    assert.equal(await page.locator("#pause-status").isVisible(), true);
+    await page.locator(".ch-name").click();
+    await page.locator(".btn-toggle-ch").evaluate(button => button.click());
+    assert.equal(await page.locator(".btn-toggle-ch").getAttribute("aria-checked"), "true",
+        "reselecting the demo channel keeps the fixed capture intact");
+    await page.locator(captureControls).evaluateAll(controls => controls.forEach(button => button.click()));
+    assert.equal(await page.locator("#dialog-confirm").isVisible(), false);
+    assert.equal(await page.locator("#capture-status").textContent(), "Capturing");
+    assert.equal(await page.locator("#pause-status").isVisible(), true);
+    await page.mouse.move(0, 0);
+    assert.deepEqual(await controlStyles(), liveControlStyles);
 
     assert.deepEqual(errors, []);
     console.log("Quick Send, drag feedback, split resizing, context-menu detach, detached view state, and layout reset passed.");
