@@ -27,6 +27,7 @@ function harness(names, globals = {}) {
         channelToggleTasks: new Map(), selectedGhost: null, resumeIsoTpChannel: async () => {},
         log() {}, clearTraceSourceFrames() {}, updateUdsCaptureState() {}, firstCaptureFrameSequence: 0, startupFirstFrameSequence: null, startupPreviousChannels: null,
         channelDialogGeneration: 0, traceColHidden: new Set(), traceCounts: new Map(), traceRowEls: new Map(), preferences: {},
+        traceReducedMotion: { matches: false },
         nextChannelOpenAttempt: 0, traceAppendRenderPending: false, tracePendingAppend: [], traceSeenNoMsg: false,
         lastTraceSequence: 0, clearedTraceSequence: 0, pendingTraceClear: null, viewPaused: false, signalLastSequences: new Map(),
         appStartTime: 0, stoppedPlotWindowEnd: 0, plotPanes: [], tracePlots: new Map(), tracePlotPause: null,

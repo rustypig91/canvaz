@@ -185,14 +185,25 @@ try {
     assert.equal(await frame(9998).locator('[data-col="canId"]').textContent(), "0x120");
     assert.equal(await frame(9998).locator('[data-col="format"]').textContent(), "CAN");
     const columns = page.locator("#btn-trace-cols");
-    const countOption = page.getByRole("checkbox", { name: "Count", exact: true });
-    await columns.click();
-    await countOption.check();
+    const columnSettings = page.getByRole("dialog", { name: "Trace columns" });
+    const countOption = columnSettings.getByRole("checkbox", { name: "Count", exact: true });
+    const comfortableOption = columnSettings.getByRole("checkbox", { name: "Comfortable rows" });
+    await page.locator("#btn-trace-collapse-all").press("Tab");
+    assert.equal(await columns.evaluate(button => button === document.activeElement), true);
+    await page.keyboard.press("Enter");
+    const columnOptions = columnSettings.getByRole("checkbox");
+    assert.equal(await columnOptions.first().evaluate(input => input === document.activeElement), true);
+    for (let index = 2, count = await columnOptions.count(); index < count; index++) await page.keyboard.press("Tab");
+    assert.equal(await countOption.evaluate(input => input === document.activeElement), true);
+    await page.keyboard.press("Space");
     assert.equal(await frame(9998).locator('[data-col="count"]').textContent(), "4999");
-    await countOption.uncheck();
-    await columns.click();
+    await page.keyboard.press("Space");
+    await page.keyboard.press("Tab");
+    assert.equal(await comfortableOption.evaluate(input => input === document.activeElement), true);
+    await page.keyboard.press("Escape");
+    assert.equal(await columns.evaluate(button => button === document.activeElement), true);
     const disclosure = frame(9998).locator(".trace-disclosure");
-    await columns.press("Tab");
+    await page.locator("#trace-table .trace-filter-button").last().press("Tab");
     assert.equal(await disclosure.evaluate(button => button === document.activeElement), true);
     await page.keyboard.press("Enter");
     assert.equal(await disclosure.getAttribute("aria-expanded"), "true");
@@ -1356,13 +1367,18 @@ try {
         "sorting by Count keeps keyboard focus on the same Trace control");
     await page.setViewportSize({ width: 1600, height: 900 });
     await settle();
-    await idHeader.locator("button").click();
+    await page.locator('th[data-col="channel"] .trace-filter-button').press("Tab");
+    assert.equal(await idHeader.locator("button").evaluate(button => button === document.activeElement), true);
+    await page.keyboard.press("Enter");
     const maskInput = page.getByLabel("Mask (hex)", { exact: true });
     const idInput = page.getByLabel("CAN ID (hex)", { exact: true });
     const maskToggle = page.getByRole("checkbox", { name: "Use CAN ID and mask" });
     assert.equal(await maskToggle.isChecked(), false);
     assert.equal(await page.getByRole("button", { name: /^(Apply|Clear) mask$/ }).count(), 0);
     await idInput.fill("120");
+    await page.keyboard.press("Escape");
+    await idHeader.locator("button").click();
+    assert.equal(await idInput.inputValue(), "120", "a draft ID survives closing the menu before enabling it");
     await maskToggle.check();
     assert.equal(await page.locator('tr[data-canid="306"]').isVisible(), false);
     await maskToggle.uncheck();
@@ -1421,6 +1437,15 @@ try {
     assert.equal(await countCell.textContent(), "2", "Count visibility persists, capture totals reset");
     assert.equal(await latestRow.locator(".td-data span").count(), 0);
     assert.equal(await latestRow.evaluate(row => row.offsetHeight), 32);
+    await page.locator('th[data-col="data"] .trace-filter-button').click();
+    await highlightOption.check();
+    await page.keyboard.press("Escape");
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    const animations = await page.evaluate(() => {
+        window.addFrames(1, { id: 288, value: 42 });
+        return document.querySelector('#trace-tbody tr[data-canid="288"] .td-data').getAnimations({ subtree: true }).length;
+    });
+    assert.equal(animations, 0, "byte highlighting respects the system reduced-motion setting");
 
     const captureControls = "#btn-app-run, #btn-pause-view, #btn-add-channel, #btn-reload-backends, #btn-remove-channel, .btn-edit-ch, .btn-toggle-ch";
     const controlStyles = () => page.locator(captureControls).evaluateAll(controls => controls.map(button => {

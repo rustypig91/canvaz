@@ -3083,6 +3083,7 @@ function setupViewInteractions(doc: Document) {
     const textFields = "textarea, input:not([type]), input:is([type=text], [type=search], [type=number], [type=password], [type=email], [type=tel], [type=url])";
     const tabStops = `${textFields}, .sim-group, #j1939-footer-action, .range-filter-menu select,
         .can-id-mask input, .data-filter-menu input[type=checkbox], .trace-disclosure, .trace-chart,
+        #btn-trace-cols, .columns-menu :is(input, button), .trace-filter-button,
         #btn-enable-trace-filters, #btn-disable-trace-filters, #btn-clear-filters, .trace-filter-chip > button, #trace-empty-action`;
     const nonTextStops = `:is(a[href], area[href], button, select, summary, input, iframe, audio[controls], video[controls], [contenteditable]:not([contenteditable=false]), [tabindex]):not(:is(${tabStops}))`;
     const removeTabStop = (element: Element) => {
@@ -3277,12 +3278,13 @@ function canIdMaskForm(): HTMLElement {
     const inputs = Array.from(form.querySelectorAll<HTMLInputElement>("label input"));
     inputs.forEach((input, i) => {
         const n = traceFilterCanIdMask?.[i];
-        if (n !== undefined) input.value = fmtId(n, n > 0x7FF);
-        else input.value = traceMaskDraft?.[i] ?? "";
+        const draft = enabled.checked ? undefined : traceMaskDraft?.[i];
+        input.value = draft ?? (n === undefined ? "" : fmtId(n, n > 0x7FF));
         input.title = "Hexadecimal, 0x0 to 0x1FFFFFFF. The 0x prefix is optional.";
         input.addEventListener("input", () => {
             input.setCustomValidity("");
             if (enabled.checked) updateMask(false);
+            else traceMaskDraft = inputs.map(field => field.value);
         });
         input.addEventListener("keydown", e => {
             if (e.key !== "Enter") return;
@@ -7044,9 +7046,10 @@ function refreshTraceUdsTypes() {
 }
 
 const traceByteFades = new WeakMap<Element, Animation>();
+const traceReducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 
 function updateTraceDataCell(cell: HTMLTableCellElement, data: number[], previous?: number[], changed?: Set<number>) {
-    if (data.length && previous && preferences.highlightTraceChanges !== false) {
+    if (data.length && previous && preferences.highlightTraceChanges !== false && !traceReducedMotion.matches) {
         if (!changed && previous.length === data.length && previous.every((byte, i) => byte === data[i])) return;
         // Compare raw bytes, including values that render as the same ASCII dot.
         // Keep untouched spans mounted so their fades finish independently.
@@ -9082,14 +9085,28 @@ function setupTrace() {
     });
 
     // ── Columns visibility button ─────────────────────────────────────────────
-    viewElement("btn-trace-cols")!.addEventListener("click", (e) => {
+    const columnsButton = viewElement("btn-trace-cols")!;
+    columnsButton.addEventListener("click", (e) => {
         e.stopPropagation();
-        if (ctxMenu) { ctxMenu.remove(); ctxMenu = null; return; }
-        const btn = e.currentTarget as HTMLElement;
-        const rect = btn.getBoundingClientRect();
+        if (ctxMenu) {
+            const wasOpen = ctxMenu.classList.contains("columns-menu");
+            ctxMenu.remove();
+            ctxMenu = null;
+            if (wasOpen) return;
+        }
+        const rect = columnsButton.getBoundingClientRect();
         const menu = document.createElement("div");
         menu.className = "ctx-menu columns-menu";
+        menu.setAttribute("role", "dialog");
+        menu.setAttribute("aria-label", "Trace columns");
         menu.addEventListener("click", ev => ev.stopPropagation());
+        menu.addEventListener("keydown", ev => {
+            if (ev.key !== "Escape") return;
+            ev.stopPropagation();
+            menu.remove();
+            ctxMenu = null;
+            columnsButton.focus();
+        });
         const showJ1939 = anyJ1939Channel();
         for (const def of TRACE_COL_DEFS) {
             if (!showJ1939 && J1939_COL_KEYS.has(def.key)) continue;
@@ -9129,11 +9146,13 @@ function setupTrace() {
             rebuildTraceColumns();
             scheduleAutoSave("trace columns reset");
             ctxMenu?.remove(); ctxMenu = null;
+            columnsButton.focus();
         });
         menu.appendChild(resetBtn);
         ctxMenu = menu;
         viewDocument("trace").body.appendChild(menu);
         positionTraceMenu(menu, rect.left, rect.bottom + 4);
+        if (e.detail === 0) menu.querySelector<HTMLInputElement>('input[type="checkbox"]')?.focus();
     });
 
     // ── Trace row expansion ───────────────────────────────────────────────────
