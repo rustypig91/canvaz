@@ -49,7 +49,7 @@ const setText = (id: string, text: string) => {
 };
 const field = (id: string) => el<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(id);
 const value = (id: string) => field(id).value;
-const formatLabel = (format: LinkFormat) => format === "fd" ? "CAN FD" : "Classical CAN";
+const formatLabel = (format: LinkFormat) => format === "fd" ? "CAN FD" : "CAN";
 
 function cell(row: HTMLTableRowElement, text: string, className = "") {
     const element = row.insertCell();

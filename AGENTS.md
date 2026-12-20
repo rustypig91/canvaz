@@ -4,6 +4,11 @@
 - Use LF line endings for all text files. Put line-ending normalization in a dedicated commit.
 - Before reporting completion, verify the Git diff for your changes. List any changed files omitted from the Codex activity badge, including files edited through shell commands.
 
+## Screenshot demo
+
+- The demo is used for advertising and release screenshots. It must look exactly like the real app in the same state. Use the same UI and status logic for both. Never add a “Demo” state, badge, watermark, or other visible demo-only treatment.
+- Keep simulated data and hardware isolation behind the scenes. When changing the UI, compare the screenshot scene with a running capture whose view is paused. Both should show “Capturing” and “View paused” with identical control styling.
+
 ## Tooltips
 
 - Use the native `title` tooltip for routine help, including form fields, abbreviations, units, and explanations of controls. Follow the examples in **Diagnostics → UDS**.

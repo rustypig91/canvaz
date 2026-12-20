@@ -580,7 +580,7 @@ impl CanFrame {
             return Err("CAN ID is outside the selected frame format's range".into());
         }
         match self.metadata.format {
-            FrameFormat::Classical if self.data.len() > 8 => return Err("Classical CAN payloads cannot exceed 8 bytes".into()),
+            FrameFormat::Classical if self.data.len() > 8 => return Err("CAN payloads cannot exceed 8 bytes".into()),
             FrameFormat::Classical if self.metadata.brs => return Err("Bit rate switch requires CAN FD".into()),
             FrameFormat::Fd if fd_len_to_dlc(self.data.len()).is_none() =>
                 return Err("CAN FD payload length must be 0–8, 12, 16, 20, 24, 32, 48, or 64 bytes".into()),
@@ -1198,7 +1198,7 @@ fn validate_channel_frame(settings: ChannelSettings, metadata: FrameMetadata) ->
         return Err("Channel is listen-only — sending is disabled".into());
     }
     if metadata.format == FrameFormat::Fd && settings.mode != FrameFormat::Fd {
-        return Err("Enable CAN FD on the channel before sending FD frames".into());
+        return Err("Enable CAN FD on the channel before sending CAN FD frames".into());
     }
     Ok(())
 }

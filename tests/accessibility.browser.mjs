@@ -468,9 +468,9 @@ try {
     await page.keyboard.press("Enter");
     const formatChip = page.locator('[data-criterion="format"]');
     assert.equal(await formatChip.getByRole("button", { name: "Format: None", exact: true }).getAttribute("aria-pressed"), "true");
-    await page.getByRole("checkbox", { name: "Classical CAN", exact: true }).focus();
+    await page.getByRole("checkbox", { name: "CAN", exact: true }).focus();
     await page.keyboard.press("Space");
-    const formatFilter = formatChip.getByRole("button", { name: "Format: Classical CAN", exact: true });
+    const formatFilter = formatChip.getByRole("button", { name: "Format: CAN", exact: true });
     assert.equal(await formatFilter.getAttribute("aria-pressed"), "true");
     await page.keyboard.press("Escape");
     await focused('th[data-col="format"] .trace-filter-button');
@@ -493,17 +493,21 @@ try {
     await page.locator("#input-listen-only").check();
     await page.locator("#btn-channel-apply").click();
     await page.waitForSelector("#dialog-channel:not([open])", { state: "attached" });
+    assert.equal(await page.locator(".channel-item .ch-status").textContent(), "Listen-only");
+    assert.doesNotMatch(await page.locator(".channel-item").innerText(), /\bFD\b|J1939|\d+k\b/);
     // At 100%, 150% and 200% zoom a 900 × 600 window has these CSS viewport sizes.
     for (const [width, height] of [[900, 600], [600, 400], [450, 300]]) {
         await page.setViewportSize({ width, height });
         const channelActionsFit = await page.locator(".channel-item").evaluate(row => {
-            const rowRight = row.getBoundingClientRect().right;
-            return [".ch-name", ".btn-edit-ch", ".btn-toggle-ch"].every(selector => {
-                const { width, right } = row.querySelector(selector).getBoundingClientRect();
-                return width > 0 && right <= rowRight;
+            const bounds = row.getBoundingClientRect();
+            return [".ch-name", ".ch-details", ".btn-edit-ch", ".btn-toggle-ch"].every(selector => {
+                const rect = row.querySelector(selector).getBoundingClientRect();
+                if (!rect.width || rect.right > bounds.right) return false;
+                if (!selector.startsWith(".btn-")) return true;
+                return Math.abs(rect.top + rect.height / 2 - (bounds.top + bounds.height / 2)) <= 1;
             });
         });
-        assert.ok(channelActionsFit, `FD, J1939 and receive-only labels leave room for channel actions at ${width}px`);
+        assert.ok(channelActionsFit, `channel controls fit and are vertically centered at ${width}px`);
     }
     await page.evaluate(() => {
         const stats = document.getElementById("bus-stats");

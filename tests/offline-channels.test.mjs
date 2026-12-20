@@ -22,6 +22,7 @@ function harness(names, globals) {
     mockViewLookups(context);
     context.getUdsSettings = () => undefined;
     context.traceFilterUdsTypes = null;
+    context.traceFilterCanIdMask = null;
     context.udsAllFrames = false;
     context.getIsoTpSettings = () => undefined;
     context.resumeIsoTpChannel = async () => {};
@@ -35,7 +36,7 @@ const config = () => ({ name: "USB CAN", backend: "kvaser", dbc_path: "vehicle.d
 
 test("channel list renders DBC filenames and offline errors as text", async () => {
     const rows = [];
-    const channelConfig = { ...config(), dbc_path: '/dbcs/engine "R&D" <rev>.dbc' };
+    const channelConfig = { ...config(), mode: "fd", protocol: "j1939", dbc_path: '/dbcs/engine "R&D" <rev>.dbc' };
     const control = { addEventListener() {} };
     const ctx = harness(["renderChannelList", "escapeHtml"], {
         channels: new Map([[7, { config: channelConfig, info: channelConfig, available: true }]]),
@@ -51,11 +52,12 @@ test("channel list renders DBC filenames and offline errors as text", async () =
     await ctx.renderChannelList();
     assert.equal(rows.length, 2);
     for (const row of rows) {
+        assert.doesNotMatch(row, /500k|J1939|\bFD\b|ch-backend/);
         assert.ok(row.includes('title="/dbcs/engine &quot;R&amp;D&quot; &lt;rev&gt;.dbc"'));
         assert.ok(row.includes('>engine &quot;R&amp;D&quot; &lt;rev&gt;.dbc</span>'));
     }
     assert.ok(rows[1].includes('title="Driver &quot;R&amp;D&quot; unavailable"'));
-    assert.ok(rows[1].includes(' CAN &lt;adapter&gt;</span>'));
+    assert.ok(rows[1].includes('title="USB CAN · CAN &lt;adapter&gt;"'));
 });
 
 test("missing hardware still registers a normal channel and loads its DBC", async () => {

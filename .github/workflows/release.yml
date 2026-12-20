@@ -165,12 +165,7 @@ jobs:
         with:
           tag_name: ${{ github.ref_name }}
           name: "Rusty's Canvaz - CAN Analyzer ${{ github.ref_name }}"
-          body: |
-            See the assets to download this version and install.
-
-            `store-submission.zip` contains the unsigned Microsoft Store submission
-            package and listing materials for maintainers. Use the EXE/MSI assets
-            for direct Windows installation.
+          generate_release_notes: true
           draft: false
           prerelease: false
           fail_on_unmatched_files: true

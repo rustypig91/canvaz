@@ -99,8 +99,46 @@ test("failure to open Microsoft Store provides manual instructions without GitHu
     assert.deepEqual(h.opened, []);
 });
 
+test("demo shows the normal update flow and restarts without fetching or installing a release", async () => {
+    const h = harness("demo");
+    h.context.demoMode = true;
+    h.context.setTimeout = callback => callback();
+    const progress = h.element("update-progress");
+    const values = [];
+    Object.defineProperty(progress, "value", { set: value => values.push(value) });
+
+    await h.context.initializeUpdates();
+    await h.context.checkForUpdates(false);
+    assert.equal(h.action.disabled, false);
+    assert.equal(h.action.textContent, "Check for Updates…");
+    assert.equal(h.element("dialog-update").open, false);
+    await h.context.checkForUpdates(true);
+    assert.equal(h.element("dialog-update").open, true);
+    assert.equal(h.element("update-title").textContent, "Update available");
+    assert.equal(h.element("update-message").textContent, "Version v0.6.5 is available — you're on v0.6.4.");
+    assert.equal(progress.hidden, true);
+    assert.equal(h.element("btn-update-manual").style.display, "");
+    assert.equal(h.element("btn-update-skip").style.display, "");
+    assert.equal(h.element("btn-update-close").textContent, "Later");
+    assert.equal(h.element("btn-update-download").textContent, "Update and restart");
+
+    const updating = h.element("btn-update-download").onclick();
+    assert.equal(progress.hidden, false);
+    assert.equal(h.element("update-message").textContent, "Downloading update…");
+    await Promise.resolve();
+    assert.match(h.element("update-message").textContent, /^Downloading update… \d+%$/);
+    await updating;
+    assert.equal(h.element("update-message").textContent, "Saving session and installing update…");
+    assert.equal(values[0], 0);
+    assert.ok(values.some(value => value > 0 && value < 1));
+    assert.equal(values.at(-1), 1);
+    assert.deepEqual(h.requests, []);
+    assert.deepEqual(h.opened, []);
+    assert.deepEqual(h.calls.map(([command]) => command), ["update_channel", "restart_demo"]);
+});
+
 for (const [label, channel, options] of [
-    ["demo", "disabled", {}],
+    ["disabled", "disabled", {}],
     ["unknown channel", "unexpected", {}],
     ["missing backend response", null, {}],
     ["failed backend response", null, { policyError: true }],

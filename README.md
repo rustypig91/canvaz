@@ -13,7 +13,7 @@ Store builds use [separate settings and session data](docs/store-data.md).
 - **Plot** — real-time signal plots with zoom, multi-signal panes, and drag-and-drop from the DBC browser
 - **Transmit** — send DBC-defined messages or raw frames once or on a configurable interval, or send an ISO-TP payload
 - **DBC browser** — load a DBC file per channel, browse messages and signals, see live decoded values (including value-table enums) and min/max
-- **J1939** — PGN / priority / SA / DA in Trace, Classical CAN transport reassembly, and live DM1 and DM2 diagnostics without a DBC
+- **J1939** — PGN / priority / SA / DA in Trace, CAN transport reassembly, and live DM1 and DM2 diagnostics without a DBC
 - **Project files** — save and restore your channel, plot, and simulator configuration (`.canvaz`)
 - **Session restore** — last working state is restored automatically on startup
 - **Offline channels** — missing interfaces appear red (disconnected), while DBC browsing, plots, and simulator configuration remain editable. Click *Start* to rescan and run available channels; channels that cannot start report an error without blocking the others. Use *Reload backends* to refresh their status.
@@ -64,10 +64,10 @@ node tests/accessibility.browser.mjs
 
 | Backend | Platforms | Bus formats | Runtime requirement |
 |---------|-----------|-------------|---------------------|
-| Kvaser CANlib (`canlib32.dll` / `libcanlib.so.1`) | Windows, Linux | Classical CAN and ISO CAN FD on FD-capable adapters | [Kvaser CANlib drivers](https://www.kvaser.com/download/) |
-| PEAK PCAN-Basic (`PCANBasic.dll` / `libpcanbasic.so`) | Windows, Linux | Classical CAN and ISO CAN FD on FD-capable adapters | [PCAN-Basic with the native FD APIs](https://www.peak-system.com/products/software/development-packages/pcan-basic/) |
-| SocketCAN | Linux | Classical CAN and ISO CAN FD, including mixed traffic on `vcan` | Linux SocketCAN and `iproute2` |
-| Socketcand (TCP) | Windows, Linux | Classical CAN and ISO CAN FD on compatible servers and buses | Reachable Socketcand server. The server configures bus timing. [Socketcand protocol](https://github.com/linux-can/socketcand/blob/master/doc/protocol.md#can-fd-frames) |
+| Kvaser CANlib (`canlib32.dll` / `libcanlib.so.1`) | Windows, Linux | CAN and ISO CAN FD on compatible adapters | [Kvaser CANlib drivers](https://www.kvaser.com/download/) |
+| PEAK PCAN-Basic (`PCANBasic.dll` / `libpcanbasic.so`) | Windows, Linux | CAN and ISO CAN FD on compatible adapters | [PCAN-Basic with the native CAN FD APIs](https://www.peak-system.com/products/software/development-packages/pcan-basic/) |
+| SocketCAN | Linux | CAN and ISO CAN FD, including mixed traffic on `vcan` | Linux SocketCAN and `iproute2` |
+| Socketcand (TCP) | Windows, Linux | CAN and ISO CAN FD on compatible servers and buses | Reachable Socketcand server. The server configures bus timing. [Socketcand protocol](https://github.com/linux-can/socketcand/blob/master/doc/protocol.md#can-fd-frames) |
 
 Kvaser and PCAN drivers are loaded at runtime. The corresponding backend is
 available when its driver is installed. SocketCAN is included by default on Linux.
@@ -98,30 +98,48 @@ selection to return to automatic timing or use your own sample point and SJW.
    Canvaz reuses an active interface when its mode, rates, and any timing
    overrides match. Virtual SocketCAN interfaces use kernel-managed settings
    and need an MTU of at
-   least 72 for FD. A virtual interface configured for CAN XL also accepts FD.
+   least 72 for CAN FD. A virtual interface configured for CAN XL also accepts CAN FD.
    For Socketcand, configure ISO CAN FD on the server's interface and use a
    daemon that implements RAW mode `fdframe` and `fdsend`. Select **CAN FD
    (ISO)** for that channel in Canvaz. RAW mode provides no capability query
-   or transmission acknowledgement. Choose **Classical CAN** for legacy servers.
+   or transmission acknowledgement. Choose **CAN** for legacy servers.
 3. In **Transmit**, choose the frame format independently of the identifier
-   width. Choose a legal byte length for raw FD frames and enable **BRS** to
+   width. Choose a legal byte length for raw CAN FD frames and enable **BRS** to
    use the data-phase bitrate. DBC entries use their `VFrameFormat` when
    specified. For an ambiguous definition, select the transmit format in the
-   simulator. Classical CAN is the initial choice for definitions up to eight
-   bytes. DBC FD transmissions zero-fill up to the next legal wire length.
+   simulator. CAN is the initial choice for definitions up to eight
+   bytes. DBC-based CAN FD transmissions zero-fill up to the next legal wire length.
    Checksum generators calculate over the padded payload.
    Classical J1939 transport messages continue to be reassembled for decoding.
 
-The Trace **Format** and **Bytes** columns show frame type, FD flags, and byte
-length. Classical CAN and FD frames with the same ID keep separate latest rows
+The Trace **Format** and **Bytes** columns show frame type, CAN FD flags, and byte
+length. CAN and CAN FD frames with the same ID keep separate latest rows
 and cycle times. Data filtering covers the first 64 bytes. Frame CSV exports
 and live recordings append `frame_format`, `brs`, and `esi`. The existing
-`dlc` column contains byte length. A value of `1` in `esi` marks a received FD
+`dlc` column contains byte length. A value of `1` in `esi` marks a received CAN FD
 frame whose transmitter had set the error state indicator. Bus load estimates
-are unavailable on FD channels.
+are unavailable on CAN FD channels.
 
 ESI reporting depends on the adapter driver. PCAN-Basic 5.0.2.14 for Linux
 drops the received ESI flag before exposing the frame to applications.
+
+### Reading and filtering Trace
+
+**Latest per ID** highlights changed bytes for one second. Use the **Data**
+column filter to toggle **Highlight changed bytes**. In **Columns**, you
+can choose **Comfortable rows** or enable **Count**
+(hidden by default). Each row counts frames for its channel, identifier, ID
+width, frame format and direction since capture started or you last clicked
+**Clear**. Filtering and switching modes preserve counts. **Pause view** freezes
+the display while capture and configured transmissions continue. **Resume view**
+brings the displayed counts up to date.
+
+Open the **CAN ID** filter, enter a hexadecimal ID and an optional mask,
+then check the box beside the fields. Uncheck it to turn off the rule.
+For example, ID `0x300` and mask `0x7F0` match standard IDs `0x300` through
+`0x30F`. Only bits set in the mask are compared, including for extended IDs.
+Leave the mask blank to match all 29 identifier bits. The rule combines with
+the checked IDs and applies to live traffic and retained **All frames** history.
 
 ### Trace timestamps
 
@@ -134,7 +152,7 @@ PCAN uses PCAN-Basic timestamps for received frames and matching TX echoes.
 SocketCAN requests raw hardware timestamps from the Linux driver for RX and
 TX. Some interfaces require hardware timestamping to be enabled separately.
 Canvaz leaves that interface setting unchanged. Both backends preserve
-microsecond timing for Classical CAN and CAN FD. Listen-only channels only
+microsecond timing for CAN and CAN FD. Listen-only channels only
 need RX timestamp support.
 
 Kvaser, PCAN and SocketCAN handle TX confirmations asynchronously. Subsequent writes
@@ -164,10 +182,10 @@ Filtering and sorting always use the full microsecond precision.
 
 ### Verification
 
-Mixed Classical CAN and FD RX/TX passed on Linux SocketCAN with virtual
+Mixed CAN and CAN FD RX/TX passed on Linux SocketCAN with virtual
 `vcan` devices using MTUs 72 and 2060, Linux kernel `7.0.0-1018-oem`, and
 iproute2 `6.19.0`. The check
-covers short and 64-byte FD frames, a shared low-valued extended ID, BRS, and
+covers short and 64-byte CAN FD frames, a shared low-valued extended ID, BRS, and
 received ESI. Rerun it on a Linux host with the `vcan` module available.
 
 ```sh
@@ -179,7 +197,7 @@ CANVAZ_TEST_VCAN=vcan0 cargo test --locked --manifest-path src-tauri/Cargo.toml 
 CANVAZ_TEST_VCAN=vcan0 cargo test --locked --manifest-path src-tauri/Cargo.toml socketcan_vcan_tx_queue -- --ignored
 ```
 
-Mixed Classical CAN and FD RX/TX also passed on both virtual MTUs through
+Mixed CAN and CAN FD RX/TX also passed on both virtual MTUs through
 [Socketcand 0.6.1 development revision `343fad6`](https://github.com/linux-can/socketcand/commit/343fad6ff62fb3dd1275c4e33a08dc382c987020).
 The localhost tests cover the legacy handshake and mixed periodic transmission.
 Physical SocketCAN, Kvaser CANlib, and PCAN-Basic adapter testing remains pending.
@@ -187,7 +205,7 @@ Physical SocketCAN, Kvaser CANlib, and PCAN-Basic adapter testing remains pendin
 ## Send an ISO-TP payload
 
 1. Choose **Transmit → + ISO-TP Frame** to add an editable entry to the list.
-2. Select the channel and choose Classical CAN or CAN FD. Enter the transmit CAN ID,
+2. Select the channel and choose CAN or CAN FD. Enter the transmit CAN ID,
    the CAN ID the receiver uses for Flow Control, and 1–65,536 hexadecimal payload
    bytes. Both IDs support 11-bit or 29-bit addressing.
 3. Start capture on a writable channel, then choose **Send once** in Transmit or **Quick Send**.
@@ -232,14 +250,14 @@ A broadcast DM1 received after a request may be the ECU’s periodic update.
    name and select its channel, link format, tester request ID, and ECU
    response ID. The tester sends on the request ID. The ECU sends on the
    response ID. Obtain the pair from your network configuration or existing tester.
-   **Example only:** request `0x7E0`, response `0x7E8`, both 11-bit Classical CAN.
+   **Example only:** request `0x7E0`, response `0x7E8`, both 11-bit CAN.
 2. Select **Save target**. The **…** button beside **Target** lets you add,
    edit or remove targets. To monitor an existing tester, run it while capture
    is active. The monitor observes new frames from multiple targets and channels, including listen-only
    channels. It supports point-to-point ISO-TP with the address entirely in
    the CAN ID, including configured 29-bit normal-fixed pairs. Select
-   Classical CAN or CAN FD for each target. Classical targets also work on
-   FD-enabled channels. The monitor sends zero requests and Flow Control.
+   CAN or CAN FD for each target. CAN targets also work on
+   CAN FD channels. The monitor sends zero requests and Flow Control.
    Adapter and channel listen-only settings determine physical bus silence
    and ACK behavior.
 
@@ -268,7 +286,7 @@ A broadcast DM1 received after a request may be the ECU’s periodic update.
    are saved with the project and restored by session autosave.
    History keeps the latest 256 messages for up to five minutes, including
    after you stop. The raw Trace retention window is configured separately.
-4. To test a service, select a target on a live, writable Classical CAN or
+4. To test a service, select a target on a live, writable CAN or
    CAN FD channel. **Read data identifier** takes a 16-bit DID and
    **Read DTCs by status mask** takes an 8-bit mask. These built-in services
    show decoded fields alongside the raw reply, including a valid empty
@@ -298,7 +316,7 @@ A broadcast DM1 received after a request may be the ECU’s periodic update.
 | Overall | 15 s | Fixed limit from acceptance, including queued TX and all reply fragments |
 
 Set overrides between 1 and 120000 ms in **Advanced timing and transmit padding**.
-Outgoing Classical CAN frames are unpadded by default. Enter a hex byte to
+Outgoing CAN frames are unpadded by default. Enter a hex byte to
 pad requests and Flow Control to eight bytes with that value. Incoming ISO-TP
 lengths delimit the UDS payload and exclude link padding. Active Flow Control
 uses Continue To Send with block size 0 and STmin 0. It has up to one second
@@ -528,11 +546,12 @@ only to `rustypig91/rusty-apt`; see its README for signing and Pages setup.
 ### Screenshot demo
 
 In VS Code, choose **Terminal > Run Build Task... > tauri:demo** to build and
-launch the hardware-free release demo on Linux, macOS, or Windows without
+launch the hardware-free demo on Linux, macOS, or Windows without
 creating installers.
 
-Build a hardware-free demo with `npm run tauri -- build --no-bundle --features demo`.
-Run `src-tauri/target/release/canvaz` to open a fixed Powertrain CAN trace with
+Build the demo with `npm run build:demo`. This uses a separate Cargo profile
+with incremental compilation and keeps the executable in `src-tauri/target/demo`.
+Run `src-tauri/target/demo/canvaz` to open a fixed Powertrain CAN trace with
 `demo/powertrain.dbc` active, decoded enum labels, and expanded RPM and throttle
 plots covering 30 seconds. Open **Diagnostics → UDS** for 20 exchanges from
 two targets, including a segmented VIN, a pending reply and a rejected read.
@@ -540,12 +559,13 @@ two targets, including a segmented VIN, a pending reply and a rejected read.
 including one stale DM1. Expand an exchange or ECU and use **Show in Trace**
 to find the original frames. The demo is listen-only and report ages stay fixed
 at the end of the trace. It uses a temporary data directory, skips hardware
-discovery and session restore, and disables updates.
+discovery and session restore. **About → Check for Updates** previews a newer
+version and runs through the update dialog before restarting the same demo build.
 
 On Linux, install `xvfb xauth xdotool imagemagick`, then capture the native window:
 
 ```sh
-bash scripts/capture-screenshot.sh src-tauri/target/release/canvaz /tmp/canvaz-screenshot.png
+bash scripts/capture-screenshot.sh src-tauri/target/demo/canvaz /tmp/canvaz-screenshot.png
 ```
 
 The release workflow builds the demo after staging the normal packages, waits
@@ -566,8 +586,8 @@ accepted by the selected bus mode while waiting for the server to confirm RAW
 mode.
 
 Socketcand works over TCP on all platforms and carries standard and extended
-identifiers, plus reported bus errors. **Classical CAN** mode skips received FD
-frames so Classical CAN capture continues on mixed buses. **CAN FD (ISO)**
+identifiers, plus reported bus errors. **CAN** mode skips received CAN FD
+frames so CAN capture continues on mixed buses. **CAN FD (ISO)**
 mode sends and receives both frame formats with a compatible server and bus.
 Sending uses the same connection as capture. See [Trace timestamps](#trace-timestamps)
 for how Canvaz handles server time.

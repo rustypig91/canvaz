@@ -14,12 +14,21 @@ const STORE_UPDATES_MESSAGE: &str = "Microsoft Store manages updates for this ed
 #[tauri::command]
 pub fn update_channel() -> &'static str {
     if cfg!(feature = "demo") {
-        "disabled"
+        "demo"
     } else if cfg!(feature = "microsoft-store") {
         "microsoft-store"
     } else {
         "github"
     }
+}
+
+#[tauri::command]
+pub fn restart_demo<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> Result<(), String> {
+    if !cfg!(feature = "demo") {
+        return Err("Demo restart is only available in the demo build.".into());
+    }
+    app.request_restart();
+    Ok(())
 }
 
 fn require_github_updates() -> Result<(), String> {
@@ -358,7 +367,7 @@ mod tests {
     #[test]
     fn update_channel_follows_the_compiled_edition() {
         let expected = if cfg!(feature = "demo") {
-            "disabled"
+            "demo"
         } else if cfg!(feature = "microsoft-store") {
             "microsoft-store"
         } else {

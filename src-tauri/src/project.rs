@@ -227,6 +227,8 @@ pub struct TraceFiltersConfig {
     pub channels: Option<Vec<String>>,
     #[serde(default)]
     pub can_ids: Option<Vec<u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_id_mask: Option<(u32, u32)>,
     #[serde(default)]
     pub msg_names: Option<Vec<String>>,
     #[serde(default)]

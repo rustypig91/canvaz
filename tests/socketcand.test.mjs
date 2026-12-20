@@ -425,7 +425,7 @@ test("Socketcand can save an FD channel with server-configured timing", async ()
     const mode = h.element("select-can-mode");
     assert.equal(mode.value, "classical");
     assert.equal(mode.options[1].disabled, false);
-    assert.match(h.element("hint-can-mode").textContent, /server and bus with FD support/);
+    assert.match(h.element("hint-can-mode").textContent, /server and bus must both support CAN FD/);
     mode.value = "fd";
     h.element("input-socketcand").value = "can://localhost:29536/can0";
     await h.context.saveChannelDialog();
@@ -634,7 +634,7 @@ test("CAN FD channel settings keep both bitrates and reject invalid data timing"
     assert.equal(h.saved[0].data_bitrate, 2000000);
 });
 
-test("Classical CAN rejects invalid nominal bitrates before saving", async () => {
+test("CAN rejects invalid nominal bitrates before saving", async () => {
     const h = harness([{ backend: "socketcan", name: "can0" }]);
     await h.context.openChannelDialog("add");
     h.element("select-bitrate").value = "custom";

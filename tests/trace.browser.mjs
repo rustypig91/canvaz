@@ -6,7 +6,7 @@ import { chromium } from "playwright";
 // Run with node tests/trace.browser.mjs after npm run build and Playwright's Chromium install.
 const server = createServer(async (req, res) => {
     try {
-        const path = req.url === "/" ? "index.html" : req.url.slice(1);
+        const path = new URL(req.url, "http://localhost").pathname.slice(1) || "index.html";
         const body = await readFile(new URL(`../dist/${path}`, import.meta.url));
         res.setHeader("Content-Type", path.endsWith(".js") ? "text/javascript" : path.endsWith(".css") ? "text/css" : "text/html");
         res.end(body);
@@ -21,6 +21,7 @@ try {
     page.on("pageerror", error => errors.push(error.message));
     await page.addInitScript(() => {
         const callbacks = new Map(), listeners = new Map();
+        const demo = new URLSearchParams(location.search).has("demo");
         const canId = sequence => 0x120 + sequence % 2;
         const signal = { name: "Speed", start_bit: 0, length: 16, little_endian: true, signed: false,
             factor: 1, offset: 0, min: 0, max: 65535, unit: "km/h", enum_values: [] };
@@ -75,7 +76,17 @@ try {
                     case "plugin:webview|set_webview_zoom": window.webviewZooms[args.label] = args.value; return null;
                     case "reset_backend": window.backendResets++; return null;
                     case "get_version": return "dev";
-                    case "update_channel": return "github";
+                    case "update_channel": return demo ? "demo" : "github";
+                    case "demo_scene": {
+                        if (!demo) return null;
+                        const engine = { ...dbc.messages[288], id: 256, key: 256, name: "Engine",
+                            signals: ["EngineRPM", "ThrottlePercent"].map(name => ({ ...signal, name })) };
+                        history = [{ sequence: 1, channel_handle: 1, can_id: 256, dbc_message_id: 256,
+                            message_name: "Engine", is_extended: false, format: "classical", dlc: 2,
+                            timestamp_ms: start, data: [50, 20], direction: "rx", signals: [50, 50, 20, 20] }];
+                        return { dbc: { ...dbc, path: "powertrain.dbc", messages: { 256: engine } }, start_ms: start, duration_ms: 30000 };
+                    }
+                    case "demo_ready": window.demoReady = true; return null;
                     case "get_app_data_dir": return "/mock";
                     case "read_text_file": {
                         const content = sessionStorage.getItem(args.path);
@@ -119,7 +130,10 @@ try {
                         let scanned = 0;
                         while (scanned < Math.min(candidates.length, 64) && frames.length < limit) {
                             const frame = candidates[scanned++];
-                            if (!filter.can_ids || filter.can_ids.includes(frame.can_id)) frames.push(historyFrame(frame));
+                            const [id, mask] = filter.can_id_mask ?? [0, 0];
+                            if ((!filter.can_ids || filter.can_ids.includes(frame.can_id)) && (frame.can_id & mask) === (id & mask)) {
+                                frames.push(historyFrame(frame));
+                            }
                         }
                         if (window.holdMatchingHistory && filter.can_ids?.includes(288)) {
                             window.holdMatchingHistory = false;
@@ -130,7 +144,8 @@ try {
                             next_before_sequence: scanned < candidates.length ? candidates[scanned - 1].sequence : null,
                         };
                     }
-                    case "get_logs": case "get_signal_history": case "get_bus_stats": return [];
+                    case "get_signal_history": return demo ? [{ sequence: 1, timestamp_ms: start, value: 50 }] : [];
+                    case "get_logs": case "get_bus_stats": return [];
                     case "uds_snapshot": return { targets: [], history: [], history_pairings: [], reads: [], settled_read_ids: [] };
                     default: return null;
                 }
@@ -162,8 +177,45 @@ try {
     }, point);
     const run = page.locator("#btn-app-run");
     await page.getByRole("button", { name: "Stop", exact: true }).waitFor();
+    assert.equal(await page.locator("#capture-status").textContent(), "Capturing");
+    assert.equal(await page.locator("#input-trace-max").isVisible(), false);
+    assert.equal(await page.locator('th[data-col="count"]').count(), 0);
     await page.evaluate(() => window.addFrames(9998));
     await waitForFrame(9998);
+    assert.equal(await frame(9998).locator('[data-col="canId"]').textContent(), "0x120");
+    assert.equal(await frame(9998).locator('[data-col="format"]').textContent(), "CAN");
+    const columns = page.locator("#btn-trace-cols");
+    const columnSettings = page.getByRole("dialog", { name: "Trace columns" });
+    const countOption = columnSettings.getByRole("checkbox", { name: "Count", exact: true });
+    const comfortableOption = columnSettings.getByRole("checkbox", { name: "Comfortable rows" });
+    await page.locator("#btn-trace-collapse-all").press("Tab");
+    assert.equal(await columns.evaluate(button => button === document.activeElement), true);
+    await page.keyboard.press("Enter");
+    const columnOptions = columnSettings.getByRole("checkbox");
+    assert.equal(await columnOptions.first().evaluate(input => input === document.activeElement), true);
+    for (let index = 2, count = await columnOptions.count(); index < count; index++) await page.keyboard.press("Tab");
+    assert.equal(await countOption.evaluate(input => input === document.activeElement), true);
+    await page.keyboard.press("Space");
+    assert.equal(await frame(9998).locator('[data-col="count"]').textContent(), "4999");
+    await page.keyboard.press("Space");
+    await page.keyboard.press("Tab");
+    assert.equal(await comfortableOption.evaluate(input => input === document.activeElement), true);
+    await page.keyboard.press("Escape");
+    assert.equal(await columns.evaluate(button => button === document.activeElement), true);
+    const disclosure = frame(9998).locator(".trace-disclosure");
+    await page.locator("#trace-table .trace-filter-button").last().press("Tab");
+    assert.equal(await disclosure.evaluate(button => button === document.activeElement), true);
+    await page.keyboard.press("Enter");
+    assert.equal(await disclosure.getAttribute("aria-expanded"), "true");
+    const chart = page.getByRole("button", { name: "Plot Speed inline" });
+    await page.keyboard.press("Tab");
+    assert.equal(await chart.evaluate(button => button === document.activeElement), true);
+    await page.keyboard.press("Space");
+    assert.equal(await chart.getAttribute("aria-pressed"), "true");
+    await chart.click();
+    assert.equal(await chart.getAttribute("aria-pressed"), "false");
+    await disclosure.click();
+    assert.equal(await disclosure.getAttribute("aria-expanded"), "false");
     const retainedFrame = await frame(9998).innerText();
     await page.getByRole("switch", { name: "Disable vcan0", exact: true }).click();
     await page.waitForFunction(() => document.querySelector(".btn-toggle-ch").getAttribute("aria-disabled") === "false");
@@ -189,6 +241,8 @@ try {
     assert.equal(await page.locator(".app-tooltip").isVisible(), true);
     await run.click();
     await page.locator("#btn-trace-all").click();
+    assert.equal(await page.locator("#capture-status").textContent(), "Stopped");
+    assert.equal(await page.locator("#input-trace-max").isVisible(), true);
     await waitForFrame(10000);
     const initialMount = await frames.count();
     assert.ok(initialMount < 100, `mounted ${initialMount} rows for a 10,000-frame capture`);
@@ -865,6 +919,7 @@ try {
         "returning directly to the same cell from outside detached Trace restores its tooltip");
     await trace.locator('#trace-table th[data-col="canId"] .trace-filter-button').click();
     await trace.getByRole("button", { name: "None", exact: true }).click();
+    await trace.keyboard.press("Escape");
     await trace.getByText("All frames are hidden by filters").waitFor();
     const detachedEnableAll = trace.getByRole("button", { name: "Enable all", exact: true });
     const detachedDisableAll = trace.getByRole("button", { name: "Disable all", exact: true });
@@ -958,6 +1013,8 @@ try {
     assert.deepEqual(await page.getByRole("tab").allTextContents(), ["Trace", "Diagnostics", "Plot", "Transmit"],
         "multiple detached tabs return to their original positions when closed in opening order");
 
+    await page.getByRole("tab", { name: "Trace", exact: true }).click();
+    await page.locator("#btn-trace-all").click();
     await page.getByRole("tab", { name: "Trace", exact: true }).press("Shift+F10");
     const keyboardOpened = page.waitForEvent("popup");
     await detachItem.press("Enter");
@@ -1121,7 +1178,7 @@ try {
     await page.evaluate(() => { window.holdMatchingHistory = true; });
     await page.locator('th[data-col="canId"] .trace-filter-button').click();
     await page.getByRole("button", { name: "None", exact: true }).click();
-    await page.getByRole("checkbox", { name: "120h", exact: true }).check();
+    await page.getByRole("checkbox", { name: "0x120", exact: true }).check();
     await page.keyboard.press("Escape");
     await page.waitForFunction(() => window.releaseMatchingHistory !== undefined);
     await page.getByText("Searching retained frames", { exact: true }).waitFor();
@@ -1157,10 +1214,10 @@ try {
     });
     await idHeader.locator("button").click();
     await page.getByRole("button", { name: "None", exact: true }).click();
-    await page.getByRole("checkbox", { name: "7E5h", exact: true }).check();
-    await page.getByRole("checkbox", { name: "7EDh", exact: true }).check();
+    await page.getByRole("checkbox", { name: "0x7E5", exact: true }).check();
+    await page.getByRole("checkbox", { name: "0x7ED", exact: true }).check();
     await page.keyboard.press("Escape");
-    const multiIdLabel = filterChip.getByRole("button", { name: "CAN ID: 7E5h, 7EDh", exact: true });
+    const multiIdLabel = filterChip.getByRole("button", { name: "CAN ID: 0x7E5, 0x7ED", exact: true });
     const multiIdLayout = await multiIdLabel.evaluate(async label => {
         await document.fonts.ready;
         const chip = label.parentElement;
@@ -1183,7 +1240,7 @@ try {
         }
     });
     assert.deepEqual(multiIdLayout, { fullLabel: true, narrowLineCount: 1, clipsLabel: true, removeFits: true });
-    assert.match(await multiIdLabel.getAttribute("title"), /CAN ID: 7E5h, 7EDh/);
+    assert.match(await multiIdLabel.getAttribute("title"), /CAN ID: 0x7E5, 0x7ED/);
 
     // The RX thread delivers the reply before the TX thread reports its earlier send.
     await page.locator("#btn-clear-trace").click();
@@ -1274,6 +1331,160 @@ try {
     assert.equal(await cycleCell(live).innerText(), "1.20");
     await page.keyboard.press("Escape");
     await page.waitForFunction(() => JSON.parse(sessionStorage.getItem("/mock/preferences.json"))?.traceCycleDecimals === 2);
+
+    await page.locator("#btn-trace-latest").click();
+    await clearTrace.click();
+    await columns.click();
+    await countOption.check();
+    await columns.click();
+    const baseline = await page.evaluate(() => window.addFrames(1, { id: 288, value: 1 }));
+    await waitForFrame(baseline);
+    const latestRow = page.locator('#trace-tbody tr[data-canid="288"]');
+    const countCell = latestRow.locator('[data-col="count"]');
+    assert.equal(await countCell.textContent(), "1");
+    const highlighted = await page.evaluate(() => {
+        window.addFrames(2, { id: 288, value: 2 });
+        const bytes = document.querySelectorAll('#trace-tbody tr[data-canid="288"] .td-data span');
+        return Array.from(bytes, b => b.getAnimations().length);
+    });
+    assert.deepEqual(highlighted, [1, 0, 0, 0, 0, 0, 0, 0]);
+    const normalText = await latestRow.locator(".td-data").evaluate(cell =>
+        getComputedStyle(cell.firstElementChild).color === getComputedStyle(cell).color);
+    assert.equal(normalText, true, "byte highlights preserve the normal text color");
+    await page.locator("#btn-pause-view").click();
+    assert.equal(await page.locator("#pause-status").isVisible(), true);
+    assert.equal(await page.locator("#capture-status").textContent(), "Capturing");
+    await page.evaluate(() => window.addFrames(10, { id: 288, value: 3 }));
+    assert.equal(await countCell.textContent(), "3");
+    await page.locator("#btn-pause-view").click();
+    assert.equal(await countCell.textContent(), "13");
+    await page.evaluate(() => window.addFrames(1, { id: 0x132 }));
+    const latestDisclosure = latestRow.locator(".trace-disclosure");
+    await latestDisclosure.focus();
+    await page.locator('th[data-col="count"]').evaluate(header => header.click());
+    assert.equal(await frames.first().getAttribute("data-canid"), "306");
+    assert.equal(await latestDisclosure.evaluate(button => button === document.activeElement), true,
+        "sorting by Count keeps keyboard focus on the same Trace control");
+    await page.setViewportSize({ width: 1600, height: 900 });
+    await settle();
+    await page.locator('th[data-col="channel"] .trace-filter-button').press("Tab");
+    assert.equal(await idHeader.locator("button").evaluate(button => button === document.activeElement), true);
+    await page.keyboard.press("Enter");
+    const maskInput = page.getByLabel("Mask (hex)", { exact: true });
+    const idInput = page.getByLabel("CAN ID (hex)", { exact: true });
+    const maskToggle = page.getByRole("checkbox", { name: "Use CAN ID and mask" });
+    const idFilter = page.getByRole("dialog", { name: "CAN ID filter" });
+    const exactId = idFilter.getByRole("checkbox", { name: "0x120", exact: true });
+    for (let i = 0; i < 5; i++) await page.keyboard.press("Tab");
+    assert.equal(await exactId.evaluate(input => input === document.activeElement), true,
+        "Tab reaches the exact-ID checklist after the mask controls");
+    await page.keyboard.press("Space");
+    assert.equal(await latestRow.isVisible(), false);
+    await page.keyboard.press("Space");
+    assert.equal(await latestRow.isVisible(), true);
+    assert.equal(await maskToggle.isChecked(), false);
+    assert.equal(await page.getByRole("button", { name: /^(Apply|Clear) mask$/ }).count(), 0);
+    await idInput.fill("120");
+    await page.keyboard.press("Escape");
+    await idHeader.locator("button").click();
+    assert.equal(await idInput.inputValue(), "120", "a draft ID survives closing the menu before enabling it");
+    await maskToggle.check();
+    assert.equal(await page.locator('tr[data-canid="306"]').isVisible(), false);
+    await maskToggle.uncheck();
+    assert.equal(await page.locator('tr[data-canid="306"]').isVisible(), true);
+    await page.keyboard.press("Escape");
+    await idHeader.locator("button").click();
+    assert.equal(await idInput.inputValue(), "120");
+    assert.equal(await maskToggle.isChecked(), false);
+    await idInput.fill("0x12F");
+    await maskInput.fill("20000000");
+    await maskInput.press("Enter");
+    assert.equal(await maskInput.evaluate(input => input.validity.valid), false);
+    assert.equal(await maskToggle.isChecked(), false);
+    await maskInput.fill("7F0");
+    await maskToggle.check();
+    await idInput.fill("0x130");
+    assert.equal(await latestRow.isVisible(), false);
+    await idInput.fill("0x12F");
+    await page.keyboard.press("Escape");
+    await idHeader.locator("button").click();
+    assert.equal(await maskToggle.isChecked(), true);
+    await page.keyboard.press("Escape");
+    assert.equal(await page.locator('tr[data-canid="306"]').isVisible(), false);
+    assert.equal(await latestRow.isVisible(), true);
+    await page.locator("#btn-trace-all").click();
+    await waitForFrame(baseline);
+    assert.equal(await frames.count(), 13);
+    assert.equal(await page.locator('th[data-col="count"]').count(), 0);
+    await page.getByRole("button", { name: "Clear filters", exact: true }).click();
+    await page.locator('tr[data-canid="306"]').waitFor();
+    await columns.click();
+    await page.getByRole("checkbox", { name: "Comfortable rows" }).check();
+    assert.equal(await frames.first().evaluate(row => row.offsetHeight), 32);
+    await columns.click();
+    await page.locator("#btn-trace-latest").click();
+    await page.evaluate(() => window.addFrames(1, { id: 288 }));
+    assert.equal(await countCell.textContent(), "14", "history reloads do not count twice");
+    await columns.click();
+    const highlightOption = page.getByRole("checkbox", { name: "Highlight changed bytes" });
+    assert.equal(await highlightOption.count(), 0);
+    await columns.click();
+    await page.locator('th[data-col="data"] .trace-filter-button').click();
+    assert.equal(await highlightOption.isChecked(), true);
+    await highlightOption.uncheck();
+    await page.keyboard.press("Escape");
+    await page.evaluate(() => window.addFrames(1, { id: 288 }));
+    assert.equal(await latestRow.locator(".td-data span").count(), 0);
+    await page.waitForFunction(() => {
+        const saved = JSON.parse(sessionStorage.getItem("/mock/last-session.canvaz"));
+        return saved?.trace_columns.order.includes("count") && !saved.trace_columns.hidden.includes("count")
+            && JSON.parse(sessionStorage.getItem("/mock/preferences.json"))?.highlightTraceChanges === false;
+    });
+    await page.reload();
+    await run.getByText("Stop", { exact: true }).waitFor();
+    await page.evaluate(() => window.addFrames(2, { id: 288 }));
+    assert.equal(await countCell.textContent(), "2", "Count visibility persists, capture totals reset");
+    assert.equal(await latestRow.locator(".td-data span").count(), 0);
+    assert.equal(await latestRow.evaluate(row => row.offsetHeight), 32);
+    await page.locator('th[data-col="data"] .trace-filter-button').click();
+    await highlightOption.check();
+    await page.keyboard.press("Escape");
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    const animations = await page.evaluate(() => {
+        window.addFrames(1, { id: 288, value: 42 });
+        return document.querySelector('#trace-tbody tr[data-canid="288"] .td-data').getAnimations({ subtree: true }).length;
+    });
+    assert.equal(animations, 0, "byte highlighting respects the system reduced-motion setting");
+
+    const captureControls = "#btn-app-run, #btn-pause-view, #btn-add-channel, #btn-reload-backends, #btn-remove-channel, .btn-edit-ch, .btn-toggle-ch";
+    const controlStyles = () => page.locator(captureControls).evaluateAll(controls => controls.map(button => {
+        const style = getComputedStyle(button);
+        return [style.opacity, style.cursor, style.color, style.backgroundColor, style.borderColor];
+    }));
+    await page.locator("#btn-pause-view").click();
+    await page.mouse.move(0, 0);
+    const liveControlStyles = await controlStyles();
+    assert.equal(await page.locator("#capture-status").textContent(), "Capturing");
+    assert.equal(await page.locator("#pause-status").textContent(), "View paused");
+    assert.equal(await page.locator("#pause-status").isVisible(), true);
+    await page.goto(`http://127.0.0.1:${server.address().port}/?demo`);
+    await page.waitForFunction(() => window.demoReady, null, { timeout: 5000 }).catch(error => {
+        assert.deepEqual(errors, [], "the demo scene should initialize");
+        throw error;
+    });
+    assert.equal(await page.locator("#capture-status").textContent(), "Capturing");
+    assert.equal(await page.locator("#pause-status").textContent(), "View paused");
+    assert.equal(await page.locator("#pause-status").isVisible(), true);
+    await page.locator(".ch-name").click();
+    await page.locator(".btn-toggle-ch").evaluate(button => button.click());
+    assert.equal(await page.locator(".btn-toggle-ch").getAttribute("aria-checked"), "true",
+        "reselecting the demo channel keeps the fixed capture intact");
+    await page.locator(captureControls).evaluateAll(controls => controls.forEach(button => button.click()));
+    assert.equal(await page.locator("#dialog-confirm").isVisible(), false);
+    assert.equal(await page.locator("#capture-status").textContent(), "Capturing");
+    assert.equal(await page.locator("#pause-status").isVisible(), true);
+    await page.mouse.move(0, 0);
+    assert.deepEqual(await controlStyles(), liveControlStyles);
 
     assert.deepEqual(errors, []);
     console.log("Quick Send, drag feedback, split resizing, context-menu detach, detached view state, and layout reset passed.");

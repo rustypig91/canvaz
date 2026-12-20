@@ -66,3 +66,10 @@ lto = true
 opt-level = 3
 panic = "abort"
 strip = true
+
+[profile.demo]
+inherits = "release"
+codegen-units = 16
+lto = false
+opt-level = 0
+incremental = true

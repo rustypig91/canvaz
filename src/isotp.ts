@@ -207,7 +207,7 @@ export function setupIsoTp(
             if (!channel.enabled) return "Channel disabled.";
             if (!captureRunning() || !channel.open) return "Start capture on the selected channel.";
             if (channel.listenOnly) return "This channel is listen-only.";
-            if (settings.format === "fd" && !channel.fd) return "Choose a CAN FD channel or select Classical CAN.";
+            if (settings.format === "fd" && !channel.fd) return "Choose a CAN FD channel or select CAN.";
             return "";
         }
 

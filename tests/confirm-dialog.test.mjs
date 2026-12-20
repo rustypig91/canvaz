@@ -22,7 +22,7 @@ function harness() {
     let dialogOpenCalls = 0;
     const context = vm.createContext({
         document, appRunning: true, projectDirty: true, projectRevision: 7,
-        projectPath: "original.canvaz", restoringProject: false,
+        projectPath: "original.canvaz", restoringProject: false, demoMode: false,
         startingCapture: null, stoppingCapture: null,
         stopApp: async () => { context.appRunning = false; },
         dialogOpen: async () => { dialogOpenCalls++; return "another.canvaz"; },

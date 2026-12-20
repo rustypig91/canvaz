@@ -50,7 +50,7 @@ impl SocketCanSocket {
         match (self, frame) {
             (Self::Classical(socket), CanAnyFrame::Normal(frame)) => socket.write_frame(frame),
             (Self::Fd(socket), frame) => socket.write_frame(frame),
-            _ => Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "SocketCAN channel requires Classical CAN data frames")),
+            _ => Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "SocketCAN channel requires CAN data frames")),
         }
     }
 }

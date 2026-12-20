@@ -162,11 +162,11 @@ jobs:
       # Never bundle or distribute the demo binary.
       - name: Build screenshot demo (ubuntu only)
         if: matrix.platform == 'ubuntu-22.04'
-        run: npm run tauri -- build --no-bundle --features demo
+        run: npm run build:demo
 
       - name: Capture screenshot (ubuntu only)
         if: matrix.platform == 'ubuntu-22.04'
-        run: bash scripts/capture-screenshot.sh src-tauri/target/release/canvaz screenshot/canvaz-screenshot.png
+        run: bash scripts/capture-screenshot.sh src-tauri/target/demo/canvaz screenshot/canvaz-screenshot.png
 
       - name: Stage screenshot (ubuntu only)
         if: matrix.platform == 'ubuntu-22.04'

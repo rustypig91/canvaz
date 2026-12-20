@@ -24,7 +24,9 @@ function button() {
 function harness() {
     const buttons = new Map([["btn-pause-view", button()], ["btn-trace-latest", button()], ["btn-trace-all", button()]]);
     const listeners = new Map();
+    for (const id of ["capture-status", "pause-status", "trace-row-limit"]) buttons.set(id, button());
     const context = vm.createContext({
+        demoMode: false, traceSortCol: null,
         document: { getElementById: id => Object.assign(buttons.get(id) ?? {}, {
             addEventListener: (event, listener) => listeners.set(`${id}:${event}`, listener),
         }) },
@@ -48,15 +50,34 @@ test("pause control names the view and explains background capture", () => {
     context.viewPaused = true;
     context.updatePauseViewBtn();
     assert.equal(buttons.get("btn-pause-view").textContent, "Resume view");
+    assert.equal(buttons.get("capture-status").textContent, "Capturing");
+    assert.equal(buttons.get("pause-status").hidden, false);
     assert.match(buttons.get("btn-pause-view").title, /have continued/);
+    context.viewPaused = context.appRunning = false;
+    context.updatePauseViewBtn();
+    assert.equal(buttons.get("capture-status").textContent, "Stopped");
+    assert.equal(buttons.get("pause-status").hidden, true);
+});
+
+test("the screenshot demo shows a live capture with the view paused", () => {
+    const { context, buttons } = harness();
+    context.demoMode = true;
+    context.viewPaused = true;
+    context.updatePauseViewBtn();
+    assert.equal(buttons.get("capture-status").textContent, "Capturing");
+    assert.equal(buttons.get("capture-status").classList.contains("live"), true);
+    assert.equal(buttons.get("pause-status").hidden, false);
+    assert.equal(buttons.get("btn-pause-view").textContent, "Resume view");
 });
 
 test("trace mode choices expose matching active and pressed states", () => {
     const { context, buttons } = harness();
     context.updateTraceModeControls();
+    assert.equal(buttons.get("trace-row-limit").hidden, true);
     assert.equal(buttons.get("btn-trace-latest").attributes.get("aria-pressed"), "true");
     assert.equal(buttons.get("btn-trace-all").attributes.get("aria-pressed"), "false");
     context.setTraceMode("append");
+    assert.equal(buttons.get("trace-row-limit").hidden, false);
     assert.equal(context.clears, 1);
     assert.equal(buttons.get("btn-trace-latest").attributes.get("aria-pressed"), "false");
     assert.equal(buttons.get("btn-trace-all").attributes.get("aria-pressed"), "true");
