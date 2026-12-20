@@ -1373,6 +1373,15 @@ try {
     const maskInput = page.getByLabel("Mask (hex)", { exact: true });
     const idInput = page.getByLabel("CAN ID (hex)", { exact: true });
     const maskToggle = page.getByRole("checkbox", { name: "Use CAN ID and mask" });
+    const idFilter = page.getByRole("dialog", { name: "CAN ID filter" });
+    const exactId = idFilter.getByRole("checkbox", { name: "0x120", exact: true });
+    for (let i = 0; i < 5; i++) await page.keyboard.press("Tab");
+    assert.equal(await exactId.evaluate(input => input === document.activeElement), true,
+        "Tab reaches the exact-ID checklist after the mask controls");
+    await page.keyboard.press("Space");
+    assert.equal(await latestRow.isVisible(), false);
+    await page.keyboard.press("Space");
+    assert.equal(await latestRow.isVisible(), true);
     assert.equal(await maskToggle.isChecked(), false);
     assert.equal(await page.getByRole("button", { name: /^(Apply|Clear) mask$/ }).count(), 0);
     await idInput.fill("120");

@@ -3082,7 +3082,7 @@ function setupViewInteractions(doc: Document) {
     doc.addEventListener("keydown", (e) => { if (e.key === "Escape" && ctxMenu) { ctxMenu.remove(); ctxMenu = null; } });
     const textFields = "textarea, input:not([type]), input:is([type=text], [type=search], [type=number], [type=password], [type=email], [type=tel], [type=url])";
     const tabStops = `${textFields}, .sim-group, #j1939-footer-action, .range-filter-menu select,
-        .can-id-mask input, .data-filter-menu input[type=checkbox], .trace-disclosure, .trace-chart,
+        .filter-menu :is(input, button), .data-filter-menu input[type=checkbox], .trace-disclosure, .trace-chart,
         #btn-trace-cols, .columns-menu :is(input, button), .trace-filter-button,
         #btn-enable-trace-filters, #btn-disable-trace-filters, #btn-clear-filters, .trace-filter-chip > button, #trace-empty-action`;
     const nonTextStops = `:is(a[href], area[href], button, select, summary, input, iframe, audio[controls], video[controls], [contenteditable]:not([contenteditable=false]), [tabindex]):not(:is(${tabStops}))`;
