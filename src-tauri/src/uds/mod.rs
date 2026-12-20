@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::can_communication::{CanFrame, DiagnosticTx, FrameBoundary, FrameFormat, LiveChannel};
+use crate::can_communication::{CanFrame, DiagnosticTx, FrameBoundary, FrameFormat, FrameMetadata, LiveChannel};
 
 use crate::isotp::{Dispatch, Endpoint};
 use active::{ResultView, Status, Transaction};
@@ -109,16 +109,22 @@ struct Stamp {
 struct Input<'a> {
     channel: u32,
     endpoint: Endpoint,
-    format: FrameFormat,
+    metadata: FrameMetadata,
     stamp: Stamp,
     data: &'a [u8],
 }
 
 struct DeferredFrame {
     endpoint: Endpoint,
-    format: FrameFormat,
+    metadata: FrameMetadata,
     stamp: Stamp,
     data: Vec<u8>,
+}
+
+pub(crate) struct CompletedTransfer {
+    pub channel: u32,
+    pub frame: CanFrame,
+    pub local: bool,
 }
 
 struct Deferred {
@@ -167,6 +173,21 @@ pub(crate) struct Uds {
 }
 
 impl Uds {
+    pub fn take_completed(&mut self) -> Vec<CompletedTransfer> {
+        std::mem::take(&mut self.monitor.completed)
+    }
+
+    pub fn trace_standalone(&mut self, channel: u32, raw: &CanFrame, boundary: FrameBoundary, payload: &[u8]) {
+        let endpoint = Endpoint { id: raw.can_id, extended: raw.is_extended };
+        if self.is_current(channel, boundary.instance) && self.monitor.observes(channel, raw.metadata.format, endpoint) {
+            self.monitor.completed.push(CompletedTransfer {
+                channel,
+                frame: CanFrame { data: payload.to_vec(), ..raw.clone() },
+                local: true,
+            });
+        }
+    }
+
     pub fn set_dispatch_wake(&mut self, wake: SyncSender<()>) {
         self.dispatch_wake = Some(wake);
     }
@@ -391,7 +412,7 @@ impl Uds {
                 id: raw.can_id,
                 extended: raw.is_extended,
             },
-            format: raw.metadata.format,
+            metadata: raw.metadata,
             stamp: Stamp {
                 at: boundary.at,
                 timestamp_ms,
@@ -406,7 +427,7 @@ impl Uds {
         } else {
             self.transactions
                 .get(&channel)
-                .filter(|tx| tx.config.response == frame.endpoint && tx.config.format == frame.format)
+                .filter(|tx| tx.config.response == frame.endpoint && tx.config.format == frame.metadata.format)
                 .map(|tx| tx.view.id)
         };
         let in_driver = diagnostic.and_then(|id| {
@@ -432,7 +453,7 @@ impl Uds {
             if buffer.frames.len() < 600 {
                 buffer.frames.push(DeferredFrame {
                     endpoint: frame.endpoint,
-                    format: frame.format,
+                    metadata: frame.metadata,
                     stamp: frame.stamp,
                     data: frame.data.to_vec(),
                 });
@@ -446,7 +467,7 @@ impl Uds {
                     .deferred
                     .get(&channel)
                     .and_then(|buffer| buffer.frames.first())
-                    .is_some_and(|first| first.endpoint == frame.endpoint && first.format == frame.format)
+                    .is_some_and(|first| first.endpoint == frame.endpoint && first.metadata.format == frame.metadata.format)
             {
                 self.flush_deferred(channel);
             }
@@ -483,7 +504,7 @@ impl Uds {
                     &Input {
                         channel,
                         endpoint: frame.endpoint,
-                        format: frame.format,
+                        metadata: frame.metadata,
                         stamp: frame.stamp,
                         data: &frame.data,
                     },

@@ -463,7 +463,8 @@ try {
     await focusControl('th[data-col="format"] .trace-filter-button');
     await page.keyboard.press("Enter");
     await page.waitForSelector('.ctx-menu[aria-label="Format filter"]');
-    assert.equal(await page.locator('.ctx-menu input[type="checkbox"]').count(), 7);
+    assert.equal(await page.locator('.ctx-menu input[type="checkbox"]').count(), 8);
+    assert.equal(await page.getByRole("checkbox", { name: "ISO-TP", exact: true }).isChecked(), true);
     await page.getByRole("button", { name: "None", exact: true }).focus();
     await page.keyboard.press("Enter");
     const formatChip = page.locator('[data-criterion="format"]');

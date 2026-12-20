@@ -15,9 +15,10 @@ function harness(names, globals = {}) {
     if (names.some(name => ["applyTraceEntries", "updateTraceRowEl", "resumeFromPause"].includes(name))) names.push("updateTraceCount");
     if (names.includes("renderDbcTree")) names.push("fmtId");
     if (names.includes("traceFormatLabel")) names.push("traceFormatKey", "traceFormatName");
+    if (names.includes("updateTraceDataCell")) names.push("traceIsoTpPreview");
     if (names.includes("finishStoppingCapture") && !names.includes("plotWindowEnd")) names.push("plotWindowEnd");
     const constants = source.statements.filter(n => ts.isVariableStatement(n)
-        && n.declarationList.declarations.some(d => d.name.getText(source) === "FD_LENGTHS"));
+        && n.declarationList.declarations.some(d => ["FD_LENGTHS", "MAX_HIGHLIGHT_BYTES"].includes(d.name.getText(source))));
     const functions = source.statements.filter(n => ts.isFunctionDeclaration(n) && names.includes(n.name?.text));
     assert.equal(functions.length, names.length);
     const code = ts.transpileModule([...constants, ...functions].map(n => n.getText(source)).join("\n").replaceAll("import.meta.env.DEV", "false"), {
@@ -659,7 +660,8 @@ test("Trace can sort by format while the Format column is hidden", () => {
     const ctx = harness(["traceRowSortKey", "traceFormatLabel", "compareSortKeys"]);
     const rows = [
         { format: "fd", brs: "1", dir: "tx" },
-        { format: "classical", reassembled: "1", dir: "rx" },
+        { format: "classical", reassembled: "j1939", dir: "rx" },
+        { format: "fd", reassembled: "isotp", dir: "rx" },
         { format: "fd", esi: "1", dir: "rx" },
         { format: "classical", dir: "err" },
         { format: "fd", dir: "rx" },
@@ -667,7 +669,7 @@ test("Trace can sort by format while the Format column is hidden", () => {
     ].map(dataset => ({ dataset, querySelector: () => null }));
     const keys = rows.map(row => ctx.traceRowSortKey(row, "format"));
     assert.deepEqual(keys.sort(ctx.compareSortKeys), [
-        "CAN", "CAN FD", "CAN FD · BRS", "CAN FD · ESI", "Error", "J1939 TP",
+        "CAN", "CAN FD", "CAN FD · BRS", "CAN FD · ESI", "Error", "ISO-TP", "J1939 TP",
     ]);
 });
 

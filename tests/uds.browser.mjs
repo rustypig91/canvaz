@@ -328,15 +328,26 @@ try {
             frame(20, []),
             frame(21, [0x40]),
             frame(22, [0x21, 4], { direction: "err", error: "Bus error" }),
-            frame(23, [0x21, 4], { reassembled: true }),
+            frame(23, [0x62, 0xf1, 0x90, 1, 2, 3, 4, 5, 6], { reassembled: "isotp" }),
         ];
-        window.testUds.emit("can-frame-batch", frames.slice(0, 4));
+        window.testUds.emit("can-frame-batch", [...frames.slice(0, 4), frames.at(-1)]);
     });
     assert.equal(await typeCell(15).isVisible(), false, "Latest per ID reapplies the type filter on overwrite");
     await typeChip.click();
     assert.equal(await typeCell(15).isVisible(), true);
     assert.equal(await typeCell(15).innerText(), "Consecutive frame");
     assert.equal(await typeCell(14).innerText(), "Flow control");
+    const isoTpRow = page.locator('#trace-tbody tr[data-reassembled="isotp"]');
+    const checkIsoTpRow = async () => {
+        assert.equal(await isoTpRow.count(), 1);
+        assert.equal(await isoTpRow.locator(".tp-badge").innerText(), "0x7E8");
+        assert.equal(await isoTpRow.locator('[data-col="format"]').innerText(), "ISO-TP");
+        assert.equal(await isoTpRow.locator('[data-col="format"]').getAttribute("title"), "ISO-TP over CAN");
+        assert.equal(await isoTpRow.locator('[data-col="dlc"]').innerText(), "9");
+        assert.equal(await isoTpRow.locator('[data-col="data"]').innerText(), "62 F1 90 01 02 03 04 05 06");
+        assert.equal(await isoTpRow.locator('[data-col="udsType"]').innerText(), "—");
+    };
+    await checkIsoTpRow();
     await page.locator('[data-criterion="udsType"] .trace-filter-chip-remove').click();
     await typeCell(15).hover();
     assert.equal(await frameTip.isVisible(), true, "Trace shows frame details immediately");
@@ -350,8 +361,22 @@ try {
     assert.match(await frameTip.innerText(), /BS .* = 4\nSTmin .* = 300 µs/);
     await overwrite(18, [0x40]);
     assert.equal(await frameTip.isVisible(), false);
+    const emitLongTransfer = (sequence, size) => page.evaluate(({ sequence, size }) => {
+        const data = Array(size).fill(0xa5);
+        window.testUds.emit("can-frame-batch", [{ ...window.testUds.frames.at(-1), sequence, data, dlc: size }]);
+    }, { sequence, size });
+    await emitLongTransfer(24, 65536);
+    const longData = isoTpRow.locator('[data-col="data"]');
+    await longData.hover();
+    const dataTip = page.locator(".app-tooltip");
+    assert.ok((await dataTip.innerText()).length < 800, "Hovering over a 64 KiB payload keeps the preview bounded");
+    assert.match(await dataTip.innerText(), /65536 bytes total/);
+    assert.equal((await longData.textContent()).length, 65536 * 3 - 1, "The row retains the full payload");
+    await emitLongTransfer(25, 32768);
+    assert.match(await dataTip.innerText(), /32768 bytes total/, "The preview follows live updates");
     await page.locator("#btn-trace-all").click();
     await typeCell(12).waitFor();
+    await checkIsoTpRow();
     for (const [i, label] of ["Single frame", "First frame", "Flow control", "Consecutive frame"].entries()) {
         assert.equal(await typeCell(12 + i).innerText(), label);
     }

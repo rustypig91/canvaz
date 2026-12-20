@@ -93,7 +93,7 @@ impl ManagerShared {
                         let index = frames.binary_search_by_key(&sequence, |frame| frame.sequence).ok()?;
                         frames.get(index)
                     })?;
-                (!frame.reassembled).then(|| frame.into())
+                (frame.reassembled.is_none()).then(|| frame.into())
             })
             .collect())
     }
@@ -147,6 +147,95 @@ mod tests {
 
     fn snapshot(shared: &Arc<Mutex<ManagerShared>>) -> Value {
         serde_json::to_value(shared.lock().unwrap().uds.snapshot()).unwrap()
+    }
+
+    #[test]
+    fn trace_adds_one_row_per_completed_uds_transfer_and_preserves_wire_frames() {
+        let shared = capture("mock", "can0", 0);
+        let rx = make_frame_callback("mock".into(), shared.clone(), "rx");
+        let live = LiveChannel::new(settings());
+        channel_opened("mock".into(), shared.clone())(0, live.clone());
+        let send = |id, data: &[u8]| rx(0, CanFrame {
+            can_id: id, is_extended: false, data: data.to_vec(), metadata: Default::default(),
+            timestamp_ms: Some(100), error: None,
+        }, FrameBoundary { instance: live.instance, at: Instant::now(), diagnostic: None, send_started: None });
+        let first = &[0x10, 9, 0x62, 0xf1, 0x90, 1, 2, 3];
+        let last = &[0x21, 4, 5, 6, 0xcc, 0xcc];
+        send(0x7e8, first);
+        send(0x7e8, last);
+        {
+            let mut state = shared.lock().unwrap();
+            assert_eq!(state.pending_events.len(), 2);
+            enable(&mut state, "classical", 0x7e0, 0x7e8, false);
+            enable(&mut state, "classical", 0x7e1, 0x7e8, false);
+        }
+        send(0x7e0, &[3, 0x22, 0xf1, 0x90]);
+        send(0x7e8, first);
+        send(0x7e0, &[0x30, 0, 0]);
+        send(0x7e8, last);
+        let mut state = shared.lock().unwrap();
+        let rows = state.get_frames(Some(1), 100);
+        assert_eq!(rows.len(), 7);
+        assert_eq!(rows[5].data, last);
+        assert_eq!(rows[6].data, [0x62, 0xf1, 0x90, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(rows[6].sequence, 7);
+        assert_eq!(rows[6].can_id, 0x7e8);
+        assert_eq!(rows[6].cycle_time_ms, None);
+        assert_eq!(rows[6].dlc, 9);
+        assert_eq!(state.channels[&1].stats.rx_frames, 6);
+        assert_eq!(state.pending_events.len(), rows.len());
+        assert_eq!(serde_json::to_value(&state.pending_events[6]).unwrap()["reassembled"], "isotp");
+        assert_eq!(state.uds_trace_frames(1, vec![4, 5, 6, 7]).unwrap().len(), 3);
+        let mut csv = Vec::new();
+        super::super::recording::write_frame(&mut csv, "can0", &state.channels[&1].frames[6], 100).unwrap();
+        assert!(String::from_utf8(csv).unwrap().contains(",1,isotp,"));
+        state.uds.stop_capture();
+        assert_eq!(state.get_frames(Some(1), 100).len(), 7);
+    }
+
+    #[test]
+    fn maximum_fd_transfer_keeps_its_length_and_final_tx_timestamp_in_trace() {
+        use crate::can_communication::TxConfirmation;
+        use crate::isotp;
+        let shared = capture("mock", "can0", 0);
+        let live = LiveChannel::new(settings());
+        channel_opened("mock".into(), shared.clone())(0, live.clone());
+        let tx = make_capture_callback("mock".into(), shared.clone(), "tx");
+        let id = 0x18da10f1;
+        enable(&mut shared.lock().unwrap(), "fd", id, 0x18daf110, true);
+        let boundary = FrameBoundary { instance: live.instance, at: Instant::now(), diagnostic: None, send_started: None };
+        let frame = |data| CanFrame {
+            can_id: id, is_extended: true, data, metadata: FrameMetadata::fd(true, false),
+            timestamp_ms: Some(100), error: None,
+        };
+        let payload = vec![0x36; isotp::MAX_PAYLOAD];
+        let (first, consumed) = isotp::initial_frame(64, &payload);
+        tx(0, frame(first), boundary, None);
+        let mut transfer = isotp::RequestTransfer::new(consumed, 64);
+        transfer.resume(0, 0, boundary.at);
+        loop {
+            let mut data = transfer.consecutive(&payload);
+            isotp::pad_frame(FrameFormat::Fd, &mut data, None);
+            let raw = frame(data);
+            if transfer.complete(&payload) {
+                let (confirmation, confirm) = TxConfirmation::simulated(&raw);
+                tx(0, raw, boundary, Some(confirmation));
+                confirm(123_456);
+                break;
+            }
+            tx(0, raw, boundary, None);
+        }
+        let state = ManagerShared::published_snapshot(&shared, None).unwrap();
+        let rows = state.get_frames(Some(1), 2);
+        assert_eq!(rows[1].reassembled, Some(crate::can_manager::Transport::IsoTp));
+        assert_eq!(rows[1].direction, "tx");
+        assert_eq!(rows[1].data, payload);
+        assert_eq!(rows[1].dlc, 65_536);
+        assert_eq!(state.pending_events.last().unwrap().dlc, 65_536);
+        assert_eq!(rows[1].timestamp_ms, 123);
+        assert_eq!(rows[1].metadata.timestamp_sub_ms_us, Some(456));
+        assert_eq!(rows[1].metadata, rows[0].metadata);
+        assert!(rows[1].j1939.is_none());
     }
 
     #[test]
@@ -458,12 +547,14 @@ mod tests {
             let dispatch = || shared.lock().unwrap().advance_isotp(Instant::now());
             let status = |id| serde_json::to_value(shared.lock().unwrap().isotp.result(1, id)).unwrap()["status"].clone();
             let write = |frame: crate::isotp::Dispatch, confirmation| {
-                let at = Instant::now();
-                assert!(frame.ticket.begin(at));
+                let at = frame.live.begin_diagnostic(&frame.ticket).unwrap();
                 frame.ticket.complete(at, Ok(()));
+                // The dispatcher may see the successful write before Trace does.
+                assert!(dispatch().is_empty());
                 tx(0, frame.frame, FrameBoundary {
                     instance: frame.ticket.instance, at, diagnostic: Some(frame.ticket.transaction), send_started: Some(at),
                 }, confirmation);
+                frame.live.end_diagnostic();
             };
             let send = |frame| write(frame, None);
             let flow = |instance, can_id| rx(0, CanFrame {
@@ -506,6 +597,7 @@ mod tests {
                 shared.uds.stop_capture();
             }
             assert_eq!(status(cancelled), "cancelled");
+            assert!(shared.lock().unwrap().get_frames(Some(1), 10).iter().all(|row| row.reassembled.is_none()));
             assert!(shared.lock().unwrap().isotp.send(request(&payload)).is_err());
             {
                 let mut shared = shared.lock().unwrap();
@@ -521,6 +613,20 @@ mod tests {
             flow(reopened.instance, 0x7e8);
             send(dispatch().pop().unwrap());
             assert_eq!(status(resumed), "sent");
+            {
+                let state = shared.lock().unwrap();
+                let rows = state.get_frames(Some(1), 10);
+                let transfers = rows.iter().filter(|row| row.reassembled.is_some()).collect::<Vec<_>>();
+                assert_eq!(transfers.len(), 1);
+                let transfer = transfers[0];
+                assert_eq!(transfer.reassembled, Some(crate::can_manager::Transport::IsoTp));
+                assert_eq!(transfer.direction, "tx");
+                assert_eq!(transfer.can_id, 0x7e0);
+                assert_eq!(transfer.metadata.format, format);
+                assert_eq!(transfer.data, payload);
+                assert_eq!(rows[rows.len() - 2].data[0], 0x21);
+                assert_eq!(transfer.sequence, rows[rows.len() - 2].sequence + 1);
+            }
 
             let single = shared.lock().unwrap().isotp.send(request(&[0x22])).unwrap();
             assert_eq!(status(resumed), "sent");
@@ -528,6 +634,7 @@ mod tests {
             assert_eq!(frame.frame.data, [1, 0x22, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc]);
             send(frame);
             assert_eq!(status(single), "sent");
+            assert_eq!(shared.lock().unwrap().get_frames(Some(1), 10).iter().filter(|row| row.reassembled.is_some()).count(), 1);
             assert_eq!(snapshot(&shared)["history"], json!([]));
         }
     }
@@ -731,13 +838,14 @@ mod tests {
             .map(|sequence| sequence.as_u64().unwrap())
             .collect::<Vec<_>>();
         sources.sort_unstable();
-        assert_eq!(sources, [9, 10, 11]);
+        assert_eq!(sources, [10, 11, 12]);
         let mut state = shared.lock().unwrap();
         let raw_trace = state.get_frames(None, 100);
-        assert_eq!(raw_trace.len(), 11);
+        assert_eq!(raw_trace.len(), 13);
+        assert_eq!(raw_trace.iter().filter(|frame| frame.reassembled == Some(crate::can_manager::Transport::IsoTp)).count(), 2);
         assert_eq!(raw_trace.iter().filter(|frame| frame.direction == "tx").count(), 2);
         assert_eq!(state.uds_trace_frames(1, sources).unwrap().len(), 3);
-        assert_eq!(state.recorder.stop().frames, 11);
+        assert_eq!(state.recorder.stop().frames, 13);
         let csv = std::fs::read_to_string(record).unwrap();
         assert_eq!(csv.lines().filter(|row| row.contains(",7E0,tx,")).count(), 2);
         assert!(csv.contains(",7E0,tx,4,\"03 22 F1 90\""));

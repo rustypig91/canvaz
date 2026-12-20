@@ -125,18 +125,19 @@ test("data byte filters distinguish decimal and hexadecimal and reject partial v
     }
 });
 
-const formatLabels = ["CAN", "CAN FD", "CAN FD · BRS", "CAN FD · ESI", "CAN FD · BRS · ESI", "J1939 TP", "Error"];
+const formatLabels = ["CAN", "CAN FD", "CAN FD · BRS", "CAN FD · ESI", "CAN FD · BRS · ESI", "J1939 TP", "ISO-TP", "Error"];
 const formatFrames = [
     ["Classical CAN", { format: "classical" }],
     ["FD", { format: "fd" }],
     ["FD · BRS", { format: "fd", brs: true }],
     ["FD · ESI", { format: "fd", esi: true }],
     ["FD · BRS · ESI", { format: "fd", brs: true, esi: true }],
-    ["J1939 TP", { format: "classical", reassembled: true }],
+    ["J1939 TP", { format: "classical", reassembled: "j1939" }],
+    ["ISO-TP", { format: "fd", brs: true, reassembled: "isotp" }],
     ["Error", { format: "classical", direction: "err" }],
 ].map(([label, frame], sequence) => [label, {
     channelHandle: 1, canId: 123, data: [], direction: "rx", cycleTimeMs: null, dlc: 0,
-    messageName: null, j1939: null, brs: false, esi: false, reassembled: false, sequence, ...frame,
+    messageName: null, j1939: null, brs: false, esi: false, sequence, ...frame,
 }]);
 
 test("Format selections match the displayed labels, combine with other filters and clear individually", () => {
@@ -222,7 +223,7 @@ for (const mode of ["append", "overwrite"]) {
         const rows = entries.map(frame => ({ style: {}, dataset: {
             channelHandle: "1", canid: "123", bytes: "[]", dir: frame.direction, dlc: "0",
             format: frame.format, brs: frame.brs ? "1" : "0", esi: frame.esi ? "1" : "0",
-            reassembled: frame.reassembled ? "1" : "0",
+            reassembled: frame.reassembled,
         } }));
         const tbody = { rows: mode === "overwrite" ? rows : [], contains: () => false };
         Object.assign(h, {

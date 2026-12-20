@@ -261,6 +261,15 @@ A broadcast DM1 received after a request may be the ECU’s periodic update.
    Adapter and channel listen-only settings determine physical bus silence
    and ACK behavior.
 
+   In **Trace**, each completed multi-frame transfer for a configured UDS
+   target adds an **ISO-TP** row alongside its original CAN or CAN FD frames.
+   The highlighted CAN ID identifies the sender. **Bytes** gives the payload
+   length. **Data** and CSV include the full payload without transport headers
+   or padding. Hover over clipped data for a preview. **Latest per ID**
+   keeps the last completed message separate from the latest wire frame.
+   Use the **Format** filter to isolate or hide ISO-TP rows. Single frames
+   and incomplete transfers keep only their original rows.
+
    In **Trace → Columns**, enable **UDS frame type** to see Single frame,
    First frame, Consecutive frame, or Flow control. Hover over a type for
    message and header sizes, the sequence counter, or the receiver’s flow
@@ -270,7 +279,8 @@ A broadcast DM1 received after a request may be the ECU’s periodic update.
    **Show types for** defaults to **UDS targets only**, matching the configured
    channel, request or response ID, ID width, and link format. Choose **All frames**
    in this menu to interpret the first byte of any CAN data frame as an ISO-TP
-   header. Unrelated traffic can then receive a label. The project saves both
+   header. Unrelated traffic can then receive a label. This setting does
+   not enable reassembly for additional IDs. The project saves both
    settings. **Show in Trace** also uses the selected scope for UDS source frames.
 3. In **History**, expand an **Exchanges** row to inspect the request, pending
    responses and final reply. Unmatched messages and uncertain pairings appear
@@ -514,7 +524,7 @@ upload; releases without a digest can still be downloaded manually.
 
 ### Continuous CAN recording
 
-Choose **Data > Log to disk...** and select a CSV file to record all incoming and transmitted CAN frames across all channels, including error and reassembled J1939 rows. Recording starts with new frames and is independent of display filters, pausing the trace, and the RAM data-retention window. The CSV uses the same format as trace export.
+Choose **Data > Log to disk...** and select a CSV file to record all incoming and transmitted CAN frames across all channels, including error and reassembled J1939 and ISO-TP rows. Recording starts with new frames and is independent of display filters, pausing the trace, and the RAM data-retention window. The CSV uses the same format as trace export.
 
 While recording, a compact status indicator shows the written frame count and file size; click it or choose **Data > Stop logging to disk** to finish. Closing the app also drains and flushes the recording. Recording stays active across a UI reload and is off on the next app launch. Disk errors or a writer that cannot keep up stop recording and report an error in the message log; such a file may be incomplete.
 

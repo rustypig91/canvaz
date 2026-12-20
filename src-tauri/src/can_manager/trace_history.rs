@@ -2,7 +2,7 @@ use std::collections::{BinaryHeap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::{FrameFormat, FrameInfo, ManagerShared, StoredFrame};
+use super::{FrameFormat, FrameInfo, ManagerShared, StoredFrame, Transport};
 
 const SCAN_LIMIT: usize = 16_384;
 const PAGE_LIMIT: usize = 1_024;
@@ -50,7 +50,7 @@ impl UdsFrameFilter {
         let endpoint = (handle, frame.metadata.format, frame.can_id, frame.is_extended);
         let in_scope = self.endpoints.as_ref().is_none_or(|targets| targets.contains(&endpoint));
         let kind = match frame.data.first() {
-            Some(&pci) if in_scope && !frame.reassembled && frame.direction != "err" && pci < 0x40 => (pci >> 4) as i8,
+            Some(&pci) if in_scope && frame.reassembled.is_none() && frame.direction != "err" && pci < 0x40 => (pci >> 4) as i8,
             _ => -1,
         };
         self.types.contains(&kind)
@@ -117,8 +117,11 @@ impl TraceHistoryFilter {
 }
 
 fn trace_format(frame: &StoredFrame) -> &'static str {
-    if frame.reassembled {
-        "J1939 TP"
+    if let Some(transport) = frame.reassembled {
+        match transport {
+            Transport::J1939 => "J1939 TP",
+            Transport::IsoTp => "ISO-TP",
+        }
     } else if frame.direction == "err" {
         "Error"
     } else {
@@ -207,7 +210,7 @@ mod tests {
             direction: "rx",
             message_name: Some("Status".into()),
             j1939: None,
-            reassembled: false,
+            reassembled: None,
             error: None,
             dbc_msg_id: Some(can_id),
             dbc_revision: None,
@@ -272,9 +275,16 @@ mod tests {
         candidate.is_extended = false;
         candidate.metadata.format = FrameFormat::Classical;
         assert!(!targets.matches(1, &candidate));
-        candidate.reassembled = true;
+        candidate.reassembled = Some(Transport::J1939);
         assert!(unlabeled.matches(1, &candidate));
-        candidate.reassembled = false;
+        let isotp: TraceHistoryFilter = serde_json::from_value(json!({"formats": ["ISO-TP"]})).unwrap();
+        assert!(!isotp.matches(1, &candidate));
+        candidate.reassembled = Some(Transport::IsoTp);
+        assert!(isotp.matches(1, &candidate));
+        assert!(unlabeled.matches(1, &candidate));
+        assert!(!all.matches(1, &candidate));
+        candidate.reassembled = None;
+        assert!(!isotp.matches(1, &candidate));
         candidate.direction = "err";
         assert!(unlabeled.matches(1, &candidate));
         candidate.direction = "rx";

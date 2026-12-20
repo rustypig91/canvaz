@@ -466,6 +466,7 @@ fn stop_capture_protocols(state: State<'_, TauriState>) -> Result<(), String> {
     let mut capture = state.capture_state.lock().map_err(|error| error.to_string())?;
     capture.isotp.stop_capture();
     capture.uds.stop_capture();
+    capture.capture_deferred_isotp(std::time::Instant::now());
     capture.stop_j1939();
     Ok(())
 }

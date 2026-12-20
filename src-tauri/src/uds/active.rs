@@ -294,7 +294,7 @@ impl Transaction {
     }
 
     pub fn input(&mut self, input: &Input<'_>) {
-        if input.stamp.local || input.format != self.config.format || input.endpoint != self.config.response {
+        if input.stamp.local || input.metadata.format != self.config.format || input.endpoint != self.config.response {
             return;
         }
         let at = input.stamp.at;

@@ -60,6 +60,14 @@ impl Protocol {
     }
 }
 
+/// Synthetic rows retain their underlying CAN format as well as the transport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Transport {
+    J1939,
+    IsoTp,
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct CanFrameEvent {
     sequence: u64,
@@ -70,8 +78,8 @@ struct CanFrameEvent {
     is_extended: bool,
     #[serde(flatten)]
     metadata: FrameMetadata,
-    /// u16: reassembled J1939 transport messages carry up to 1785 data bytes.
-    dlc: u16,
+    /// An ISO-TP message can contain 65,536 bytes.
+    dlc: usize,
     data: Vec<u8>,
     timestamp_ms: u64,
     cycle_time_ms: Option<f64>,
@@ -82,10 +90,8 @@ struct CanFrameEvent {
     /// J1939 breakdown of the identifier; only set on J1939 channels.
     #[serde(skip_serializing_if = "Option::is_none")]
     j1939: Option<J1939Info>,
-    /// True if this row is a synthetic frame reassembled from a J1939 TP.CM /
-    /// TP.DT transfer rather than a frame that actually appeared on the bus.
-    #[serde(skip_serializing_if = "is_false")]
-    reassembled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reassembled: Option<Transport>,
     /// Bus error frame description; set only on error rows (direction "err").
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
@@ -98,10 +104,6 @@ struct CanFrameEvent {
     /// groups are NaN pairs, which serde_json serializes as null — the frontend
     /// skips those, keeping positions aligned with the DBC signal list.
     signals: Vec<f64>,
-}
-
-fn is_false(b: &bool) -> bool {
-    !b
 }
 
 /// Emitted as a "channel-error" webview event when a channel's RX loop dies
@@ -124,7 +126,7 @@ pub struct FrameInfo {
     pub is_extended: bool,
     #[serde(flatten)]
     pub metadata: FrameMetadata,
-    pub dlc: u16,
+    pub dlc: usize,
     pub data: Vec<u8>,
     pub timestamp_ms: u64,
     pub cycle_time_ms: Option<f64>,
@@ -135,10 +137,8 @@ pub struct FrameInfo {
     pub dbc_revision: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub j1939: Option<J1939Info>,
-    /// True if this row is a synthetic frame reassembled from a J1939 TP.CM /
-    /// TP.DT transfer rather than a frame that actually appeared on the bus.
-    #[serde(skip_serializing_if = "is_false")]
-    pub reassembled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reassembled: Option<Transport>,
     /// Bus error frame description; set only on error rows (direction "err").
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -221,9 +221,7 @@ struct StoredFrame {
     direction: &'static str,
     message_name: Option<String>,
     j1939: Option<J1939Info>,
-    /// True if this row is a synthetic frame reassembled from a J1939 TP.CM /
-    /// TP.DT transfer rather than a frame that actually appeared on the bus.
-    reassembled: bool,
+    reassembled: Option<Transport>,
     /// Bus error frame description; set only on error rows (direction "err").
     error: Option<String>,
     /// DBC message id this frame decoded against. On J1939 channels it can
@@ -246,7 +244,7 @@ impl StoredFrame {
             can_id: self.can_id,
             is_extended: self.is_extended,
             metadata: self.metadata,
-            dlc: self.data.len() as u16,
+            dlc: self.data.len(),
             j1939: self.j1939,
             reassembled: self.reassembled,
             error: self.error.clone(),
@@ -305,7 +303,7 @@ struct TraceFrameKey {
     is_extended: bool,
     format: FrameFormat,
     direction: &'static str,
-    reassembled: bool,
+    reassembled: Option<Transport>,
 }
 
 struct ChannelData {
@@ -706,6 +704,7 @@ impl CanManager {
                     next_flush = now + interval;
                     let diagnostic_time = lock.diagnostic_time(now);
                     let (sends, uds_changed) = lock.uds.tick(diagnostic_time);
+                    lock.capture_deferred_isotp(now);
                     let batch = std::mem::take(&mut lock.pending_events);
                     (batch, sends, uds_changed)
                 } else {
@@ -1094,6 +1093,7 @@ impl CanManager {
             let mut shared = self.shared.lock().map_err(|e| e.to_string())?;
             shared.isotp.close(handle, None);
             shared.uds.stopped(handle);
+            shared.capture_deferred_isotp(Instant::now());
             if let Some(channel) = shared.channels.get_mut(&handle) {
                 channel.j1939.close(None, "Channel closed");
             }
@@ -1542,8 +1542,12 @@ fn make_capture_callback(
 
         let sequence = lock.next_frame_sequence;
         let local = direction == "tx";
-        if !lock.isotp.frame(handle, &raw, boundary, local) {
-            lock.uds.frame(handle, &raw, boundary, sequence, ts, local);
+        let state = &mut *lock;
+        let (standalone, payload) = state.isotp.frame(handle, &raw, boundary, local);
+        if let Some(payload) = payload {
+            state.uds.trace_standalone(handle, &raw, boundary, payload);
+        } else if !standalone {
+            state.uds.frame(handle, &raw, boundary, sequence, ts, local);
         }
 
         // J1939: feed transport-protocol frames to the reassembler. A completed
@@ -1566,7 +1570,7 @@ fn make_capture_callback(
         let captured_at = Instant::now();
         let reassembled_confirmation = completed.as_ref().and_then(|_| confirmation.clone());
         lock.capture(PendingCapture {
-            handle, protocol, dbc: dbc.clone(), raw, sequence, direction, reassembled: false,
+            handle, protocol, dbc: dbc.clone(), raw, sequence, direction, reassembled: None,
             captured_at, confirmation,
         });
         if let Some(j1939::CompletedTransfer { frame, destination }) = completed {
@@ -1577,7 +1581,7 @@ fn make_capture_callback(
                 }
             }
             lock.capture(PendingCapture {
-                handle, protocol, dbc, raw: frame, sequence, direction, reassembled: true,
+                handle, protocol, dbc, raw: frame, sequence, direction, reassembled: Some(Transport::J1939),
                 captured_at, confirmation: reassembled_confirmation,
             });
         }
@@ -1609,6 +1613,7 @@ fn make_error_callback(backend: String, shared: Arc<Mutex<ManagerShared>>, app: 
             if fatal {
                 lock.isotp.close(handle, Some(instance));
                 lock.uds.disconnected(handle, instance);
+                lock.capture_deferred_isotp(Instant::now());
                 if let Some(channel) = lock.channels.get_mut(&handle) {
                     channel.j1939.close(Some(instance), "Channel disconnected");
                 }
@@ -1640,7 +1645,7 @@ struct PendingCapture {
     raw: CanFrame,
     sequence: u64,
     direction: &'static str,
-    reassembled: bool,
+    reassembled: Option<Transport>,
     captured_at: Instant,
     confirmation: Option<TxConfirmation>,
 }
@@ -1691,6 +1696,37 @@ impl ManagerShared {
     }
 
     fn capture(&mut self, frame: PendingCapture) {
+        let completed = self.uds.take_completed();
+        if completed.is_empty() {
+            return self.enqueue_capture(frame);
+        }
+        let captured_at = frame.captured_at;
+        let confirmation = frame.confirmation.clone();
+        self.enqueue_capture(frame);
+        self.capture_isotp(completed, captured_at, confirmation);
+    }
+
+    // The UDS monitor can release buffered replies on a tick or channel close,
+    // after the callback for the last fragment has already returned.
+    pub(crate) fn capture_deferred_isotp(&mut self, now: Instant) {
+        let completed = self.uds.take_completed();
+        self.capture_isotp(completed, now, None);
+    }
+
+    fn capture_isotp(&mut self, completed: Vec<crate::uds::CompletedTransfer>, captured_at: Instant, mut confirmation: Option<TxConfirmation>) {
+        for message in completed {
+            // A transfer shares the sender's CAN ID, but its payload is neither
+            // a wire DBC message nor a J1939 PGN, even on a mixed channel.
+            self.enqueue_capture(PendingCapture {
+                handle: message.channel, protocol: Protocol::None, dbc: None, raw: message.frame,
+                sequence: self.next_frame_sequence, direction: if message.local { "tx" } else { "rx" },
+                reassembled: Some(Transport::IsoTp), captured_at,
+                confirmation: if message.local { confirmation.take() } else { None },
+            });
+        }
+    }
+
+    fn enqueue_capture(&mut self, frame: PendingCapture) {
         self.next_frame_sequence += 1;
         if self.pending_captures.is_empty() && frame.confirmation.is_none() {
             ingest_frame(self, frame);
@@ -1712,6 +1748,7 @@ impl ManagerShared {
     // delayed TX. At recording and channel boundaries keep the write estimate
     // for any outstanding frame instead of leaking it into the next session.
     fn publish_captures(&mut self, now: Instant, force: bool) {
+        self.capture_deferred_isotp(now);
         // Forced publication ends the wait for display and recording only.
         // A missing echo must still time out before it can steal a later match.
         while self.published_timeouts.front().is_some_and(|(deadline, _)| *deadline <= now) {
@@ -1744,12 +1781,11 @@ fn ingest_frame(lock: &mut ManagerShared, frame: PendingCapture) {
     let is_error = raw.error.is_some();
     let direction = if is_error { "err" } else { direction };
 
-    // Traffic stats. Synthetic reassembled frames never appeared on the wire
-    // in this form (their TP.DT frames were already counted individually).
+    // Only the original fragments contribute to wire traffic and load.
     let cycle_time_ms = lock.channels.get_mut(&handle).and_then(|ch| {
         if is_error {
             ch.stats.error_frames += 1;
-        } else if !reassembled {
+        } else if reassembled.is_none() {
             match direction {
                 "tx" => ch.stats.tx_frames += 1,
                 _ => ch.stats.rx_frames += 1,
@@ -1772,7 +1808,7 @@ fn ingest_frame(lock: &mut ManagerShared, frame: PendingCapture) {
     // Error frames carry no decodable payload.
     let decoded = match protocol {
         _ if is_error => None,
-        Protocol::J1939 => dbc.and_then(|d| d.decode_frame_j1939(&raw, reassembled)),
+        Protocol::J1939 => dbc.and_then(|d| d.decode_frame_j1939(&raw, reassembled.is_some())),
         Protocol::None => dbc.and_then(|d| d.decode_frame(&raw)).map(|m| (m, message_key(raw.can_id, raw.is_extended))),
     };
     let (decoded_msg, dbc_msg_id) = match decoded {
@@ -1836,7 +1872,7 @@ fn ingest_frame(lock: &mut ManagerShared, frame: PendingCapture) {
         open_attempt: lock.channels.get(&handle).and_then(|ch| ch.open_attempt),
         can_id: raw.can_id,
         is_extended: raw.is_extended,
-        dlc: raw.data.len() as u16,
+        dlc: raw.data.len(),
         data: raw.data,
         timestamp_ms: ts,
         cycle_time_ms,
@@ -1903,7 +1939,7 @@ mod tests {
             };
             shared.capture(PendingCapture {
                 handle: 1, protocol: Protocol::None, dbc: None, raw: frame, sequence: shared.next_frame_sequence,
-                direction: "rx", reassembled: false, captured_at: Instant::now(), confirmation: None,
+                direction: "rx", reassembled: None, captured_at: Instant::now(), confirmation: None,
             });
         }
         let live = serde_json::to_value(&shared.pending_events[1]).unwrap();
@@ -1926,12 +1962,12 @@ mod tests {
             is_extended: false,
             format: FrameFormat::Fd,
             direction: "rx",
-            reassembled: false,
+            reassembled: None,
         };
         let classic = TraceFrameKey { format: FrameFormat::Classical, ..fd };
         let extended = TraceFrameKey { is_extended: true, ..fd };
         let transmitted = TraceFrameKey { direction: "tx", ..fd };
-        let reassembled = TraceFrameKey { reassembled: true, ..classic };
+        let reassembled = TraceFrameKey { reassembled: Some(Transport::J1939), ..classic };
 
         assert_eq!(channel.track_cycle_time(fd, 10_000), None);
         assert_eq!(channel.track_cycle_time(classic, 11_000), None);
@@ -1964,7 +2000,7 @@ mod tests {
                 captured_at: Instant::now(),
                 metadata: Default::default(),
                 can_id, is_extended: extended, data: vec![0; 8], timestamp_ms: 100, cycle_time_ms: None, direction: "rx",
-                message_name: Some("Message".into()), j1939: None, reassembled: false, error: None,
+                message_name: Some("Message".into()), j1939: None, reassembled: None, error: None,
                 dbc_msg_id: Some(dbc_id),
                 dbc_revision: None,
                 signals: vec![StoredSignal { name: "Value".into(), value, raw: value as i64, unit: String::new() }],
@@ -2136,7 +2172,7 @@ BA_ "VFrameFormat" BO_ 2147483939 1;
                 metadata: raw.metadata, can_id: raw.can_id, is_extended: raw.is_extended,
                 data: raw.data, timestamp_ms: 100, cycle_time_ms: None, direction: "rx",
                 message_name: decoded.as_ref().map(|message| message.name.clone()),
-                j1939: None, reassembled: false, error: None,
+                j1939: None, reassembled: None, error: None,
                 dbc_msg_id: decoded.as_ref().map(|_| message_key(raw.can_id, raw.is_extended)),
                 dbc_revision: decoded.as_ref().map(|_| dbc.revision),
                 signals: decoded.into_iter().flat_map(|message| message.signals).map(|signal| StoredSignal {
