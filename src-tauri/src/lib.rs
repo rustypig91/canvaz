@@ -838,6 +838,7 @@ pub fn run() {
             updater::update_support,
             updater::download_update,
             updater::install_update,
+            updater::restart_demo,
             demo_scene,
             demo_ready,
             get_version,

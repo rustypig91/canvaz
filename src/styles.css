@@ -1834,6 +1834,18 @@ dialog { min-width: 380px; }
 .about-github { color: var(--accent-text); border-color: var(--accent); }
 /* Update dialog: group buttons at the right so hidden ones collapse cleanly. */
 #dialog-update .about-footer { justify-content: flex-end; gap: 8px; width: 100%; }
+#update-progress {
+  appearance: none;
+  width: 100%;
+  height: 8px;
+  overflow: hidden;
+  background: var(--bg3);
+  border: 1px solid var(--border);
+  border-radius: var(--control-radius);
+}
+#update-progress::-webkit-progress-bar { background: transparent; }
+#update-progress::-webkit-progress-value { background: var(--accent); }
+#update-progress::-moz-progress-bar { background: var(--accent); }
 
 /* ── System Resources dialog ─────────────────────────────────────────────── */
 #dialog-sysres { min-width: 420px; }

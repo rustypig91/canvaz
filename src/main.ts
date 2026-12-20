@@ -5961,21 +5961,21 @@ interface LatestRelease {
 let currentVersion = "";
 let updateBusy = false;
 let updateChecking = false;
-type UpdateChannel = "github" | "microsoft-store" | "disabled";
+type UpdateChannel = "github" | "microsoft-store" | "demo" | "disabled";
 // Fail closed until the compiled backend identifies the edition.
 let updateChannel: UpdateChannel = "disabled";
 
 async function initializeUpdates() {
     try {
         const channel = await invoke<UpdateChannel>("update_channel");
-        updateChannel = channel === "github" || channel === "microsoft-store" ? channel : "disabled";
+        updateChannel = channel === "github" || channel === "microsoft-store" || channel === "demo" ? channel : "disabled";
     } catch {
         updateChannel = "disabled";
     }
     const action = document.querySelector<HTMLButtonElement>('[data-action="check-updates"]')!;
     action.disabled = updateChannel === "disabled";
     action.textContent = updateChannel === "microsoft-store" ? "Microsoft Store updates…"
-        : updateChannel === "github" ? "Check for Updates…" : "Updates unavailable";
+        : updateChannel === "disabled" ? "Updates unavailable" : "Check for Updates…";
     action.title = updateChannel === "microsoft-store" ? "Microsoft Store manages updates for this edition." : "";
     const about = document.getElementById("about-update-channel")!;
     about.hidden = updateChannel !== "microsoft-store";
@@ -6054,7 +6054,8 @@ function openUpdateDialog(opts: {
             await openUrl(opts.downloadUrl);
         }
     };
-    downloadBtn.style.display = opts.skipVersion && !opts.installError ? "" : "none";
+    const updateVersion = opts.installError ? null : opts.skipVersion;
+    downloadBtn.style.display = updateVersion ? "" : "none";
     downloadBtn.textContent = "Update and restart";
     if (opts.installError) document.getElementById("update-message")!.textContent += ` ${opts.installError}`;
     skipBtn.style.display = opts.skipVersion ? "" : "none";
@@ -6064,22 +6065,36 @@ function openUpdateDialog(opts: {
 
     dialog.oncancel = event => { if (updateBusy) event.preventDefault(); };
     downloadBtn.onclick = async () => {
-        if (updateChannel !== "github" || !opts.skipVersion || updateBusy) return;
+        const simulated = updateChannel === "demo";
+        if (updateBusy || !updateVersion || (!simulated && updateChannel !== "github")) return;
         updateBusy = true;
         const buttons = [downloadBtn, manualBtn, skipBtn, closeBtn];
         buttons.forEach(button => button.disabled = true);
         progress.hidden = false;
         progress.value = 0;
         const message = document.getElementById("update-message")!;
+        const showProgress = (value: number) => {
+            progress.value = value;
+            message.textContent = `Downloading update… ${Math.round(value * 100)}%`;
+        };
         let unlisten: (() => void) | undefined;
         try {
             message.textContent = "Downloading update…";
-            unlisten = await listen<number>("update-progress", event => {
-                progress.value = event.payload;
-                message.textContent = `Downloading update… ${Math.round(event.payload * 100)}%`;
-            });
-            await invoke("download_update", { version: opts.skipVersion });
+            if (simulated) {
+                for (let step = 1; step <= 20; step++) {
+                    await new Promise(resolve => setTimeout(resolve, 100));
+                    showProgress(step / 20);
+                }
+            } else {
+                unlisten = await listen<number>("update-progress", event => showProgress(event.payload));
+                await invoke("download_update", { version: updateVersion });
+            }
             message.textContent = "Saving session and installing update…";
+            if (simulated) {
+                await new Promise(resolve => setTimeout(resolve, 350));
+                await invoke("restart_demo");
+                return;
+            }
             if (autoSaveTimer) clearTimeout(autoSaveTimer);
             await sessionSaveQueue;
             const sessionPath = sessionFilePath ?? `${await invoke<string>("get_app_data_dir")}/last-session.canvaz`;
@@ -6150,7 +6165,7 @@ function openSysResDialog() {
 // always reports a result and ignores the skip preference) from the silent
 // startup check (which only surfaces a brand-new, non-skipped release).
 async function checkForUpdates(manual: boolean) {
-    if (demoMode || updateChannel === "disabled") return;
+    if (updateChannel === "disabled") return;
     if (updateChannel === "microsoft-store") {
         if (manual) openUpdateDialog({ title: "", message: "", downloadUrl: null, skipVersion: null });
         return;
@@ -6162,15 +6177,21 @@ async function checkForUpdates(manual: boolean) {
 }
 
 async function performUpdateCheck(manual: boolean) {
-    if (updateChannel !== "github") return;
+    const simulated = updateChannel === "demo";
+    if (simulated ? !manual : updateChannel !== "github") return;
     if (manual) log("info", "Checking for updates…");
 
     let latest: LatestRelease;
-    try {
-        latest = await fetchLatestRelease();
-    } catch (e) {
-        if (manual) openUpdateDialog({ title: "Update check failed", message: `Could not reach GitHub: ${e}`, downloadUrl: null, skipVersion: null });
-        return;
+    if (simulated) {
+        const [, majorMinor = "0.0", patch = "0"] = /^v?(\d+\.\d+)\.(\d+)/.exec(currentVersion) ?? [];
+        latest = { version: `v${majorMinor}.${Number(patch) + 1}`, url: RELEASES_PAGE_URL };
+    } else {
+        try {
+            latest = await fetchLatestRelease();
+        } catch (e) {
+            if (manual) openUpdateDialog({ title: "Update check failed", message: `Could not reach GitHub: ${e}`, downloadUrl: null, skipVersion: null });
+            return;
+        }
     }
 
     if (!latest.version) {
@@ -6187,7 +6208,9 @@ async function performUpdateCheck(manual: boolean) {
     if (!manual && preferences.skippedVersion === latest.version) return;
 
     let installError: string | undefined;
-    try { await invoke("update_support"); } catch (e) { installError = String(e); }
+    if (!simulated) {
+        try { await invoke("update_support"); } catch (e) { installError = String(e); }
+    }
     openUpdateDialog({
         installError,
         title: "Update available",

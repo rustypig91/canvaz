@@ -528,11 +528,12 @@ only to `rustypig91/rusty-apt`; see its README for signing and Pages setup.
 ### Screenshot demo
 
 In VS Code, choose **Terminal > Run Build Task... > tauri:demo** to build and
-launch the hardware-free release demo on Linux, macOS, or Windows without
+launch the hardware-free demo on Linux, macOS, or Windows without
 creating installers.
 
-Build a hardware-free demo with `npm run tauri -- build --no-bundle --features demo`.
-Run `src-tauri/target/release/canvaz` to open a fixed Powertrain CAN trace with
+Build the demo with `npm run build:demo`. This uses a separate Cargo profile
+with incremental compilation and keeps the executable in `src-tauri/target/demo`.
+Run `src-tauri/target/demo/canvaz` to open a fixed Powertrain CAN trace with
 `demo/powertrain.dbc` active, decoded enum labels, and expanded RPM and throttle
 plots covering 30 seconds. Open **Diagnostics → UDS** for 20 exchanges from
 two targets, including a segmented VIN, a pending reply and a rejected read.
@@ -540,12 +541,13 @@ two targets, including a segmented VIN, a pending reply and a rejected read.
 including one stale DM1. Expand an exchange or ECU and use **Show in Trace**
 to find the original frames. The demo is listen-only and report ages stay fixed
 at the end of the trace. It uses a temporary data directory, skips hardware
-discovery and session restore, and disables updates.
+discovery and session restore. **About → Check for Updates** previews a newer
+version and runs through the update dialog before restarting the same demo build.
 
 On Linux, install `xvfb xauth xdotool imagemagick`, then capture the native window:
 
 ```sh
-bash scripts/capture-screenshot.sh src-tauri/target/release/canvaz /tmp/canvaz-screenshot.png
+bash scripts/capture-screenshot.sh src-tauri/target/demo/canvaz /tmp/canvaz-screenshot.png
 ```
 
 The release workflow builds the demo after staging the normal packages, waits
