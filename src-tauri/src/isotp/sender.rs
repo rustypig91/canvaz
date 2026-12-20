@@ -391,27 +391,31 @@ impl Sender {
         let Some(job) = self.jobs.get_mut(&channel).filter(|job| job.live.instance == boundary.instance) else {
             return (own_send, None);
         };
-        if own_send && boundary.diagnostic == Some(job.id | SEND_TICKET) {
+        let (handled, payload) = if own_send && boundary.diagnostic == Some(job.id | SEND_TICKET) {
             job.sync_send();
             let completed = job.final_fragment.take_if(|last| {
                 job.live.diagnostic_in_driver().is_some_and(|active| Arc::ptr_eq(last, &active))
             }).is_some();
-            if let Some(wake) = &self.wake {
-                let _ = wake.try_send(());
-            }
-            return (true, completed.then_some(job.config.payload.as_slice()));
+            (true, completed.then_some(job.config.payload.as_slice()))
         } else if !local && frame.error.is_none() && frame.can_id == job.config.rx.id
             && frame.is_extended == job.config.rx.extended && frame.metadata.format == job.config.format
         {
-            if let Ok(Packet::Flow(flow)) = parse(job.config.format, &frame.data) {
+            let handled = if let Ok(Packet::Flow(flow)) = parse(job.config.format, &frame.data) {
                 job.sync_send();
-                if job.flow(boundary.at, flow) {
-                    self.wake();
-                    return (true, None);
-                }
+                job.flow(boundary.at, flow)
+            } else {
+                false
+            };
+            (handled, None)
+        } else {
+            (false, None)
+        };
+        if handled {
+            if let Some(wake) = &self.wake {
+                let _ = wake.try_send(());
             }
         }
-        (own_send, None)
+        (own_send || handled, payload)
     }
 
     pub fn advance(&mut self, now: Instant, diagnostic_busy: impl Fn(u32) -> bool) -> Vec<Dispatch> {
