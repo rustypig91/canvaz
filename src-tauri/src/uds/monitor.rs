@@ -629,6 +629,10 @@ impl Monitor {
         }
     }
 
+    pub(super) fn observes(&self, channel: u32, format: FrameFormat, endpoint: Endpoint) -> bool {
+        self.endpoints.contains_key(&(channel, format, endpoint))
+    }
+
     pub fn input(&mut self, frame: &Input<'_>, diagnostic: Option<(u32, &Read)>) {
         let Some(targets) = self.endpoints.get(&(frame.channel, frame.metadata.format, frame.endpoint)) else {
             return;

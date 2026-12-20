@@ -547,12 +547,14 @@ mod tests {
             let dispatch = || shared.lock().unwrap().advance_isotp(Instant::now());
             let status = |id| serde_json::to_value(shared.lock().unwrap().isotp.result(1, id)).unwrap()["status"].clone();
             let write = |frame: crate::isotp::Dispatch, confirmation| {
-                let at = Instant::now();
-                assert!(frame.ticket.begin(at));
+                let at = frame.live.begin_diagnostic(&frame.ticket).unwrap();
                 frame.ticket.complete(at, Ok(()));
+                // The dispatcher may see the successful write before Trace does.
+                assert!(dispatch().is_empty());
                 tx(0, frame.frame, FrameBoundary {
                     instance: frame.ticket.instance, at, diagnostic: Some(frame.ticket.transaction), send_started: Some(at),
                 }, confirmation);
+                frame.live.end_diagnostic();
             };
             let send = |frame| write(frame, None);
             let flow = |instance, can_id| rx(0, CanFrame {
@@ -595,6 +597,7 @@ mod tests {
                 shared.uds.stop_capture();
             }
             assert_eq!(status(cancelled), "cancelled");
+            assert!(shared.lock().unwrap().get_frames(Some(1), 10).iter().all(|row| row.reassembled.is_none()));
             assert!(shared.lock().unwrap().isotp.send(request(&payload)).is_err());
             {
                 let mut shared = shared.lock().unwrap();
@@ -610,6 +613,20 @@ mod tests {
             flow(reopened.instance, 0x7e8);
             send(dispatch().pop().unwrap());
             assert_eq!(status(resumed), "sent");
+            {
+                let state = shared.lock().unwrap();
+                let rows = state.get_frames(Some(1), 10);
+                let transfers = rows.iter().filter(|row| row.reassembled.is_some()).collect::<Vec<_>>();
+                assert_eq!(transfers.len(), 1);
+                let transfer = transfers[0];
+                assert_eq!(transfer.reassembled, Some(crate::can_manager::Transport::IsoTp));
+                assert_eq!(transfer.direction, "tx");
+                assert_eq!(transfer.can_id, 0x7e0);
+                assert_eq!(transfer.metadata.format, format);
+                assert_eq!(transfer.data, payload);
+                assert_eq!(rows[rows.len() - 2].data[0], 0x21);
+                assert_eq!(transfer.sequence, rows[rows.len() - 2].sequence + 1);
+            }
 
             let single = shared.lock().unwrap().isotp.send(request(&[0x22])).unwrap();
             assert_eq!(status(resumed), "sent");
@@ -617,6 +634,7 @@ mod tests {
             assert_eq!(frame.frame.data, [1, 0x22, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc]);
             send(frame);
             assert_eq!(status(single), "sent");
+            assert_eq!(shared.lock().unwrap().get_frames(Some(1), 10).iter().filter(|row| row.reassembled.is_some()).count(), 1);
             assert_eq!(snapshot(&shared)["history"], json!([]));
         }
     }

@@ -263,8 +263,9 @@ A broadcast DM1 received after a request may be the ECU’s periodic update.
 
    In **Trace**, each completed multi-frame transfer for a configured UDS
    target adds an **ISO-TP** row alongside its original CAN or CAN FD frames.
-   The highlighted CAN ID identifies the sender. **Bytes** and **Data** show
-   the full payload without transport headers or padding. **Latest per ID**
+   The highlighted CAN ID identifies the sender. **Bytes** gives the payload
+   length. **Data** and CSV include the full payload without transport headers
+   or padding. Hover over clipped data for a preview. **Latest per ID**
    keeps the last completed message separate from the latest wire frame.
    Use the **Format** filter to isolate or hide ISO-TP rows. Single frames
    and incomplete transfers keep only their original rows.

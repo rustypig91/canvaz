@@ -1542,8 +1542,12 @@ fn make_capture_callback(
 
         let sequence = lock.next_frame_sequence;
         let local = direction == "tx";
-        if !lock.isotp.frame(handle, &raw, boundary, local) {
-            lock.uds.frame(handle, &raw, boundary, sequence, ts, local);
+        let state = &mut *lock;
+        let (standalone, payload) = state.isotp.frame(handle, &raw, boundary, local);
+        if let Some(payload) = payload {
+            state.uds.trace_standalone(handle, &raw, boundary, payload);
+        } else if !standalone {
+            state.uds.frame(handle, &raw, boundary, sequence, ts, local);
         }
 
         // J1939: feed transport-protocol frames to the reassembler. A completed

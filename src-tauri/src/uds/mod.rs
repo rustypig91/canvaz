@@ -177,6 +177,17 @@ impl Uds {
         std::mem::take(&mut self.monitor.completed)
     }
 
+    pub fn trace_standalone(&mut self, channel: u32, raw: &CanFrame, boundary: FrameBoundary, payload: &[u8]) {
+        let endpoint = Endpoint { id: raw.can_id, extended: raw.is_extended };
+        if self.is_current(channel, boundary.instance) && self.monitor.observes(channel, raw.metadata.format, endpoint) {
+            self.monitor.completed.push(CompletedTransfer {
+                channel,
+                frame: CanFrame { data: payload.to_vec(), ..raw.clone() },
+                local: true,
+            });
+        }
+    }
+
     pub fn set_dispatch_wake(&mut self, wake: SyncSender<()>) {
         self.dispatch_wake = Some(wake);
     }

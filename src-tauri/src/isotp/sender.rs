@@ -79,6 +79,9 @@ struct Job {
     expires: Instant,
     flow_window: Option<(Instant, Instant)>,
     ticket: Option<Arc<DiagnosticTx>>,
+    // Keep the final fragment's identity even if the dispatcher sees the write
+    // result before the capture callback gets the frame.
+    final_fragment: Option<Arc<DiagnosticTx>>,
     early_flow: Vec<(Instant, Flow)>,
     dispatch: Option<Dispatch>,
 }
@@ -180,6 +183,9 @@ impl Job {
         } else if now < self.expires && self.transfer.next_at.is_some_and(|at| at <= now) {
             let data = self.transfer.consecutive(&self.config.payload);
             self.queue(data);
+            if self.transfer.complete(&self.config.payload) {
+                self.final_fragment = self.ticket.clone();
+            }
         }
     }
 }
@@ -323,6 +329,7 @@ impl Sender {
             transfer: RequestTransfer::new(offset, tx_dl),
             flow_window: None,
             ticket: None,
+            final_fragment: None,
             early_flow: Vec::new(),
             dispatch: None,
         };
@@ -377,14 +384,22 @@ impl Sender {
         }
     }
 
-    pub fn frame(&mut self, channel: u32, frame: &CanFrame, boundary: FrameBoundary, local: bool) -> bool {
+    // The first result says whether UDS should skip this frame. The second is
+    // the original payload when the last fragment reached the capture callback.
+    pub fn frame(&mut self, channel: u32, frame: &CanFrame, boundary: FrameBoundary, local: bool) -> (bool, Option<&[u8]>) {
         let own_send = local && boundary.diagnostic.is_some_and(|id| id & SEND_TICKET != 0);
         let Some(job) = self.jobs.get_mut(&channel).filter(|job| job.live.instance == boundary.instance) else {
-            return own_send;
+            return (own_send, None);
         };
         if own_send && boundary.diagnostic == Some(job.id | SEND_TICKET) {
             job.sync_send();
-            self.wake();
+            let completed = job.final_fragment.take_if(|last| {
+                job.live.diagnostic_in_driver().is_some_and(|active| Arc::ptr_eq(last, &active))
+            }).is_some();
+            if let Some(wake) = &self.wake {
+                let _ = wake.try_send(());
+            }
+            return (true, completed.then_some(job.config.payload.as_slice()));
         } else if !local && frame.error.is_none() && frame.can_id == job.config.rx.id
             && frame.is_extended == job.config.rx.extended && frame.metadata.format == job.config.format
         {
@@ -392,11 +407,11 @@ impl Sender {
                 job.sync_send();
                 if job.flow(boundary.at, flow) {
                     self.wake();
-                    return true;
+                    return (true, None);
                 }
             }
         }
-        own_send
+        (own_send, None)
     }
 
     pub fn advance(&mut self, now: Instant, diagnostic_busy: impl Fn(u32) -> bool) -> Vec<Dispatch> {
@@ -500,7 +515,7 @@ mod tests {
             };
             assert!(sender.frame(1, &flow, FrameBoundary {
                 instance, at: at(2), diagnostic: None, send_started: None,
-            }, false));
+            }, false).0);
             let next = sender.advance(at(2), |_| false).pop().unwrap();
             assert_eq!(next.frame.data[0], 0x21);
             assert_eq!(&next.frame.data[1..], &request.payload[14..29]);
@@ -540,7 +555,7 @@ mod tests {
         };
         assert!(sender.frame(1, &flow, FrameBoundary {
             instance, at: at(225), diagnostic: None, send_started: None,
-        }, false));
+        }, false).0);
         let last = sender.advance(at(225), |_| false).pop().unwrap();
         assert_eq!(last.frame.data, [0x21, 6, 7, 8, 9, 10, 11]);
         complete(&last, at(226));

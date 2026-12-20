@@ -15,6 +15,7 @@ function harness(names, globals = {}) {
     if (names.some(name => ["applyTraceEntries", "updateTraceRowEl", "resumeFromPause"].includes(name))) names.push("updateTraceCount");
     if (names.includes("renderDbcTree")) names.push("fmtId");
     if (names.includes("traceFormatLabel")) names.push("traceFormatKey", "traceFormatName");
+    if (names.includes("updateTraceDataCell")) names.push("traceIsoTpPreview");
     if (names.includes("finishStoppingCapture") && !names.includes("plotWindowEnd")) names.push("plotWindowEnd");
     const constants = source.statements.filter(n => ts.isVariableStatement(n)
         && n.declarationList.declarations.some(d => ["FD_LENGTHS", "MAX_HIGHLIGHT_BYTES"].includes(d.name.getText(source))));

@@ -7048,7 +7048,13 @@ const traceByteFades = new WeakMap<Element, Animation>();
 const MAX_HIGHLIGHT_BYTES = 1785;
 const traceReducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 
-function updateTraceDataCell(cell: HTMLTableCellElement, data: number[], previous?: number[], changed?: Set<number>) {
+function traceIsoTpPreview(data: number[]): string {
+    const previewBytes = 128;
+    if (data.length <= previewBytes) return fmtData(data);
+    return `${fmtData(data.slice(0, previewBytes))}\n… (${data.length} bytes total)`;
+}
+
+function updateTraceDataCell(cell: HTMLTableCellElement, data: number[], previous?: number[], changed?: Set<number>, reassembled?: TraceTransport) {
     if (data.length && data.length <= MAX_HIGHLIGHT_BYTES && previous && preferences.highlightTraceChanges !== false && !traceReducedMotion.matches) {
         if (!changed && previous.length === data.length && previous.every((byte, i) => byte === data[i])) return;
         // Compare raw bytes, including values that render as the same ASCII dot.
@@ -7087,7 +7093,7 @@ function updateTraceDataCell(cell: HTMLTableCellElement, data: number[], previou
         if (cell.textContent !== text || cell.childElementCount) cell.textContent = text;
     }
     if (cell.dataset.clipTip !== undefined) {
-        const text = fmtData(data);
+        const text = reassembled === "isotp" ? traceIsoTpPreview(data) : fmtData(data);
         cell.dataset.tip = text;
         if (tipTarget === cell && tooltipEl) tooltipEl.textContent = text;
     }
@@ -7132,6 +7138,7 @@ function buildTraceCellHtml(key: string, entry: Omit<TraceEntry, "sequence">): s
         }
         case "format": {
             const [label, tip] = traceFormatLabel(entry);
+            if (entry.reassembled === "isotp") return `<td data-col="format" title="${tip}">${label}</td>`;
             return `<td data-col="format" data-tip="${tip}">${label}</td>`;
         }
         case "udsType": return `<td data-col="udsType">${traceUdsFrameType(entry) || "—"}</td>`;
@@ -7256,7 +7263,7 @@ function updateTraceRowEl(tr: HTMLTableRowElement, entry: TraceEntry) {
     const tsCell = gc("ts"); if (tsCell) tsCell.textContent = fmtElapsed(entry.timestampMs);
     if (entry.count !== undefined) updateTraceCount(tr, entry.count);
     const formatCell = gc("format");
-    if (formatCell) {
+    if (formatCell && entry.reassembled !== "isotp") {
         const [label, tip] = traceFormatLabel(entry);
         if (formatCell.textContent !== label) formatCell.textContent = label;
         if (formatCell.dataset.tip !== tip) {
@@ -7268,7 +7275,7 @@ function updateTraceRowEl(tr: HTMLTableRowElement, entry: TraceEntry) {
     if (udsCell) updateTraceUdsCell(udsCell, entry);
     const dlcCell = gc("dlc"); if (dlcCell) dlcCell.textContent = String(entry.dlc);
     const dataCell = gc("data");
-    if (dataCell) updateTraceDataCell(dataCell, entry.data, previous?.data, entry.changedBytes);
+    if (dataCell) updateTraceDataCell(dataCell, entry.data, previous?.data, entry.changedBytes, entry.reassembled);
     const cycle = tr.querySelector(".td-cycle"); if (cycle) cycle.textContent = fmtCycleMs(entry.cycleTimeMs);
     // The CAN ID and its transport badge are part of the overwrite key.
     if (messageChanged) {
@@ -8994,9 +9001,10 @@ function setupTraceFrameHover(tbody: HTMLElement) {
             return;
         }
         if (cell && !cell.title && cell !== hoveredCell && (cell.dataset.tip === undefined || cell.dataset.clipTip !== undefined)) {
-            // Show clipped data in full. Keep static tips for things like CAN format.
+            // Keep static tips for things like CAN format.
             if (cell.scrollWidth > cell.clientWidth) {
-                cell.dataset.tip = cell.textContent ?? "";
+                const payload = cell.dataset.col === "data" && row.dataset.reassembled === "isotp" ? traceRowDecoded.get(row)?.data : undefined;
+                cell.dataset.tip = payload ? traceIsoTpPreview(payload) : cell.textContent ?? "";
                 cell.dataset.clipTip = "1";
             } else {
                 delete cell.dataset.tip;
