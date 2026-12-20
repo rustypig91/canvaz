@@ -24,7 +24,7 @@ pub(crate) fn validate_tx_dl(format: FrameFormat, configured: Option<usize>) -> 
     Err(if format == FrameFormat::Fd {
         "CAN FD TX_DL must be 8, 12, 16, 20, 24, 32, 48, or 64 bytes"
     } else {
-        "Classical CAN TX_DL must be 8 bytes"
+        "CAN TX_DL must be 8 bytes"
     }.into())
 }
 

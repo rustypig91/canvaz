@@ -366,7 +366,7 @@ impl TxHandle for PcanTxHandle {
             let started = Instant::now();
             (unsafe { (fd.write)(ch.handle, &mut msg) }, "CAN_WriteFD", started)
         } else {
-            if frame.metadata.format == FrameFormat::Fd { return Err("PCAN channel requires Classical CAN".into()); }
+            if frame.metadata.format == FrameFormat::Fd { return Err("PCAN channel requires CAN frames".into()); }
             let mut msg = TPCANMsg { id: frame.can_id, msg_type: id_flag, len: len as u8, data: [0; 8] };
             msg.data[..len].copy_from_slice(&frame.data);
             self.echo = ch.timing.register(frame);

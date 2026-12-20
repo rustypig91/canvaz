@@ -162,7 +162,7 @@ impl ParsedMessage {
         let len = self.dlc as usize;
         match format {
             FrameFormat::Classical if len <= 8 => Ok(len),
-            FrameFormat::Classical => Err(format!("{} exceeds the 8-byte Classical CAN frame limit", self.name)),
+            FrameFormat::Classical => Err(format!("{} exceeds the 8-byte CAN frame limit", self.name)),
             FrameFormat::Fd => FD_LENGTHS.into_iter().find(|&wire_len| wire_len >= len)
                 .ok_or_else(|| format!("{} exceeds the 64-byte CAN FD frame limit", self.name)),
         }

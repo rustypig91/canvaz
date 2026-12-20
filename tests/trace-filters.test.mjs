@@ -6,12 +6,13 @@ import vm from "node:vm";
 import ts from "typescript";
 
 const source = ts.createSourceFile("main.ts", readFileSync(new URL("../src/main.ts", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
-const names = ["traceFilterCriteria", "traceHistoryFilter", "setAllTraceFiltersEnabled", "clearAllFilters", "parseByte", "traceHeaderTooltip", "setupTraceHeaders", "traceRowVisible", "traceFormatLabel", "restoreTraceFilters", "buildProject"];
+const names = ["traceFilterCriteria", "traceHistoryFilter", "setAllTraceFiltersEnabled", "clearAllFilters", "parseByte", "traceHeaderTooltip", "setupTraceHeaders", "traceRowVisible", "traceFormatKey", "traceFormatName", "traceFormatLabel", "restoreTraceFilters", "buildProject"];
 const code = ts.transpileModule(source.statements.filter(n => ts.isFunctionDeclaration(n) && names.includes(n.name?.text)).map(n => n.getText(source)).join("\n"), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
 function harness() {
     const context = vm.createContext({
         ctxMenu: null, traceMenuAnchors: new WeakMap(), traceDisabledFilters: new Set(),
-        traceFilterChannels: null, traceFilterCanIds: null, traceFilterMsgNames: null, traceFilterDir: null,
+        traceFilterChannels: null, traceFilterCanIds: null, traceFilterCanIdMask: null, traceMaskDraft: null,
+        traceFilterMsgNames: null, traceFilterDir: null,
         traceFilterFormats: null, traceFilterUdsTypes: null, udsAllFrames: false,
         udsFrameTypes: ["Single frame", "First frame", "Consecutive frame", "Flow control"],
         setUdsAllFrames(enabled) { context.udsAllFrames = enabled; },
@@ -28,6 +29,14 @@ function harness() {
     vm.runInContext(code, context);
     return context;
 }
+
+test("Trace uses 0x notation and distinguishes extended IDs with the same numeric value", () => {
+    const fn = source.statements.find(n => ts.isFunctionDeclaration(n) && n.name?.text === "fmtId");
+    const fmtId = vm.runInNewContext(ts.transpile(fn.getText(source)) + "\nfmtId");
+    assert.equal(fmtId(0x12, false), "0x012");
+    assert.equal(fmtId(0x12, true), "0x00000012");
+    assert.equal(fmtId(0x18ffabcd, true), "0x18FFABCD");
+});
 
 test("summaries include empty selections, unnamed messages, J1939 and each range/data criterion", () => {
     const h = harness();
@@ -84,6 +93,28 @@ test("History backfill sends only enabled criteria, including zero and empty sel
     });
 });
 
+test("masked CAN IDs combine with selected IDs and can be disabled or cleared independently", () => {
+    const h = harness();
+    const visible = (id, dir = "rx") => h.traceRowVisible(1, id, [], dir, null, 0);
+    h.traceFilterCanIdMask = [0x30F, 0x7F0];
+    assert.equal(visible(0x301), true);
+    assert.equal(visible(0x310), false);
+    h.traceFilterCanIds = new Set([0x302, 0x310]);
+    assert.equal(visible(0x301), false);
+    assert.equal(visible(0x302), true);
+    assert.deepEqual(h.traceHistoryFilter().can_id_mask, [0x30F, 0x7F0]);
+    h.traceDisabledFilters.add("canIdMask");
+    assert.equal(visible(0x310), true);
+    assert.equal(h.traceHistoryFilter().can_id_mask, undefined);
+    h.clearAllFilters();
+    assert.equal(h.traceFilterCanIdMask, null);
+    h.traceFilterCanIdMask = [1, 0];
+    assert.equal(visible(0), true);
+    assert.equal(visible(0, "err"), false);
+    h.traceFilterCriteria().find(c => c.key === "canIdMask").clear();
+    assert.equal(h.traceHistoryFilter(), null);
+});
+
 test("data byte filters distinguish decimal and hexadecimal and reject partial values", () => {
     const h = harness();
     for (const [input, value] of [["10", 10], ["0x10", 16], ["0X09", 9], ["FF", 255], ["255", 255]]) {
@@ -94,6 +125,7 @@ test("data byte filters distinguish decimal and hexadecimal and reject partial v
     }
 });
 
+const formatLabels = ["CAN", "CAN FD", "CAN FD · BRS", "CAN FD · ESI", "CAN FD · BRS · ESI", "J1939 TP", "Error"];
 const formatFrames = [
     ["Classical CAN", { format: "classical" }],
     ["FD", { format: "fd" }],
@@ -111,11 +143,12 @@ test("Format selections match the displayed labels, combine with other filters a
     const h = harness();
     const visible = frame => h.traceRowVisible(frame.channelHandle, frame.canId, frame.data, frame.direction,
         frame.cycleTimeMs, frame.dlc, frame.messageName, frame.j1939, frame);
-    for (const [label] of formatFrames) {
+    for (const [i, [label, frame]] of formatFrames.entries()) {
+        assert.equal(h.traceFormatLabel(frame)[0], formatLabels[i]);
         h.traceFilterFormats = new Set([label]);
         assert.deepEqual(formatFrames.filter(([, frame]) => visible(frame)).map(([name]) => name), [label]);
         const criterion = h.traceFilterCriteria().find(c => c.key === "format");
-        assert.equal(criterion.text, `Format: ${label}`);
+        assert.equal(criterion.text, `Format: ${formatLabels[i]}`);
         criterion.clear();
         assert.equal(h.traceFilterCriteria().length, 0);
         assert.ok(formatFrames.every(([, frame]) => visible(frame)));
@@ -141,12 +174,14 @@ test("Format selections survive project save and restore, including empty select
     const rowLimit = { value: "" };
     h.document.getElementById = () => rowLimit;
     h.traceFilterUdsTypes = new Set(["First frame", ""]);
+    h.traceFilterCanIdMask = [0x18FF0000, 0x1FFF0000];
     h.udsAllFrames = true;
     const udsSettings = JSON.parse(JSON.stringify(h.buildProject())).trace_filters;
     h.restoreTraceFilters({});
     assert.equal(h.traceFilterUdsTypes, null);
     assert.equal(h.udsAllFrames, false);
     h.restoreTraceFilters(udsSettings);
+    assert.deepEqual(h.traceFilterCanIdMask, [0x18FF0000, 0x1FFF0000]);
     assert.equal(h.udsAllFrames, true);
     assert.deepEqual([...h.traceFilterUdsTypes], ["First frame", ""]);
     for (const selection of [null, [], ["FD · BRS", "J1939 TP"]]) {
@@ -167,6 +202,7 @@ test("Format selections survive project save and restore, including empty select
     h.traceMenuAnchors.set(h.ctxMenu, { x: 0, y: 0 });
     h.restoreTraceFilters({});
     assert.equal(h.traceFilterFormats, null);
+    assert.equal(h.traceFilterCanIdMask, null);
     assert.equal(h.traceDataFormat, "hex");
     assert.equal(h.traceMaxRows, 1000);
     assert.equal(rowLimit.value, "1000");
@@ -278,14 +314,15 @@ for (const column of ["dir", "format"]) {
         h.setupTraceHeaders();
         assert.equal(th.title, column === "dir"
             ? "Whether the frame was received or transmitted."
-            : "CAN 2.0 or CAN FD frame format.");
+            : "CAN or CAN FD frame format.");
         let stopped = false;
         th.child.listeners.click({ stopPropagation() { stopped = true; } });
         assert.equal(stopped, true);
         assert.deepEqual(h.coords, [10, 30]);
         assert.equal(input.focused, true);
         if (column === "format") {
-            assert.deepEqual(Array.from(h.items, item => item.label), formatFrames.map(([label]) => label));
+            assert.deepEqual(Array.from(h.items, item => item.label), formatLabels);
+            assert.deepEqual(Array.from(h.items, item => item.key), formatFrames.map(([key]) => key));
             h.onChange(new Set(["FD · BRS"]));
             assert.deepEqual([...h.traceFilterFormats], ["FD · BRS"]);
         }

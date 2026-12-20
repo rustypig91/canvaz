@@ -21,7 +21,7 @@ function harness() {
         firstCaptureFrameSequence: 0, startupFirstFrameSequence: null, nextChannelOpenAttempt: 0, lastTraceSequence: 0, clearedTraceSequence: 0, pendingTraceClear: null, appRunning: false, viewPaused: false, tipTarget: null,
         traceFilterCriteria: () => context.filtered ? [{ key: "canId" }] : [],
         traceDisabledFilters: new Set(), filtered: false, traceHistorySearchGeneration: null,
-        traceMode: "overwrite", traceRowVisible: () => true,
+        traceMode: "overwrite", traceRowVisible: () => true, traceCounts: new Map(), traceKey: (h, id) => `${h}:${id}`, preferences: {},
         queueAppendTraceRender() { if (context.traceTabActive) context.renderAppendTrace(); } });
     mockViewLookups(context);
     vm.runInContext(code, context);

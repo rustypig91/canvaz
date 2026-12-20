@@ -27,7 +27,7 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(3);
 const FD_BRS: u8 = 0x01;
 const FD_ESI: u8 = 0x02;
-const FD_TX_REJECTED: &str = "Socketcand server rejected CAN FD transmission. An FD-capable server and bus are required";
+const FD_TX_REJECTED: &str = "Socketcand server rejected CAN FD transmission. The server and bus must both support CAN FD";
 
 pub(crate) const SOCKETCAND_OPEN_CANCELLED: &str = "Socketcand connection was cancelled";
 
@@ -250,7 +250,7 @@ impl TxHandle for SocketcandTx {
                 let flags = if frame.metadata.brs { FD_BRS } else { 0 };
                 format!("< fdsend {id} {flags:02X} {len}")
             }
-            FrameFormat::Fd => return Err("Enable CAN FD on the Socketcand channel before sending FD frames".into()),
+            FrameFormat::Fd => return Err("Enable CAN FD on the Socketcand channel before sending CAN FD frames".into()),
         };
         for byte in &frame.data {
             use std::fmt::Write;

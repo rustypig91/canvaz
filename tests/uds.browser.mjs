@@ -562,7 +562,7 @@ try {
     await page.getByText("This channel is listen-only.", { exact: true }).waitFor();
     assert.equal(await page.getByRole("button", { name: "Send request" }).isDisabled(), true);
     await page.evaluate(() => { window.testUds.live = false; window.testUds.changed(); });
-    await page.getByText("Waiting for a compatible Classical CAN link on this channel.").waitFor();
+    await page.getByText("Waiting for a compatible CAN link on this channel.").waitFor();
     await page.evaluate(() => { window.testUds.live = true; window.testUds.transmit = true; window.testUds.changed(); });
     await page.locator("#uds-read-service").selectOption("dtcs");
     await page.locator("#uds-mask").fill("08");
@@ -651,7 +651,7 @@ try {
         return window.testUds.targets[0].id;
     });
     assert.notEqual(replacementId, 1);
-    await page.getByText("0x7E0 → 0x7E9 · 11-bit · Classical CAN", { exact: false }).waitFor();
+    await page.getByText("0x7E0 → 0x7E9 · 11-bit · CAN", { exact: false }).waitFor();
     await page.waitForFunction(() => !document.getElementById("uds-save-target").disabled);
     assert.equal(await page.locator("#uds-name").inputValue(), "Updated ECU");
     await page.getByRole("button", { name: "Save target" }).click();
@@ -1272,7 +1272,7 @@ try {
     await page.getByRole("switch", { name: "Enable vcan0", exact: true }).waitFor();
     assert.equal(await page.getByRole("switch").getAttribute("aria-checked"), "false");
     assert.equal(await page.locator("#btn-app-run").textContent(), "Start", "Reopening a disabled project does not start capture");
-    assert.equal(await page.locator("#channel-list .ch-baud").textContent(), "Disabled");
+    assert.equal(await page.locator("#channel-list .ch-status").textContent(), "Disabled");
     await page.locator("#btn-remove-channel").click();
     await page.getByRole("dialog").getByRole("button", { name: "Cancel", exact: true }).click();
     assert.equal(await page.locator(".channel-item").count(), 1);
@@ -1333,7 +1333,7 @@ try {
     await page.getByRole("tab", { name: "Diagnostics" }).click();
     await page.waitForFunction(count => window.testUds.calls.filter(([command]) => command === "uds_snapshot").length > count,
         snapshotsBeforeOpen);
-    await page.getByText("Waiting for a compatible Classical CAN link on this channel.").waitFor();
+    await page.getByText("Waiting for a compatible CAN link on this channel.").waitFor();
     assert.equal(await sendRead.isDisabled(), true);
     // The link becomes ready after the first snapshot, with no new UI or IPC event.
     await page.evaluate(() => { window.testUds.live = true; });

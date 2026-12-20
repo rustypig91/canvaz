@@ -112,6 +112,10 @@
         <button id="btn-pause-view" class="btn" title="Freeze the view. Capture and configured transmissions continue." disabled>Pause view</button>
       </div>
       <div id="header-utilities">
+        <div id="capture-state" role="status">
+          <span id="capture-status">Stopped</span>
+          <span id="pause-status" hidden>View paused</span>
+        </div>
         <div id="window-size-ctrl" title="Discard signal data older than this">
           <label for="select-window">Window</label>
           <select id="select-window" class="control">
@@ -232,7 +236,7 @@
                   <label class="label-muted" title="Choose the 11-bit or 29-bit CAN identifier width used by the receiver's Flow Control frames.">Flow Control ID width <select class="control" name="rx_width"><option value="11">11-bit</option><option value="29">29-bit</option></select></label>
                 </div>
                 <div class="sim-raw-data-row">
-                  <label class="label-muted" title="CAN frame format used for the ISO-TP transfer. Choose the format supported by the receiver.">Frame <select class="control" name="format" aria-label="Link format"><option value="classical">Classical CAN</option><option value="fd">CAN FD</option></select></label>
+                  <label class="label-muted" title="CAN frame format used for the ISO-TP transfer. Choose the format supported by the receiver.">Frame <select class="control" name="format" aria-label="Link format"><option value="classical">CAN</option><option value="fd">CAN FD</option></select></label>
                   <label class="sim-ext-label label-muted" title="Bit Rate Switching uses the configured CAN FD data bitrate during the data phase. Arbitration uses the nominal bitrate."><input name="brs" type="checkbox" disabled> BRS</label>
                   <label class="label-muted" title="TX_DL is the maximum data length of each transmitted CAN frame, including ISO-TP header bytes. Short frames can use fewer bytes.">TX_DL (bytes)
                     <select class="control" name="tx_dl" required>
@@ -264,7 +268,6 @@
         <!-- Trace tab -->
         <div id="tab-trace" role="tabpanel" aria-labelledby="view-trace" class="tab-content active">
           <div id="trace-toolbar" class="toolbar">
-            <button id="btn-clear-trace" class="btn">Clear</button>
             <div id="trace-mode-control" class="segmented-control" role="group" aria-label="Trace display mode">
               <button id="btn-trace-latest" class="btn active" type="button" aria-pressed="true" title="Show the latest frame for each channel, CAN ID, frame format, and direction.">Latest per ID</button>
               <button id="btn-trace-all" class="btn" type="button" aria-pressed="false" title="Show every captured frame in chronological order.">All frames</button>
@@ -273,11 +276,12 @@
               <button id="btn-trace-expand-all" class="btn" title="Expand all decoded messages">Expand all</button>
               <button id="btn-trace-collapse-all" class="btn" title="Collapse all expanded messages">Collapse all</button>
             </div>
-            <div class="toolbar-group">
+            <div id="trace-row-limit" class="toolbar-group" hidden>
               <label for="input-trace-max" class="label-muted" title="Maximum matching frames in All frames. Trace looks back through retained capture history for matches.">Max rows</label>
               <input id="input-trace-max" type="number" value="1000" min="100" max="10000" step="100" class="small-input" title="Maximum matching frames in All frames" />
             </div>
             <button id="btn-trace-cols" class="btn" title="Show/hide columns">Columns ▾</button>
+            <button id="btn-clear-trace" class="btn" title="Clear Trace rows and counts. Capture continues.">Clear</button>
           </div>
           <div id="trace-filter-summary" class="toolbar" role="group" aria-label="Trace filter settings" hidden>
             <div class="toolbar-group" role="group" aria-label="All Trace filters">
@@ -341,7 +345,7 @@
                     <label title="Choose the ECU's 11-bit standard or 29-bit extended CAN identifier width.">Response ID width<select id="uds-response-width"><option value="11">11-bit</option><option value="29">29-bit</option></select></label>
                   </div>
                   <div class="uds-fields">
-                    <label title="CAN frame format for this target's requests and responses.">Link format<select id="uds-format"><option value="classical">Classical CAN</option><option value="fd">CAN FD</option></select></label>
+                    <label title="CAN frame format for this target's requests and responses.">Link format<select id="uds-format"><option value="classical">CAN</option><option value="fd">CAN FD</option></select></label>
                     <label class="uds-bit" title="Bit Rate Switching uses the configured CAN FD data bitrate during the data phase. Arbitration uses the nominal bitrate."><input id="uds-brs" type="checkbox" disabled>Bit rate switching (BRS)</label>
                     <label title="TX_DL is the maximum data length of each transmitted CAN frame, including ISO-TP header bytes. Short frames can use fewer bytes.">TX_DL (bytes)
                       <select id="uds-tx-dl" required>
@@ -615,7 +619,7 @@
               <div class="form-row">
                 <label for="select-can-mode">Bus mode</label>
                 <select id="select-can-mode" aria-describedby="hint-can-mode">
-                  <option value="classical">Classical CAN</option>
+                  <option value="classical">CAN</option>
                   <option value="fd">CAN FD (ISO)</option>
                 </select>
               </div>

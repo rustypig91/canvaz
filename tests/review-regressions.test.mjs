@@ -11,6 +11,10 @@ function harness(names, globals = {}) {
     if (names.includes("sendSimOnce")) names.push("simEntryStatus", "simMessageCommand");
     if (names.includes("createSimEntryEl")) names.push("simNameField", "simSendOnceControl", "bindSimSendOnce");
     if (names.includes("onCanFrameBatch")) names.push("applyTraceEntries", "appendTraceEntries");
+    if (names.includes("applyTraceEntries") && !names.includes("traceKey")) names.push("traceKey");
+    if (names.some(name => ["applyTraceEntries", "updateTraceRowEl", "resumeFromPause"].includes(name))) names.push("updateTraceCount");
+    if (names.includes("renderDbcTree")) names.push("fmtId");
+    if (names.includes("traceFormatLabel")) names.push("traceFormatKey", "traceFormatName");
     if (names.includes("finishStoppingCapture") && !names.includes("plotWindowEnd")) names.push("plotWindowEnd");
     const constants = source.statements.filter(n => ts.isVariableStatement(n)
         && n.declarationList.declarations.some(d => d.name.getText(source) === "FD_LENGTHS"));
@@ -22,7 +26,7 @@ function harness(names, globals = {}) {
     const context = vm.createContext({
         channelToggleTasks: new Map(), selectedGhost: null, resumeIsoTpChannel: async () => {},
         log() {}, clearTraceSourceFrames() {}, updateUdsCaptureState() {}, firstCaptureFrameSequence: 0, startupFirstFrameSequence: null, startupPreviousChannels: null,
-        channelDialogGeneration: 0, traceColHidden: new Set(),
+        channelDialogGeneration: 0, traceColHidden: new Set(), traceCounts: new Map(), traceRowEls: new Map(), preferences: {},
         nextChannelOpenAttempt: 0, traceAppendRenderPending: false, tracePendingAppend: [], traceSeenNoMsg: false,
         lastTraceSequence: 0, clearedTraceSequence: 0, pendingTraceClear: null, viewPaused: false, signalLastSequences: new Map(),
         appStartTime: 0, stoppedPlotWindowEnd: 0, plotPanes: [], tracePlots: new Map(), tracePlotPause: null,
@@ -435,7 +439,7 @@ test("restored raw payloads transmit the chosen length and retain bytes beyond i
     }
 });
 
-test("switching a raw FD frame to Classical CAN requires an explicit length while periodic transmission is active or armed", async () => {
+test("switching a raw CAN FD frame to CAN requires an explicit length while periodic transmission is active or armed", async () => {
     class Element {
         dataset = {};
         handlers = new Map();
@@ -507,7 +511,7 @@ test("switching a raw FD frame to Classical CAN requires an explicit length whil
 
     await fdEditor.querySelector(".sim-dlc-sel").handlers.get("change")({ target: { value: "3" } });
     await fdEditor.querySelector(".sim-format-sel").handlers.get("change")({ target: { value: "classical" } });
-    assert.equal(entry.dlc, 3, "a length valid in Classical CAN is preserved");
+    assert.equal(entry.dlc, 3, "a length valid in CAN is preserved");
     assert.match(fdEditor.replacement.innerHTML, /<option value="3" selected>/);
     assert.deepEqual(Array.from(sent.at(-1)[1].data), data.slice(0, 3));
 
@@ -662,12 +666,19 @@ test("Trace can sort by format while the Format column is hidden", () => {
     ].map(dataset => ({ dataset, querySelector: () => null }));
     const keys = rows.map(row => ctx.traceRowSortKey(row, "format"));
     assert.deepEqual(keys.sort(ctx.compareSortKeys), [
-        "Classical CAN", "Error", "FD", "FD · BRS", "FD · ESI", "J1939 TP",
+        "CAN", "CAN FD", "CAN FD · BRS", "CAN FD · ESI", "Error", "J1939 TP",
     ]);
 });
 
+test("byte highlighting clears a first payload followed by a zero-length frame", () => {
+    const ctx = harness(["updateTraceDataCell", "fmtData"], { traceDataFormat: "hex" });
+    const cell = { textContent: "AB", childElementCount: 0, dataset: {} };
+    ctx.updateTraceDataCell(cell, [], [0xAB]);
+    assert.equal(cell.textContent, "");
+});
+
 test("Trace keeps live FD flags and clipped payload tooltips current", () => {
-    const formatCell = { textContent: "FD", dataset: { tip: "CAN FD · BRS off · ESI clear (error active)" } };
+    const formatCell = { textContent: "CAN FD", dataset: { tip: "CAN FD · BRS off · ESI clear (error active)" } };
     const dataCell = { textContent: "00", dataset: { tip: "00", clipTip: "1" } };
     Object.defineProperty(formatCell, "outerHTML", {
         set() { assert.fail("A live flag update must keep the hovered cell in place"); },
@@ -676,7 +687,7 @@ test("Trace keeps live FD flags and clipped payload tooltips current", () => {
     const row = { dataset: {}, style: {}, classList: { toggle() {} }, querySelector: key => cells[key] };
     const tooltipEl = { textContent: "" };
     const ctx = harness(["updateTraceRowEl", "traceFormatLabel", "updateTraceDataCell", "fmtData"], {
-        traceDataFormat: "hex", traceRowDecoded: new WeakMap(), traceRowVisible: () => true,
+        traceDataFormat: "hex", traceRowDecoded: new WeakMap(), traceRowVisible: () => true, preferences: { highlightTraceChanges: false },
         tipTarget: formatCell, tooltipEl,
     });
     const entry = {
@@ -685,7 +696,7 @@ test("Trace keeps live FD flags and clipped payload tooltips current", () => {
     };
 
     ctx.updateTraceRowEl(row, entry);
-    assert.equal(formatCell.textContent, "FD · BRS · ESI");
+    assert.equal(formatCell.textContent, "CAN FD · BRS · ESI");
     assert.equal(tooltipEl.textContent, "CAN FD · BRS on · ESI set (error passive)");
     ctx.tipTarget = dataCell;
     entry.data[63] = 0xCD;
@@ -781,6 +792,7 @@ test("Trace expansion uses the definition that decoded the row's signals", () =>
         formatSigValue: String,
         document: { createElement: () => ({
             dataset: {}, classList: { add() {}, contains: name => name === "dbc-match" },
+            querySelector: () => null,
             after(expansion) { this.expansion = expansion; },
             appendChild(cell) { this.cell = cell; },
         }) },
@@ -1418,8 +1430,10 @@ for (const traceMode of ["append", "overwrite"]) test(`Trace keeps startup CAN F
     } else {
         const byId = new Map([...ctx.traceRowEls.values()].map(row => [row.canId, row]));
         assert.equal(byId.get(0x456)?.sequence, 5);
+        assert.equal(byId.get(0x456)?.count, 5, "earlier signal extrema are counted once");
         assert.equal(byId.get(0x456)?.cycleTimeMs, 1);
         assert.equal(byId.get(0x123)?.sequence, 8);
+        assert.equal(byId.get(0x123)?.count, 3);
     }
     assert.equal(ctx.appStartTime, 80);
     assert.equal(ctx.firstCaptureFrameSequence, 1);
@@ -1804,7 +1818,7 @@ test("Latest Trace and plots retain the final CAN FD batch delivered after Stop"
 
 test("an inline plot opened after Stop shows samples in the stopped capture's window", async () => {
     const makeElement = () => ({ dataset: {}, appendChild() {} });
-    const signalRow = { cells: [], classList: { add() {} }, after() {} };
+    const signalRow = { cells: [], classList: { add() {} }, after() {}, querySelector: () => null };
     let chart;
     const ctx = harness(["toggleTracePlot", "plotWindowEnd", "mergePlotHistory", "plotScaleStyle", "plotDatasetColors"], {
         appRunning: false, appStartTime: 100, stoppedPlotWindowEnd: 120, windowSizeSec: 60,
@@ -1827,7 +1841,7 @@ test("an inline plot opened after Stop shows samples in the stopped capture's wi
 test("an inline plot opened during a pause uses the frozen window and sample boundary", async () => {
     let now = 120_100;
     const makeElement = () => ({ dataset: {}, appendChild() {} });
-    const signalRow = { cells: [], classList: { add() {} }, after() {} };
+    const signalRow = { cells: [], classList: { add() {} }, after() {}, querySelector: () => null };
     const ctx = harness(["snapshotPlotPanes", "toggleTracePlot", "plotWindowEnd", "mergePlotHistory", "plotScaleStyle", "plotDatasetColors"], {
         appRunning: true, appStartTime: 100, windowSizeSec: 60, viewPaused: true, lastTraceSequence: 10,
         Date: { now: () => now }, traceMode: "overwrite", sidebarSnapshot: null,
@@ -2038,7 +2052,7 @@ test("the Trace Clear button discards in-flight frames up to the backend boundar
 });
 
 test("Latest Trace keeps the newest frame when batches arrive out of capture order", () => {
-    const row = { dataset: { sequence: "5" } };
+    const row = { dataset: { sequence: "5" }, querySelector: () => null };
     const updates = [];
     const ctx = harness(["applyTraceEntries", "traceKey"], {
         traceMode: "overwrite", traceTabActive: true, traceRowEls: new Map([["1::291::rx::std::fd", row]]),
@@ -2057,6 +2071,7 @@ test("Latest Trace keeps the newest frame when batches arrive out of capture ord
     ctx.applyTraceEntries([frame(7), frame(6)]);
     ctx.applyTraceEntries([frame(4)]);
     assert.deepEqual(updates, [7]);
+    assert.equal(row.dataset.count, "3", "a delayed batch increments Count without replacing the frame");
     ctx.viewPaused = true;
     ctx.applyTraceEntries([frame(9)]);
     ctx.applyTraceEntries([frame(8)]);

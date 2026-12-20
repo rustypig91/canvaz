@@ -20,6 +20,7 @@ pub(crate) struct TraceHistoryQuery {
 struct TraceHistoryFilter {
     channels: Option<HashSet<u32>>,
     can_ids: Option<HashSet<u32>>,
+    can_id_mask: Option<(u32, u32)>,
     msg_names: Option<HashSet<String>>,
     dir: Option<HashSet<String>>,
     formats: Option<HashSet<String>>,
@@ -62,6 +63,9 @@ impl TraceHistoryFilter {
         let dlc = frame.data.len() as f64;
         self.channels.as_ref().is_none_or(|values| values.contains(&handle))
             && self.can_ids.as_ref().is_none_or(|values| values.contains(&frame.can_id))
+            && self
+                .can_id_mask
+                .is_none_or(|(id, mask)| frame.direction != "err" && (frame.can_id & mask) == (id & mask))
             && self
                 .msg_names
                 .as_ref()
@@ -278,6 +282,23 @@ mod tests {
         assert!(unlabeled.matches(1, &candidate));
         candidate.data.clear();
         assert!(unlabeled.matches(1, &candidate));
+    }
+
+    #[test]
+    fn masked_ids_match_the_same_bits_as_live_trace() {
+        let filter: TraceHistoryFilter = serde_json::from_value(json!({
+            "can_id_mask": [0x18ff00ab, 0x1fff0000],
+            "can_ids": [0x18ff1234, 0x18fe1234]
+        }))
+        .unwrap();
+        assert!(filter.matches(1, &frame(1, 0x18ff1234)));
+        assert!(!filter.matches(1, &frame(1, 0x18fe1234)));
+        assert!(!filter.matches(1, &frame(1, 0x18ff5678)));
+        let any: TraceHistoryFilter = serde_json::from_value(json!({"can_id_mask": [1, 0]})).unwrap();
+        assert!(any.matches(1, &frame(1, 0)));
+        let mut error = frame(1, 0);
+        error.direction = "err";
+        assert!(!any.matches(1, &error));
     }
 
     #[test]

@@ -289,7 +289,7 @@ impl Sender {
             return Err("This channel is listen-only".into());
         }
         if config.format == FrameFormat::Fd && live.settings.mode != FrameFormat::Fd {
-            return Err("Select a CAN FD channel or send in Classical CAN format".into());
+            return Err("Select a CAN FD channel or send in CAN format".into());
         }
         if config.format == FrameFormat::Classical && config.brs {
             return Err("Bit rate switching requires CAN FD".into());
@@ -474,7 +474,7 @@ mod tests {
 
             let mut request = request();
             request.tx_dl = Some(16);
-            assert!(sender.send(request.clone()).is_err(), "Classical CAN requires an eight-byte TX_DL");
+            assert!(sender.send(request.clone()).is_err(), "CAN requires an eight-byte TX_DL");
             request.format = FrameFormat::Fd;
             request.tx_dl = Some(9);
             assert!(sender.start_periodic(request.clone(), 100, Instant::now()).is_err());

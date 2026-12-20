@@ -130,6 +130,8 @@ interface FrameInfo {
 }
 
 interface CanFrameEvent {
+    // Number of frames represented after the bounded startup queue overflows.
+    startupCount?: number;
     sequence: number;
     timestamp_sub_ms_us?: number;
     sample_timestamp_ms?: number;
@@ -225,6 +227,7 @@ interface SimRawFrameConfig {
 interface TraceFiltersConfig {
     channels?: string[] | null;
     can_ids?: number[] | null;
+    can_id_mask?: [number, number] | null;
     msg_names?: string[] | null;
     dir?: string[] | null;
     formats?: string[] | null;
@@ -1605,7 +1608,7 @@ function renderDbcTree(filter = "") {
         const summary = document.createElement("summary");
         const emptyHint = noSignals ? `<span class="msg-empty-hint">(no signals)</span>` : "";
         const cycleBadge = msg.cycle_time_ms ? `<span class="msg-cycle-badge">${msg.cycle_time_ms}ms</span>` : "";
-        summary.innerHTML = `${escapeHtml(msg.name)}${emptyHint}<span class="msg-id-badge">0x${msg.id.toString(16).toUpperCase().padStart(3, "0")}</span>${cycleBadge}`;
+        summary.innerHTML = `${escapeHtml(msg.name)}${emptyHint}<span class="msg-id-badge">${fmtId(msg.id, !!msg.is_extended)}</span>${cycleBadge}`;
         if (msg.comment) summary.title = msg.comment;
         // Drag / double-click behaviour is delegated on #dbc-tree (setupDbcTree).
         summary.setAttribute("draggable", "true");
@@ -2208,7 +2211,7 @@ function updateChannelInterfaceInDialog(backend: string, name: string, capabilit
     mode.options[1].disabled = capabilities?.fd === false && !preserveConfiguredFd;
     mode.value = mode.options[1].disabled ? "classical" : dialogCanMode;
     document.getElementById("hint-can-mode")!.textContent = capabilities?.fd_limitation
-        ?? (remote ? "Timing is configured by the server. CAN FD requires a Socketcand server and bus with FD support."
+        ?? (remote ? "Timing is configured by the server. The Socketcand server and bus must both support CAN FD."
             : virtual ? "Virtual interface. Timing is managed by the operating system." : "");
     document.getElementById("label-listen-only")!.textContent = remote
         ? "Receive only · sending disabled, server ACK settings unchanged"
@@ -3079,6 +3082,7 @@ function setupViewInteractions(doc: Document) {
     doc.addEventListener("keydown", (e) => { if (e.key === "Escape" && ctxMenu) { ctxMenu.remove(); ctxMenu = null; } });
     const textFields = "textarea, input:not([type]), input:is([type=text], [type=search], [type=number], [type=password], [type=email], [type=tel], [type=url])";
     const tabStops = `${textFields}, .sim-group, #j1939-footer-action, .range-filter-menu select,
+        .can-id-mask input, .data-filter-menu input[type=checkbox],
         #btn-enable-trace-filters, #btn-disable-trace-filters, #btn-clear-filters, .trace-filter-chip > button, #trace-empty-action`;
     const nonTextStops = `:is(a[href], area[href], button, select, summary, input, iframe, audio[controls], video[controls], [contenteditable]:not([contenteditable=false]), [tabindex]):not(:is(${tabStops}))`;
     const removeTabStop = (element: Element) => {
@@ -3260,6 +3264,81 @@ function showFilterMenu(
     positionTraceMenu(menu, x, y);
 }
 
+function canIdMaskForm(): HTMLElement {
+    const form = document.createElement("div");
+    form.className = "can-id-mask";
+    form.innerHTML = `
+        <input type="checkbox" aria-label="Use CAN ID and mask" title="Filter by CAN ID and mask">
+        <label>CAN ID (hex)<input class="control" placeholder="0x300" spellcheck="false"></label>
+        <label>Mask (hex)<input class="control" placeholder="0x1FFFFFFF" spellcheck="false"></label>
+        <small>Match bits set to 1. Leave the mask blank for an exact ID.</small>`;
+    const enabled = form.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    enabled.checked = traceFilterCanIdMask !== null && !traceDisabledFilters.has("canIdMask");
+    const inputs = Array.from(form.querySelectorAll<HTMLInputElement>("label input"));
+    inputs.forEach((input, i) => {
+        const n = traceFilterCanIdMask?.[i];
+        if (n !== undefined) input.value = fmtId(n, n > 0x7FF);
+        else input.value = traceMaskDraft?.[i] ?? "";
+        input.title = "Hexadecimal, 0x0 to 0x1FFFFFFF. The 0x prefix is optional.";
+        input.addEventListener("input", () => {
+            input.setCustomValidity("");
+            if (enabled.checked) updateMask(false);
+        });
+        input.addEventListener("keydown", e => {
+            if (e.key !== "Enter") return;
+            e.preventDefault();
+            enabled.checked = true;
+            updateMask(true);
+        });
+    });
+    enabled.addEventListener("change", () => {
+        if (enabled.checked) {
+            updateMask(true);
+        } else {
+            traceMaskDraft = inputs.map(input => input.value);
+            traceFilterCanIdMask = null;
+            applyTraceFilter();
+        }
+    });
+
+    function updateMask(report: boolean) {
+        const values = [];
+        for (const input of inputs) {
+            const text = input.value.trim() || (input === inputs[1] ? "1FFFFFFF" : "");
+            const value = parseInt(text, 16);
+            if (!/^(?:0x)?[0-9a-f]{1,8}$/i.test(text) || value > 0x1FFFFFFF) {
+                input.setCustomValidity("Enter a hexadecimal value from 0 to 0x1FFFFFFF.");
+                if (report) {
+                    enabled.checked = traceFilterCanIdMask !== null && !traceDisabledFilters.has("canIdMask");
+                    input.reportValidity();
+                }
+                return;
+            }
+            values.push(value);
+        }
+        traceFilterCanIdMask = [values[0], values[1]];
+        traceMaskDraft = null;
+        traceDisabledFilters.delete("canIdMask");
+        applyTraceFilter();
+    }
+    return form;
+}
+
+function tracePreferenceCheckbox(label: string, title: string, checked: boolean, onChange: (value: boolean) => void) {
+    const item = document.createElement("label");
+    item.className = "filter-row";
+    item.title = title;
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.checked = checked;
+    cb.addEventListener("change", () => {
+        onChange(cb.checked);
+        savePreferences();
+    });
+    item.append(cb, label);
+    return item;
+}
+
 function showRangeFilterMenu(
     x: number, y: number,
     column: "dlc" | "cycle",
@@ -3374,34 +3453,32 @@ async function renderChannelList() {
     const focusedControl = focused?.classList.contains("ch-name") ? ".ch-name"
         : focused?.classList.contains("btn-edit-ch") ? ".btn-edit-ch" : ".btn-toggle-ch";
 
+    function channelDetails(config: ChannelConfig) {
+        const path = config.dbc_path;
+        const status = config.enabled === false ? "Disabled" : config.listen_only ? "Listen-only" : "";
+        return `<span class="ch-details">${status ? `<span class="ch-status">${status}</span> · ` : ""}<span class="ch-dbc"${path ? ` title="${escapeHtml(path)}"` : ""}>${path ? escapeHtml(path.replace(/.*[/\\]/, "")) : "No DBC"}</span></span>`;
+    }
+
     list.innerHTML = "";
     for (const [h, ch] of channels) {
-        const dbcPath = ch.config.dbc_path;
-        const bitrate = ch.config.bitrate ?? undefined;
         const name = channelName(h);
         const hwName = ch.info.backend === "none" ? "Unassigned" : ch.info.name;
         const unassigned = ch.info.backend === "none";
-        const backend = unassigned ? "" : ch.info.backend;
         const channelLabel = unassigned ? (ch.config.display_name ? `${ch.config.display_name}: no hardware channel assigned` : "No hardware channel assigned")
             : name === hwName ? name : `${name} (${hwName})`;
+        const title = unassigned ? channelLabel : `${channelLabel} · ${ch.info.backend}`;
         const nameMarkup = unassigned
             ? `${ch.config.display_name ? `${escapeHtml(ch.config.display_name)} ` : ""}<span class="ch-unassigned">Unassigned</span>`
-            : `${escapeHtml(name)}<span class="ch-backend label-muted"> ${escapeHtml(backend)}</span>`;
+            : escapeHtml(name);
         const isSelected = h === selectedChannel;
         const enabled = ch.config.enabled !== false;
-        const virtual = backend === "socketcan" && (ch.info.capabilities?.external_timing ?? hwName.startsWith("vcan"));
-        const bitrateLabel = backend === "socketcand" ? "—" : virtual ? "vcan" : (bitrate ? `${(bitrate / 1000).toFixed(0)}k` : "—");
-        const modeLabel = ch.config.mode === "fd" ? " · FD" : "";
-        const protoLabel = ch.config.protocol === "j1939" ? " · J1939" : "";
-        const listenOnlyLabel = ch.config.listen_only ? ` · <span title="Listen-only — send &amp; simulate disabled">${backend === "socketcand" || virtual ? "receive-only" : "silent"}</span>` : "";
         const item = document.createElement("div");
         item.className = `channel-item${isSelected ? " selected" : ""}${enabled ? "" : " channel-disabled"}`;
         item.dataset.channelHandle = String(h);
         item.innerHTML = `
       <span class="dot${!enabled ? " closed" : ch.open ? "" : ch.error || (!ch.available && ch.info.backend !== "none") ? " error" : " closed"}"${!enabled ? ' title="Channel disabled"' : ch.error ? ` title="${escapeHtml(ch.error)}"` : !ch.available ? ` title="${ch.info.backend === "none" ? "No hardware channel assigned" : "Disconnected"}"` : ""}></span>
-      <button type="button" class="ch-name" aria-pressed="${isSelected}" title="${escapeHtml(channelLabel)}" aria-label="${escapeHtml(channelLabel)}">${nameMarkup}</button>
-      <span class="ch-dbc"${dbcPath ? ` title="${escapeHtml(dbcPath)}"` : ""}>${dbcPath ? escapeHtml(dbcPath.replace(/.*[/\\]/, "")) : "No DBC"}</span>
-      <span class="ch-baud label-muted">${enabled ? `${bitrateLabel}${modeLabel}${protoLabel}${listenOnlyLabel}` : "Disabled"}</span>
+      <button type="button" class="ch-name" aria-pressed="${isSelected}" title="${escapeHtml(title)}" aria-label="${escapeHtml(channelLabel)}">${nameMarkup}</button>
+      ${channelDetails(ch.config)}
       <button class="btn-edit-ch btn btn-sm" type="button" aria-label="Configure ${escapeHtml(name)}"${ch.toggling ? " disabled" : ""}>Edit</button>
       <button type="button" class="btn-toggle-ch" role="switch" aria-checked="${enabled}" aria-disabled="${!!ch.toggling}" aria-label="${enabled ? "Disable" : "Enable"} ${escapeHtml(name)}" title="${enabled ? "Disable" : "Enable"} channel"${restoringProject ? " disabled" : ""}></button>
     `;
@@ -3442,21 +3519,15 @@ async function renderChannelList() {
         const { config, error } = ghost;
         const enabled = config.enabled !== false;
         const isSelected = selectedGhost === ghost;
-        const dbcPath = config.dbc_path;
-        const bitrate = config.bitrate;
         const ghostName = config.display_name || config.name;
-        const bitrateLabel = config.backend === "socketcand" ? "—" : config.name.startsWith("vcan") ? "vcan" : (bitrate ? `${(bitrate / 1000).toFixed(0)}k` : "—");
-        const modeLabel = config.mode === "fd" ? " · FD" : "";
-        const protoLabel = config.protocol === "j1939" ? " · J1939" : "";
-        const listenOnlyLabel = config.listen_only ? ` · <span title="Listen-only — send &amp; simulate disabled">${config.backend === "socketcand" ? "receive-only" : "silent"}</span>` : "";
+        const channelLabel = ghostName === config.name ? ghostName : `${ghostName} (${config.name})`;
         const item = document.createElement("div");
         item.className = `channel-item${isSelected ? " selected" : ""}${enabled ? "" : " channel-disabled"}`;
         item.dataset.channelHandle = `ghost:${ghostChannels.indexOf(ghost)}`;
         item.innerHTML = `
       <span class="dot ${enabled ? "error" : "closed"}" title="${enabled ? escapeHtml(error) : "Channel disabled"}"></span>
-      <button type="button" class="ch-name" aria-pressed="${isSelected}" title="${escapeHtml(ghostName === config.name ? ghostName : `${ghostName} (${config.name})`)}">${escapeHtml(ghostName)}<span class="ch-backend label-muted"> ${escapeHtml(config.backend)}</span></button>
-      <span class="ch-dbc"${dbcPath ? ` title="${escapeHtml(dbcPath)}"` : ""}>${dbcPath ? escapeHtml(dbcPath.replace(/.*[/\\]/, "")) : "No DBC"}</span>
-      <span class="ch-baud label-muted">${enabled ? `${bitrateLabel}${modeLabel}${protoLabel}${listenOnlyLabel}` : "Disabled"}</span>
+      <button type="button" class="ch-name" aria-pressed="${isSelected}" title="${escapeHtml(channelLabel)} · ${escapeHtml(config.backend)}">${escapeHtml(ghostName)}</button>
+      ${channelDetails(config)}
       <button type="button" class="btn-toggle-ch" role="switch" aria-checked="${enabled}" aria-label="${enabled ? "Disable" : "Enable"} ${escapeHtml(ghostName)}" title="${enabled ? "Disable" : "Enable"} channel"${restoringProject ? " disabled" : ""}></button>
     `;
         const toggle = () => {
@@ -3700,7 +3771,7 @@ function simFormatControls(entry: SimEntry): string {
     return `<label class="label-muted">Frame
         <select class="control sim-format-sel" aria-label="Transmit frame format"${declared ? ' disabled title="Defined by the DBC"' : ""}>
             ${entry.format === null ? '<option value="" disabled selected>Select format</option>' : ""}
-            <option value="classical"${entry.format === "classical" ? " selected" : ""}>Classical CAN</option>
+            <option value="classical"${entry.format === "classical" ? " selected" : ""}>CAN</option>
             <option value="fd"${fd ? " selected" : ""}>CAN FD</option>
         </select>
     </label>
@@ -4298,7 +4369,7 @@ function simFormatError(entry: SimEntry, channelMode?: FrameFormat): string {
         const validLength = FD_LENGTHS.includes(entry.dlc) && (entry.format === "fd" || entry.dlc <= 8);
         if (!validLength) return "Select a valid payload length";
     } else {
-        if (entry.format === "classical" && entry.dlc > 8) return "Message exceeds the Classical CAN frame limit";
+        if (entry.format === "classical" && entry.dlc > 8) return "Message exceeds the 8-byte CAN frame limit";
         if (entry.format === "fd" && entry.dlc > 64) return "Message exceeds the CAN FD frame limit";
     }
     return "";
@@ -4750,6 +4821,7 @@ function buildProject(): Project {
         trace_filters: {
             channels: traceFilterChannels ? [...traceFilterChannels].map(handleToId) : null,
             can_ids: traceFilterCanIds ? [...traceFilterCanIds] : null,
+            can_id_mask: traceFilterCanIdMask ?? undefined,
             msg_names: traceFilterMsgNames ? [...traceFilterMsgNames] : null,
             dir: traceFilterDir ? [...traceFilterDir] : null,
             formats: traceFilterFormats ? [...traceFilterFormats] : null,
@@ -4817,6 +4889,7 @@ async function newProject() {
         updateWindowTitle();
         refreshChannelList();
         traceColHidden.add("udsType");
+        traceColHidden.add("count");
         rebuildTraceColumns();
         restoreTraceFilters({});
         renderDbcTree();
@@ -4930,6 +5003,7 @@ async function applyProject(project: Project) {
     refreshChannelList();
     renderDbcTree();
     traceColHidden.add("udsType");
+    traceColHidden.add("count");
     rebuildTraceColumns(); // J1939 columns follow the loaded channels' protocols
     await applyUdsSettings(project.uds, renamedIds);
 
@@ -5042,6 +5116,9 @@ function restoreTraceFilters(f: TraceFiltersConfig) {
         ? new Set(f.channels.map(idToHandle).filter((h): h is number => h !== undefined))
         : null;
     traceFilterCanIds = f.can_ids ? new Set(f.can_ids) : null;
+    traceMaskDraft = null;
+    traceFilterCanIdMask = f.can_id_mask?.length === 2 && f.can_id_mask.every(n => Number.isInteger(n) && n >= 0 && n <= 0x1FFFFFFF)
+        ? f.can_id_mask : null;
     traceFilterMsgNames = f.msg_names ? new Set(f.msg_names) : null;
     traceFilterDir = f.dir ? new Set(f.dir) : null;
     traceFilterFormats = f.formats ? new Set(f.formats) : null;
@@ -5764,6 +5841,8 @@ type Theme = "light" | "dark" | "system";
 
 interface Preferences {
     theme?: Theme;
+    highlightTraceChanges?: boolean;
+    comfortableTraceRows?: boolean;
     traceCycleDecimals?: number;
     sidebarWidth?: number;
     quickSendExpanded?: boolean;
@@ -6480,6 +6559,8 @@ function handleMenuAction(action: string) {
 
 interface TraceEntry {
     sequence: number;
+    count?: number;
+    changedBytes?: Set<number>;
     channelHandle: number;
     canId: number;
     isExtended: boolean;
@@ -6505,7 +6586,7 @@ interface TraceEntry {
 }
 
 // Live signal pairs use the order of the DBC definition that decoded the frame.
-const traceRowDecoded = new WeakMap<HTMLTableRowElement, Pick<TraceEntry, "dbcMessage" | "dbcRevision" | "signals">>();
+const traceRowDecoded = new WeakMap<HTMLTableRowElement, Pick<TraceEntry, "dbcMessage" | "dbcRevision" | "signals" | "data">>();
 
 type TraceMode = "overwrite" | "append";
 type TraceDataFormat = "hex" | "dec" | "ascii";
@@ -6516,22 +6597,24 @@ let traceTabActive = true; // trace tab is the default active tab (see index.htm
 let traceMaxRows = DEFAULT_TRACE_MAX_ROWS;
 let traceHeaderEls: HTMLTableCellElement[] = [];
 
-interface TraceColDef { key: string; label: string; defaultWidth: number; }
+interface TraceColDef { key: string; label: string; defaultWidth: number; narrowWidth?: number; }
+let narrowTrace = false;
 const TRACE_COL_DEFS: TraceColDef[] = [
     { key: "ts", label: "Timestamp", defaultWidth: 124 },
     { key: "dir", label: "Dir", defaultWidth: 56 },
-    { key: "channel", label: "Channel", defaultWidth: 80 },
-    { key: "canId", label: "CAN ID", defaultWidth: 90 },
+    { key: "channel", label: "Channel", defaultWidth: 164, narrowWidth: 108 },
+    { key: "canId", label: "CAN ID", defaultWidth: 98 },
     { key: "pgn", label: "PGN", defaultWidth: 70 },
     { key: "prio", label: "Prio", defaultWidth: 48 },
     { key: "sa", label: "Src", defaultWidth: 52 },
     { key: "da", label: "Dst", defaultWidth: 52 },
-    { key: "msg", label: "Message", defaultWidth: 160 },
-    { key: "format", label: "Format", defaultWidth: 118 },
+    { key: "msg", label: "Message", defaultWidth: 124, narrowWidth: 104 },
+    { key: "format", label: "Format", defaultWidth: 120, narrowWidth: 94 },
     { key: "udsType", label: "UDS frame type", defaultWidth: 156 },
     { key: "dlc", label: "Bytes", defaultWidth: 56 },
-    { key: "data", label: "Data", defaultWidth: 220 },
+    { key: "data", label: "Data", defaultWidth: 202 },
     { key: "cycle", label: "Cycle (ms)", defaultWidth: 90 },
+    { key: "count", label: "Count", defaultWidth: 86 },
 ];
 
 function traceHeaderTooltip(key: string): string {
@@ -6545,11 +6628,12 @@ function traceHeaderTooltip(key: string): string {
         case "sa": return "J1939 source address.";
         case "da": return "J1939 destination address.";
         case "msg": return "DBC message name decoded from the CAN identifier.";
-        case "format": return "CAN 2.0 or CAN FD frame format.";
+        case "format": return "CAN or CAN FD frame format.";
         case "udsType": return "ISO-TP type from the first data byte. Use the filter menu to label UDS targets only or all frames.";
         case "dlc": return "Data length code: number of payload bytes.";
         case "data": return "Raw payload bytes carried by the frame.";
         case "cycle": return "Time since the previous frame with the same identifier, in milliseconds.";
+        case "count": return "Frames for this Latest per ID row since capture start or Clear, including filtered and paused traffic.";
         default: return "";
     }
 }
@@ -6567,16 +6651,18 @@ function anyJ1939Channel(): boolean {
 // J1939 columns only appear when a J1939 channel is configured.
 function visibleTraceCols(): string[] {
     const j1939 = anyJ1939Channel();
-    return traceColOrder.filter(k => !traceColHidden.has(k) && (j1939 || !J1939_COL_KEYS.has(k)));
+    return traceColOrder.filter(k => !traceColHidden.has(k) && (j1939 || !J1939_COL_KEYS.has(k))
+        && (k !== "count" || traceMode === "overwrite"));
 }
 let traceColOrder: string[] = TRACE_COL_DEFS.map(d => d.key);
-const DEFAULT_HIDDEN_TRACE_COLS = ["udsType"];
+const DEFAULT_HIDDEN_TRACE_COLS = ["udsType", "count"];
 let traceColHidden = new Set(DEFAULT_HIDDEN_TRACE_COLS);
 let traceColWidths: Record<string, number> = {};
 let colDropIndicator: HTMLDivElement | null = null;
 let cancelTraceColumnDrag: (() => void) | undefined;
 
 const traceRowEls = new Map<string, HTMLTableRowElement>();
+const traceCounts = new Map<string, number>();
 const tracePendingOverwrite = new Map<string, TraceEntry>(); // accumulates overwrite updates while viewPaused
 const traceSeenChannels = new Set<number>();
 const traceSeenCanIds = new Set<number>();
@@ -6592,6 +6678,9 @@ let traceSeenNoJ1939 = false;
 const traceDisabledFilters = new Set<string>();
 let traceFilterChannels: Set<number> | null = null;
 let traceFilterCanIds: Set<number> | null = null;
+let traceFilterCanIdMask: [number, number] | null = null;
+// Keep unchecked fields available when reopening the menu, out of saved filters.
+let traceMaskDraft: string[] | null = null;
 let traceFilterMsgNames: Set<string> | null = null;
 let traceFilterPgns: Set<number> | null = null;
 let traceFilterPrios: Set<number> | null = null;
@@ -6610,7 +6699,7 @@ let traceFilterDlcMax: number | null = null;
 let traceFilterDir: Set<string> | null = null;
 let traceFilterFormats: Set<string> | null = null;
 let traceFilterUdsTypes: Set<string> | null = null;
-type TraceSortCol = "ts" | "dir" | "channel" | "canId" | "pgn" | "prio" | "sa" | "da" | "msg" | "format" | "udsType" | "dlc" | "data" | "cycle" | null;
+type TraceSortCol = "ts" | "dir" | "channel" | "canId" | "pgn" | "prio" | "sa" | "da" | "msg" | "format" | "udsType" | "dlc" | "data" | "cycle" | "count" | null;
 // All frames starts in timestamp order. Clearing a column sort explicitly
 // selects arrival order, even when timestamps differ from capture sequence.
 let traceSortCol: TraceSortCol | "arrival" = null;
@@ -6635,9 +6724,7 @@ function traceKey(handle: number, canId: number, direction: "rx" | "tx" | "err",
 }
 
 function fmtId(canId: number, isExtended: boolean): string {
-    return isExtended
-        ? canId.toString(16).toUpperCase().padStart(8, "0") + "x"
-        : canId.toString(16).toUpperCase().padStart(3, "0") + "h";
+    return "0x" + canId.toString(16).toUpperCase().padStart(isExtended ? 8 : 3, "0");
 }
 
 function fmtData(data: number[]): string {
@@ -6676,9 +6763,13 @@ type TraceFrameIdentity = Pick<TraceEntry, "channelHandle" | "canId" | "isExtend
 function traceRowVisible(channelHandle: number, canId: number, bytes: number[], dir: string, cycleMs: number | null, dlc: number, msgName: string | null = null, j1939: J1939Info | null = null, frame?: TraceFrameIdentity): boolean {
     if (traceFilterChannels !== null && !traceDisabledFilters.has("channel") && !traceFilterChannels.has(channelHandle)) return false;
     if (traceFilterCanIds !== null && !traceDisabledFilters.has("canId") && !traceFilterCanIds.has(canId)) return false;
+    if (traceFilterCanIdMask && !traceDisabledFilters.has("canIdMask")) {
+        const [id, mask] = traceFilterCanIdMask;
+        if (dir === "err" || (canId & mask) !== (id & mask)) return false;
+    }
     if (traceFilterDir !== null && !traceDisabledFilters.has("dir") && !traceFilterDir.has(dir)) return false;
     if (traceFilterFormats !== null && !traceDisabledFilters.has("format")
-        && (!frame || !traceFilterFormats.has(traceFormatLabel(frame)[0]))) return false;
+        && (!frame || !traceFilterFormats.has(traceFormatKey(frame)))) return false;
     if (traceFilterUdsTypes !== null && !traceDisabledFilters.has("udsType")
         && (!frame || !traceFilterUdsTypes.has(traceUdsFrameType(frame)))) return false;
     if (traceFilterMsgNames !== null && !traceDisabledFilters.has("msg") && !traceFilterMsgNames.has(msgName ?? "")) return false;
@@ -6833,6 +6924,7 @@ function traceRowSortKey(tr: HTMLTableRowElement, col: Exclude<TraceSortCol, nul
         case "dir": return tr.dataset.dir ?? "";
         case "channel": return channelName(parseInt(tr.dataset.channelHandle ?? "0"));
         case "canId": return parseInt(tr.dataset.canid ?? "0");
+        case "count": return Number(tr.dataset.count);
         case "pgn": return parseInt(tr.dataset.pgn ?? "-1");
         case "prio": return parseInt(tr.dataset.prio ?? "-1");
         case "sa": return parseInt(tr.dataset.sa ?? "-1");
@@ -6905,9 +6997,18 @@ function moveTraceRows(rows: Iterable<HTMLTableRowElement>) {
     tbody.appendChild(frag);
 }
 
-function traceFormatLabel(entry: Pick<TraceEntry, "format" | "brs" | "esi" | "reassembled" | "direction">): [string, string] {
-    const label = entry.reassembled ? "J1939 TP" : entry.direction === "err" ? "Error" : entry.format === "fd"
+// Preserve filter keys used by saved projects and the history API.
+function traceFormatKey(entry: Pick<TraceEntry, "format" | "brs" | "esi" | "reassembled" | "direction">): string {
+    return entry.reassembled ? "J1939 TP" : entry.direction === "err" ? "Error" : entry.format === "fd"
         ? ["FD", entry.brs ? "BRS" : "", entry.esi ? "ESI" : ""].filter(Boolean).join(" · ") : "Classical CAN";
+}
+
+function traceFormatName(key: string): string {
+    return key === "Classical CAN" ? "CAN" : key.startsWith("FD") ? "CAN " + key : key;
+}
+
+function traceFormatLabel(entry: Pick<TraceEntry, "format" | "brs" | "esi" | "reassembled" | "direction">): [string, string] {
+    const label = traceFormatName(traceFormatKey(entry));
     const tip = entry.format === "fd"
         ? `CAN FD · BRS ${entry.brs ? "on" : "off"}${entry.direction === "rx" ? ` · ESI ${entry.esi ? "set (error passive)" : "clear (error active)"}` : ""}`
         : label;
@@ -6939,11 +7040,48 @@ function refreshTraceUdsTypes() {
     if (traceSortCol === "udsType" && traceMode === "overwrite") applyTraceSort();
 }
 
-function updateTraceDataCell(cell: HTMLTableCellElement, data: number[]) {
-    const text = fmtData(data);
-    if (cell.textContent === text) return;
-    cell.textContent = text;
+const traceByteFades = new WeakMap<Element, Animation>();
+
+function updateTraceDataCell(cell: HTMLTableCellElement, data: number[], previous?: number[], changed?: Set<number>) {
+    if (data.length && previous && preferences.highlightTraceChanges !== false) {
+        if (!changed && previous.length === data.length && previous.every((byte, i) => byte === data[i])) return;
+        // Compare raw bytes, including values that render as the same ASCII dot.
+        // Keep untouched spans mounted so their fades finish independently.
+        const separator = traceDataFormat === "ascii" ? "" : " ";
+        if (cell.childElementCount !== data.length) {
+            const fragment = cell.ownerDocument.createDocumentFragment();
+            for (let i = 0; i < data.length; i++) {
+                if (i && separator) fragment.append(separator);
+                const span = cell.ownerDocument.createElement("span");
+                span.textContent = fmtData([data[i]]);
+                fragment.append(span);
+            }
+            cell.replaceChildren(fragment);
+        }
+        for (let i = 0; i < data.length; i++) {
+            if (previous[i] === data[i] && !changed?.has(i)) continue;
+            const span = cell.children[i];
+            span.textContent = fmtData([data[i]]);
+            // Restart the existing fade without forcing a style/layout read on each byte.
+            const fade = traceByteFades.get(span);
+            if (fade) {
+                fade.currentTime = 0;
+                fade.play();
+            } else {
+                const tint = "color-mix(in srgb, var(--accent) 28%, transparent)";
+                traceByteFades.set(span, span.animate([
+                    { backgroundColor: tint, offset: 0 },
+                    { backgroundColor: tint, offset: 0.25 },
+                    { backgroundColor: "transparent" },
+                ], 1000));
+            }
+        }
+    } else {
+        const text = fmtData(data);
+        if (cell.textContent !== text || cell.childElementCount) cell.textContent = text;
+    }
     if (cell.dataset.clipTip !== undefined) {
+        const text = fmtData(data);
         cell.dataset.tip = text;
         if (tipTarget === cell && tooltipEl) tooltipEl.textContent = text;
     }
@@ -6969,11 +7107,19 @@ function buildTraceCellHtml(key: string, entry: Omit<TraceEntry, "sequence">): s
         case "da": return `<td data-col="da" class="td-canid">${j ? (j.da === 0xFF ? "All" : fmtJ1939Addr(j.da)) : "—"}</td>`;
         case "ts": return `<td data-col="ts" class="td-ts">${fmtElapsed(entry.timestampMs)}</td>`;
         case "dir": return `<td data-col="dir"><span class="dir-badge ${dirClass}">${entry.direction.toUpperCase()}</span></td>`;
-        case "channel": return `<td data-col="channel">${escapeHtml(channelName(entry.channelHandle))}</td>`;
+        case "channel": {
+            const name = escapeHtml(channelName(entry.channelHandle));
+            return `<td data-col="channel" title="${name}">${name}</td>`;
+        }
+        case "count": return `<td data-col="count">${entry.count ?? 1}</td>`;
         case "canId": return `<td data-col="canId" class="td-canid">${entry.reassembled ? `<span class="tp-badge" data-tip="Reassembled from J1939 TP.CM/TP.DT — this frame did not appear on the bus in this form">${fmtId(entry.canId, entry.isExtended)}</span>` : fmtId(entry.canId, entry.isExtended)}</td>`;
-        case "msg": return entry.error
-            ? `<td data-col="msg" class="td-msg-err">${escapeHtml(entry.error)}</td>`
-            : `<td data-col="msg">${entry.messageName !== null ? escapeHtml(entry.messageName) : "<em style='color:var(--text-muted)'>-</em>"}</td>`;
+        case "msg": {
+            if (entry.error) return `<td data-col="msg" class="td-msg-err">${escapeHtml(entry.error)}</td>`;
+            const name = entry.messageName === null ? "—" : escapeHtml(entry.messageName);
+            const toggle = entry.dbcMessage ? `<button class="trace-disclosure" type="button" aria-expanded="false"
+                aria-label="Signals for ${name}" title="Show or hide decoded signals"></button>` : "";
+            return `<td data-col="msg">${toggle}${name}</td>`;
+        }
         case "format": {
             const [label, tip] = traceFormatLabel(entry);
             return `<td data-col="format" data-tip="${tip}">${label}</td>`;
@@ -6990,6 +7136,7 @@ function entryFromRow(tr: HTMLTableRowElement): Omit<TraceEntry, "sequence"> {
     const decoded = traceRowDecoded.get(tr);
     return {
         data: JSON.parse(tr.dataset.bytes ?? "[]"),
+        count: Number(tr.dataset.count ?? 1),
         channelHandle: parseInt(tr.dataset.channelHandle ?? "0"),
         canId: parseInt(tr.dataset.canid ?? "0"),
         isExtended: tr.dataset.ext === "1",
@@ -7019,7 +7166,8 @@ function entryFromRow(tr: HTMLTableRowElement): Omit<TraceEntry, "sequence"> {
 
 function buildTraceRow(entry: TraceEntry): HTMLTableRowElement {
     const tr = document.createElement("tr");
-    traceRowDecoded.set(tr, { dbcMessage: entry.dbcMessage, dbcRevision: entry.dbcRevision, signals: entry.signals });
+    traceRowDecoded.set(tr, { dbcMessage: entry.dbcMessage, dbcRevision: entry.dbcRevision, signals: entry.signals, data: entry.data });
+    if (entry.count !== undefined) tr.dataset.count = String(entry.count);
     tr.dataset.sequence = String(entry.sequence);
     tr.dataset.bytes = JSON.stringify(entry.data);
     tr.dataset.channelHandle = String(entry.channelHandle);
@@ -7044,6 +7192,10 @@ function buildTraceRow(entry: TraceEntry): HTMLTableRowElement {
     if (entry.messageName) tr.classList.add("dbc-match");
     if (traceMode === "overwrite" && !traceEntryVisible(entry)) tr.style.display = "none";
     tr.innerHTML = visibleTraceCols().map(k => buildTraceCellHtml(k, entry)).join("");
+    if (entry.changedBytes?.size) {
+        const data = tr.querySelector<HTMLTableCellElement>('[data-col="data"]');
+        if (data) updateTraceDataCell(data, entry.data, entry.data, entry.changedBytes);
+    }
     return tr;
 }
 
@@ -7059,9 +7211,17 @@ function updateTraceSignalCell(cell: HTMLElement | undefined, value: number | un
     }
 }
 
+function updateTraceCount(tr: HTMLTableRowElement, count: number) {
+    tr.dataset.count = String(count);
+    if (traceColHidden.has("count")) return;
+    const cell = tr.querySelector('[data-col="count"]');
+    if (cell) cell.textContent = tr.dataset.count;
+}
+
 function updateTraceRowEl(tr: HTMLTableRowElement, entry: TraceEntry) {
-    const previousMessage = traceRowDecoded.get(tr)?.dbcMessage;
-    traceRowDecoded.set(tr, { dbcMessage: entry.dbcMessage, dbcRevision: entry.dbcRevision, signals: entry.signals });
+    const previous = traceRowDecoded.get(tr);
+    const previousMessage = previous?.dbcMessage;
+    traceRowDecoded.set(tr, { dbcMessage: entry.dbcMessage, dbcRevision: entry.dbcRevision, signals: entry.signals, data: entry.data });
     tr.dataset.sequence = String(entry.sequence);
     tr.dataset.bytes = JSON.stringify(entry.data);
     tr.dataset.ts = String(entry.timestampMs);
@@ -7084,6 +7244,7 @@ function updateTraceRowEl(tr: HTMLTableRowElement, entry: TraceEntry) {
     tr.style.display = visible ? "" : "none";
     const gc = (k: string) => tr.querySelector<HTMLTableCellElement>(`[data-col="${k}"]`);
     const tsCell = gc("ts"); if (tsCell) tsCell.textContent = fmtElapsed(entry.timestampMs);
+    if (entry.count !== undefined) updateTraceCount(tr, entry.count);
     const formatCell = gc("format");
     if (formatCell) {
         const [label, tip] = traceFormatLabel(entry);
@@ -7096,7 +7257,8 @@ function updateTraceRowEl(tr: HTMLTableRowElement, entry: TraceEntry) {
     const udsCell = gc("udsType");
     if (udsCell) updateTraceUdsCell(udsCell, entry);
     const dlcCell = gc("dlc"); if (dlcCell) dlcCell.textContent = String(entry.dlc);
-    const dataCell = gc("data"); if (dataCell) updateTraceDataCell(dataCell, entry.data);
+    const dataCell = gc("data");
+    if (dataCell) updateTraceDataCell(dataCell, entry.data, previous?.data, entry.changedBytes);
     const cycle = tr.querySelector(".td-cycle"); if (cycle) cycle.textContent = fmtCycleMs(entry.cycleTimeMs);
     // The CAN ID and its transport badge are part of the overwrite key.
     if (messageChanged) {
@@ -7155,6 +7317,12 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
         for (const event of evicted) {
             const key = traceKey(event.channel_handle, event.can_id, event.direction ?? "rx",
                 event.is_extended, event.format, event.reassembled);
+            const prior = startupEarlierFrames.get(key);
+            if (prior) {
+                event.startupCount = (prior.startupCount ?? 1) + 1;
+                // A signal extremum may also keep the prior event in the startup stream.
+                prior.startupCount = 0;
+            }
             startupEarlierFrames.set(key, event);
 
             // Later frames of a multiplexed message can leave this signal inactive.
@@ -7250,6 +7418,7 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
 
         traceEntries.push({
             sequence: ev.sequence,
+            count: ev.startupCount,
             channelHandle: ev.channel_handle,
             canId: ev.can_id,
             isExtended: ev.is_extended,
@@ -7298,6 +7467,7 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
 
 function applyTraceEntries(entries: TraceEntry[]) {
     const latestOverwrite = new Map<string, TraceEntry>();
+    let updatedDelayedCount = false;
     const appendEntries: TraceEntry[] = [];
     for (const entry of entries) {
         if (entry.sequence < firstCaptureFrameSequence || entry.sequence <= clearedTraceSequence) continue;
@@ -7318,12 +7488,31 @@ function applyTraceEntries(entries: TraceEntry[]) {
             traceSeenNoJ1939 = true;
         }
 
+        // History reloads bypass this path. Count before filtering or coalescing.
+        const key = traceKey(entry.channelHandle, entry.canId, entry.direction, entry.isExtended, entry.format, entry.reassembled);
+        const count = (traceCounts.get(key) ?? 0) + (entry.count ?? 1);
+        traceCounts.set(key, count);
         if (traceMode === "overwrite") {
-            const key = traceKey(entry.channelHandle, entry.canId, entry.direction, entry.isExtended, entry.format, entry.reassembled);
             const updates = viewPaused ? tracePendingOverwrite : latestOverwrite;
-            const displayed = Number(traceRowEls.get(key)?.dataset?.sequence ?? -1);
-            const queued = updates.get(key)?.sequence ?? -1;
-            if (entry.sequence > Math.max(displayed, queued)) updates.set(key, entry);
+            const row = traceRowEls.get(key);
+            const displayed = Number(row?.dataset?.sequence ?? -1);
+            const queued = updates.get(key);
+            if (entry.sequence > Math.max(displayed, queued?.sequence ?? -1)) {
+                entry.count = count;
+                if (queued && !viewPaused && preferences.highlightTraceChanges !== false) {
+                    entry.changedBytes = queued.changedBytes;
+                    for (let i = 0; i < entry.data.length; i++) {
+                        if (entry.data[i] !== queued.data[i]) (entry.changedBytes ??= new Set()).add(i);
+                    }
+                }
+                updates.set(key, entry);
+            } else if (queued) {
+                queued.count = count;
+            } else if (row && !viewPaused) {
+                // A delayed frame contributes to Count without replacing newer data.
+                updateTraceCount(row, count);
+                updatedDelayedCount = true;
+            }
         } else if (traceEntryVisible(entry)) {
             appendEntries.push(entry);
         }
@@ -7347,7 +7536,7 @@ function applyTraceEntries(entries: TraceEntry[]) {
 
     // Keep the user's column sort applied as rows arrive and update in place
     // (no-op when no sort is active or the order is already correct).
-    if (latestOverwrite.size > 0) applyTraceSort();
+    if (latestOverwrite.size > 0 || updatedDelayedCount) applyTraceSort();
     if (appendEntries.length === 0) updateTraceEmptyState();
 }
 
@@ -7363,6 +7552,7 @@ function traceEntrySortKey(entry: TraceEntry, col: Exclude<TraceSortCol, null>):
         case "dir": return entry.direction;
         case "channel": return channelName(entry.channelHandle);
         case "canId": return entry.canId;
+        case "count": return entry.count ?? 1;
         case "pgn": return entry.j1939?.pgn ?? -1;
         case "prio": return entry.j1939?.priority ?? -1;
         case "sa": return entry.j1939?.sa ?? -1;
@@ -7397,7 +7587,7 @@ function updateTraceAppendOffsets() {
     let offset = 0;
     traceAppendOffsets = [0];
     for (const entry of traceAppendVisible) {
-        offset += TRACE_FRAME_HEIGHT;
+        offset += preferences.comfortableTraceRows ? 32 : TRACE_FRAME_HEIGHT;
         if (traceAppendExpanded.has(entry)) {
             offset += traceAppendDetailsHeight(entry.dbcMessage!);
         }
@@ -7622,6 +7812,7 @@ function traceHistoryFilter() {
     const filter = {
         channels: selection("channel", traceFilterChannels),
         can_ids: selection("canId", traceFilterCanIds),
+        can_id_mask: active("canIdMask") ? traceFilterCanIdMask ?? undefined : undefined,
         msg_names: selection("msg", traceFilterMsgNames),
         dir: selection("dir", traceFilterDir),
         formats: selection("format", traceFilterFormats),
@@ -7766,7 +7957,8 @@ async function refreshAppendTrace() {
     if (loaded || (traceAppendRenderPending && !viewPaused)) renderAppendTrace(true);
 }
 
-function clearTrace() {
+function clearTrace(keepCounts = false) {
+    if (!keepCounts) traceCounts.clear();
     pendingTraceClear = null;
     ++traceLoadGeneration;
     traceHistorySearchGeneration = null;
@@ -7810,9 +8002,15 @@ function traceFilterCriteria(): TraceFilterCriterion[] {
     };
     addSet("channel", "Channel", traceFilterChannels, channelName, () => { traceFilterChannels = null; });
     addSet("canId", "CAN ID", traceFilterCanIds, id => fmtId(id, id > 0x7FF), () => { traceFilterCanIds = null; });
+    if (traceFilterCanIdMask) {
+        const [id, mask] = traceFilterCanIdMask;
+        const extended = Math.max(id, mask) > 0x7FF;
+        criteria.push({ column: "canId", key: "canIdMask", text: `ID ${fmtId(id, extended)} / mask ${fmtId(mask, extended)}`,
+            clear: () => { traceFilterCanIdMask = null; } });
+    }
     addSet("msg", "Message", traceFilterMsgNames, name => name || "(no message)", () => { traceFilterMsgNames = null; });
     addSet("dir", "Direction", traceFilterDir, dir => dir.toUpperCase(), () => { traceFilterDir = null; });
-    addSet("format", "Format", traceFilterFormats, String, () => { traceFilterFormats = null; });
+    addSet("format", "Format", traceFilterFormats, traceFormatName, () => { traceFilterFormats = null; });
     addSet("udsType", "UDS frame type", traceFilterUdsTypes, type => type || "No frame type", () => { traceFilterUdsTypes = null; });
     const j1939 = (format: (v: number) => string) => (v: number) => v === -1 ? "(non-J1939)" : format(v);
     addSet("pgn", "PGN", traceFilterPgns, j1939(fmtPgn), () => { traceFilterPgns = null; });
@@ -7890,9 +8088,12 @@ function setAllTraceFiltersEnabled(enabled: boolean) {
 }
 
 function clearAllFilters() {
+    traceDisabledFilters.clear();
     const restoreFocus = viewElement("trace-filter-summary")?.contains(viewDocument("trace").activeElement);
     traceFilterChannels = null;
     traceFilterCanIds = null;
+    traceFilterCanIdMask = null;
+    traceMaskDraft = null;
     traceFilterMsgNames = null;
     traceFilterDir = null;
     traceFilterFormats = null;
@@ -7980,7 +8181,8 @@ function traceColumnMinWidth(key: string): number {
 
 function traceColumnWidth(key: string): number {
     const def = TRACE_COL_DEFS.find(d => d.key === key)!;
-    return Math.max(traceColumnMinWidth(key), traceColWidths[key] ?? def.defaultWidth);
+    const width = narrowTrace ? def.narrowWidth ?? def.defaultWidth : def.defaultWidth;
+    return Math.max(traceColumnMinWidth(key), traceColWidths[key] ?? width);
 }
 
 function updateTraceTableMinWidth() {
@@ -8020,6 +8222,7 @@ function rebuildTraceColumns() {
         if (row.dataset.expand) { row.cells[0].colSpan = visible.length; continue; }
         const entry = entryFromRow(row);
         row.innerHTML = visible.map(k => buildTraceCellHtml(k, entry)).join("");
+        if (row.classList.contains("trace-row-expanded")) row.querySelector(".trace-disclosure")?.setAttribute("aria-expanded", "true");
     }
 
     setupTraceHeaders();
@@ -8215,7 +8418,7 @@ function setupTraceHeaders() {
                     (active) => {
                         traceFilterCanIds = active !== null ? new Set([...active].map(Number)) : null;
                         applyTraceFilter();
-                    });
+                    }, canIdMaskForm());
             });
         } else if (key === "pgn") {
             onFilterOpen((e) => {
@@ -8295,6 +8498,12 @@ function setupTraceHeaders() {
                     fmtRow.appendChild(btn);
                 }
                 menu.appendChild(fmtRow);
+                menu.appendChild(tracePreferenceCheckbox("Highlight changed bytes",
+                    "Highlight changed bytes in Latest per ID for one second.", preferences.highlightTraceChanges !== false,
+                    checked => {
+                        preferences.highlightTraceChanges = checked;
+                        refreshTraceFormat();
+                    }));
                 const sep = document.createElement("div"); sep.className = "data-filter-sep"; menu.appendChild(sep);
 
                 // Start with eight filter positions and allow up to 64 for
@@ -8371,7 +8580,7 @@ function setupTraceHeaders() {
             onFilterOpen((e) => {
                 e.preventDefault();
                 const items = ["Classical CAN", "FD", "FD · BRS", "FD · ESI", "FD · BRS · ESI", "J1939 TP", "Error"]
-                    .map(label => ({ label, key: label }));
+                    .map(key => ({ label: traceFormatName(key), key }));
                 showFilterMenu(e.clientX, e.clientY, items, traceFilterFormats, (active) => {
                     traceFilterFormats = active; applyTraceFilter();
                 });
@@ -8458,6 +8667,7 @@ function destroyTracePlot(plotTr: HTMLTableRowElement) {
     if (!tp) return;
     tp.chart.destroy();
     tp.sigRow.classList.remove("te-plotted");
+    tp.sigRow.querySelector(".trace-chart")?.setAttribute("aria-pressed", "false");
     tracePlots.delete(plotTr);
     plotTr.remove();
     rebuildTracePlotKeys();
@@ -8581,6 +8791,7 @@ async function toggleTracePlot(sigRow: HTMLTableRowElement, handle: number, msgI
     } as any);
 
     sigRow.classList.add("te-plotted");
+    sigRow.querySelector(".trace-chart")?.setAttribute("aria-pressed", "true");
     const tp: TracePlot = { chart, sigKey, data, sigRow };
     tracePlots.set(plotTr, tp);
     rebuildTracePlotKeys();
@@ -8657,7 +8868,9 @@ function expandTraceRow(tr: HTMLTableRowElement, savedRanges?: TraceSignalRange[
         const rawTip = (v: number | undefined) => v !== undefined ? ` data-tip="Raw: ${physToRaw(sig, v)}"` : "";
         const name = escapeHtml(sig.name);
         html += `<tr data-sig="${name}">
-        <td class="te-name" title="Click to plot">${name}</td>
+        <td class="te-name">${traceMode === "overwrite" ? `<button type="button" class="trace-chart" aria-pressed="false"
+          title="Show or hide inline plot" aria-label="Plot ${name} inline">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 2v12h12M4 10l3-4 3 2 4-6"/></svg></button>` : ""}${name}</td>
         <td class="te-val"${hasVal ? ` data-tip="Raw: ${vals[2 * i + 1]}"` : ""}>${hasVal ? formatSigValue(vals[2 * i]!, "") : "—"}</td>
         <td class="te-min"${rawTip(mn)}>${fmt(mn)}</td>
         <td class="te-max"${rawTip(mx)}>${fmt(mx)}</td>
@@ -8671,6 +8884,7 @@ function expandTraceRow(tr: HTMLTableRowElement, savedRanges?: TraceSignalRange[
     expandTr.appendChild(td);
     tr.after(expandTr);
     tr.classList.add("trace-row-expanded");
+    tr.querySelector(".trace-disclosure")?.setAttribute("aria-expanded", "true");
 }
 
 function collapseTraceRow(tr: HTMLTableRowElement, expandTr: HTMLTableRowElement) {
@@ -8681,6 +8895,7 @@ function collapseTraceRow(tr: HTMLTableRowElement, expandTr: HTMLTableRowElement
     if (tipTarget && expandTr.contains(tipTarget)) hideTooltip();
     expandTr.remove();
     tr.classList.remove("trace-row-expanded");
+    tr.querySelector(".trace-disclosure")?.setAttribute("aria-expanded", "false");
 }
 
 function traceSignalForRow(sigRow: HTMLTableRowElement) {
@@ -8699,7 +8914,19 @@ function setupAppendTraceViewport() {
         if (traceMode === "append") queueAppendTraceRender();
     };
     container.addEventListener("scroll", updateViewport, { passive: true });
-    new ResizeObserver(updateViewport).observe(container);
+    new ResizeObserver(([entry]) => {
+        const width = entry.contentRect.width;
+        if (width && narrowTrace !== (width < 1060)) {
+            narrowTrace = width < 1060;
+            // Adjust only default widths. Keep drag sizes, rows and open plots intact.
+            const keys = visibleTraceCols();
+            viewElements<HTMLElement>("#trace-table colgroup col").forEach((col, i) => {
+                if (i < keys.length - 1) col.style.width = traceColumnWidth(keys[i]) + "px";
+            });
+            updateTraceTableMinWidth();
+        }
+        updateViewport();
+    }).observe(container);
 }
 
 let cleanupTraceFrameHover: (() => void) | undefined;
@@ -8756,7 +8983,7 @@ function setupTraceFrameHover(tbody: HTMLElement) {
             }
             return;
         }
-        if (cell && cell !== hoveredCell && (cell.dataset.tip === undefined || cell.dataset.clipTip !== undefined)) {
+        if (cell && !cell.title && cell !== hoveredCell && (cell.dataset.tip === undefined || cell.dataset.clipTip !== undefined)) {
             // Show clipped data in full. Keep static tips for things like CAN format.
             if (cell.scrollWidth > cell.clientWidth) {
                 cell.dataset.tip = cell.textContent ?? "";
@@ -8863,6 +9090,7 @@ function setupTrace() {
         const showJ1939 = anyJ1939Channel();
         for (const def of TRACE_COL_DEFS) {
             if (!showJ1939 && J1939_COL_KEYS.has(def.key)) continue;
+            if (def.key === "count" && traceMode !== "overwrite") continue;
             const item = document.createElement("label");
             item.className = "ctx-col-item";
             item.title = traceHeaderTooltip(def.key);
@@ -8881,6 +9109,12 @@ function setupTrace() {
         const sep = document.createElement("div");
         sep.style.cssText = "border-top:1px solid var(--border);margin:4px 0";
         menu.appendChild(sep);
+        menu.appendChild(tracePreferenceCheckbox("Comfortable rows", "Increase the spacing between trace rows.",
+            !!preferences.comfortableTraceRows, checked => {
+                preferences.comfortableTraceRows = checked;
+                viewElement("trace-container")!.classList.toggle("comfortable", checked);
+                if (traceMode === "append") renderAppendTrace(true);
+            }));
         const resetBtn = document.createElement("button");
         resetBtn.textContent = "Reset columns";
         resetBtn.className = "btn btn-sm filter-ctrl-btn";
@@ -8907,7 +9141,7 @@ function setupTrace() {
         const sigRow = target.closest<HTMLTableRowElement>(".trace-expand-table tbody tr");
         if (sigRow) {
             const signal = traceSignalForRow(sigRow);
-            if (signal) toggleTracePlot(sigRow, signal.handle, signal.messageId, signal.sig, signal.dbcRevision);
+            if (traceMode === "overwrite" && signal) toggleTracePlot(sigRow, signal.handle, signal.messageId, signal.sig, signal.dbcRevision);
             return;
         }
 
@@ -8968,6 +9202,10 @@ function setupTrace() {
 // ── Global pause ─────────────────────────────────────────────────────────────
 
 function updatePauseViewBtn() {
+    const status = document.getElementById("capture-status")!;
+    status.textContent = appRunning ? "Capturing" : "Stopped";
+    status.classList.toggle("live", appRunning);
+    document.getElementById("pause-status")!.hidden = !viewPaused;
     const btn = document.getElementById("btn-pause-view") as HTMLButtonElement;
     btn.textContent = viewPaused ? "Resume view" : "Pause view";
     btn.classList.toggle("running", viewPaused);
@@ -8985,6 +9223,7 @@ function updateTraceModeControls() {
     const latest = viewElement("btn-trace-latest") as HTMLButtonElement;
     const all = viewElement("btn-trace-all") as HTMLButtonElement;
     const latestActive = traceMode === "overwrite";
+    viewElement("trace-row-limit")!.hidden = latestActive;
     latest.classList.toggle("active", latestActive);
     all.classList.toggle("active", !latestActive);
     latest.setAttribute("aria-pressed", String(latestActive));
@@ -8997,8 +9236,10 @@ function setTraceMode(mode: TraceMode) {
     updateTraceModeControls();
     // Carry an in-flight Clear over to the newly selected Trace mode.
     const clearing = pendingTraceClear;
-    clearTrace();
+    clearTrace(true);
     pendingTraceClear = clearing;
+    if (traceSortCol === "count") traceSortCol = null;
+    rebuildTraceColumns();
     if (mode === "append") void refreshAppendTrace();
 }
 
@@ -9042,6 +9283,11 @@ function resumeFromPause() {
                 traceRowEls.set(key, tr);
                 tbody.appendChild(tr);
             }
+        }
+        // A delayed, older batch can increment Count without queuing a newer frame.
+        for (const [key, row] of traceRowEls) {
+            const count = traceCounts.get(key);
+            if (count !== undefined && count !== Number(row.dataset.count)) updateTraceCount(row, count);
         }
         tracePendingOverwrite.clear();
         applyTraceSort();
@@ -9566,6 +9812,7 @@ window.addEventListener("DOMContentLoaded", async () => {
     setupMenuBar();
     setupInterfaceZoomShortcuts();
     await zoomRestored;
+    viewElement("trace-container")!.classList.toggle("comfortable", !!preferences.comfortableTraceRows);
     setupQuickSend();
 
     // Log panel
@@ -9785,10 +10032,12 @@ async function showDemoScene(scene: { dbc: ParsedDbc; start_ms: number; duration
         axis.max = windowSizeSec;
         tp.chart.update("none");
     }
-    // This is a fixed demonstration, so capture and hardware controls stay disabled.
-    for (const id of ["btn-app-run", "btn-pause-view", "btn-add-channel", "btn-reload-backends"]) {
-        const button = document.getElementById(id) as HTMLButtonElement;
+    // Lock the fixed scene without dimming controls that are active during capture.
+    for (const button of document.querySelectorAll<HTMLButtonElement>(
+        "#btn-app-run, #btn-pause-view, #btn-add-channel, #btn-reload-backends, #btn-remove-channel, #channel-list .btn-toggle-ch",
+    )) {
         button.disabled = true;
+        button.style.opacity = "1";
     }
     await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
 }
