@@ -65,6 +65,7 @@ interface SignalEnumValue {
 }
 
 type FrameFormat = "classical" | "fd";
+type TraceTransport = "j1939" | "isotp";
 const FD_LENGTHS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64];
 type DbcFrameFormat = FrameFormat | "j1939";
 
@@ -121,9 +122,7 @@ interface FrameInfo {
     direction: "rx" | "tx" | "err";
     message_name: string | null;
     j1939?: J1939Info | null;
-    // True if this row is a synthetic frame reassembled from a J1939 TP.CM /
-    // TP.DT transfer rather than a frame that actually appeared on the bus.
-    reassembled?: boolean;
+    reassembled?: TraceTransport;
     // Bus error frame description; set only on error rows (direction "err").
     error?: string | null;
     signals: FrameSignal[];
@@ -152,9 +151,7 @@ interface CanFrameEvent {
     direction: "rx" | "tx" | "err";
     // J1939 breakdown of the identifier; only present on J1939 channels.
     j1939?: J1939Info | null;
-    // True if this row is a synthetic frame reassembled from a J1939 TP.CM /
-    // TP.DT transfer rather than a frame that actually appeared on the bus.
-    reassembled?: boolean;
+    reassembled?: TraceTransport;
     // Bus error frame description; set only on error rows (direction "err").
     error?: string | null;
     // Decoded signals as interleaved [value, raw, value, raw, …] pairs in DBC
@@ -6578,9 +6575,7 @@ interface TraceEntry {
     cycleTimeMs: number | null;
     direction: "rx" | "tx" | "err";
     j1939: J1939Info | null;
-    // True if this row is a synthetic frame reassembled from a J1939 TP.CM /
-    // TP.DT transfer rather than a frame that actually appeared on the bus.
-    reassembled: boolean;
+    reassembled?: TraceTransport;
     // Bus error frame description; set only on error rows (direction "err").
     error: string | null;
     // Interleaved [value, raw] pairs in DBC message signal order (see CanFrameEvent).
@@ -6721,8 +6716,8 @@ const TRACE_DETAILS_BASE_HEIGHT = 36;
 const TRACE_SIGNAL_HEIGHT = 21;
 const TRACE_OVERSCAN = 8 * TRACE_FRAME_HEIGHT;
 
-function traceKey(handle: number, canId: number, direction: "rx" | "tx" | "err", isExtended: boolean, format: FrameFormat = "classical", reassembled = false) {
-    return `${handle}::${canId}::${direction}::${isExtended ? "ext" : "std"}::${reassembled ? "j1939_tp" : format}`;
+function traceKey(handle: number, canId: number, direction: "rx" | "tx" | "err", isExtended: boolean, format: FrameFormat = "classical", reassembled?: TraceTransport) {
+    return `${handle}::${canId}::${direction}::${isExtended ? "ext" : "std"}::${format}${reassembled ? "::" + reassembled : ""}`;
 }
 
 function fmtId(canId: number, isExtended: boolean): string {
@@ -6903,7 +6898,7 @@ function applyTraceFilter({ save = true, preserveScroll = false } = {}) {
             format: tr.dataset.format === "fd" ? "fd" : "classical",
             brs: tr.dataset.brs === "1",
             esi: tr.dataset.esi === "1",
-            reassembled: tr.dataset.reassembled === "1",
+            reassembled: tr.dataset.reassembled as TraceTransport | undefined,
             direction: dir === "err" ? "err" : dir === "tx" ? "tx" : "rx",
         });
         tr.style.display = visible ? "" : "none";
@@ -6937,7 +6932,7 @@ function traceRowSortKey(tr: HTMLTableRowElement, col: Exclude<TraceSortCol, nul
             format: tr.dataset.format === "fd" ? "fd" : "classical",
             brs: tr.dataset.brs === "1",
             esi: tr.dataset.esi === "1",
-            reassembled: tr.dataset.reassembled === "1",
+            reassembled: tr.dataset.reassembled as TraceTransport | undefined,
             direction: tr.dataset.dir === "err" ? "err" : tr.dataset.dir === "tx" ? "tx" : "rx",
         })[0];
         case "dlc": return parseInt(tr.dataset.dlc ?? "0");
@@ -7004,7 +6999,8 @@ function moveTraceRows(rows: Iterable<HTMLTableRowElement>) {
 
 // Preserve filter keys used by saved projects and the history API.
 function traceFormatKey(entry: Pick<TraceEntry, "format" | "brs" | "esi" | "reassembled" | "direction">): string {
-    return entry.reassembled ? "J1939 TP" : entry.direction === "err" ? "Error" : entry.format === "fd"
+    if (entry.reassembled) return entry.reassembled === "isotp" ? "ISO-TP" : "J1939 TP";
+    return entry.direction === "err" ? "Error" : entry.format === "fd"
         ? ["FD", entry.brs ? "BRS" : "", entry.esi ? "ESI" : ""].filter(Boolean).join(" · ") : "Classical CAN";
 }
 
@@ -7014,6 +7010,7 @@ function traceFormatName(key: string): string {
 
 function traceFormatLabel(entry: Pick<TraceEntry, "format" | "brs" | "esi" | "reassembled" | "direction">): [string, string] {
     const label = traceFormatName(traceFormatKey(entry));
+    if (entry.reassembled === "isotp") return [label, `ISO-TP over ${entry.format === "fd" ? "CAN FD" : "CAN"}`];
     const tip = entry.format === "fd"
         ? `CAN FD · BRS ${entry.brs ? "on" : "off"}${entry.direction === "rx" ? ` · ESI ${entry.esi ? "set (error passive)" : "clear (error active)"}` : ""}`
         : label;
@@ -7046,10 +7043,13 @@ function refreshTraceUdsTypes() {
 }
 
 const traceByteFades = new WeakMap<Element, Animation>();
+// Keep per-byte animations through the maximum J1939 TP size. ISO-TP
+// transfers can be much larger, so render those as a single text node.
+const MAX_HIGHLIGHT_BYTES = 1785;
 const traceReducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 
 function updateTraceDataCell(cell: HTMLTableCellElement, data: number[], previous?: number[], changed?: Set<number>) {
-    if (data.length && previous && preferences.highlightTraceChanges !== false && !traceReducedMotion.matches) {
+    if (data.length && data.length <= MAX_HIGHLIGHT_BYTES && previous && preferences.highlightTraceChanges !== false && !traceReducedMotion.matches) {
         if (!changed && previous.length === data.length && previous.every((byte, i) => byte === data[i])) return;
         // Compare raw bytes, including values that render as the same ASCII dot.
         // Keep untouched spans mounted so their fades finish independently.
@@ -7118,7 +7118,11 @@ function buildTraceCellHtml(key: string, entry: Omit<TraceEntry, "sequence">): s
             return `<td data-col="channel" title="${name}">${name}</td>`;
         }
         case "count": return `<td data-col="count">${entry.count ?? 1}</td>`;
-        case "canId": return `<td data-col="canId" class="td-canid">${entry.reassembled ? `<span class="tp-badge" data-tip="Reassembled from J1939 TP.CM/TP.DT — this frame did not appear on the bus in this form">${fmtId(entry.canId, entry.isExtended)}</span>` : fmtId(entry.canId, entry.isExtended)}</td>`;
+        case "canId": {
+            const id = fmtId(entry.canId, entry.isExtended);
+            const source = entry.reassembled === "isotp" ? "ISO-TP frames for a UDS target" : "J1939 TP.CM/TP.DT";
+            return `<td data-col="canId" class="td-canid">${entry.reassembled ? `<span class="tp-badge" title="Reassembled from ${source}. This message spans multiple bus frames.">${id}</span>` : id}</td>`;
+        }
         case "msg": {
             if (entry.error) return `<td data-col="msg" class="td-msg-err">${escapeHtml(entry.error)}</td>`;
             const name = entry.messageName === null ? "—" : escapeHtml(entry.messageName);
@@ -7156,7 +7160,7 @@ function entryFromRow(tr: HTMLTableRowElement): Omit<TraceEntry, "sequence"> {
         messageName: tr.dataset.msg || null,
         dlc: parseInt(tr.dataset.dlc ?? "0"),
         cycleTimeMs: tr.dataset.cycle ? parseFloat(tr.dataset.cycle) : null,
-        reassembled: tr.dataset.reassembled === "1",
+        reassembled: tr.dataset.reassembled as TraceTransport | undefined,
         error: tr.dataset.err || null,
         j1939: tr.dataset.pgn
             ? {
@@ -7187,7 +7191,7 @@ function buildTraceRow(entry: TraceEntry): HTMLTableRowElement {
     tr.dataset.brs = entry.brs ? "1" : "0";
     tr.dataset.esi = entry.esi ? "1" : "0";
     tr.dataset.cycle = entry.cycleTimeMs != null ? String(entry.cycleTimeMs) : "";
-    if (entry.reassembled) tr.dataset.reassembled = "1";
+    if (entry.reassembled) tr.dataset.reassembled = entry.reassembled;
     if (entry.error) tr.dataset.err = entry.error;
     if (entry.j1939) {
         tr.dataset.pgn = String(entry.j1939.pgn);
@@ -7236,7 +7240,7 @@ function updateTraceRowEl(tr: HTMLTableRowElement, entry: TraceEntry) {
     tr.dataset.brs = entry.brs ? "1" : "0";
     tr.dataset.esi = entry.esi ? "1" : "0";
     tr.dataset.cycle = entry.cycleTimeMs != null ? String(entry.cycleTimeMs) : "";
-    if (entry.reassembled) tr.dataset.reassembled = "1"; else delete tr.dataset.reassembled;
+    if (entry.reassembled) tr.dataset.reassembled = entry.reassembled; else delete tr.dataset.reassembled;
     const messageName = entry.messageName ?? "";
     const error = entry.error ?? undefined;
     const messageChanged = tr.dataset.msg !== messageName || tr.dataset.err !== error;
@@ -7440,7 +7444,7 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
             cycleTimeMs: ev.cycle_time_ms,
             direction: ev.direction ?? "rx",
             j1939: ev.j1939 ?? null,
-            reassembled: ev.reassembled ?? false,
+            reassembled: ev.reassembled,
             error: ev.error ?? null,
             signals: ev.signals,
         });
@@ -7505,7 +7509,7 @@ function applyTraceEntries(entries: TraceEntry[]) {
             const queued = updates.get(key);
             if (entry.sequence > Math.max(displayed, queued?.sequence ?? -1)) {
                 entry.count = count;
-                if (queued && !viewPaused && preferences.highlightTraceChanges !== false) {
+                if (queued && !viewPaused && entry.data.length <= MAX_HIGHLIGHT_BYTES && preferences.highlightTraceChanges !== false) {
                     entry.changedBytes = queued.changedBytes;
                     for (let i = 0; i < entry.data.length; i++) {
                         if (entry.data[i] !== queued.data[i]) (entry.changedBytes ??= new Set()).add(i);
@@ -7938,7 +7942,7 @@ async function loadTraceFrames() {
             cycleTimeMs: f.cycle_time_ms,
             direction: f.direction,
             j1939: f.j1939 ?? null,
-            reassembled: f.reassembled ?? false,
+            reassembled: f.reassembled,
             error: f.error ?? null,
             // get_frames returns named signals; flatten to the interleaved
             // [value, raw] layout used everywhere else (same DBC order).
@@ -8585,7 +8589,7 @@ function setupTraceHeaders() {
         } else if (key === "format") {
             onFilterOpen((e) => {
                 e.preventDefault();
-                const items = ["Classical CAN", "FD", "FD · BRS", "FD · ESI", "FD · BRS · ESI", "J1939 TP", "Error"]
+                const items = ["Classical CAN", "FD", "FD · BRS", "FD · ESI", "FD · BRS · ESI", "J1939 TP", "ISO-TP", "Error"]
                     .map(key => ({ label: traceFormatName(key), key }));
                 showFilterMenu(e.clientX, e.clientY, items, traceFilterFormats, (active) => {
                     traceFilterFormats = active; applyTraceFilter();

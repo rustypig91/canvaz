@@ -1,4 +1,4 @@
-use super::StoredFrame;
+use super::{StoredFrame, Transport};
 use crate::can_communication::FrameFormat;
 use serde::Serialize;
 use std::fs::File;
@@ -62,9 +62,12 @@ pub(super) fn write_frame(writer: &mut impl Write, channel: &str, f: &StoredFram
         data,
         message,
         j1939,
-        f.reassembled as u8,
-        if f.reassembled { "j1939_tp" } else if f.error.is_some() { "error" } else {
-            match f.metadata.format { FrameFormat::Classical => "classical", FrameFormat::Fd => "fd" }
+        u8::from(f.reassembled.is_some()),
+        match f.reassembled {
+            Some(Transport::J1939) => "j1939_tp",
+            Some(Transport::IsoTp) => "isotp",
+            None if f.error.is_some() => "error",
+            None => match f.metadata.format { FrameFormat::Classical => "classical", FrameFormat::Fd => "fd" },
         },
         u8::from(f.metadata.brs),
         u8::from(f.metadata.esi),
@@ -204,7 +207,7 @@ mod tests {
             direction: "rx",
             message_name: Some("Message, \"quoted\"".into()),
             j1939: None,
-            reassembled: false,
+            reassembled: None,
             error: None,
             dbc_msg_id: None,
             dbc_revision: None,

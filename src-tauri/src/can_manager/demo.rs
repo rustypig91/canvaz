@@ -124,7 +124,7 @@ fn seed_scene(state: &mut ManagerShared, dbc: ParsedDbc, start_ms: u64) -> Resul
         }
         state.capture(PendingCapture {
             handle: 1, protocol: Protocol::J1939, dbc: Some(dbc.clone()), raw, sequence, direction,
-            reassembled: false, captured_at: at, confirmation: None,
+            reassembled: None, captured_at: at, confirmation: None,
         });
     }
     state.pending_events.clear();
@@ -191,6 +191,12 @@ mod tests {
             let sequences: Vec<u64> = serde_json::from_value(message["sequences"].clone()).unwrap();
             assert!(!sequences.is_empty());
             assert_eq!(state.uds_trace_frames(1, sequences.clone()).unwrap().len(), sequences.len());
+            if sequences.len() > 1 {
+                let row = state.channels[&1].frames.iter().find(|f| f.sequence == sequences.last().unwrap() + 1).unwrap();
+                assert_eq!(row.reassembled, Some(Transport::IsoTp));
+                assert_eq!(json!(row.data), message["payload"]);
+                assert!(row.j1939.is_none());
+            }
         }
         assert_eq!(reports[0]["can_request"], false);
         assert_eq!(reports[0]["ecus"][0]["stale"], false);

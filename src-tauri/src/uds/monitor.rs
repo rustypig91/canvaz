@@ -3,11 +3,11 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::can_communication::FrameFormat;
+use crate::can_communication::{CanFrame, FrameFormat};
 
 use super::decode::{self, Decoded, Read};
 use crate::isotp::{self, Assembly, Flow, Packet, FLOW_CONTROL_TIMEOUT};
-use super::{Endpoint, Input, Stamp, TargetConfig};
+use super::{CompletedTransfer, Endpoint, Input, Stamp, TargetConfig};
 
 const HISTORY_LIMIT: usize = 256;
 const HISTORY_AGE: Duration = Duration::from_secs(300);
@@ -236,7 +236,8 @@ impl Target {
         *log.changed = true;
     }
 
-    fn input(&mut self, direction: Direction, frame: &Input<'_>, packet: &Result<Packet<'_>, isotp::Invalid<'_>>, log: &mut Log<'_>) {
+    fn input(&mut self, direction: Direction, frame: &Input<'_>, packet: &Result<Packet<'_>, isotp::Invalid<'_>>,
+        completed: &mut Option<Vec<u8>>, log: &mut Log<'_>) {
         self.expire(frame.stamp.at, log);
         if !self.seen {
             self.seen = true;
@@ -313,6 +314,11 @@ impl Target {
                         self.make_uncertain(stamp.at, log.history);
                     }
                     let payload = transfer.captured_payload();
+                    // Several targets can share this endpoint. Emit one Trace
+                    // row for the transfer, independently of UDS service decoding.
+                    if !ambiguous && completed.is_none() {
+                        *completed = Some(payload.clone());
+                    }
                     let detail = if ambiguous {
                         Some("Overlapping First Frames make fragment ownership uncertain")
                     } else if transfer.missing_flow {
@@ -547,6 +553,7 @@ struct Log<'a> {
 
 #[derive(Default)]
 pub(super) struct Monitor {
+    pub completed: Vec<CompletedTransfer>,
     pub targets: BTreeMap<u32, Target>,
     endpoints: HashMap<(u32, FrameFormat, Endpoint), Vec<(u32, Direction)>>,
     pub history: VecDeque<Message>,
@@ -623,10 +630,11 @@ impl Monitor {
     }
 
     pub fn input(&mut self, frame: &Input<'_>, diagnostic: Option<(u32, &Read)>) {
-        let Some(targets) = self.endpoints.get(&(frame.channel, frame.format, frame.endpoint)) else {
+        let Some(targets) = self.endpoints.get(&(frame.channel, frame.metadata.format, frame.endpoint)) else {
             return;
         };
-        let packet = isotp::parse(frame.format, frame.data);
+        let packet = isotp::parse(frame.metadata.format, frame.data);
+        let mut completed = None;
         for &(id, direction) in targets {
             if diagnostic.is_some_and(|(target, _)| target != id) {
                 continue;
@@ -637,6 +645,7 @@ impl Monitor {
                     direction,
                     frame,
                     &packet,
+                    &mut completed,
                     &mut Log {
                         read: diagnostic.map(|(_, read)| read),
                         history: &mut self.history,
@@ -646,6 +655,20 @@ impl Monitor {
                     },
                 );
             }
+        }
+        if let Some(data) = completed {
+            self.completed.push(CompletedTransfer {
+                channel: frame.channel,
+                local: frame.stamp.local,
+                frame: CanFrame {
+                    metadata: frame.metadata,
+                    can_id: frame.endpoint.id,
+                    is_extended: frame.endpoint.extended,
+                    timestamp_ms: Some(frame.stamp.timestamp_ms),
+                    data,
+                    error: None,
+                },
+            });
         }
     }
 }

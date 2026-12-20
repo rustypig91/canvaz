@@ -41,7 +41,7 @@ fn receive(tx: &mut Transaction, clock: &Clock, ms: u64, data: &[u8]) {
     tx.input(&Input {
         channel: tx.config.channel,
         endpoint: tx.config.response,
-        format: tx.config.format,
+        metadata: FrameMetadata { format: tx.config.format, ..Default::default() },
         stamp: Stamp {
             at: clock.at(ms),
             timestamp_ms: 0,
@@ -809,6 +809,12 @@ fn monitor_matches_channel_width_frame_format_and_both_transport_directions() {
     assert_eq!(history[1]["pairing"], "matched");
     assert_eq!(history[1]["latency_ms"], 2.0);
     assert_eq!(history[2]["sequences"], json!([4, 6, 7, 8]));
+    let completed = bus.uds.take_completed();
+    assert_eq!(completed.len(), 2);
+    assert_eq!(completed[0].channel, 2);
+    assert_eq!(completed[0].frame.metadata.format, FrameFormat::Fd);
+    assert_eq!(json!(completed[0].frame.data), history[2]["payload"]);
+    assert_eq!(json!(completed[1].frame.data), history[1]["payload"]);
     assert_eq!(history[3]["pairing"], "matched");
     assert_eq!(history[4]["pairing"], "unmatched");
     assert!(bus.uds.read(3, DID).unwrap_err().contains("listen-only"));
@@ -1182,6 +1188,7 @@ fn overlapping_first_frames_retain_the_prefix_and_sources_without_claiming_reass
     assert_eq!(view["history"][0]["result"], "incomplete");
     assert_eq!(view["history"][0]["payload"], json!([0x62, 0xf1, 0x91, 1, 2, 3]));
     assert_eq!(view["history"][0]["sequences"], json!([2, 3, 4]));
+    assert!(bus.uds.take_completed().is_empty());
     assert_eq!(view["history"][1]["result"], "incomplete");
 }
 
@@ -1442,6 +1449,7 @@ fn stopping_and_reopening_cancel_reads_and_ignore_stale_results_or_fragments() {
     let fresh = bus.uds.read(id, DID).unwrap();
     old_send.ticket.complete(bus.clock.at(3), Ok(()));
     bus.input(1, original.instance, 4, &target, true, DID_LAST);
+    assert!(bus.uds.take_completed().is_empty());
     assert_eq!(bus.snapshot()["reads"][0]["id"], fresh);
     assert_eq!(bus.snapshot()["reads"][0]["status"], "queued");
     bus.uds.disconnected(1, original.instance);
