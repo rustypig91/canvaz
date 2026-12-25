@@ -1,11 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import { reserveReadingWidth } from "./reading-width";
-import { showTraceSourceFrames, type SourceFrame } from "./uds";
 import "./trace-timing.css";
 
 type Gap = { us: number; sequences: [number, number] };
-type Reading = {
+export type TimingGroup = {
     channel: number; can_id: number; is_extended: boolean; format: "classical" | "fd"; direction: "rx" | "tx";
+};
+type Reading = TimingGroup & {
     frames: number; intervals: number; expected_ms: number | null;
     min: Gap | null; max: Gap | null; last_us: number | null;
     mean_us: number; jitter_us: number | null; hz: number | null;
@@ -20,7 +21,7 @@ const display = (value: string | number | null) =>
     value == null ? "—" : typeof value === "number" ? String(Number(value.toFixed(3))) : value;
 
 export function setupTraceTiming(channelName: (channel: number) => string, fmtId: (id: number, extended: boolean) => string,
-    allFrames: () => void, clearing: () => boolean) {
+    openGap: (heading: string, group: TimingGroup, sequences: [number, number]) => void, clearing: () => boolean) {
     // Keep references to the same controls when Statistics moves between windows.
     const panel = document.getElementById("trace-timing")!;
     const find = (id: string) => panel.querySelector<HTMLElement>("#timing-" + id)!;
@@ -161,11 +162,8 @@ export function setupTraceTiming(channelName: (channel: number) => string, fmtId
     function showGap(which: "min" | "max") {
         const gap = selected?.[which];
         if (!selected || !gap) return;
-        const channel = selected.channel;
         const heading = (which === "max" ? "Longest gap" : "Shortest gap") + " · " + display(ms(gap.us)) + " ms";
-        allFrames();
-        void showTraceSourceFrames(heading, channelName(channel) + " · " + id(selected), 2,
-            () => invoke<SourceFrame[]>("uds_trace_frames", { channel, sequences: gap.sequences }), { selectExact: true });
+        openGap(heading, selected, gap.sequences);
     }
     shortest.onclick = () => showGap("min");
     longest.onclick = () => showGap("max");

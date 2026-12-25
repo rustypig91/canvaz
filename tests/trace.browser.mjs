@@ -34,6 +34,7 @@ try {
         } };
         let sequence = 0;
         let history = [];
+        window.expireThrough = end => { history = history.filter(frame => frame.sequence > end); };
         window.transmissions = [];
         window.messageEncodes = [];
         window.backendResets = 0;
@@ -145,7 +146,7 @@ try {
                     case "trace_timing":
                         return { rows: structuredClone(window.timingRows ?? []), limited: false };
                     case "uds_trace_frames":
-                        return history.filter(frame => args.sequences.includes(frame.sequence) && frame.sequence > (window.expiredThrough ?? 0));
+                        return history.filter(frame => args.sequences.includes(frame.sequence));
                     case "get_frames":
                         window.traceHistoryLoads++;
                         return history.slice(-args.limit).map(historyFrame);
@@ -1625,12 +1626,37 @@ try {
         [gapEnd - 1, gapEnd]);
     await traceWindow.close();
     await page.locator("#trace-uds-close").click();
-    await page.evaluate(end => { window.expiredThrough = end; }, gapEnd);
+    // The time window can expire while All frames still holds both rows by count.
+    await waitForFrame(gapEnd - 2);
+    await page.locator("#btn-pause-view").click();
+    await page.evaluate(end => window.expireThrough(end - 2), gapEnd);
+    await statsWindow.locator("#timing-max").click();
+    assert.deepEqual(await page.locator("#trace-uds-rows tr").evaluateAll(rows => rows.map(row => Number(row.dataset.sequence))),
+        [gapEnd - 2, gapEnd - 1], "the paused All frames view retains both sources in capture order");
+    await page.locator("#btn-pause-view").click();
+    // Switching to Latest releases the local All frames buffer.
+    await page.locator("#btn-trace-latest").click();
+    await statsWindow.locator("#timing-max").click();
+    await page.locator("#trace-uds-status").getByText(/1 retained · 1 expired from Trace/).waitFor();
+    await page.locator("#btn-trace-latest").click();
+    await page.evaluate(end => window.expireThrough(end - 1), gapEnd);
     await statsWindow.locator("#timing-max").click();
     await page.locator("#trace-uds-status").getByText(/2 expired from Trace/).waitFor();
-    await page.evaluate(() => { window.expiredThrough = 0; });
     await statsWindow.locator("#timing-min").click();
-    await page.locator("#trace-uds-status").getByText(/2 retained/).waitFor();
+    await page.locator("#trace-uds-status").getByText(/1 retained · 1 expired from Trace/).waitFor();
+    await page.locator("#btn-trace-latest").click();
+    const latestEnd = await page.evaluate(() => {
+        const end = window.addFrames(2, { id: 288, timestampOffset: 30, subMsUs: 789, cycleMs: 1 });
+        Object.assign(window.timingRows[0], { frames: 123458, min: { us: 1000, sequences: [end - 1, end] } });
+        window.expireThrough(end);
+        return end;
+    });
+    await waitForFrame(latestEnd);
+    await statsWindow.locator("#timing-scroll tr.selected td").nth(4).getByText("123458", { exact: true }).waitFor();
+    await statsWindow.locator("#timing-min").click();
+    const latestSource = page.locator("#trace-uds-rows tr");
+    assert.equal(await latestSource.getAttribute("data-sequence"), String(latestEnd), "capture the Latest row before switching modes");
+    assert.match(await latestSource.locator("td").nth(1).textContent(), /789$/);
     await page.locator("#btn-clear-trace").click();
     await statsWindow.getByText("No data frames", { exact: true }).waitFor();
     assert.equal(await page.locator("#trace-uds-source").isVisible(), false, "Clear dismisses the old gap");

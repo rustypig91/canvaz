@@ -6,12 +6,13 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import {
-    applyUdsSettings, clearTraceSourceFrames, getUdsSettings, resetDiagnostics, restoreUdsTargets, setupDiagnostics,
+    applyUdsSettings, clearTraceSourceFrames, getUdsSettings, resetDiagnostics, restoreUdsTargets, setupDiagnostics, showTraceSourceFrames,
     setUdsAllFrames, udsAllFrames, udsFrameType, udsHistoryFilter, updateUdsCaptureState, type SourceFrame, type UdsSettings,
 } from "./uds";
 import { udsFrameTooltip, udsFrameTypes } from "./uds-format";
 import { setupJ1939 } from "./j1939";
 import { busStateLabels, setupStatistics, unknownLoad, type BusStats } from "./statistics";
+import type { TimingGroup } from "./trace-timing";
 import { reserveReadingWidth } from "./reading-width";
 import { applyIsoTpSettings, disarmIsoTpSchedules, getIsoTpPeriodicSummaries, getIsoTpQuickSend, getIsoTpSettings, pauseIsoTpChannel, resumeIsoTpChannel, remapIsoTpChannel, setupIsoTp, type IsoTpQuickSendEntry, type IsoTpSettings } from "./isotp";
 import { applyDetachedTheme, setupTabs, viewDocument, viewElement, viewElements, viewQuery } from "./tabs";
@@ -9290,6 +9291,38 @@ function updateTraceModeControls() {
     all.setAttribute("aria-pressed", String(!latestActive));
 }
 
+function openTimingGap(heading: string, group: TimingGroup, sequences: [number, number]) {
+    const { channel, can_id, is_extended, direction, format } = group;
+    const label = channelName(channel) + " · " + fmtId(can_id, is_extended);
+    const key = traceKey(channel, can_id, direction, is_extended, format);
+    const row = traceRowEls.get(key);
+    const pending = tracePendingOverwrite.get(key);
+    // Trace retains rows by count even after the backend time window expires.
+    // Save just the requested pair before switching modes clears the local rows.
+    const sources = new Map<number, SourceFrame>();
+    for (const sequence of sequences) {
+        const matches = (entry: TraceEntry) => entry.sequence === sequence && entry.channelHandle === channel;
+        const entry = row && Number(row.dataset.sequence) === sequence ? entryFromRow(row)
+            : pending?.sequence === sequence ? pending
+            : traceLocalBuffer.find(matches) ?? tracePendingAppend.find(matches);
+        if (!entry) continue;
+        const us = Math.round(entry.timestampMs * 1000);
+        sources.set(sequence, {
+            sequence, timestamp_ms: Math.floor(us / 1000), timestamp_sub_ms_us: us % 1000,
+            direction: entry.direction, can_id: entry.canId, is_extended: entry.isExtended, format: entry.format, data: entry.data,
+        });
+    }
+    setTraceMode("append");
+    void showTraceSourceFrames(heading, label, sequences.length, async () => {
+        const missing = sequences.filter(sequence => !sources.has(sequence));
+        if (missing.length) {
+            const frames = await invoke<SourceFrame[]>("uds_trace_frames", { channel, sequences: missing });
+            for (const frame of frames) sources.set(frame.sequence, frame);
+        }
+        return sequences.flatMap(sequence => sources.get(sequence) ?? []);
+    }, { selectExact: true });
+}
+
 function setTraceMode(mode: TraceMode) {
     if (traceMode === mode) return;
     traceMode = mode;
@@ -9733,7 +9766,7 @@ window.addEventListener("DOMContentLoaded", async () => {
     // previous load are still registered/open. Reset it before we rebuild state.
     await invoke("reset_backend").catch(e => log("debug", `Backend reset failed: ${e}`));
 
-    statistics = setupStatistics(channelName, fmtId, () => setTraceMode("append"), () => pendingTraceClear !== null);
+    statistics = setupStatistics(channelName, fmtId, openTimingGap, () => pendingTraceClear !== null);
     tabs = setupTabs(() => {
         const wasTraceVisible = traceTabActive;
         plotTabActive = viewElement("tab-plot")!.classList.contains("active");
