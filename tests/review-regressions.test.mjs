@@ -187,7 +187,11 @@ test("opening the virtual project keeps the resolved session clean before the fi
     const example = JSON.parse(readFileSync(new URL("../examples/debug/virtual-can.canvaz", import.meta.url), "utf8"));
     for (const channel of example.channels) channel.dbc_path = "/projects/" + channel.dbc_path;
     let session;
-    const ctx = harness(["openProject", "saveProject", "scheduleAutoSave", "syncSavedSession", "queueSessionSave", "flushSessionAutosave"], {
+    const armed = { ...example.simulate_messages[0], kind: "message", channel: 1, messageId: 256, periodMs: 100, dlc: 8, periodicHandle: null };
+    const ctx = harness(["openProject", "saveProject", "scheduleAutoSave", "syncSavedSession", "queueSessionSave", "flushSessionAutosave",
+        "startSim", "queueSimOperation"], {
+        appRunning: true, channels: new Map([[1, { open: true, config: example.channels[0] }]]),
+        simEntries: new Map([["command", armed]]), simSignalValues: () => ({}), simGenerators: () => ({}), updateSimTxStatus() {},
         dialogOpen: async () => "/projects/virtual-can.canvaz", structuredClone,
         projectDirty: false, projectRevision: 0, projectPath: null, restoringProject: false,
         autoSaveTimer: null, sessionFilePath: "/sessions/last-session.canvaz", sessionSaveQueue: Promise.resolve(),
@@ -196,11 +200,15 @@ test("opening the virtual project keeps the resolved session clean before the fi
         buildProject: () => ({ ...example, trace_filters: { max_rows: 1000 } }),
         invoke: async (command, args) => {
             if (command === "load_project") return structuredClone(example);
+            if (command === "add_periodic_message") return 42;
             if (command === "project_has_changes") return JSON.stringify(args.project) !== JSON.stringify(example);
             if (command === "save_project" && args.path === ctx.sessionFilePath) session = args.project;
         },
     });
     await ctx.openProject();
+    // Start and reconnect both register the already armed example schedules.
+    await ctx.startSim("command");
+    assert.equal(armed.periodicHandle, 42);
     await ctx.flushSessionAutosave();
     assert.equal(ctx.projectDirty, false);
     assert.deepEqual(session, example);

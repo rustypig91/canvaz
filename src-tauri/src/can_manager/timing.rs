@@ -128,7 +128,15 @@ impl Timing {
     }
 
     pub(super) fn record(&mut self, key: TraceFrameKey, sequence: u64, time_us: u64, device_epoch: Option<u32>, expected_ms: Option<u32>) {
-        if sequence <= self.cleared_through || key.reassembled.is_some() || key.direction == "err" {
+        if sequence <= self.cleared_through || key.reassembled.is_some() {
+            return;
+        }
+        if key.direction == "err" {
+            // A device-stamped bus error is part of the ordered RX stream.
+            // A host-stamped error has no information about the device clock.
+            if device_epoch.is_some() {
+                self.rx.observe(sequence, time_us, device_epoch, true);
+            }
             return;
         }
         // TX is published in submission order. A confirmation can predate
@@ -336,6 +344,27 @@ mod tests {
         assert_eq!(slow.min.unwrap().sequences, [5, 8]);
         let tx = &rows.iter().find(|r| r.key.can_id == 1 && r.key.direction == "tx").unwrap().series;
         assert_eq!((tx.intervals, tx.last_us), (1, Some(100)));
+    }
+
+    #[test]
+    fn timestamped_bus_errors_can_reveal_a_receive_clock_rollback() {
+        let mut state = setup();
+        // Socketcand can report errors with a server timestamp or without one.
+        // Only the former shares the data frames' sample clock.
+        for (us, error, epoch) in [
+            (1000, false, Some(0)), (2000, true, Some(0)), (1500, false, Some(0)),
+            (9000, true, None), (1600, false, Some(0)),
+        ] {
+            let mut f = frame(&state, us);
+            f.raw.error = error.then(|| "Bus error".into());
+            f.raw.metadata.device_epoch = epoch;
+            state.capture(f);
+        }
+        let rows = state.timing_snapshot().rows;
+        assert_eq!(rows.len(), 1);
+        let series = &rows[0].series;
+        assert_eq!((series.frames, series.intervals, series.last_us), (3, 1, Some(100)));
+        assert_eq!(series.max.unwrap().sequences, [3, 5]);
     }
 
     #[test]

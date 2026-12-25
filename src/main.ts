@@ -4678,9 +4678,12 @@ async function startSim(key: string) {
     const entry = simEntries.get(key);
     if (!entry) return;
     if (!entry.channel) { log("warn", "Select a channel first"); return; }
-    entry.running = true;
     delete entry.txError;
-    scheduleAutoSave("sim started");
+    // Capture startup and reconnect also register already armed schedules.
+    if (!entry.running) {
+        entry.running = true;
+        scheduleAutoSave("sim started");
+    }
     await queueSimOperation(entry, async () => {
         if (simEntries.get(key) !== entry || !entry.running || entry.periodicHandle !== null) return;
         if (!canRegisterSim(entry)) return;
