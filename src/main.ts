@@ -2016,6 +2016,13 @@ function queueSessionSave(path: string, project: Project) {
     });
 }
 
+// A successful Open or Save supersedes any pending autosave of older settings.
+function syncSavedSession(project: Project) {
+    if (autoSaveTimer) clearTimeout(autoSaveTimer);
+    autoSaveTimer = null;
+    if (sessionFilePath) queueSessionSave(sessionFilePath, project);
+}
+
 async function flushSessionAutosave() {
     if (!restoringProject && sessionFilePath && autoSaveTimer !== null) {
         clearTimeout(autoSaveTimer);
@@ -4911,6 +4918,7 @@ async function saveProject() {
             await invoke("save_project", { path: projectPath, project });
             ++projectRevision;
             projectDirty = JSON.stringify(buildProject()) !== savedContent;
+            if (!projectDirty) syncSavedSession(project);
             updateWindowTitle();
             log("info", `Saved: ${projectPath}`);
         } catch (e) { log("error", `Save error: ${e}`); }
@@ -4932,6 +4940,7 @@ async function saveProjectAs() {
         projectPath = path;
         ++projectRevision;
         projectDirty = JSON.stringify(buildProject()) !== savedContent;
+        if (!projectDirty) syncSavedSession(project);
         updateWindowTitle();
         persistLastProjectPath(path);
         log("info", `Saved: ${path}`);
@@ -4951,12 +4960,15 @@ async function openProject() {
         restoringProject = true;
         ++projectRevision;
         if (autoSaveTimer) clearTimeout(autoSaveTimer);
+        autoSaveTimer = null;
         try {
-            await applyProject(project);
+            // Applying consumes plot entries and fills in UI defaults. Keep the
+            // resolved project intact for session restore until the first edit.
+            await applyProject(structuredClone(project));
             projectPath = path;
             persistLastProjectPath(path);
+            syncSavedSession(project);
         } finally { restoringProject = false; }
-        scheduleAutoSave("project opened");
         projectDirty = false;
         updateWindowTitle();
         log("info", `Loaded: ${path}`);

@@ -50,7 +50,7 @@ struct Gap {
 #[derive(Clone, Default, Serialize)]
 struct Series {
     #[serde(skip)]
-    previous: Option<(u64, u64, Option<u32>)>,
+    previous: Option<(u64, u64)>,
     expected_ms: Option<u32>,
     frames: u64,
     intervals: u64,
@@ -64,12 +64,12 @@ struct Series {
 }
 
 impl Series {
-    fn observe(&mut self, sequence: u64, time_us: u64, device_epoch: Option<u32>) {
+    fn observe(&mut self, sequence: u64, time_us: u64, clock_start: u64) {
         self.frames += 1;
-        let previous = self.previous.replace((sequence, time_us, device_epoch));
+        let previous = self.previous.replace((sequence, time_us));
         self.last_us = None;
-        let Some((from, then, clock)) = previous else { return };
-        if clock != device_epoch {
+        let Some((from, then)) = previous else { return };
+        if from < clock_start {
             return;
         }
         let Some(us) = time_us.checked_sub(then) else { return };
@@ -94,31 +94,55 @@ impl Series {
     }
 }
 
+// A clock step can be visible only on a different ID. Keep the sequence
+// boundary so a reset doesn't require scanning every group on the RX thread.
+#[derive(Default)]
+struct StreamClock {
+    previous: Option<(u64, Option<u32>)>,
+    start: u64,
+}
+
+impl StreamClock {
+    fn observe(&mut self, sequence: u64, time_us: u64, device_epoch: Option<u32>, ordered: bool) -> u64 {
+        let previous = self.previous.replace((time_us, device_epoch));
+        if previous.is_none_or(|(then, epoch)| epoch != device_epoch || (ordered && time_us < then)) {
+            self.start = sequence;
+        }
+        self.start
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Timing {
     groups: HashMap<TraceFrameKey, Series>,
+    rx: StreamClock,
+    tx: StreamClock,
     limited: bool,
     cleared_through: u64,
 }
 
 impl Timing {
     pub(super) fn disconnect(&mut self) {
-        for series in self.groups.values_mut() {
-            series.previous = None;
-        }
+        self.rx = StreamClock::default();
+        self.tx = StreamClock::default();
     }
 
     pub(super) fn record(&mut self, key: TraceFrameKey, sequence: u64, time_us: u64, device_epoch: Option<u32>, expected_ms: Option<u32>) {
         if sequence <= self.cleared_through || key.reassembled.is_some() || key.direction == "err" {
             return;
         }
+        // TX is published in submission order. A confirmation can predate
+        // intervening RX frames or even an earlier write with another ID.
+        let rx = key.direction == "rx";
+        let clock = if rx { &mut self.rx } else { &mut self.tx };
+        let clock_start = clock.observe(sequence, time_us, device_epoch, rx);
         if self.groups.len() >= GROUP_LIMIT && !self.groups.contains_key(&key) {
             self.limited = true;
             return;
         }
         let series = self.groups.entry(key).or_default();
         series.expected_ms = expected_ms;
-        series.observe(sequence, time_us, device_epoch);
+        series.observe(sequence, time_us, clock_start);
     }
 }
 
@@ -291,6 +315,30 @@ mod tests {
     }
 
     #[test]
+    fn clock_rollback_breaks_other_ids_without_mixing_rx_and_tx_clocks() {
+        let mut state = setup();
+        // The server clock steps back between two frames of a faster ID.
+        // By the next slow frame its timestamp has already caught up.
+        for (id, us, direction) in [
+            (1, 1000, "rx"), (2, 2000, "rx"), (1, 500, "tx"),
+            (2, 900, "rx"), (1, 1100, "rx"), (2, 400, "tx"),
+            (1, 600, "tx"), (1, 1300, "rx"),
+        ] {
+            let mut f = frame(&state, us);
+            f.raw.can_id = id;
+            f.raw.metadata.device_epoch = Some(0);
+            f.direction = direction;
+            state.capture(f);
+        }
+        let rows = state.timing_snapshot().rows;
+        let slow = &rows.iter().find(|r| r.key.can_id == 1 && r.key.direction == "rx").unwrap().series;
+        assert_eq!((slow.frames, slow.intervals, slow.last_us), (3, 1, Some(200)));
+        assert_eq!(slow.min.unwrap().sequences, [5, 8]);
+        let tx = &rows.iter().find(|r| r.key.can_id == 1 && r.key.direction == "tx").unwrap().series;
+        assert_eq!((tx.intervals, tx.last_us), (1, Some(100)));
+    }
+
+    #[test]
     fn simultaneous_samples_clock_changes_reopen_clear_and_restart() {
         let mut state = setup();
         for us in [1234, 1234] {
@@ -377,11 +425,11 @@ mod tests {
     fn rebucketing_large_series_preserves_exact_bin_counts() {
         let mut s = Series::default();
         let mut now = 0;
-        s.observe(1, now, None);
+        s.observe(1, now, 1);
         let gaps = [10_000, 10_001, 9999, 0, 90_000, 1_000_000];
         for i in 0..600_000 {
             now += gaps[i % gaps.len()];
-            s.observe(i as u64 + 2, now, None);
+            s.observe(i as u64 + 2, now, 1);
         }
         let mut expected = [0; BINS];
         for us in gaps {

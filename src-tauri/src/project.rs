@@ -305,7 +305,8 @@ impl Project {
             return false;
         }
         let Ok(mut current) = serde_json::from_str::<Self>(&current_json) else { return true };
-        if current.version < PROJECT_VERSION { current.migrate(); }
+        // Match load() even for v3 files containing the old ISO-TP draft.
+        current.migrate();
         current.resolve_dbc_paths(path);
         serde_json::to_string_pretty(&current).map_or(true, |current| current != json)
     }
@@ -429,8 +430,11 @@ mod tests {
                 }]
             }
         });
-        let mut project: Project = serde_json::from_value(old).unwrap();
-        project.migrate();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("legacy.canvaz");
+        std::fs::write(&path, old.to_string()).unwrap();
+        let project = Project::load(path.to_str().unwrap()).unwrap();
+        assert!(!project.has_changes(path.to_str().unwrap()));
         let data = serde_json::to_value(project).unwrap();
         assert_eq!(data["simulate_isotp_frames"][0], serde_json::json!({
             "channel": "socketcan:vcan0", "tx_id": "7E0", "tx_width": "11", "rx_id": "7E8", "rx_width": "29",

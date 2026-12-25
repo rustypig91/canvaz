@@ -183,6 +183,37 @@ test("canceling Open Project preserves unsaved work and project identity", async
     assert.equal(ctx.projectDirty, true);
 });
 
+test("opening the virtual project keeps the resolved session clean before the first edit", async () => {
+    const example = JSON.parse(readFileSync(new URL("../examples/debug/virtual-can.canvaz", import.meta.url), "utf8"));
+    for (const channel of example.channels) channel.dbc_path = "/projects/" + channel.dbc_path;
+    let session;
+    const ctx = harness(["openProject", "saveProject", "scheduleAutoSave", "syncSavedSession", "queueSessionSave", "flushSessionAutosave"], {
+        dialogOpen: async () => "/projects/virtual-can.canvaz", structuredClone,
+        projectDirty: false, projectRevision: 0, projectPath: null, restoringProject: false,
+        autoSaveTimer: null, sessionFilePath: "/sessions/last-session.canvaz", sessionSaveQueue: Promise.resolve(),
+        setTimeout, clearTimeout, persistLastProjectPath() {}, updateWindowTitle() {},
+        applyProject: async project => { project.plot_panes[0].signals.splice(0); },
+        buildProject: () => ({ ...example, trace_filters: { max_rows: 1000 } }),
+        invoke: async (command, args) => {
+            if (command === "load_project") return structuredClone(example);
+            if (command === "project_has_changes") return JSON.stringify(args.project) !== JSON.stringify(example);
+            if (command === "save_project" && args.path === ctx.sessionFilePath) session = args.project;
+        },
+    });
+    await ctx.openProject();
+    await ctx.flushSessionAutosave();
+    assert.equal(ctx.projectDirty, false);
+    assert.deepEqual(session, example);
+    await ctx.saveProject();
+    await ctx.flushSessionAutosave();
+    assert.deepEqual(session, ctx.buildProject(), "explicit Save also updates the restored project");
+    ctx.buildProject = () => ({ ...example, trace_filters: { max_rows: 2000 } });
+    ctx.scheduleAutoSave("change row limit");
+    await ctx.flushSessionAutosave();
+    assert.equal(ctx.projectDirty, true);
+    assert.equal(session.trace_filters.max_rows, 2000);
+});
+
 test("session restore compares resolved DBC paths and still detects edits", async () => {
     const saved = "/projects/example.canvaz";
     for (const bitrate of [500000, 250000]) {
