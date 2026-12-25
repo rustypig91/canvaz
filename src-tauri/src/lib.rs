@@ -535,13 +535,21 @@ async fn uds_trace_frames(channel: u32, sequences: Vec<u64>, state: State<'_, Ta
 }
 
 #[tauri::command]
-async fn get_last_frame_sequence(state: State<'_, TauriState>) -> Result<u64, String> {
+async fn clear_trace_timing(state: State<'_, TauriState>) -> Result<u64, String> {
     let capture = Arc::clone(&state.capture_state);
     tauri::async_runtime::spawn_blocking(move || {
-        Ok(capture.lock().map_err(|e| e.to_string())?.last_frame_sequence())
+        Ok(capture.lock().map_err(|e| e.to_string())?.clear_timing())
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn trace_timing(state: State<'_, TauriState>) -> Result<can_manager::TimingSnapshot, String> {
+    let capture = Arc::clone(&state.capture_state);
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(capture.lock().map_err(|e| e.to_string())?.timing_snapshot())
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -890,7 +898,8 @@ pub fn run() {
             isotp_periodic_result,
             isotp_stop_periodic,
             uds_trace_frames,
-            get_last_frame_sequence,
+            clear_trace_timing,
+            trace_timing,
             get_frames,
             trace_history_page,
             get_signal_history,

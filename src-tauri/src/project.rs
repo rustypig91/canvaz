@@ -110,7 +110,7 @@ pub struct ChannelConfig {
     #[serde(default = "default_backend")]
     pub backend: String,
     pub dbc_path: Option<String>,
-    /// Unspecified for virtual interfaces and server-configured socketcand buses.
+    /// Unspecified for SocketCAN vcan and server-configured Socketcand buses.
     #[serde(default = "default_bitrate")]
     pub bitrate: Option<u32>,
     #[serde(default)]
@@ -305,10 +305,8 @@ impl Project {
             return false;
         }
         let Ok(mut current) = serde_json::from_str::<Self>(&current_json) else { return true };
-        if current.version >= PROJECT_VERSION {
-            return true;
-        }
-        current.migrate();
+        if current.version < PROJECT_VERSION { current.migrate(); }
+        current.resolve_dbc_paths(path);
         serde_json::to_string_pretty(&current).map_or(true, |current| current != json)
     }
 
@@ -333,7 +331,18 @@ impl Project {
         let json = std::fs::read_to_string(path).map_err(|e| format!("Read error: {e}"))?;
         let mut project: Self = serde_json::from_str(&json).map_err(|e| format!("Parse error: {e}"))?;
         project.migrate();
+        project.resolve_dbc_paths(path);
         Ok(project)
+    }
+
+    // Resolve beside the opened project before autosave moves it to the app data directory.
+    fn resolve_dbc_paths(&mut self, path: &str) {
+        let Some(dir) = std::path::Path::new(path).parent() else { return };
+        for dbc in self.channels.iter_mut().filter_map(|ch| ch.dbc_path.as_mut()) {
+            if !dbc.is_empty() && std::path::Path::new(dbc).is_relative() {
+                *dbc = dir.join(&*dbc).to_string_lossy().into_owned();
+            }
+        }
     }
 
     fn migrate(&mut self) {

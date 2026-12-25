@@ -171,6 +171,7 @@ try {
                     });
                 }
                 if (command === "read_text_file") throw new Error("No saved data");
+                if (command === "trace_timing") return { rows: [], limited: false };
                 return null;
             },
         };
@@ -413,6 +414,10 @@ try {
     await page.keyboard.press("s");
     assert.equal(await page.locator("#view-trace").getAttribute("aria-selected"), "true");
     await focusControl("#view-trace");
+    await page.keyboard.press("ArrowRight");
+    await focused("#view-statistics");
+    await page.getByRole("region", { name: "Message Timing" }).waitFor();
+    assert.equal(await page.locator("#timing-status").textContent(), "No data frames");
     await page.keyboard.press("ArrowRight");
     await focused("#view-diagnostics");
     assert.equal(await page.locator("#view-diagnostics").getAttribute("aria-selected"), "true");

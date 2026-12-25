@@ -53,6 +53,7 @@ pub fn create_main_window(app: &App) -> tauri::Result<WebviewWindow> {
             };
             let title = match tab {
                 "trace" => "Trace",
+                "statistics" => "Statistics",
                 "diagnostics" => "Diagnostics",
                 "plot" => "Plot",
                 "simulate" => "Transmit",

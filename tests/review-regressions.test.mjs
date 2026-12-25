@@ -25,6 +25,7 @@ function harness(names, globals = {}) {
         compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
     }).outputText;
     const context = vm.createContext({
+        statistics: { resetTiming() {} },
         channelToggleTasks: new Map(), selectedGhost: null, resumeIsoTpChannel: async () => {},
         log() {}, clearTraceSourceFrames() {}, updateUdsCaptureState() {}, firstCaptureFrameSequence: 0, startupFirstFrameSequence: null, startupPreviousChannels: null,
         channelDialogGeneration: 0, traceColHidden: new Set(), traceCounts: new Map(), traceRowEls: new Map(), preferences: {},
@@ -1623,7 +1624,7 @@ test("clearing the stopped Trace during restart preserves incoming startup frame
     const ctx = harness(["clearCapturedTrace"], {
         startupFirstFrameSequence: 5, lastTraceSequence: 4,
         invoke: async command => {
-            assert.equal(command, "get_last_frame_sequence");
+            assert.equal(command, "clear_trace_timing");
             return 8;
         },
         clearTrace() {}, applyTraceEntries() {},
@@ -1995,7 +1996,7 @@ test("the Trace Clear button discards in-flight frames up to the backend boundar
         document: { getElementById: id => ({ addEventListener: (event, fn) => handlers.set(`${id}:${event}`, fn) }) },
         rebuildTraceColumns() {}, updateTraceEmptyState() {}, updateTraceModeControls() {},
         destroyAllTracePlots() {}, trimTraceRows() {}, dbcMessageFor: () => null, interleaveFrameSignals: () => [],
-        invoke: async command => command === "get_last_frame_sequence" ? boundary.promise : [frame(1), frame(2), frame(3)],
+        invoke: async command => command === "clear_trace_timing" ? boundary.promise : [frame(1), frame(2), frame(3)],
         renderAppendTrace() { ctx.traceAppendRenderPending = false; },
     });
     ctx.setupTrace();
@@ -2036,7 +2037,7 @@ test("the Trace Clear button discards in-flight frames up to the backend boundar
     assert.equal(ctx.clearedTraceSequence, 7);
 
     const waitingForDbc = { ...frame(8), dbc_revision: 2 };
-    ctx.invoke = async command => command === "get_last_frame_sequence" ? 8 : [buffered, waitingForDbc];
+    ctx.invoke = async command => command === "clear_trace_timing" ? 8 : [buffered, waitingForDbc];
     const loading = ctx.loadTraceFrames();
     await new Promise(resolve => setImmediate(resolve));
     await clear();

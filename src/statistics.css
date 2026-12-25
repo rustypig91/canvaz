@@ -1,0 +1,44 @@
+#tab-statistics > .toolbar { flex-wrap: wrap; }
+/* Measured in digit widths, with cell padding outside the reserved space. */
+#tab-statistics thead th { box-sizing: content-box; }
+#statistics-scope { margin-left: auto; }
+.channel-statistics { overflow: auto; font-size: 12px; }
+.statistics-scroll { overflow-x: auto; }
+.channel-statistics table {
+  width: 100%;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  border-spacing: 0;
+  white-space: nowrap;
+}
+.channel-statistics :is(th, td) {
+  text-align: right;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+}
+.channel-statistics thead th { background: var(--bg3); color: var(--text-muted); }
+#statistics-bus th[scope="colgroup"] { text-align: center; }
+#statistics-bus :is(th[scope="colgroup"], thead tr + tr th:nth-child(3n+1), td:nth-child(3n)) {
+  border-left: 1px solid var(--border);
+}
+.channel-statistics :is(th[scope="row"], thead tr:first-child th:first-child) {
+  text-align: left;
+  position: sticky;
+  left: 0;
+  min-width: 108px;
+  max-width: 35vw;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.channel-statistics tbody th { background: var(--bg); font-weight: 500; }
+.channel-statistics tbody tr:hover :is(th, td) { background-color: var(--bg2); }
+#statistics-bus tbody td:nth-child(2) {
+  min-width: 120px;
+  background-image: linear-gradient(color-mix(in srgb, var(--accent) 25%, transparent) 0 0);
+  background-size: var(--load, 0%) 100%;
+  background-repeat: no-repeat;
+}
+#statistics-bus td:nth-child(3n+2):not(:nth-child(2)) { font-weight: 600; }
+.channel-statistics [role="status"] { margin: 12px; color: var(--text-muted); }
+#statistics-errors :is(th, td):nth-child(2) { min-width: 14ch; text-align: left; }
+#statistics-errors .bus-state { display: inline-block; margin-right: 6px; vertical-align: 1px; }

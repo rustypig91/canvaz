@@ -11,6 +11,8 @@ import {
 } from "./uds";
 import { udsFrameTooltip, udsFrameTypes } from "./uds-format";
 import { setupJ1939 } from "./j1939";
+import { busStateLabels, setupStatistics, unknownLoad, type BusStats } from "./statistics";
+import { reserveReadingWidth } from "./reading-width";
 import { applyIsoTpSettings, disarmIsoTpSchedules, getIsoTpPeriodicSummaries, getIsoTpQuickSend, getIsoTpSettings, pauseIsoTpChannel, resumeIsoTpChannel, remapIsoTpChannel, setupIsoTp, type IsoTpQuickSendEntry, type IsoTpSettings } from "./isotp";
 import { applyDetachedTheme, setupTabs, viewDocument, viewElement, viewElements, viewQuery } from "./tabs";
 import {
@@ -2198,8 +2200,8 @@ function updateChannelTimingInDialog() {
 
 function updateChannelInterfaceInDialog(backend: string, name: string, capabilities?: ChannelCapabilities | null, preserveConfiguredFd = false) {
     const remote = backend === "socketcand";
-    const virtual = backend === "socketcan" && (capabilities?.external_timing ?? name.startsWith("vcan"));
-    dialogExternalTiming = remote || virtual;
+    const vcan = backend === "socketcan" && (capabilities?.external_timing ?? name.startsWith("vcan"));
+    dialogExternalTiming = remote || vcan;
     dialogTimingInterface = !dialogExternalTiming && ["socketcan", "kvaser", "pcan"].includes(backend) ? { backend, name } : null;
     document.getElementById("row-bitrate")!.style.display = dialogExternalTiming ? "none" : "";
     document.getElementById("row-advanced-timing")!.hidden = !dialogTimingInterface;
@@ -2209,10 +2211,11 @@ function updateChannelInterfaceInDialog(backend: string, name: string, capabilit
     mode.value = mode.options[1].disabled ? "classical" : dialogCanMode;
     document.getElementById("hint-can-mode")!.textContent = capabilities?.fd_limitation
         ?? (remote ? "Timing is configured by the server. The Socketcand server and bus must both support CAN FD."
-            : virtual ? "Virtual interface. Timing is managed by the operating system." : "");
+            : backend === "virtual" ? "Channels with the same bus number exchange frames in this app. Bitrates affect only the bus load estimate."
+            : vcan ? "Virtual interface. Timing is managed by the operating system." : "");
     document.getElementById("label-listen-only")!.textContent = remote
         ? "Receive only · sending disabled, server ACK settings unchanged"
-        : virtual ? "Receive only · sending disabled"
+        : vcan || backend === "virtual" ? "Receive only · sending disabled"
             : "Silent · no ACKs or error flags, sending disabled";
     updateChannelTimingInDialog();
 }
@@ -2937,7 +2940,7 @@ async function saveChannelDialog() {
             ch.config.bitrate = bitrate;
             ch.config.mode = mode;
             ch.config.data_bitrate = dataBitrate;
-            ch.config.timing = timingOverride;
+            ch.config.timing = target?.backend === "virtual" ? undefined : timingOverride;
             ch.config.protocol = protocol;
             ch.config.listen_only = listenOnly;
             // Sync (or clear) the custom name backend-side so CSV exports match.
@@ -3080,7 +3083,7 @@ function setupViewInteractions(doc: Document) {
     const textFields = "textarea, input:not([type]), input:is([type=text], [type=search], [type=number], [type=password], [type=email], [type=tel], [type=url])";
     const tabStops = `${textFields}, .sim-group, #j1939-footer-action, .range-filter-menu select,
         .filter-menu :is(input, button), .data-filter-menu input[type=checkbox], .trace-disclosure, .trace-chart,
-        #btn-trace-cols, .columns-menu :is(input, button), .trace-filter-button,
+        #btn-trace-cols, #tab-statistics button, .columns-menu :is(input, button), .trace-filter-button,
         #btn-enable-trace-filters, #btn-disable-trace-filters, #btn-clear-filters, .trace-filter-chip > button, #trace-empty-action`;
     const nonTextStops = `:is(a[href], area[href], button, select, summary, input, iframe, audio[controls], video[controls], [contenteditable]:not([contenteditable=false]), [tabindex]):not(:is(${tabStops}))`;
     const removeTabStop = (element: Element) => {
@@ -3436,6 +3439,7 @@ function refreshChannelList() {
 }
 
 async function renderChannelList() {
+    statistics.channelsChanged(channels);
     updateSimTxStatus();
     updateTraceEmptyState();
     const list = document.getElementById("channel-list")!;
@@ -7805,7 +7809,7 @@ async function clearCapturedTrace() {
     const entries: TraceEntry[] = [];
     pendingTraceClear = entries;
     try {
-        const lastCapturedSequence = await invoke<number>("get_last_frame_sequence");
+        const lastCapturedSequence = await invoke<number>("clear_trace_timing");
         if (pendingTraceClear !== entries) return;
         const lastVisibleSequence = startupFirstFrameSequence === null
             ? lastCapturedSequence : Math.min(lastCapturedSequence, startupFirstFrameSequence - 1);
@@ -7975,7 +7979,10 @@ async function refreshAppendTrace() {
 }
 
 function clearTrace(keepCounts = false) {
-    if (!keepCounts) traceCounts.clear();
+    if (!keepCounts) {
+        traceCounts.clear();
+        statistics.resetTiming();
+    }
     pendingTraceClear = null;
     ++traceLoadGeneration;
     traceHistorySearchGeneration = null;
@@ -9063,6 +9070,8 @@ function setAllAppendDetails(expanded: boolean) {
     renderAppendTraceViewport(traceAppendOffsets[anchor] + Math.min(offsetInFrame, anchorHeight - 1));
 }
 
+let statistics: ReturnType<typeof setupStatistics>;
+
 function setupTrace() {
     rebuildTraceColumns();
     updateTraceEmptyState();
@@ -9236,6 +9245,7 @@ function setupTrace() {
 // ── Global pause ─────────────────────────────────────────────────────────────
 
 function updatePauseViewBtn() {
+    statistics.setPaused(viewPaused);
     const status = document.getElementById("capture-status")!;
     status.textContent = appRunning ? "Capturing" : "Stopped";
     status.classList.toggle("live", appRunning);
@@ -9476,48 +9486,34 @@ function log(level: LogLevel, message: string, opts?: { ts?: string; toConsole?:
 // state dot, load % and frames/sec, with the full numbers in the tooltip.
 // Polled from the backend at 1 Hz — rates are computed over the poll interval.
 
-interface BusStatus {
-    bus_state?: "active" | "warning" | "passive" | "busoff" | null;
-    tx_err?: number | null;
-    rx_err?: number | null;
-    overrun?: number | null;
-}
-interface BusStats {
-    channel_handle: number;
-    rx_fps: number;
-    tx_fps: number;
-    bus_load: number | null;
-    error_frames: number;
-    status?: BusStatus | null;
-}
-
 let busStatsTimer: ReturnType<typeof setInterval> | null = null;
 
 function startBusStatsPoll() {
     stopBusStatsPoll();
-    busStatsTimer = setInterval(async () => {
-        if (!appRunning) return;
+    statistics.setRunning(true);
+    let loading = false;
+    const timer = setInterval(async () => {
+        if (!appRunning || loading) return;
+        loading = true;
         try {
-            renderBusStats(await invoke<BusStats[]>("get_bus_stats"));
+            const sample = await invoke<BusStats[]>("get_bus_stats");
+            if (busStatsTimer === timer) renderBusStats(sample);
         } catch (e) {
             log("debug", `get_bus_stats failed: ${e}`);
+        } finally {
+            loading = false;
         }
     }, 1000);
+    busStatsTimer = timer;
 }
 
 function stopBusStatsPoll() {
     if (busStatsTimer) { clearInterval(busStatsTimer); busStatsTimer = null; }
+    statistics.setRunning(false);
     // Removing a hovered chip fires no mouseout — hide its tooltip explicitly.
     if (tipTarget?.closest("#bus-stats")) hideTooltip();
     document.getElementById("bus-stats")!.innerHTML = "";
 }
-
-const BUS_STATE_LABEL: Record<string, string> = {
-    active: "error active (healthy)",
-    warning: "error warning",
-    passive: "error passive",
-    busoff: "BUS OFF",
-};
 
 // Chips are updated in place (keyed by channel handle), never rebuilt: a
 // rebuild would destroy the hovered element every second and take the open
@@ -9525,6 +9521,7 @@ const BUS_STATE_LABEL: Record<string, string> = {
 // `title` has the same disappearing problem), and its text is refreshed live
 // while it is showing.
 function renderBusStats(stats: BusStats[]) {
+    statistics.updateBus(stats);
     const el = document.getElementById("bus-stats")!;
     const seen = new Set<string>();
     for (const s of stats) {
@@ -9542,30 +9539,35 @@ function renderBusStats(stats: BusStats[]) {
 
         const st = s.status;
         const state = st?.bus_state ?? null;
-        const remote = channels.get(s.channel_handle)?.info.backend === "socketcand";
         const load = s.bus_load?.toFixed(1);
         const tipLines = [
             channelName(s.channel_handle),
-            load == null ? (channels.get(s.channel_handle)?.config.mode === "fd" ? "Bus load estimate unavailable for CAN FD" : "Bus load unavailable (bitrate unknown)") : `Bus load: ${load} % (estimated)`,
+            load == null ? unknownLoad : `Bus load: ${load} % (estimated)`,
             `RX: ${s.rx_fps.toFixed(0)} f/s · TX: ${s.tx_fps.toFixed(0)} f/s`,
             `Error frames: ${s.error_frames}`,
         ];
-        if (state) tipLines.push(`Bus state: ${BUS_STATE_LABEL[state] ?? state}`);
-        else if (remote) tipLines.push("Bus state unavailable");
+        tipLines.push(state ? `Bus state: ${busStateLabels[state]}` : "Bus state unavailable");
         if (st?.tx_err != null && st?.rx_err != null) tipLines.push(`Error counters: TX ${st.tx_err} · RX ${st.rx_err}`);
         if (st?.overrun != null && st.overrun > 0) tipLines.push(`Overruns: ${st.overrun}`);
+        if (load != null) {
+            tipLines.push("Load includes frame overhead and stuffing, excluding error frames.");
+            if (channels.get(s.channel_handle)?.config.mode === "fd") {
+                tipLines.push("Only FD frames with BRS use the data bitrate.");
+            }
+        }
 
         chip.className = `bus-chip${s.error_frames > 0 ? " has-errors" : ""}`;
         chip.dataset.tip = tipLines.join("\n");
         const dot = chip.querySelector<HTMLElement>(".bus-state")!;
-        dot.className = "bus-state";
-        if (state && state !== "active") dot.classList.add(state);
-        else if (!state && remote) dot.classList.add("unknown");
+        dot.className = `bus-state ${state ?? "unknown"}`;
         chip.querySelector<HTMLElement>(".bus-chip-name")!.textContent = channelName(s.channel_handle);
         chip.querySelector<HTMLElement>(".bus-load")!.textContent = load == null ? "—" : `${load}%`;
-        chip.querySelector<HTMLElement>(".bus-fps")!.textContent = `${(s.rx_fps + s.tx_fps).toFixed(0)}/s`;
+        const fps = chip.querySelector<HTMLElement>(".bus-fps")!;
+        fps.textContent = `${(s.rx_fps + s.tx_fps).toFixed(0)}/s`;
+        reserveReadingWidth(fps, 7, fps.textContent);
         const errEl = chip.querySelector<HTMLElement>(".bus-err-count")!;
         errEl.textContent = s.error_frames > 0 ? `${s.error_frames}⚠` : "";
+        if (s.error_frames > 0) reserveReadingWidth(errEl, 5, errEl.textContent);
         errEl.style.display = s.error_frames > 0 ? "" : "none";
 
         // Tooltip currently open on this chip: keep its numbers current.
@@ -9715,10 +9717,12 @@ window.addEventListener("DOMContentLoaded", async () => {
     // previous load are still registered/open. Reset it before we rebuild state.
     await invoke("reset_backend").catch(e => log("debug", `Backend reset failed: ${e}`));
 
+    statistics = setupStatistics(channelName, fmtId, () => setTraceMode("append"), () => pendingTraceClear !== null);
     tabs = setupTabs(() => {
         const wasTraceVisible = traceTabActive;
         plotTabActive = viewElement("tab-plot")!.classList.contains("active");
         traceTabActive = viewElement("tab-trace")!.classList.contains("active");
+        statistics.setVisible(viewElement("tab-statistics")!.classList.contains("active"));
         if (plotTabActive && !viewPaused) {
             if (appRunning) startScrollLoop();
             else for (const pane of plotPanes) markPaneDirty(pane);
@@ -10046,6 +10050,8 @@ async function showDemoScene(scene: { dbc: ParsedDbc; start_ms: number; duration
     document.querySelector<HTMLButtonElement>('[data-tab="trace"]')!.click();
     const frames = await invoke<FrameInfo[]>("get_frames", { handle: 1, limit: 10000 });
     onCanFrameBatch(frames.map(f => ({ ...f, signals: interleaveFrameSignals(f) })));
+    statistics.setRunning(true);
+    renderBusStats(await invoke<BusStats[]>("get_bus_stats"));
     viewPaused = true;
     snapshotPlotPanes();
     document.querySelectorAll<HTMLDetailsElement>("#dbc-tree details").forEach(d => { d.open = true; });

@@ -39,6 +39,7 @@ test("channel list renders DBC filenames and offline errors as text", async () =
     const channelConfig = { ...config(), mode: "fd", protocol: "j1939", dbc_path: '/dbcs/engine "R&D" <rev>.dbc' };
     const control = { addEventListener() {} };
     const ctx = harness(["renderChannelList", "escapeHtml"], {
+        statistics: { channelsChanged() {} },
         channels: new Map([[7, { config: channelConfig, info: channelConfig, available: true }]]),
         ghostChannels: [{ config: { ...channelConfig, backend: "CAN <adapter>" }, error: 'Driver "R&D" unavailable' }],
         selectedChannel: 7, channelName: () => channelConfig.name,

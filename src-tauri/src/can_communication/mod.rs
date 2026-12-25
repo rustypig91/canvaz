@@ -1,4 +1,8 @@
 mod socketcand;
+#[cfg(all(debug_assertions, not(feature = "demo")))]
+mod virtual_can;
+#[cfg(all(debug_assertions, not(feature = "demo")))]
+pub(crate) use virtual_can::VirtualBackend;
 pub use socketcand::SocketcandBackend;
 pub(crate) use socketcand::{SocketcandConnect, SOCKETCAND_OPEN_CANCELLED};
 #[cfg(feature = "kvaser")]
@@ -48,6 +52,10 @@ pub enum FrameFormat {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct FrameMetadata {
+    /// True when the cycle timestamp came from an adapter or server. A change
+    /// in clock source must not produce a timing statistics sample.
+    #[serde(skip)]
+    pub(crate) device_time: bool,
     pub format: FrameFormat,
     pub brs: bool,
     /// Received error state indicator. TX backends leave this unset.
@@ -392,6 +400,7 @@ impl HardwareClock {
             self.host.stamp(frame, at);
             frame.metadata.set_sample_time_us(sample);
         }
+        frame.metadata.device_time = true;
     }
 }
 
@@ -533,6 +542,7 @@ impl TxConfirmation {
         if !self.poll(expired) { return false; }
         if let Some(&us) = self.stamp.timestamp.get() {
             frame.set_timestamp_us(us);
+            frame.metadata.device_time = true;
         }
         true
     }
@@ -563,11 +573,13 @@ impl ReceiveClock {
         } else {
             frame.metadata.set_sample_time_us(sample);
         }
+        frame.metadata.device_time = true;
     }
 }
 
 impl CanFrame {
     fn set_timestamp_us(&mut self, timestamp_us: u64) {
+        self.metadata.device_time = false;
         self.timestamp_ms = Some(timestamp_us / 1000);
         self.metadata.timestamp_sub_ms_us = Some((timestamp_us % 1000) as u16);
         self.metadata.sample_timestamp_ms = None;

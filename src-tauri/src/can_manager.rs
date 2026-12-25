@@ -3,6 +3,8 @@ mod demo;
 mod recording;
 mod diagnostics;
 mod trace_history;
+mod timing;
+pub(crate) use timing::TimingSnapshot;
 use crate::can_communication::{TxConfirmation, TxTimeout};
 pub(crate) use trace_history::{TraceHistoryPage, TraceHistoryQuery};
 pub(crate) use diagnostics::TraceSourceFrame;
@@ -188,8 +190,10 @@ pub struct BusStats {
     pub rx_fps: f64,
     /// Transmitted frames per second.
     pub tx_fps: f64,
-    /// Estimated bus load in percent (0–100), from frame sizes with an
-    /// average stuff-bit allowance against the configured bitrate, when known.
+    /// Data field bytes per second, including any padding on the wire.
+    pub rx_bytes_per_sec: f64,
+    pub tx_bytes_per_sec: f64,
+    /// Estimated bus load in percent (0–100) when bitrates are known.
     pub bus_load: Option<f64>,
     /// Total bus error frames seen during the current capture.
     pub error_frames: u64,
@@ -271,19 +275,87 @@ impl StoredFrame {
 
 // ── Per-channel data ──────────────────────────────────────────────────────────
 
-/// Cumulative traffic counters plus the latest backend status report. Reset
-/// each time the channel is (re)opened.
-#[derive(Default)]
-struct ChannelStats {
+#[derive(Clone, Copy, Default)]
+struct Traffic {
     rx_frames: u64,
     tx_frames: u64,
-    /// Estimated wire bits (RX + TX), for the bus-load estimate.
-    wire_bits: u64,
+    rx_bytes: u64,
+    tx_bytes: u64,
+    nominal_bits: u64,
+    data_bits: u64,
+}
+
+impl Traffic {
+    fn record(&mut self, frame: &CanFrame, direction: &str) {
+        let bytes = frame.data.len() as u64;
+        if direction == "tx" {
+            self.tx_frames += 1;
+            self.tx_bytes += bytes;
+        } else {
+            self.rx_frames += 1;
+            self.rx_bytes += bytes;
+        }
+        if frame.metadata.format == FrameFormat::Classical {
+            self.nominal_bits += estimate_frame_bits(frame.data.len(), frame.is_extended);
+            return;
+        }
+
+        let (nominal, phase) = fd_frame_bits(frame);
+        self.nominal_bits += nominal;
+        if frame.metadata.brs {
+            self.data_bits += phase;
+        } else {
+            self.nominal_bits += phase;
+        }
+    }
+}
+
+/// ISO CAN FD wire lengths, split at BRS and the CRC delimiter. Those two
+/// switching bits together take one nominal and one data bit time.
+fn fd_frame_bits(frame: &CanFrame) -> (u64, u64) {
+    // Count dynamic stuffing across field boundaries, MSB first. Insert the
+    // complementary bit before the next bit, stopping at the fixed-stuff CRC.
+    let mut last = 0;
+    let mut run = 0;
+    let mut field = |value: u32, width: u32| {
+        let mut length = u64::from(width);
+        for shift in (0..width).rev() {
+            if run == 5 {
+                last ^= 1;
+                run = 1;
+                length += 1;
+            }
+            let bit = (value >> shift) & 1;
+            run = if bit == last { run + 1 } else { 1 };
+            last = bit;
+        }
+        length
+    };
+    let mut header = field(0, 1); // SOF
+    if frame.is_extended {
+        header += field(frame.can_id >> 18, 11) + field(0b11, 2) + field(frame.can_id, 18); // SRR, IDE
+        header += field(0, 1); // RRS
+    } else {
+        header += field(frame.can_id, 11) + field(0, 2); // RRS, IDE
+    }
+    header += field(0b10, 2) + field(frame.metadata.brs.into(), 1); // FDF, res, BRS
+    let dlc = crate::can_communication::fd_len_to_dlc(frame.data.len()).unwrap_or(15);
+    let mut data = field(frame.metadata.esi.into(), 1) + field(dlc.into(), 4);
+    for &byte in &frame.data {
+        data += field(byte.into(), 8);
+    }
+    // CRC17/21 includes stuff count, fixed stuff bits and delimiter.
+    let crc = if frame.data.len() <= 16 { 28 } else { 33 };
+    (header + 12, data + crc) // ACK, EOF and intermission use nominal timing.
+}
+
+#[derive(Default)]
+struct ChannelStats {
+    traffic: Traffic,
     error_frames: u64,
     bus_status: Option<BusStatus>,
-    /// Counter snapshot at the previous `get_bus_stats` call:
-    /// (when, rx_frames, tx_frames, wire_bits). Rates are deltas against it.
-    last_query: Option<(std::time::Instant, u64, u64, u64)>,
+    /// Baseline at hardware open or the last footer poll.
+    last_query: Option<(Instant, Traffic)>,
 }
 
 /// Estimated number of bits one frame occupies on the wire, including an
@@ -297,7 +369,7 @@ fn estimate_frame_bits(dlc: usize, extended: bool) -> u64 {
     fixed + data_bits + stuffable / 5
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 struct TraceFrameKey {
     can_id: u32,
     is_extended: bool,
@@ -310,6 +382,8 @@ struct ChannelData {
     frames: VecDeque<StoredFrame>,
     startup_frames: Option<VecDeque<StoredFrame>>,
     last_frame_timestamps: HashMap<TraceFrameKey, u64>,
+    timing: timing::Timing,
+    stopped_timing: Option<timing::Timing>,
     dbc: Option<Arc<ParsedDbc>>,
     /// Definition last loaded for the editor, including before hardware opens.
     editor_dbc: Option<Arc<ParsedDbc>>,
@@ -328,24 +402,64 @@ struct ChannelData {
     /// Bitrate from the last `open_channel` call; denominator of the bus-load
     /// estimate. 0 before opening or when the bitrate is unknown.
     bitrate: u32,
+    data_bitrate: u32,
     stats: ChannelStats,
 }
 
 impl ChannelData {
+    fn set_bus_bitrates(&mut self, settings: ChannelSettings, capabilities: ChannelCapabilities) -> Result<(), String> {
+        self.bitrate = if capabilities.external_timing { 0 } else { settings.bitrate };
+        self.data_bitrate = if !capabilities.external_timing && settings.mode == FrameFormat::Fd {
+            settings.data_bitrate()?
+        } else { 0 };
+        Ok(())
+    }
+
+    fn bus_stats(&self, handle: u32, now: Instant) -> BusStats {
+        let current = self.stats.traffic;
+        let (start, previous) = self.stats.last_query.unwrap_or((now, current));
+        let seconds = now.saturating_duration_since(start).as_secs_f64();
+        let rate = |delta: u64| if seconds > 0.0 { delta as f64 / seconds } else { 0.0 };
+        let nominal = rate(current.nominal_bits - previous.nominal_bits);
+        let data = rate(current.data_bits - previous.data_bits);
+        let bus_load = if self.bitrate == 0 || (data > 0.0 && self.data_bitrate == 0) {
+            None
+        } else {
+            let fast = if data > 0.0 { data / self.data_bitrate as f64 } else { 0.0 };
+            Some(((nominal / self.bitrate as f64 + fast) * 100.0).min(100.0))
+        };
+        BusStats {
+            channel_handle: handle,
+            rx_fps: rate(current.rx_frames - previous.rx_frames),
+            tx_fps: rate(current.tx_frames - previous.tx_frames),
+            rx_bytes_per_sec: rate(current.rx_bytes - previous.rx_bytes),
+            tx_bytes_per_sec: rate(current.tx_bytes - previous.tx_bytes),
+            bus_load,
+            error_frames: self.stats.error_frames,
+            status: self.stats.bus_status,
+        }
+    }
+
     fn prepare_capture(&mut self, resume_capture: bool) {
         self.tp = TpReassembler::default();
         if resume_capture {
+            self.timing.disconnect();
             // Keep history and cumulative counts, but restart rate sampling
             // and discard the last known controller status.
             self.stats.last_query = None;
             self.stats.bus_status = None;
         } else {
+            self.timing = timing::Timing::default();
             self.last_frame_timestamps.clear();
             self.stats = ChannelStats::default();
         }
     }
 
     fn begin_capture(&mut self) {
+        // Keep the previous snapshot visible until startup successfully commits.
+        if self.stopped_timing.is_none() {
+            self.stopped_timing = Some(std::mem::take(&mut self.timing));
+        }
         self.j1939.close(None, "Capture restarted");
         self.j1939 = j1939::Monitor::default();
         self.prepare_capture(false);
@@ -354,6 +468,7 @@ impl ChannelData {
 
     fn finish_capture(&mut self, now: Instant, window: Duration) {
         if let Some(mut frames) = self.startup_frames.take() {
+            self.stopped_timing = None;
             // A quiet channel can stop receiving while other adapters are still opening.
             Self::evict_expired(&mut frames, now, window);
             self.frames = frames;
@@ -365,6 +480,8 @@ impl ChannelData {
             frames: VecDeque::new(),
             startup_frames: None,
             last_frame_timestamps: HashMap::new(),
+            timing: timing::Timing::default(),
+            stopped_timing: None,
             dbc: None,
             editor_dbc: None,
             info,
@@ -375,6 +492,7 @@ impl ChannelData {
             j1939: j1939::Monitor::default(),
             listen_only: false,
             bitrate: 0,
+            data_bitrate: 0,
             stats: ChannelStats::default(),
         }
     }
@@ -594,6 +712,16 @@ fn build_cans(shared: &Arc<Mutex<ManagerShared>>, app: &AppHandle) -> BTreeMap<S
     // Demo builds never load vendor libraries or discover hardware.
     if cfg!(feature = "demo") { return cans; }
 
+    #[cfg(all(debug_assertions, not(feature = "demo")))]
+    cans.insert("virtual".into(), Can::new(
+        crate::can_communication::VirtualBackend::default(),
+        make_frame_callback("virtual".into(), Arc::clone(shared), "rx"),
+        make_capture_callback("virtual".into(), Arc::clone(shared), "tx"),
+        make_error_callback("virtual".into(), Arc::clone(shared), app.clone()),
+        make_status_callback("virtual".into(), Arc::clone(shared)),
+        diagnostics::channel_opened("virtual".into(), Arc::clone(shared)),
+    ));
+
     #[cfg(feature = "kvaser")]
     match KvaserBackend::new() {
         Ok(backend) => {
@@ -799,7 +927,9 @@ impl CanManager {
             .or_else(|| {
                 self.cans
                     .iter()
-                    .filter(|(name, _)| name.as_str() != backend_name)
+                    // A debug project must never bind a virtual endpoint to real
+                    // hardware (including on release builds), or vice versa.
+                    .filter(|(name, _)| backend_name != "virtual" && name.as_str() != "virtual" && name.as_str() != backend_name)
                     .find_map(|(name, can)| can.channel_index(channel_name).map(|i| (name.clone(), i)))
             })
         };
@@ -1016,8 +1146,7 @@ impl CanManager {
             ch.listen_only = settings.listen_only;
             // Use this attempt for any errors emitted before open_channel returns.
             ch.open_attempt = open_attempt;
-            // Bus load is available for Classical CAN with a known bit rate.
-            ch.bitrate = if capabilities.external_timing || settings.mode == FrameFormat::Fd { 0 } else { settings.bitrate };
+            ch.set_bus_bitrates(settings, capabilities)?;
             remote.then(|| ch.info.name.clone())
         };
 
@@ -1351,48 +1480,19 @@ impl CanManager {
     /// single poller (the frontend, at ~1 Hz) gets rates over its own poll
     /// interval.
     pub fn get_bus_stats(&self) -> Vec<BusStats> {
-        let open_handles: Vec<u32> = {
-            let Ok(lock) = self.shared.lock() else { return Vec::new() };
-            lock.handle_to_index
-                .iter()
-                .filter(|(_, (backend, hw_index))| {
-                    self.cans.get(backend).is_some_and(|can| can.is_open(*hw_index))
-                })
-                .map(|(&h, _)| h)
-                .collect()
-        };
-
         let Ok(mut lock) = self.shared.lock() else { return Vec::new() };
-        let now = std::time::Instant::now();
+        #[cfg(feature = "demo")]
+        if let Some(end) = lock.demo_time {
+            return lock.channels.iter().map(|(&handle, ch)| ch.bus_stats(handle, end)).collect();
+        }
+        let now = Instant::now();
         let mut out = Vec::new();
-        for handle in open_handles {
-            let Some(ch) = lock.channels.get_mut(&handle) else { continue };
-            let s = &mut ch.stats;
-            let (rx_fps, tx_fps, bits_per_sec) = match s.last_query {
-                Some((t, rx, tx, bits)) => {
-                    let dt = now.duration_since(t).as_secs_f64();
-                    if dt > 0.0 {
-                        (
-                            (s.rx_frames - rx) as f64 / dt,
-                            (s.tx_frames - tx) as f64 / dt,
-                            (s.wire_bits - bits) as f64 / dt,
-                        )
-                    } else {
-                        (0.0, 0.0, 0.0)
-                    }
-                }
-                None => (0.0, 0.0, 0.0),
-            };
-            let bus_load = (ch.bitrate > 0).then(|| (bits_per_sec / ch.bitrate as f64 * 100.0).min(100.0));
-            s.last_query = Some((now, s.rx_frames, s.tx_frames, s.wire_bits));
-            out.push(BusStats {
-                channel_handle: handle,
-                rx_fps,
-                tx_fps,
-                bus_load,
-                error_frames: s.error_frames,
-                status: s.bus_status,
-            });
+        let ManagerShared { handle_to_index, channels, .. } = &mut *lock;
+        for (&handle, (backend, index)) in handle_to_index.iter() {
+            if !self.cans.get(backend).is_some_and(|can| can.is_open(*index)) { continue; }
+            let Some(ch) = channels.get_mut(&handle) else { continue };
+            out.push(ch.bus_stats(handle, now));
+            ch.stats.last_query = Some((now, ch.stats.traffic));
         }
         out.sort_unstable_by_key(|s| s.channel_handle);
         out
@@ -1781,26 +1881,22 @@ fn ingest_frame(lock: &mut ManagerShared, frame: PendingCapture) {
     let is_error = raw.error.is_some();
     let direction = if is_error { "err" } else { direction };
 
+    let key = TraceFrameKey {
+        can_id: raw.can_id,
+        is_extended: raw.is_extended,
+        format: raw.metadata.format,
+        direction,
+        reassembled,
+    };
+    let time_us = raw.metadata.sample_time_us(ts);
     // Only the original fragments contribute to wire traffic and load.
     let cycle_time_ms = lock.channels.get_mut(&handle).and_then(|ch| {
         if is_error {
             ch.stats.error_frames += 1;
         } else if reassembled.is_none() {
-            match direction {
-                "tx" => ch.stats.tx_frames += 1,
-                _ => ch.stats.rx_frames += 1,
-            }
-            if raw.metadata.format == FrameFormat::Classical {
-                ch.stats.wire_bits += estimate_frame_bits(raw.data.len(), raw.is_extended);
-            }
+            ch.stats.traffic.record(&raw, direction);
         }
-        ch.track_cycle_time(TraceFrameKey {
-            can_id: raw.can_id,
-            is_extended: raw.is_extended,
-            format: raw.metadata.format,
-            direction,
-            reassembled,
-        }, raw.metadata.sample_time_us(ts))
+        ch.track_cycle_time(key, time_us)
     });
 
     let j1939_info = (protocol == Protocol::J1939 && raw.metadata.format == FrameFormat::Classical && raw.is_extended && !is_error).then(|| j1939::decode_id(raw.can_id));
@@ -1888,6 +1984,8 @@ fn ingest_frame(lock: &mut ManagerShared, frame: PendingCapture) {
         lock.recorder.record(&name, &stored);
     }
     if let Some(ch) = lock.channels.get_mut(&handle) {
+        let expected = dbc_msg_id.and_then(|id| dbc?.messages.get(&id)?.cycle_time_ms);
+        ch.timing.record(key, sequence, time_us, raw.metadata.device_time, expected);
         ch.push(stored, Duration::from_millis(window_ms));
     }
     lock.pending_events.push(event);
@@ -1913,6 +2011,108 @@ fn validate_assignment_handles(assignments: &[(u32, ChannelInfo)]) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(debug_assertions, not(feature = "demo")))]
+    #[test]
+    fn virtual_can_example_drives_both_capture_workers_and_received_plots() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../examples/debug/virtual-can.canvaz");
+        let project = crate::project::Project::load(path).unwrap();
+        assert!(!project.has_changes(path));
+        let temp = tempfile::tempdir().unwrap();
+        let session = temp.path().join("last-session.canvaz");
+        project.save(session.to_str().unwrap()).unwrap();
+        let project = crate::project::Project::load(session.to_str().unwrap()).unwrap();
+        let shared = Arc::new(Mutex::new(ManagerShared::new()));
+        let mut can = Can::new(
+            crate::can_communication::VirtualBackend::default(),
+            make_frame_callback("virtual".into(), shared.clone(), "rx"),
+            make_capture_callback("virtual".into(), shared.clone(), "tx"),
+            |_, message, _, _| panic!("{message}"),
+            make_status_callback("virtual".into(), shared.clone()),
+            diagnostics::channel_opened("virtual".into(), shared.clone()),
+        );
+        let mut nodes = HashMap::new();
+        for channel in &project.channels {
+            let index = can.channel_index(&channel.name).unwrap();
+            let handle = u32::from(index) + 1;
+            let settings = ChannelSettings {
+                mode: channel.mode, bitrate: channel.bitrate.unwrap(), data_bitrate: channel.data_bitrate,
+                timing: channel.timing, listen_only: channel.listen_only,
+            };
+            assert_eq!((settings.bitrate, settings.data_bitrate), (500_000, Some(2_000_000)));
+            let dbc = Arc::new(ParsedDbc::new(channel.dbc_path.as_deref().unwrap()).unwrap());
+            nodes.insert(format!("{}:{}", channel.backend, channel.name), (index, handle, dbc.clone()));
+            let mut state = shared.lock().unwrap();
+            state.index_to_handle.insert((channel.backend.clone(), index), handle);
+            state.register_channel_info(handle, ChannelInfo {
+                backend: channel.backend.clone(), name: channel.name.clone(), capabilities: Some(can.capabilities(index)),
+            });
+            let data = state.channels.get_mut(&handle).unwrap();
+            data.dbc = Some(dbc);
+            data.set_bus_bitrates(settings, can.capabilities(index)).unwrap();
+            drop(state);
+            can.open(index, settings, None).unwrap();
+        }
+        assert_eq!(nodes.len(), 2);
+        let log = temp.path().join("traffic.csv");
+        shared.lock().unwrap().recorder.start(log.to_str().unwrap().into(), now_ms()).unwrap();
+        let mut schedules = Vec::new();
+        for entry in &project.simulate_messages {
+            let (index, _, dbc) = &nodes[&entry.channel];
+            let msg = &dbc.messages[&entry.message_id];
+            assert!(entry.running);
+            assert_eq!(msg.wire_format(), entry.format);
+            assert_eq!(msg.cycle_time_ms, Some(entry.period_ms as u32));
+            let values = entry.signals.iter().map(|s| (s.name.clone(), s.value)).collect();
+            let generators = entry.signals.iter().filter_map(|s| Some((s.name.clone(), s.generator.clone()?))).collect();
+            let (frame, source) = encode_dbc_transmission(msg, &values, &generators, TxFormat {
+                format: entry.format, brs: Some(entry.brs),
+            }).unwrap();
+            schedules.push((*index, can.add_periodic(*index, frame, entry.period_ms, source).unwrap()));
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let ready = shared.lock().unwrap().channels.values().all(|ch| ch.stats.traffic.rx_frames >= 2 && ch.stats.traffic.tx_frames >= 2);
+            if ready { break; }
+            assert!(Instant::now() < deadline, "Missing periodic TX or peer RX");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for (index, schedule) in schedules {
+            can.remove_periodic(index, schedule).unwrap();
+        }
+        for (index, _, _) in nodes.values() {
+            can.close(*index).unwrap();
+        }
+        let mut state = shared.lock().unwrap();
+        assert!(state.recorder.stop().error.is_none());
+        for (&handle, ch) in &mut state.channels {
+            let (start, _) = ch.stats.last_query.unwrap();
+            let end = start + Duration::from_secs(1);
+            let sample = ch.bus_stats(handle, end);
+            let traffic = ch.stats.traffic;
+            assert!(traffic.nominal_bits > 0 && traffic.data_bits > 0);
+            let expected = 100.0 * (traffic.nominal_bits as f64 / 500_000.0 + traffic.data_bits as f64 / 2_000_000.0);
+            assert!((sample.bus_load.unwrap() - expected).abs() < 1e-9);
+            // Compare the same captured frames without scheduler jitter between runs.
+            let slower = ChannelSettings {
+                mode: FrameFormat::Fd, bitrate: 250_000, data_bitrate: Some(1_000_000), timing: Default::default(), listen_only: false,
+            };
+            ch.set_bus_bitrates(slower, ch.info.capabilities.unwrap()).unwrap();
+            assert_eq!(ch.bus_stats(handle, end).bus_load.unwrap(), sample.bus_load.unwrap() * 2.0);
+        }
+        let csv = std::fs::read_to_string(log).unwrap();
+        assert!(csv.contains(",100,rx,8,") && csv.contains(",200,rx,16,") && csv.contains(",fd,1,0"));
+        for signal in project.plot_panes.iter().flat_map(|pane| &pane.signals) {
+            let (_, handle, _) = &nodes[&signal.channel];
+            let id = signal.message_id.unwrap();
+            let history = state.get_signal_history(*handle, id, &signal.signal_name, 0, None);
+            assert!(history.len() >= 2, "Missing {}", signal.signal_name);
+            for frame in &state.channels[handle].frames {
+                assert_eq!(frame.direction == "rx", frame.can_id == id);
+                assert_eq!(frame.metadata.brs, frame.can_id == 512);
+            }
+        }
+    }
 
     #[test]
     fn duplicate_assignment_handles_are_rejected() {
@@ -1945,6 +2145,8 @@ mod tests {
         let live = serde_json::to_value(&shared.pending_events[1]).unwrap();
         assert_eq!(live["sample_sub_ms_us"], 120);
         let history = serde_json::to_value(&shared.get_frames(Some(1), 2)[1]).unwrap();
+        let timing = serde_json::to_value(shared.timing_snapshot()).unwrap();
+        assert_eq!(timing["rows"][0]["last_us"], 124_340);
         for row in [live, history] {
             assert_eq!(row["timestamp_ms"], 1000);
             assert_eq!(row["timestamp_sub_ms_us"], 410);
@@ -2034,7 +2236,7 @@ mod tests {
         assert_eq!(channel.get_frames(1, 1)[0].timestamp_ms, 200);
 
         channel.stats.error_frames = 2;
-        channel.stats.last_query = Some((std::time::Instant::now(), 3, 0, 0));
+        channel.stats.last_query = Some((Instant::now(), channel.stats.traffic));
         channel.prepare_capture(true);
         assert_eq!(channel.get_signal_history(0x123, "Value", 0, None).len(), 2);
         assert_eq!(channel.stats.error_frames, 2);
@@ -2203,6 +2405,70 @@ BA_ "VFrameFormat" BO_ 2147483939 1;
         assert!(csv.lines().next().unwrap().ends_with(",classical,0,0"));
         assert!(csv.lines().nth(1).unwrap().ends_with(",fd,1,1"));
         assert_eq!(csv.lines().nth(1).unwrap().split(',').nth(3), Some("00000123"));
+    }
+
+    #[test]
+    fn fd_wire_lengths_cover_both_identifier_widths_and_crc_transition() {
+        // Field sizes: https://github.com/torvalds/linux/blob/master/include/linux/can/length.h
+        // Alternating IDs and payloads avoid dynamic stuffing. BRS and the CRC
+        // delimiter together cost one bit in each phase. Include intermission.
+        // Data phase = ESI + DLC + payload + 28 (CRC17) or 33 (CRC21).
+        for (len, data_bits) in [(0, 33), (8, 97), (12, 129), (16, 161), (20, 198), (64, 550)] {
+            for (is_extended, can_id, nominal_bits) in [(false, 0x555, 29), (true, 0x15555555, 48)] {
+                let frame = CanFrame {
+                    can_id, is_extended, data: vec![0x55; len], timestamp_ms: None,
+                    metadata: FrameMetadata::fd(true, false), error: None,
+                };
+                assert_eq!(fd_frame_bits(&frame), (nominal_bits, data_bits), "id={can_id:x}, len={len}");
+            }
+        }
+    }
+
+    #[test]
+    fn bus_rates_use_elapsed_time_payload_bytes_and_both_fd_phases() {
+        let mut ch = ChannelData::new(ChannelInfo { backend: "test".into(), name: "can0".into(), capabilities: None });
+        ch.bitrate = 500_000;
+        ch.data_bitrate = 2_000_000;
+        let start = Instant::now();
+        ch.stats.last_query = Some((start, ch.stats.traffic));
+        let mut frame = CanFrame {
+            can_id: 0x123, is_extended: false, data: vec![0; 8], timestamp_ms: None,
+            metadata: FrameMetadata::default(), error: None,
+        };
+        ch.stats.traffic.record(&frame, "rx");
+        frame.metadata = FrameMetadata::fd(false, false);
+        frame.can_id = 0x555;
+        frame.data = vec![0xaa; 16];
+        assert_eq!(fd_frame_bits(&frame), (29, 161));
+        ch.stats.traffic.record(&frame, "rx");
+        frame.metadata.brs = true;
+        frame.is_extended = true;
+        frame.can_id = 0x15555555;
+        frame.data = vec![0x55; 64];
+        assert_eq!(fd_frame_bits(&frame), (48, 550));
+        ch.stats.traffic.record(&frame, "tx");
+        frame.data.fill(0xff);
+        assert!(fd_frame_bits(&frame).1 > 550, "repeated payload bits need dynamic stuffing");
+        let end = start + Duration::from_secs(2);
+        let sample = ch.bus_stats(7, end);
+        assert_eq!((sample.channel_handle, sample.rx_fps, sample.tx_fps), (7, 1.0, 0.5));
+        assert_eq!((sample.rx_bytes_per_sec, sample.tx_bytes_per_sec), (12.0, 32.0));
+        let expected = ((130.0 + 190.0 + 48.0) / 500_000.0 + 550.0 / 2_000_000.0) * 50.0;
+        assert!((sample.bus_load.unwrap() - expected).abs() < 1e-9);
+        // Only the switched part of the 64-byte frame should cost more.
+        ch.data_bitrate = 1_000_000;
+        let extra = 550.0 / 2_000_000.0 * 50.0;
+        assert!((ch.bus_stats(7, end).bus_load.unwrap() - expected - extra).abs() < 1e-9);
+        assert_eq!(ch.bus_stats(7, start + Duration::from_micros(1)).bus_load, Some(100.0));
+        ch.bitrate = 0;
+        let external = ch.bus_stats(7, end);
+        assert_eq!(external.bus_load, None);
+        assert_eq!(external.tx_bytes_per_sec, 32.0);
+        ch.stats.last_query = Some((end, ch.stats.traffic));
+        let idle = ch.bus_stats(7, end + Duration::from_secs(1));
+        assert_eq!((idle.rx_fps, idle.tx_fps, idle.rx_bytes_per_sec, idle.tx_bytes_per_sec), (0.0, 0.0, 0.0, 0.0));
+        ch.prepare_capture(true);
+        assert_eq!(ch.bus_stats(7, end).rx_fps, 0.0);
     }
 
     #[test]

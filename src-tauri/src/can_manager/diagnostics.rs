@@ -103,8 +103,10 @@ pub(super) fn channel_opened(backend: String, shared: Arc<Mutex<ManagerShared>>)
     move |index, live| {
         let Ok(mut shared) = shared.lock() else { return };
         if let Some(&handle) = shared.index_to_handle.get(&(backend.clone(), index)) {
-            if !shared.j1939_suspended {
-                if let Some(channel) = shared.channels.get_mut(&handle).filter(|channel| channel.protocol == Protocol::J1939) {
+            let suspended = shared.j1939_suspended;
+            if let Some(channel) = shared.channels.get_mut(&handle) {
+                channel.stats.last_query = Some((Instant::now(), channel.stats.traffic));
+                if !suspended && channel.protocol == Protocol::J1939 {
                     channel.j1939.open(live.clone());
                 }
             }
@@ -182,7 +184,8 @@ mod tests {
         assert_eq!(rows[6].can_id, 0x7e8);
         assert_eq!(rows[6].cycle_time_ms, None);
         assert_eq!(rows[6].dlc, 9);
-        assert_eq!(state.channels[&1].stats.rx_frames, 6);
+        assert_eq!(state.channels[&1].stats.traffic.rx_frames, 6);
+        assert_eq!(state.channels[&1].stats.traffic.rx_bytes, 2 * (first.len() + last.len()) as u64 + 4 + 3);
         assert_eq!(state.pending_events.len(), rows.len());
         assert_eq!(serde_json::to_value(&state.pending_events[6]).unwrap()["reassembled"], "isotp");
         assert_eq!(state.uds_trace_frames(1, vec![4, 5, 6, 7]).unwrap().len(), 3);

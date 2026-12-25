@@ -544,6 +544,7 @@ impl KvaserOsHandle {
         let us = self.clock.lock().unwrap().timestamp(tick, at, self.last_us);
         if tick.is_some() { self.last_us = us; }
         frame.set_timestamp_us(us);
+        frame.metadata.device_time = tick.is_some();
     }
 
     fn read(&self, timeout_ms: u64) -> Result<CanlibMessage, i32> {
