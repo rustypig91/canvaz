@@ -183,6 +183,33 @@ test("canceling Open Project preserves unsaved work and project identity", async
     assert.equal(ctx.projectDirty, true);
 });
 
+test("session restore compares resolved DBC paths and still detects edits", async () => {
+    const saved = "/projects/example.canvaz";
+    for (const bitrate of [500000, 250000]) {
+        const session = { channels: [{ dbc_path: "/projects/example.dbc", bitrate }] };
+        const ctx = harness(["restoreLastSession"], {
+            projectDirty: false, projectPath: null, sessionFilePath: null, lastProjectIndexPath: null,
+            applyProject: async () => {}, updateWindowTitle() {},
+            invoke: async (command, args) => {
+                if (command === "get_app_data_dir") return "/sessions";
+                if (command === "file_exists") return args.path === saved;
+                if (command === "load_project") return session;
+                if (command === "read_text_file") {
+                    if (args.path.endsWith("last-project.txt")) return saved;
+                    return JSON.stringify(args.path === saved
+                        ? { channels: [{ dbc_path: "example.dbc", bitrate: 500000 }] } : session);
+                }
+                assert.equal(command, "project_has_changes");
+                assert.equal(args.path, saved);
+                assert.equal(args.project.channels[0].dbc_path, "/projects/example.dbc");
+                return args.project.channels[0].bitrate !== 500000;
+            },
+        });
+        await ctx.restoreLastSession();
+        assert.equal(ctx.projectDirty, bitrate !== 500000);
+    }
+});
+
 test("New Project keeps session saving and dirty tracking active for subsequent edits", async () => {
     const writes = [], timers = new Map();
     let nextTimer = 0, value = 0;

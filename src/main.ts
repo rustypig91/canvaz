@@ -7805,6 +7805,7 @@ let pendingTraceClear: TraceEntry[] | null = null;
 
 async function clearCapturedTrace() {
     clearedTraceSequence = Math.max(clearedTraceSequence, lastTraceSequence);
+    clearTraceSourceFrames();
     clearTrace();
     const entries: TraceEntry[] = [];
     pendingTraceClear = entries;
@@ -9999,21 +10000,15 @@ async function restoreLastSession() {
     try { sessionProject = await invoke<Project>("load_project", { path: sess }); } catch { }
 
     if (sessionProject) {
+        // Compare resolved paths before applyProject consumes the saved plot signals.
+        const changed = lastPathExists && await invoke<boolean>("project_has_changes", {
+            path: lastPath, project: sessionProject,
+        }).catch(() => true);
         // Apply session without triggering auto-save or dirty tracking during restore
         await applyProject(sessionProject);
         sessionFilePath = sess;
-
-        if (lastPathExists) {
-            projectPath = lastPath!;
-            // Mark dirty only if session differs from the saved project file
-            const [sessionContent, projectContent] = await Promise.all([
-                invoke<string>("read_text_file", { path: sess }).catch(() => ""),
-                invoke<string>("read_text_file", { path: lastPath! }).catch(() => ""),
-            ]);
-            projectDirty = sessionContent !== projectContent;
-        } else {
-            projectDirty = false;
-        }
+        if (lastPathExists) projectPath = lastPath;
+        projectDirty = changed;
         updateWindowTitle();
         log("info", "Session restored");
     } else {

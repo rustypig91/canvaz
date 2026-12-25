@@ -1628,9 +1628,13 @@ try {
     await page.evaluate(end => { window.expiredThrough = end; }, gapEnd);
     await statsWindow.locator("#timing-max").click();
     await page.locator("#trace-uds-status").getByText(/2 expired from Trace/).waitFor();
-    await page.locator("#trace-uds-close").click();
+    await page.evaluate(() => { window.expiredThrough = 0; });
+    await statsWindow.locator("#timing-min").click();
+    await page.locator("#trace-uds-status").getByText(/2 retained/).waitFor();
     await page.locator("#btn-clear-trace").click();
     await statsWindow.getByText("No data frames", { exact: true }).waitFor();
+    assert.equal(await page.locator("#trace-uds-source").isVisible(), false, "Clear dismisses the old gap");
+    assert.equal(await page.locator("#trace-uds-rows tr").count(), 0);
     await statsWindow.close();
     await statistics.waitFor();
     assert.equal(await statistics.getAttribute("aria-selected"), "true");

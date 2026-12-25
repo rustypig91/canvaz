@@ -1025,7 +1025,7 @@ mod tests {
         assert!(!third.resolve(&mut sent.clone(), false));
         echo(0x123, 1200);
         for (c, offset) in [(first, 100), (second, 0), (third, 200)] {
-            assert_eq!(c.stamp.timestamp.get().copied(), Some(tracker.clock.host.epoch_us + offset));
+            assert_eq!(c.stamp.timestamp.get().copied(), Some((tracker.clock.host.epoch_us + offset, 0)));
         }
         assert!(tracker.pending.lock().unwrap().is_empty());
     }

@@ -50,7 +50,7 @@ struct Gap {
 #[derive(Clone, Default, Serialize)]
 struct Series {
     #[serde(skip)]
-    previous: Option<(u64, u64, bool)>,
+    previous: Option<(u64, u64, Option<u32>)>,
     expected_ms: Option<u32>,
     frames: u64,
     intervals: u64,
@@ -64,12 +64,12 @@ struct Series {
 }
 
 impl Series {
-    fn observe(&mut self, sequence: u64, time_us: u64, device_clock: bool) {
+    fn observe(&mut self, sequence: u64, time_us: u64, device_epoch: Option<u32>) {
         self.frames += 1;
-        let previous = self.previous.replace((sequence, time_us, device_clock));
+        let previous = self.previous.replace((sequence, time_us, device_epoch));
         self.last_us = None;
         let Some((from, then, clock)) = previous else { return };
-        if clock != device_clock {
+        if clock != device_epoch {
             return;
         }
         let Some(us) = time_us.checked_sub(then) else { return };
@@ -78,10 +78,11 @@ impl Series {
             us,
             sequences: [from, sequence],
         };
-        if self.min.is_none_or(|min| us < min.us) {
+        // Prefer the newest equal gap so its source survives rolling Trace eviction.
+        if self.min.is_none_or(|min| us <= min.us) {
             self.min = Some(gap);
         }
-        if self.max.is_none_or(|max| us > max.us) {
+        if self.max.is_none_or(|max| us >= max.us) {
             self.max = Some(gap);
         }
         // Welford's online population variance, in microseconds squared.
@@ -107,7 +108,7 @@ impl Timing {
         }
     }
 
-    pub(super) fn record(&mut self, key: TraceFrameKey, sequence: u64, time_us: u64, device_clock: bool, expected_ms: Option<u32>) {
+    pub(super) fn record(&mut self, key: TraceFrameKey, sequence: u64, time_us: u64, device_epoch: Option<u32>, expected_ms: Option<u32>) {
         if sequence <= self.cleared_through || key.reassembled.is_some() || key.direction == "err" {
             return;
         }
@@ -117,7 +118,7 @@ impl Timing {
         }
         let series = self.groups.entry(key).or_default();
         series.expected_ms = expected_ms;
-        series.observe(sequence, time_us, device_clock);
+        series.observe(sequence, time_us, device_epoch);
     }
 }
 
@@ -271,6 +272,25 @@ mod tests {
     }
 
     #[test]
+    fn repeated_extrema_point_to_the_retained_pair() {
+        let mut state = setup();
+        state.window_ms = 15;
+        let start = Instant::now();
+        for ms in [0, 10, 20, 30] {
+            let mut f = frame(&state, ms * 1000);
+            f.captured_at = start + Duration::from_millis(ms);
+            state.capture(f);
+        }
+        let row = state.timing_snapshot().rows.pop().unwrap();
+        assert_eq!((row.series.frames, row.series.intervals), (4, 3));
+        for gap in [row.series.min.unwrap(), row.series.max.unwrap()] {
+            assert_eq!(gap.us, 10_000);
+            assert_eq!(state.uds_trace_frames(1, gap.sequences.to_vec()).unwrap().len(), 2);
+            assert_eq!(gap.sequences, [3, 4]);
+        }
+    }
+
+    #[test]
     fn simultaneous_samples_clock_changes_reopen_clear_and_restart() {
         let mut state = setup();
         for us in [1234, 1234] {
@@ -281,16 +301,18 @@ mod tests {
         for us in [1000, 1125] {
             state.capture(frame(&state, us));
         }
-        let mut switched = frame(&state, 5000);
-        switched.raw.metadata.device_time = true;
-        state.capture(switched);
+        for (us, epoch) in [(5000, 0), (6000, 1), (6125, 1)] {
+            let mut switched = frame(&state, us);
+            switched.raw.metadata.device_epoch = Some(epoch);
+            state.capture(switched);
+        }
         state.channels.get_mut(&1).unwrap().prepare_capture(true);
         state.capture(frame(&state, 10_000));
         state.capture(frame(&state, 10_125));
         let row = state.timing_snapshot().rows.pop().unwrap();
-        assert_eq!((row.series.frames, row.series.intervals, row.series.max.unwrap().us), (7, 3, 125));
+        assert_eq!((row.series.frames, row.series.intervals, row.series.max.unwrap().us), (9, 4, 125));
 
-        assert_eq!(state.clear_timing(), 7);
+        assert_eq!(state.clear_timing(), 9);
         assert!(state.timing_snapshot().rows.is_empty());
         state.capture(frame(&state, 11_000));
         state.channels.get_mut(&1).unwrap().begin_capture();
@@ -355,11 +377,11 @@ mod tests {
     fn rebucketing_large_series_preserves_exact_bin_counts() {
         let mut s = Series::default();
         let mut now = 0;
-        s.observe(1, now, false);
+        s.observe(1, now, None);
         let gaps = [10_000, 10_001, 9999, 0, 90_000, 1_000_000];
         for i in 0..600_000 {
             now += gaps[i % gaps.len()];
-            s.observe(i as u64 + 2, now, false);
+            s.observe(i as u64 + 2, now, None);
         }
         let mut expected = [0; BINS];
         for us in gaps {

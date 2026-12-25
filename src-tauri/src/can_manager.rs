@@ -1985,7 +1985,7 @@ fn ingest_frame(lock: &mut ManagerShared, frame: PendingCapture) {
     }
     if let Some(ch) = lock.channels.get_mut(&handle) {
         let expected = dbc_msg_id.and_then(|id| dbc?.messages.get(&id)?.cycle_time_ms);
-        ch.timing.record(key, sequence, time_us, raw.metadata.device_time, expected);
+        ch.timing.record(key, sequence, time_us, raw.metadata.device_epoch, expected);
         ch.push(stored, Duration::from_millis(window_ms));
     }
     lock.pending_events.push(event);
