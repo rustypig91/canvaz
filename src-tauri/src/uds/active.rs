@@ -58,7 +58,13 @@ struct Received {
 struct Send {
     ticket: Arc<DiagnosticTx>,
     early: Vec<Received>,
-    flow_control: bool,
+    kind: SendKind,
+}
+
+enum SendKind {
+    Request,
+    Continue,
+    Overflow(&'static str),
 }
 
 struct ReplyTransfer {
@@ -115,7 +121,7 @@ impl Transaction {
             finished_at: None,
             changed: true,
         };
-        transaction.send(first, false, transaction.overall);
+        transaction.send(first, SendKind::Request, transaction.overall);
         transaction
     }
 
@@ -124,13 +130,13 @@ impl Transaction {
         self.view.status = status;
     }
 
-    fn send(&mut self, mut data: Vec<u8>, flow_control: bool, deadline: Instant) {
+    fn send(&mut self, mut data: Vec<u8>, kind: SendKind, deadline: Instant) {
         isotp::pad_frame(self.config.format, &mut data, self.config.timing.padding);
         let ticket = Arc::new(DiagnosticTx::new(self.view.id, self.live.instance, deadline));
         self.sending = Some(Send {
             ticket: ticket.clone(),
             early: Vec::new(),
-            flow_control,
+            kind,
         });
         self.dispatch = Some(Dispatch {
             live: self.live.clone(),
@@ -173,7 +179,7 @@ impl Transaction {
         let transfer = self.request_transfer.as_mut().unwrap();
         let frame = transfer.consecutive(&self.view.requested);
         self.status(Status::Sending);
-        self.send(frame, false, self.overall);
+        self.send(frame, SendKind::Request, self.overall);
     }
 
     pub fn target_id(&self) -> u32 {
@@ -219,17 +225,22 @@ impl Transaction {
             } else if let Err(error) = result {
                 self.finish(Status::TxFailure, Some(error), now);
             } else if let Some(started) = progress.started {
-                if sending.flow_control {
-                    self.status(Status::Receiving);
-                    self.timer = Some((started, (completed + self.config.timing.n_cr()).min(self.overall)));
-                } else {
-                    self.request_frame_sent(started, completed);
+                match sending.kind {
+                    SendKind::Request => self.request_frame_sent(started, completed),
+                    SendKind::Continue => {
+                        self.status(Status::Receiving);
+                        self.timer = Some((started, (completed + self.config.timing.n_cr()).min(self.overall)));
+                    }
+                    SendKind::Overflow(reason) => {
+                        self.finish(Status::Malformed, Some(reason.into()), completed);
+                        return;
+                    }
                 }
                 for frame in sending.early {
                     self.receive(frame.at, &frame.data);
                 }
             }
-        } else if progress.started.is_some() && !sending.flow_control {
+        } else if progress.started.is_some() && matches!(sending.kind, SendKind::Request) {
             self.status(Status::Sending);
         }
     }
@@ -307,6 +318,9 @@ impl Transaction {
             return;
         }
         if let Some(sending) = self.sending.as_mut() {
+            if matches!(sending.kind, SendKind::Overflow(_)) {
+                return;
+            }
             if sending.ticket.state().started.is_some_and(|started| started <= at) {
                 if sending.early.len() == EARLY_RX_LIMIT {
                     self.finish(Status::Malformed, Some("Too many frames arrived before send completion".into()), at);
@@ -315,7 +329,7 @@ impl Transaction {
                 }
                 return;
             }
-            if !sending.flow_control || at >= sending.ticket.deadline {
+            if matches!(sending.kind, SendKind::Request) || at >= sending.ticket.deadline {
                 return;
             }
         }
@@ -329,12 +343,16 @@ impl Transaction {
             }
             return;
         }
+        if matches!(packet, Err(isotp::Invalid { kind: isotp::InvalidKind::Ignore, .. })) {
+            return;
+        }
         if self.reply_transfer.is_some() {
-            // A new reply can interrupt the transfer before Flow Control starts.
+            // A new message on this address terminates the old reception even
+            // if its UDS service differs. The monitor processes it separately.
             let interruption = match &packet {
-                _ if data.first().is_some_and(|pci| pci >> 4 == 1) => Some("A second First Frame interrupted the ISO-TP reply"),
-                Ok(Packet::Single(payload)) if self.view.read.identifies(payload) => Some("A matching reply interrupted the ISO-TP transfer"),
-                Err(error) if self.view.read.identifies(error.prefix) => Some(error.reason),
+                Ok(Packet::First { .. }) => Some("A second First Frame interrupted the ISO-TP reply"),
+                Ok(Packet::Single(_)) => Some("A Single Frame interrupted the ISO-TP reply"),
+                Err(error) if matches!(error.kind, isotp::InvalidKind::Overflow(_)) => Some(error.reason),
                 _ => None,
             };
             if let Some(reason) = interruption {
@@ -391,10 +409,15 @@ impl Transaction {
                     previous_decoded: self.view.decoded.take(),
                 });
                 self.status(Status::FlowControlQueued);
-                self.send(vec![0x30, 0, 0], true, (at + FLOW_CONTROL_TIMEOUT).min(self.overall));
+                self.send(vec![0x30, 0, 0], SendKind::Continue, (at + FLOW_CONTROL_TIMEOUT).min(self.overall));
             }
-            Err(error) if self.view.read.identifies(error.prefix) => {
-                self.malformed_reply(error.prefix, error.reason, at);
+            Err(isotp::Invalid { kind: isotp::InvalidKind::Overflow(length), prefix, reason })
+                if self.view.read.identifies_first(prefix, length) =>
+            {
+                self.view.reply = prefix.to_vec();
+                self.view.decoded = None;
+                self.status(Status::FlowControlQueued);
+                self.send(vec![0x32, 0, 0], SendKind::Overflow(reason), (at + FLOW_CONTROL_TIMEOUT).min(self.overall));
             }
             _ => {}
         }
@@ -414,6 +437,9 @@ impl Transaction {
             }
             Ok(Packet::Flow(Flow::Overflow)) => {
                 self.finish(Status::TxFailure, Some("ECU reported ISO-TP Flow Control Overflow".into()), at);
+            }
+            Ok(Packet::Flow(Flow::Reserved)) => {
+                self.finish(Status::TxFailure, Some("Reserved ISO-TP Flow Control status".into()), at);
             }
             _ => {}
         }

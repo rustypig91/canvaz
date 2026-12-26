@@ -90,7 +90,6 @@ struct Transfer {
     awaiting_flow: bool,
     block_remaining: Option<u8>,
     missing_flow: bool,
-    ambiguous_after: Option<usize>,
 }
 
 impl Transfer {
@@ -100,13 +99,6 @@ impl Transfer {
         } else {
             self.sources_truncated = true;
         }
-    }
-
-    fn captured_payload(&mut self) -> Vec<u8> {
-        if let Some(length) = self.ambiguous_after {
-            self.assembly.data.truncate(length);
-        }
-        std::mem::take(&mut self.assembly.data)
     }
 }
 
@@ -208,16 +200,15 @@ impl Target {
     }
 
     fn interrupt(&mut self, direction: Direction, reason: &'static str, now: Instant, log: &mut Log<'_>) {
-        if let Some(mut transfer) = self.transfers[direction.index()].take() {
+        if let Some(transfer) = self.transfers[direction.index()].take() {
             self.make_uncertain(now, log.history);
-            let payload = transfer.captured_payload();
             self.record(
                 MessageInput {
                     direction,
                     start: transfer.start,
                     end: now,
                     sequences: transfer.sequences,
-                    payload,
+                    payload: transfer.assembly.data,
                     detail: Some(reason),
                     incomplete: true,
                 },
@@ -260,7 +251,8 @@ impl Target {
                 self.record(single(payload.to_vec(), None, false), log);
             }
             Ok(Packet::First { length, data, link_len }) => {
-                let overlaps = self.transfers[slot].is_some();
+                // Table 24 restarts transport reception. The interrupted UDS
+                // exchange still cannot be paired with the new message.
                 self.interrupt(direction, "ISO-TP transfer interrupted by another First Frame", stamp.at, log);
                 if direction == Direction::Request {
                     self.observe_request_start(data[0], stamp.at, log);
@@ -274,7 +266,6 @@ impl Target {
                     awaiting_flow: true,
                     block_remaining: None,
                     missing_flow: false,
-                    ambiguous_after: overlaps.then_some(data.len()),
                 });
                 *log.changed = true;
             }
@@ -308,20 +299,17 @@ impl Target {
                 }
                 transfer.last = transfer.last.max(stamp.at);
                 if complete {
-                    let mut transfer = self.transfers[slot].take().unwrap();
-                    let ambiguous = transfer.ambiguous_after.is_some();
-                    if transfer.missing_flow || ambiguous {
+                    let transfer = self.transfers[slot].take().unwrap();
+                    if transfer.missing_flow {
                         self.make_uncertain(stamp.at, log.history);
                     }
-                    let payload = transfer.captured_payload();
+                    let payload = transfer.assembly.data;
                     // Several targets can share this endpoint. Emit one Trace
                     // row for the transfer, independently of UDS service decoding.
-                    if !ambiguous && completed.is_none() {
+                    if completed.is_none() {
                         *completed = Some(payload.clone());
                     }
-                    let detail = if ambiguous {
-                        Some("Overlapping First Frames make fragment ownership uncertain")
-                    } else if transfer.missing_flow {
+                    let detail = if transfer.missing_flow {
                         Some("Expected Flow Control was absent from the capture")
                     } else {
                         transfer.sources_truncated.then_some("Only the first 1280 source frames are linked")
@@ -334,7 +322,7 @@ impl Target {
                             sequences: transfer.sequences,
                             payload,
                             detail,
-                            incomplete: ambiguous,
+                            incomplete: false,
                         },
                         log,
                     );
@@ -343,15 +331,23 @@ impl Target {
             Ok(Packet::Flow(flow)) => {
                 let sender = direction.opposite();
                 let Some(transfer) = self.transfers[sender.index()].as_mut() else {
+                    // A local Overflow follows an oversized FF already logged as incomplete.
+                    if *flow == Flow::Overflow && log.read.is_some() {
+                        return;
+                    }
                     if *flow != Flow::Overflow {
                         self.make_uncertain(stamp.at, log.history);
                     }
                     self.record(single(Vec::new(), Some("Flow Control without a captured First Frame"), true), log);
                     return;
                 };
+                if !transfer.awaiting_flow {
+                    return;
+                }
                 transfer.record_source(stamp.sequence);
                 transfer.last = transfer.last.max(stamp.at);
                 match *flow {
+                    Flow::Reserved => self.interrupt(sender, "Reserved ISO-TP Flow Control status", stamp.at, log),
                     Flow::Overflow => self.interrupt(sender, "Receiver reported ISO-TP Flow Control Overflow", stamp.at, log),
                     Flow::Wait => {
                         transfer.awaiting_flow = true;
@@ -363,6 +359,7 @@ impl Target {
                     }
                 }
             }
+            Err(error) if matches!(error.kind, isotp::InvalidKind::Ignore) => {}
             Err(error) => {
                 let sender = if frame.data.first().is_some_and(|pci| pci >> 4 == 3) {
                     direction.opposite()

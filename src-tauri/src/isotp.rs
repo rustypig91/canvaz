@@ -149,13 +149,16 @@ pub(crate) fn initial_frame(tx_dl: usize, payload: &[u8]) -> (Vec<u8>, usize) {
     (frame, consumed)
 }
 
+fn wire_length(required: usize) -> usize {
+    if required <= 8 {
+        return required;
+    }
+    *FD_LENGTHS[9..].iter().find(|&&length| length >= required).unwrap()
+}
+
 pub(crate) fn pad_frame(format: FrameFormat, frame: &mut Vec<u8>, padding: Option<u8>) {
     let minimum = frame.len().max(if padding.is_some() { 8 } else { 0 });
-    let length = if format == FrameFormat::Fd {
-        *FD_LENGTHS.iter().find(|&&length| length >= minimum).unwrap()
-    } else {
-        minimum
-    };
+    let length = if format == FrameFormat::Fd { wire_length(minimum) } else { minimum };
     frame.resize(length, padding.unwrap_or(0));
 }
 
@@ -164,6 +167,7 @@ pub(crate) enum Flow {
     Continue { block: u8, separation: u8 },
     Wait,
     Overflow,
+    Reserved,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -175,7 +179,15 @@ pub(crate) enum Packet<'a> {
 }
 
 #[derive(Debug)]
+pub(crate) enum InvalidKind {
+    Ignore,
+    Overflow(usize),
+    Malformed,
+}
+
+#[derive(Debug)]
 pub(crate) struct Invalid<'a> {
+    pub kind: InvalidKind,
     pub reason: &'static str,
     // Available UDS prefix, even if the announced length or link frame is invalid.
     pub prefix: &'a [u8],
@@ -204,7 +216,16 @@ pub(crate) fn parse(format: FrameFormat, bytes: &[u8]) -> Result<Packet<'_>, Inv
         _ => bytes.len(),
     };
     let prefix = bytes.get(offset..).unwrap_or_default();
-    let invalid = |reason| Invalid { reason, prefix };
+    let invalid = |reason| Invalid {
+        // Invalid SF/FF lengths and unknown PCI types do not interrupt reception
+        // (ISO 15765-2:2024, 9.6.2.2, 9.6.3 and Table 24).
+        kind: match pci >> 4 {
+            2 | 3 => InvalidKind::Malformed,
+            _ => InvalidKind::Ignore,
+        },
+        reason,
+        prefix,
+    };
     let Some(dlc) = fd_len_to_dlc(bytes.len()) else {
         return Err(invalid("Invalid ISO-TP link-layer length"));
     };
@@ -231,9 +252,6 @@ pub(crate) fn parse(format: FrameFormat, bytes: &[u8]) -> Result<Packet<'_>, Inv
                     return Err(invalid("Truncated 32-bit ISO-TP length"));
                 };
                 let length = u32::from_be_bytes(encoded.try_into().unwrap());
-                if length > MAX_PAYLOAD as u32 {
-                    return Err(invalid("ISO-TP payload exceeds 65536 bytes"));
-                }
                 if length <= 4095 {
                     return Err(invalid("Invalid ISO-TP 32-bit length escape"));
                 }
@@ -243,6 +261,13 @@ pub(crate) fn parse(format: FrameFormat, bytes: &[u8]) -> Result<Packet<'_>, Inv
             };
             if bytes.len() < 8 || length <= single_frame_capacity(bytes.len()) {
                 return Err(invalid("Invalid ISO-TP First Frame length"));
+            }
+            if length > MAX_PAYLOAD {
+                return Err(Invalid {
+                    kind: InvalidKind::Overflow(length),
+                    reason: "ISO-TP payload exceeds 65536 bytes",
+                    prefix,
+                });
             }
             Ok(Packet::First {
                 length,
@@ -263,7 +288,8 @@ pub(crate) fn parse(format: FrameFormat, bytes: &[u8]) -> Result<Packet<'_>, Inv
             })),
             1 => Ok(Packet::Flow(Flow::Wait)),
             2 => Ok(Packet::Flow(Flow::Overflow)),
-            _ => Err(invalid("Unknown ISO-TP Flow Control status")),
+            // A reserved FS aborts a sender waiting for FC (§9.6.5.2).
+            _ => Ok(Packet::Flow(Flow::Reserved)),
         },
         3 => Err(invalid("Truncated ISO-TP Flow Control")),
         _ => Err(invalid("Unknown ISO-TP frame type")),
@@ -294,11 +320,15 @@ impl Assembly {
             return Err("Missing or out-of-order ISO-TP Consecutive Frame");
         }
         let remaining = self.length - self.data.len();
-        let capacity = self.link_len - 1;
-        if !(remaining.min(capacity)..=capacity).contains(&data.len()) {
+        let count = remaining.min(self.link_len - 1);
+        // ISO 15765-2:2024 §9.6.4.2. Include the PCI byte in CAN_DL. A short
+        // final CF may use eight-byte padding or the smallest fitting DLC.
+        let required = wire_length(1 + count);
+        let received = 1 + data.len();
+        if received != required && !(required < 8 && received == 8) {
             return Err("Invalid ISO-TP Consecutive Frame length");
         }
-        self.data.extend_from_slice(&data[..remaining.min(data.len())]);
+        self.data.extend_from_slice(&data[..count]);
         self.next = (self.next + 1) & 0x0f;
         Ok(self.data.len() == self.length)
     }
@@ -332,6 +362,99 @@ mod tests {
     }
 
     #[test]
+    fn fd_tx_uses_the_smallest_single_frame_and_segments_at_tx_dl_minus_one() {
+        for tx_dl in [12, 16, 20, 24, 32, 48, 64] {
+            for length in 1..tx_dl - 1 {
+                let payload = vec![0x42; length];
+                let (mut frame, consumed) = initial_frame(tx_dl, &payload);
+                pad_frame(FrameFormat::Fd, &mut frame, None);
+                assert_eq!(consumed, length);
+                if length <= 7 {
+                    assert_eq!(frame[0] as usize, length);
+                    assert_eq!(frame.len(), length + 1);
+                } else {
+                    assert_eq!(&frame[..2], &[0, length as u8]);
+                    let expected = [12, 16, 20, 24, 32, 48, 64].into_iter().find(|&n| n >= length + 2).unwrap();
+                    assert_eq!(frame.len(), expected);
+                }
+                assert_eq!(parse(FrameFormat::Fd, &frame).unwrap(), Packet::Single(&payload));
+            }
+            let payload = vec![0x42; tx_dl - 1];
+            let (first, consumed) = initial_frame(tx_dl, &payload);
+            assert_eq!(first.len(), tx_dl);
+            assert_eq!(&first[..2], &[0x10, payload.len() as u8]);
+            let mut tx = RequestTransfer::new(consumed, tx_dl);
+            tx.resume(0, 0, Instant::now());
+            assert_eq!(tx.consecutive(&payload), [0x21, 0x42]);
+        }
+    }
+
+    #[test]
+    fn segmented_payload_round_trips_at_every_link_size_and_final_fragment_size() {
+        let links = std::iter::once((FrameFormat::Classical, 8))
+            .chain(FD_LENGTHS[8..].iter().map(|&len| (FrameFormat::Fd, len)));
+        for (format, tx_dl) in links {
+            let first_count = tx_dl - 2;
+            let capacity = tx_dl - 1;
+            for tail in 1..=capacity {
+                let length = first_count + capacity + tail;
+                let payload: Vec<u8> = (0..length).map(|i| i as u8).collect();
+                let (first, consumed) = initial_frame(tx_dl, &payload);
+                assert_eq!(&first[..2], &[0x10, length as u8]);
+                assert_eq!(&first[2..], &payload[..first_count]);
+                let Packet::First { length, data, link_len } = parse(format, &first).unwrap() else { panic!() };
+                for padding in [None, Some(0xcc)] {
+                    let mut rx = Assembly::new(length, link_len, data);
+                    let mut tx = RequestTransfer::new(consumed, tx_dl);
+                    for sn in [1, 2] {
+                        tx.resume(1, 0, Instant::now());
+                        let mut frame = tx.consecutive(&payload);
+                        pad_frame(format, &mut frame, padding);
+                        assert_eq!(frame[0], 0x20 | sn);
+                        let Packet::Consecutive { sequence, data } = parse(format, &frame).unwrap() else { panic!() };
+                        assert_eq!(rx.push(sequence, data).unwrap(), sn == 2);
+                    }
+                    assert_eq!(rx.data, payload);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fd_nonfinal_consecutive_frame_must_match_the_first_frame_length() {
+        let mut message = Assembly::new(40, 16, &[1; 14]);
+        for size in [8, 12, 20, 64] {
+            assert!(message.push(1, &vec![2; size - 1]).is_err());
+        }
+        assert_eq!(message.data, [1; 14]);
+        assert!(!message.push(1, &[2; 15]).unwrap());
+        assert!(message.push(2, &[3; 11]).unwrap());
+    }
+
+    #[test]
+    fn last_consecutive_frame_uses_only_required_bytes_or_standard_padding() {
+        // Three bytes remain. The CF needs four bytes on the wire, or eight with padding.
+        for size in [3, 4, 5, 6, 7, 8, 12, 16] {
+            let mut message = Assembly::new(17, 16, &[1; 14]);
+            let mut frame = vec![0x21, 0x11, 0x22, 0x00];
+            frame.resize(size, 0xcc);
+            let Packet::Consecutive { sequence, data } = parse(FrameFormat::Fd, &frame).unwrap() else { panic!() };
+            if matches!(size, 4 | 8) {
+                assert!(message.push(sequence, data).unwrap());
+                assert_eq!(&message.data[14..], [0x11, 0x22, 0x00]);
+            } else {
+                assert!(message.push(sequence, data).is_err(), "CAN_DL {size}");
+                assert_eq!(message.data.len(), 14);
+            }
+        }
+        // Nine bytes plus PCI round up to CAN_DL 12, even with an RX_DL of 64.
+        let mut message = Assembly::new(71, 64, &[1; 62]);
+        assert!(message.push(1, &[2; 15]).is_err());
+        assert!(message.push(1, &[2; 11]).unwrap());
+        assert_eq!(&message.data[62..], [2; 9]);
+    }
+
+    #[test]
     fn first_frame_rejects_escape_before_allocation_and_sequence_rolls_over() {
         let invalid = parse(FrameFormat::Classical, &[0x10, 0, 0, 1, 0, 1, 0x62, 0]).unwrap_err();
         assert_eq!(invalid.prefix, [0x62, 0]);
@@ -340,7 +463,7 @@ mod tests {
         for count in 1..=16 {
             assert!(!message.push(count & 0x0f, &[count; 7]).unwrap());
         }
-        assert!(message.push(1, &[0xaa, 0xbb, 0xcc]).unwrap());
+        assert!(message.push(1, &[0xaa, 0xbb, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc]).unwrap());
         assert_eq!(&message.data[118..], [0xaa, 0xbb]);
         let mut message = Assembly::new(18, 8, &[0; 6]);
         assert!(message.push(2, &[2; 7]).is_err());

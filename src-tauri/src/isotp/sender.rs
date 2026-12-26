@@ -143,6 +143,7 @@ impl Job {
             }
             Flow::Wait => self.flow_window = Some((at, (at + FLOW_CONTROL_TIMEOUT).min(self.expires))),
             Flow::Overflow => self.finish(Status::Failed, Some("Receiver reported Flow Control Overflow".into())),
+            Flow::Reserved => self.finish(Status::Failed, Some("Reserved ISO-TP Flow Control status".into())),
         }
         true
     }
@@ -479,6 +480,26 @@ mod tests {
     fn complete(dispatch: &Dispatch, at: Instant) {
         assert!(dispatch.ticket.begin(at));
         dispatch.ticket.complete(at, Ok(()));
+    }
+
+    #[test]
+    fn reserved_flow_status_aborts_before_any_consecutive_frame() {
+        let mut sender = Sender::default();
+        let live = channel();
+        let instance = live.instance;
+        sender.open(1, live);
+        let id = sender.send(request()).unwrap();
+        let at = Instant::now();
+        let first = sender.advance(at, |_| false).pop().unwrap();
+        complete(&first, at);
+        let flow = CanFrame {
+            can_id: 0x708, is_extended: false, data: vec![0x33, 0, 0],
+            metadata: FrameMetadata::default(), timestamp_ms: None, error: None,
+        };
+        let boundary = FrameBoundary { instance, at, diagnostic: None, send_started: None };
+        sender.frame(1, &flow, boundary, false);
+        assert!(sender.result(1, id).unwrap().status == Status::Failed);
+        assert!(sender.advance(at, |_| false).is_empty());
     }
 
     #[test]
