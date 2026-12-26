@@ -117,7 +117,7 @@ pub(super) struct Timing {
     groups: HashMap<TraceFrameKey, Series>,
     // Trace also shows cycles for error rows, reassembly and IDs beyond the
     // statistics limit. Only these rows need a separate previous timestamp.
-    trace_only: HashMap<TraceFrameKey, (u64, u64)>,
+    trace_only: HashMap<TraceFrameKey, (u64, u64, Option<u32>)>,
     trace_order: VecDeque<(TraceFrameKey, u64)>,
     rx: StreamClock,
     tx: StreamClock,
@@ -168,16 +168,16 @@ impl Timing {
         }
         // Bound the extra Trace references even on a stream of unique extended
         // IDs. Expiring an older occurrence must preserve a more recent one.
-        let previous = self.trace_only.insert(key, (sequence, time_us));
+        let previous = self.trace_only.insert(key, (sequence, time_us, device_epoch));
         if self.trace_order.len() == GROUP_LIMIT {
             let (old, seq) = self.trace_order.pop_front().unwrap();
-            if self.trace_only.get(&old).is_some_and(|&(last, _)| last == seq) {
+            if self.trace_only.get(&old).is_some_and(|&(last, ..)| last == seq) {
                 self.trace_only.remove(&old);
             }
         }
         self.trace_order.push_back((key, sequence));
-        let (from, then) = previous?;
-        if from < clock_start { return None; }
+        let (from, then, epoch) = previous?;
+        if from < clock_start || epoch != device_epoch { return None; }
         time_us.checked_sub(then)
     }
 }
@@ -417,6 +417,20 @@ mod tests {
         let series = &rows[0].series;
         assert_eq!((series.frames, series.intervals, series.last_us), (3, 1, Some(100)));
         assert_eq!(series.max.unwrap().sequences, [3, 5]);
+    }
+
+    #[test]
+    fn trace_error_cycles_do_not_mix_host_and_device_timestamps() {
+        let mut state = setup();
+        for (us, epoch) in [(1_000, Some(0)), (8_000, None), (8_200, None), (9_000, Some(0)), (9_300, Some(0))] {
+            let mut f = frame(&state, us);
+            f.raw.error = Some("Bus error".into());
+            f.raw.metadata.device_epoch = epoch;
+            state.capture(f);
+        }
+        let cycles: Vec<_> = state.channels[&1].frames.iter().map(|f| f.cycle_time_ms).collect();
+        assert_eq!(cycles, [None, None, Some(0.2), None, Some(0.3)]);
+        assert!(state.timing_snapshot().rows.is_empty());
     }
 
     #[test]

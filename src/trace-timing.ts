@@ -51,6 +51,7 @@ export function setupTraceTiming(channelName: (channel: number) => string, fmtId
         { label: "Hz", value: r => r.hz, title: "Frequency from the mean interval. Unavailable for a zero mean." },
     ];
     let snapshot: Snapshot = { rows: [], limited: false };
+    let sampled = false;
     let selected: Reading | undefined;
     let sort = 1, order = 1, page = 0;
     let visible = false, paused = false, generation = 0;
@@ -180,6 +181,7 @@ export function setupTraceTiming(channelName: (channel: number) => string, fmtId
             const result = await invoke<Snapshot>("trace_timing");
             if (request !== generation) return;
             snapshot = result;
+            sampled = true;
             if (visible) render();
         } catch (error) {
             if (request === generation) find("status").textContent = "Timing unavailable · " + String(error);
@@ -202,6 +204,7 @@ export function setupTraceTiming(channelName: (channel: number) => string, fmtId
             generation++;
             loading = false;
             snapshot = { rows: [], limited: false };
+            sampled = false;
             resetWidths();
             selected = undefined;
             page = 0;
@@ -211,7 +214,8 @@ export function setupTraceTiming(channelName: (channel: number) => string, fmtId
             generation++;
             loading = false;
             paused = value;
-            // Freeze a snapshot even when Statistics is opened later during pause.
+            // Freeze what the user sees, or take a snapshot to show when they open Timing.
+            if (paused && visible && sampled) return;
             if (paused || visible) void refresh();
         },
     };

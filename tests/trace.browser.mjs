@@ -1524,8 +1524,11 @@ try {
     await timingRows.first().locator("button").click();
     assert.equal(await page.locator("#timing-max").isDisabled(), true);
     await timingRows.last().click();
-    await page.locator("#btn-pause-view").click();
-    await page.evaluate(() => { window.timingRows[0].frames = 5; });
+    await page.evaluate(() => {
+        // Capture has advanced since the last sample shown in Statistics.
+        window.timingRows[0].frames = 5;
+        document.querySelector("#btn-pause-view").click();
+    });
     await page.locator("#view-trace").click();
     await statistics.click();
     assert.equal(await timingRows.last().locator("td").nth(4).textContent(), "4");

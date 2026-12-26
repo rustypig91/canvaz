@@ -1,5 +1,6 @@
 use log::{debug, info};
 use serde::{Deserialize, Serialize};
+use std::{collections::HashMap, path::Path};
 
 use crate::can_communication::{ChannelTiming, FrameFormat};
 use crate::sim_generator::SignalGen;
@@ -312,12 +313,26 @@ impl Project {
     }
 
     pub fn save(&self, path: &str) -> Result<(), String> {
-        let p = std::path::Path::new(path);
+        let p = Path::new(path);
         if let Some(parent) = p.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("Dir error: {e}"))?;
         }
-        let json = serde_json::to_string_pretty(self).map_err(|e| format!("Serialize error: {e}"))?;
         let current_json = std::fs::read_to_string(path).unwrap_or_default();
+        let mut saved = self.clone();
+        if let (Ok(current), Ok(location)) = (serde_json::from_str::<Self>(&current_json), std::path::absolute(p)) {
+            if let Some(dir) = location.parent() {
+                // Keep the existing portable spellings when a DBC still points to the same file.
+                let relative_paths: HashMap<_, _> = current.channels.into_iter().filter_map(|ch| ch.dbc_path)
+                    .filter(|dbc| !dbc.is_empty() && Path::new(dbc).is_relative())
+                    .map(|dbc| (dir.join(&dbc), dbc)).collect();
+                for dbc in saved.channels.iter_mut().filter_map(|ch| ch.dbc_path.as_mut()) {
+                    if let Some(relative) = relative_paths.get(Path::new(dbc)) {
+                        dbc.clone_from(relative);
+                    }
+                }
+            }
+        }
+        let json = serde_json::to_string_pretty(&saved).map_err(|e| format!("Serialize error: {e}"))?;
 
         if json == current_json {
             debug!("Project file at '{}' unchanged, skipping write", path);
@@ -341,7 +356,7 @@ impl Project {
         let path = std::path::absolute(path)?;
         let Some(dir) = path.parent() else { return Ok(()) };
         for dbc in self.channels.iter_mut().filter_map(|ch| ch.dbc_path.as_mut()) {
-            if !dbc.is_empty() && std::path::Path::new(dbc).is_relative() {
+            if !dbc.is_empty() && Path::new(dbc).is_relative() {
                 *dbc = dir.join(&*dbc).to_string_lossy().into_owned();
             }
         }
@@ -434,6 +449,28 @@ mod tests {
         let dbc = std::path::Path::new(restored.channels[0].dbc_path.as_deref().unwrap());
         assert_eq!(dbc, std::path::absolute(project_path.parent().unwrap()).unwrap().join("example.dbc"));
         assert!(!restored.has_changes(project_path.to_str().unwrap()));
+    }
+
+    #[test]
+    fn saving_an_edited_project_keeps_its_portable_dbc_path() {
+        let project_dir = tempfile::tempdir().unwrap();
+        let path = project_dir.path().join("project.canvaz");
+        let example = r#"{"version":3,"channels":[{"name":"can0","dbc_path":"example.dbc"}],"plot_panes":[]}"#;
+        std::fs::write(&path, example).unwrap();
+        let mut project = Project::load(path.to_str().unwrap()).unwrap();
+        project.channels[0].bitrate = Some(250_000);
+        project.save(path.to_str().unwrap()).unwrap();
+
+        let saved: Project = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved.channels[0].dbc_path.as_deref(), Some("example.dbc"));
+        assert_eq!(saved.channels[0].bitrate, Some(250_000));
+        assert!(!project.has_changes(path.to_str().unwrap()));
+
+        let other_dbc = project_dir.path().join("another.dbc");
+        project.channels[0].dbc_path = Some(other_dbc.to_str().unwrap().into());
+        project.save(path.to_str().unwrap()).unwrap();
+        let saved: Project = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved.channels[0].dbc_path.as_deref(), other_dbc.to_str());
     }
 
     #[test]
