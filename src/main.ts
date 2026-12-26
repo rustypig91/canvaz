@@ -6,11 +6,14 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import {
-    applyUdsSettings, clearTraceSourceFrames, getUdsSettings, resetDiagnostics, restoreUdsTargets, setupDiagnostics,
+    applyUdsSettings, clearTraceSourceFrames, getUdsSettings, resetDiagnostics, restoreUdsTargets, setupDiagnostics, showTraceSourceFrames,
     setUdsAllFrames, udsAllFrames, udsFrameType, udsHistoryFilter, updateUdsCaptureState, type SourceFrame, type UdsSettings,
 } from "./uds";
 import { udsFrameTooltip, udsFrameTypes } from "./uds-format";
 import { setupJ1939 } from "./j1939";
+import { busStateLabels, setupStatistics, unknownLoad, type BusStats } from "./statistics";
+import type { TimingGroup } from "./trace-timing";
+import { reserveReadingWidth } from "./reading-width";
 import { applyIsoTpSettings, disarmIsoTpSchedules, getIsoTpPeriodicSummaries, getIsoTpQuickSend, getIsoTpSettings, pauseIsoTpChannel, resumeIsoTpChannel, remapIsoTpChannel, setupIsoTp, type IsoTpQuickSendEntry, type IsoTpSettings } from "./isotp";
 import { applyDetachedTheme, setupTabs, viewDocument, viewElement, viewElements, viewQuery } from "./tabs";
 import {
@@ -504,6 +507,7 @@ const startupSignalFrames = new Map<string, { min: CanFrameEvent; max: CanFrameE
 let startupFirstFrameSequence: number | null = null;
 let startupPreviousChannels: Map<number, Channel> | null = null;
 let firstCaptureFrameSequence = 0;
+let traceCaptureId = 0;
 let stoppingCapture: Promise<void> | null = null;
 let nextChannelOpenAttempt = 0;
 let appStartTime = Date.now();
@@ -2003,15 +2007,25 @@ function sidebarValueText(key: string, value: number, raw: number | undefined, u
 let sessionFilePath: string | null = null;
 let autoSaveTimer: ReturnType<typeof setTimeout> | null = null;
 let sessionSaveQueue = Promise.resolve();
+let failedSessionSave: { path: string; project: Project } | null = null;
 
 function queueSessionSave(path: string, project: Project) {
     sessionSaveQueue = sessionSaveQueue.then(async () => {
         try {
             await invoke("save_project", { path, project });
+            failedSessionSave = null;
         } catch (e) {
+            failedSessionSave = { path, project };
             log("warn", `Session auto-save failed: ${e}`);
         }
     });
+}
+
+// A successful Open or Save supersedes any pending autosave of older settings.
+function syncSavedSession(project: Project) {
+    if (autoSaveTimer) clearTimeout(autoSaveTimer);
+    autoSaveTimer = null;
+    if (sessionFilePath) queueSessionSave(sessionFilePath, project);
 }
 
 async function flushSessionAutosave() {
@@ -2198,8 +2212,8 @@ function updateChannelTimingInDialog() {
 
 function updateChannelInterfaceInDialog(backend: string, name: string, capabilities?: ChannelCapabilities | null, preserveConfiguredFd = false) {
     const remote = backend === "socketcand";
-    const virtual = backend === "socketcan" && (capabilities?.external_timing ?? name.startsWith("vcan"));
-    dialogExternalTiming = remote || virtual;
+    const vcan = backend === "socketcan" && (capabilities?.external_timing ?? name.startsWith("vcan"));
+    dialogExternalTiming = remote || vcan;
     dialogTimingInterface = !dialogExternalTiming && ["socketcan", "kvaser", "pcan"].includes(backend) ? { backend, name } : null;
     document.getElementById("row-bitrate")!.style.display = dialogExternalTiming ? "none" : "";
     document.getElementById("row-advanced-timing")!.hidden = !dialogTimingInterface;
@@ -2209,10 +2223,11 @@ function updateChannelInterfaceInDialog(backend: string, name: string, capabilit
     mode.value = mode.options[1].disabled ? "classical" : dialogCanMode;
     document.getElementById("hint-can-mode")!.textContent = capabilities?.fd_limitation
         ?? (remote ? "Timing is configured by the server. The Socketcand server and bus must both support CAN FD."
-            : virtual ? "Virtual interface. Timing is managed by the operating system." : "");
+            : backend === "virtual" ? "Channels with the same bus number exchange frames in this app. Bitrates affect only the bus load estimate."
+            : vcan ? "Virtual interface. Timing is managed by the operating system." : "");
     document.getElementById("label-listen-only")!.textContent = remote
         ? "Receive only · sending disabled, server ACK settings unchanged"
-        : virtual ? "Receive only · sending disabled"
+        : vcan || backend === "virtual" ? "Receive only · sending disabled"
             : "Silent · no ACKs or error flags, sending disabled";
     updateChannelTimingInDialog();
 }
@@ -2937,7 +2952,7 @@ async function saveChannelDialog() {
             ch.config.bitrate = bitrate;
             ch.config.mode = mode;
             ch.config.data_bitrate = dataBitrate;
-            ch.config.timing = timingOverride;
+            ch.config.timing = target?.backend === "virtual" ? undefined : timingOverride;
             ch.config.protocol = protocol;
             ch.config.listen_only = listenOnly;
             // Sync (or clear) the custom name backend-side so CSV exports match.
@@ -3080,7 +3095,7 @@ function setupViewInteractions(doc: Document) {
     const textFields = "textarea, input:not([type]), input:is([type=text], [type=search], [type=number], [type=password], [type=email], [type=tel], [type=url])";
     const tabStops = `${textFields}, .sim-group, #j1939-footer-action, .range-filter-menu select,
         .filter-menu :is(input, button), .data-filter-menu input[type=checkbox], .trace-disclosure, .trace-chart,
-        #btn-trace-cols, .columns-menu :is(input, button), .trace-filter-button,
+        #btn-trace-cols, #tab-statistics button, .columns-menu :is(input, button), .trace-filter-button,
         #btn-enable-trace-filters, #btn-disable-trace-filters, #btn-clear-filters, .trace-filter-chip > button, #trace-empty-action`;
     const nonTextStops = `:is(a[href], area[href], button, select, summary, input, iframe, audio[controls], video[controls], [contenteditable]:not([contenteditable=false]), [tabindex]):not(:is(${tabStops}))`;
     const removeTabStop = (element: Element) => {
@@ -3436,6 +3451,7 @@ function refreshChannelList() {
 }
 
 async function renderChannelList() {
+    statistics.channelsChanged(channels);
     updateSimTxStatus();
     updateTraceEmptyState();
     const list = document.getElementById("channel-list")!;
@@ -4667,9 +4683,12 @@ async function startSim(key: string) {
     const entry = simEntries.get(key);
     if (!entry) return;
     if (!entry.channel) { log("warn", "Select a channel first"); return; }
-    entry.running = true;
     delete entry.txError;
-    scheduleAutoSave("sim started");
+    // Capture startup and reconnect also register already armed schedules.
+    if (!entry.running) {
+        entry.running = true;
+        scheduleAutoSave("sim started");
+    }
     await queueSimOperation(entry, async () => {
         if (simEntries.get(key) !== entry || !entry.running || entry.periodicHandle !== null) return;
         if (!canRegisterSim(entry)) return;
@@ -4907,6 +4926,7 @@ async function saveProject() {
             await invoke("save_project", { path: projectPath, project });
             ++projectRevision;
             projectDirty = JSON.stringify(buildProject()) !== savedContent;
+            if (!projectDirty) syncSavedSession(project);
             updateWindowTitle();
             log("info", `Saved: ${projectPath}`);
         } catch (e) { log("error", `Save error: ${e}`); }
@@ -4928,6 +4948,7 @@ async function saveProjectAs() {
         projectPath = path;
         ++projectRevision;
         projectDirty = JSON.stringify(buildProject()) !== savedContent;
+        if (!projectDirty) syncSavedSession(project);
         updateWindowTitle();
         persistLastProjectPath(path);
         log("info", `Saved: ${path}`);
@@ -4947,12 +4968,15 @@ async function openProject() {
         restoringProject = true;
         ++projectRevision;
         if (autoSaveTimer) clearTimeout(autoSaveTimer);
+        autoSaveTimer = null;
         try {
-            await applyProject(project);
+            // Applying consumes plot entries and fills in UI defaults. Keep the
+            // resolved project intact for session restore until the first edit.
+            await applyProject(structuredClone(project));
             projectPath = path;
             persistLastProjectPath(path);
+            syncSavedSession(project);
         } finally { restoringProject = false; }
-        scheduleAutoSave("project opened");
         projectDirty = false;
         updateWindowTitle();
         log("info", `Loaded: ${path}`);
@@ -5438,10 +5462,14 @@ async function finishStartingCapture(reportMissing: boolean) {
     }
 
     // Hardware can receive frames before its first event batch reaches the webview.
-    appStartTime = await invoke<number>("finish_capture_start").catch(error => {
+    try {
+        const capture = await invoke<{ started_ms: number; capture_id: number }>("finish_capture_start");
+        appStartTime = capture.started_ms;
+        traceCaptureId = capture.capture_id;
+    } catch (error) {
         log("debug", `Could not finalize capture startup: ${error}`);
-        return requestedStartMs;
-    });
+        appStartTime = requestedStartMs;
+    }
     clearTraceSourceFrames();
     firstCaptureFrameSequence = startupFirstFrameSequence ?? firstCaptureFrameSequence;
     startupFirstFrameSequence = null;
@@ -6173,10 +6201,17 @@ function openUpdateDialog(opts: {
                 await invoke("restart_demo");
                 return;
             }
-            if (autoSaveTimer) clearTimeout(autoSaveTimer);
-            await sessionSaveQueue;
-            const sessionPath = sessionFilePath ?? `${await invoke<string>("get_app_data_dir")}/last-session.canvaz`;
-            await invoke("save_project", { path: sessionPath, project: buildProject() });
+            // Use the same session as a normal restart. A newly opened project
+            // keeps its saved settings until the user edits them.
+            await flushSessionAutosave();
+            if (failedSessionSave) {
+                const retry = failedSessionSave;
+                await invoke("save_project", retry);
+                if (failedSessionSave === retry) failedSessionSave = null;
+            } else if (!sessionFilePath) {
+                const path = `${await invoke<string>("get_app_data_dir")}/last-session.canvaz`;
+                await invoke("save_project", { path, project: buildProject() });
+            }
             await flushPreferences();
             await invoke("install_update");
         } catch (e) {
@@ -7476,7 +7511,7 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
     }
 
     if (pendingTraceClear) {
-        for (const entry of traceEntries) pendingTraceClear.push(entry);
+        for (const entry of traceEntries) pendingTraceClear.entries.push(entry);
     } else {
         applyTraceEntries(traceEntries);
     }
@@ -7797,28 +7832,36 @@ let traceLoadGeneration = 0;
 let traceHistorySearchGeneration: number | null = null;
 let lastTraceSequence = 0;
 let clearedTraceSequence = 0;
-let pendingTraceClear: TraceEntry[] | null = null;
+let pendingTraceClear: { entries: TraceEntry[]; repeat: boolean } | null = null;
 
 async function clearCapturedTrace() {
     clearedTraceSequence = Math.max(clearedTraceSequence, lastTraceSequence);
-    clearTrace();
-    const entries: TraceEntry[] = [];
-    pendingTraceClear = entries;
-    try {
-        const lastCapturedSequence = await invoke<number>("get_last_frame_sequence");
-        if (pendingTraceClear !== entries) return;
-        const lastVisibleSequence = startupFirstFrameSequence === null
-            ? lastCapturedSequence : Math.min(lastCapturedSequence, startupFirstFrameSequence - 1);
-        clearedTraceSequence = Math.max(clearedTraceSequence, lastVisibleSequence);
-    } catch (error) {
-        log("debug", `Could not read the Trace clear boundary: ${error}`);
-    } finally {
-        if (pendingTraceClear === entries) {
-            pendingTraceClear = null;
-            entries.sort((a, b) => a.sequence - b.sequence);
-            applyTraceEntries(entries);
-        }
+    clearTraceSourceFrames();
+    if (pendingTraceClear) {
+        // The previous request may already have cleared an older boundary.
+        // Send the newest request after it completes to keep backend clears ordered.
+        pendingTraceClear.repeat = true;
+        pendingTraceClear.entries.length = 0;
+        return;
     }
+    clearTrace();
+    const clear = { entries: [] as TraceEntry[], repeat: false };
+    pendingTraceClear = clear;
+    const captureId = traceCaptureId;
+    do {
+        clear.repeat = false;
+        try {
+            const lastCapturedSequence = await invoke<number>("clear_trace_timing", { captureId });
+            if (pendingTraceClear !== clear) return;
+            clearedTraceSequence = Math.max(clearedTraceSequence, lastCapturedSequence);
+        } catch (error) {
+            log("debug", `Could not read the Trace clear boundary: ${error}`);
+        }
+        if (pendingTraceClear !== clear) return;
+    } while (clear.repeat);
+    pendingTraceClear = null;
+    clear.entries.sort((a, b) => a.sequence - b.sequence);
+    applyTraceEntries(clear.entries);
 }
 
 function traceHistoryFilter() {
@@ -7975,8 +8018,11 @@ async function refreshAppendTrace() {
 }
 
 function clearTrace(keepCounts = false) {
-    if (!keepCounts) traceCounts.clear();
-    pendingTraceClear = null;
+    if (!keepCounts) {
+        traceCounts.clear();
+        statistics.resetTiming();
+        pendingTraceClear = null;
+    }
     ++traceLoadGeneration;
     traceHistorySearchGeneration = null;
     traceAppendRenderPending = false;
@@ -9063,6 +9109,8 @@ function setAllAppendDetails(expanded: boolean) {
     renderAppendTraceViewport(traceAppendOffsets[anchor] + Math.min(offsetInFrame, anchorHeight - 1));
 }
 
+let statistics: ReturnType<typeof setupStatistics>;
+
 function setupTrace() {
     rebuildTraceColumns();
     updateTraceEmptyState();
@@ -9236,6 +9284,7 @@ function setupTrace() {
 // ── Global pause ─────────────────────────────────────────────────────────────
 
 function updatePauseViewBtn() {
+    statistics.setPaused(viewPaused);
     const status = document.getElementById("capture-status")!;
     status.textContent = appRunning ? "Capturing" : "Stopped";
     status.classList.toggle("live", appRunning);
@@ -9264,14 +9313,43 @@ function updateTraceModeControls() {
     all.setAttribute("aria-pressed", String(!latestActive));
 }
 
+function openTimingGap(heading: string, group: TimingGroup, sequences: [number, number]) {
+    const { channel, can_id, is_extended, direction, format } = group;
+    const label = channelName(channel) + " · " + fmtId(can_id, is_extended);
+    const key = traceKey(channel, can_id, direction, is_extended, format);
+    const row = traceRowEls.get(key);
+    const pending = tracePendingOverwrite.get(key);
+    // Trace retains rows by count even after the backend time window expires.
+    // Save just the requested pair before switching modes clears the local rows.
+    const sources = new Map<number, SourceFrame>();
+    for (const sequence of sequences) {
+        const matches = (entry: TraceEntry) => entry.sequence === sequence && entry.channelHandle === channel;
+        const entry = row && Number(row.dataset.sequence) === sequence ? entryFromRow(row)
+            : pending?.sequence === sequence ? pending
+            : traceLocalBuffer.find(matches) ?? tracePendingAppend.find(matches);
+        if (!entry) continue;
+        const us = Math.round(entry.timestampMs * 1000);
+        sources.set(sequence, {
+            sequence, timestamp_ms: Math.floor(us / 1000), timestamp_sub_ms_us: us % 1000,
+            direction: entry.direction, can_id: entry.canId, is_extended: entry.isExtended, format: entry.format, data: entry.data,
+        });
+    }
+    setTraceMode("append");
+    void showTraceSourceFrames(heading, label, sequences.length, async () => {
+        const missing = sequences.filter(sequence => !sources.has(sequence));
+        if (missing.length) {
+            const frames = await invoke<SourceFrame[]>("uds_trace_frames", { channel, sequences: missing });
+            for (const frame of frames) sources.set(frame.sequence, frame);
+        }
+        return sequences.flatMap(sequence => sources.get(sequence) ?? []);
+    }, { selectExact: true });
+}
+
 function setTraceMode(mode: TraceMode) {
     if (traceMode === mode) return;
     traceMode = mode;
     updateTraceModeControls();
-    // Carry an in-flight Clear over to the newly selected Trace mode.
-    const clearing = pendingTraceClear;
     clearTrace(true);
-    pendingTraceClear = clearing;
     if (traceSortCol === "count") traceSortCol = null;
     rebuildTraceColumns();
     if (mode === "append") void refreshAppendTrace();
@@ -9476,48 +9554,44 @@ function log(level: LogLevel, message: string, opts?: { ts?: string; toConsole?:
 // state dot, load % and frames/sec, with the full numbers in the tooltip.
 // Polled from the backend at 1 Hz — rates are computed over the poll interval.
 
-interface BusStatus {
-    bus_state?: "active" | "warning" | "passive" | "busoff" | null;
-    tx_err?: number | null;
-    rx_err?: number | null;
-    overrun?: number | null;
-}
-interface BusStats {
-    channel_handle: number;
-    rx_fps: number;
-    tx_fps: number;
-    bus_load: number | null;
-    error_frames: number;
-    status?: BusStatus | null;
-}
-
 let busStatsTimer: ReturnType<typeof setInterval> | null = null;
 
 function startBusStatsPoll() {
     stopBusStatsPoll();
-    busStatsTimer = setInterval(async () => {
-        if (!appRunning) return;
+    statistics.setRunning(true);
+    let loading = false;
+    const timer = setInterval(async () => {
+        if (!appRunning || loading) return;
+        loading = true;
         try {
-            renderBusStats(await invoke<BusStats[]>("get_bus_stats"));
+            // The handle survives a reconnect. Only publish readings from
+            // channels that stayed open throughout this poll.
+            const attempts = new Map<number, number | undefined>();
+            for (const [handle, channel] of channels) {
+                if (channel.open) attempts.set(handle, channel.openAttempt);
+            }
+            const sample = await invoke<BusStats[]>("get_bus_stats");
+            if (busStatsTimer !== timer) return;
+            renderBusStats(sample.filter(({ channel_handle }) => {
+                const channel = channels.get(channel_handle);
+                return channel?.open && attempts.has(channel_handle) && attempts.get(channel_handle) === channel.openAttempt;
+            }));
         } catch (e) {
             log("debug", `get_bus_stats failed: ${e}`);
+        } finally {
+            loading = false;
         }
     }, 1000);
+    busStatsTimer = timer;
 }
 
 function stopBusStatsPoll() {
     if (busStatsTimer) { clearInterval(busStatsTimer); busStatsTimer = null; }
+    statistics.setRunning(false);
     // Removing a hovered chip fires no mouseout — hide its tooltip explicitly.
     if (tipTarget?.closest("#bus-stats")) hideTooltip();
     document.getElementById("bus-stats")!.innerHTML = "";
 }
-
-const BUS_STATE_LABEL: Record<string, string> = {
-    active: "error active (healthy)",
-    warning: "error warning",
-    passive: "error passive",
-    busoff: "BUS OFF",
-};
 
 // Chips are updated in place (keyed by channel handle), never rebuilt: a
 // rebuild would destroy the hovered element every second and take the open
@@ -9525,6 +9599,7 @@ const BUS_STATE_LABEL: Record<string, string> = {
 // `title` has the same disappearing problem), and its text is refreshed live
 // while it is showing.
 function renderBusStats(stats: BusStats[]) {
+    statistics.updateBus(stats);
     const el = document.getElementById("bus-stats")!;
     const seen = new Set<string>();
     for (const s of stats) {
@@ -9542,30 +9617,35 @@ function renderBusStats(stats: BusStats[]) {
 
         const st = s.status;
         const state = st?.bus_state ?? null;
-        const remote = channels.get(s.channel_handle)?.info.backend === "socketcand";
         const load = s.bus_load?.toFixed(1);
         const tipLines = [
             channelName(s.channel_handle),
-            load == null ? (channels.get(s.channel_handle)?.config.mode === "fd" ? "Bus load estimate unavailable for CAN FD" : "Bus load unavailable (bitrate unknown)") : `Bus load: ${load} % (estimated)`,
+            load == null ? unknownLoad : `Bus load: ${load} % (estimated)`,
             `RX: ${s.rx_fps.toFixed(0)} f/s · TX: ${s.tx_fps.toFixed(0)} f/s`,
             `Error frames: ${s.error_frames}`,
         ];
-        if (state) tipLines.push(`Bus state: ${BUS_STATE_LABEL[state] ?? state}`);
-        else if (remote) tipLines.push("Bus state unavailable");
+        tipLines.push(state ? `Bus state: ${busStateLabels[state]}` : "Bus state unavailable");
         if (st?.tx_err != null && st?.rx_err != null) tipLines.push(`Error counters: TX ${st.tx_err} · RX ${st.rx_err}`);
         if (st?.overrun != null && st.overrun > 0) tipLines.push(`Overruns: ${st.overrun}`);
+        if (load != null) {
+            tipLines.push("Load includes frame overhead and stuffing, excluding error frames.");
+            if (channels.get(s.channel_handle)?.config.mode === "fd") {
+                tipLines.push("Only FD frames with BRS use the data bitrate.");
+            }
+        }
 
         chip.className = `bus-chip${s.error_frames > 0 ? " has-errors" : ""}`;
         chip.dataset.tip = tipLines.join("\n");
         const dot = chip.querySelector<HTMLElement>(".bus-state")!;
-        dot.className = "bus-state";
-        if (state && state !== "active") dot.classList.add(state);
-        else if (!state && remote) dot.classList.add("unknown");
+        dot.className = `bus-state ${state ?? "unknown"}`;
         chip.querySelector<HTMLElement>(".bus-chip-name")!.textContent = channelName(s.channel_handle);
         chip.querySelector<HTMLElement>(".bus-load")!.textContent = load == null ? "—" : `${load}%`;
-        chip.querySelector<HTMLElement>(".bus-fps")!.textContent = `${(s.rx_fps + s.tx_fps).toFixed(0)}/s`;
+        const fps = chip.querySelector<HTMLElement>(".bus-fps")!;
+        fps.textContent = `${(s.rx_fps + s.tx_fps).toFixed(0)}/s`;
+        reserveReadingWidth(fps, 7, fps.textContent);
         const errEl = chip.querySelector<HTMLElement>(".bus-err-count")!;
         errEl.textContent = s.error_frames > 0 ? `${s.error_frames}⚠` : "";
+        if (s.error_frames > 0) reserveReadingWidth(errEl, 5, errEl.textContent);
         errEl.style.display = s.error_frames > 0 ? "" : "none";
 
         // Tooltip currently open on this chip: keep its numbers current.
@@ -9715,10 +9795,12 @@ window.addEventListener("DOMContentLoaded", async () => {
     // previous load are still registered/open. Reset it before we rebuild state.
     await invoke("reset_backend").catch(e => log("debug", `Backend reset failed: ${e}`));
 
+    statistics = setupStatistics(channelName, fmtId, openTimingGap, () => pendingTraceClear !== null);
     tabs = setupTabs(() => {
         const wasTraceVisible = traceTabActive;
         plotTabActive = viewElement("tab-plot")!.classList.contains("active");
         traceTabActive = viewElement("tab-trace")!.classList.contains("active");
+        statistics.setVisible(viewElement("tab-statistics")!.classList.contains("active"));
         if (plotTabActive && !viewPaused) {
             if (appRunning) startScrollLoop();
             else for (const pane of plotPanes) markPaneDirty(pane);
@@ -9995,21 +10077,15 @@ async function restoreLastSession() {
     try { sessionProject = await invoke<Project>("load_project", { path: sess }); } catch { }
 
     if (sessionProject) {
+        // Compare resolved paths before applyProject consumes the saved plot signals.
+        const changed = lastPathExists && await invoke<boolean>("project_has_changes", {
+            path: lastPath, project: sessionProject,
+        }).catch(() => true);
         // Apply session without triggering auto-save or dirty tracking during restore
         await applyProject(sessionProject);
         sessionFilePath = sess;
-
-        if (lastPathExists) {
-            projectPath = lastPath!;
-            // Mark dirty only if session differs from the saved project file
-            const [sessionContent, projectContent] = await Promise.all([
-                invoke<string>("read_text_file", { path: sess }).catch(() => ""),
-                invoke<string>("read_text_file", { path: lastPath! }).catch(() => ""),
-            ]);
-            projectDirty = sessionContent !== projectContent;
-        } else {
-            projectDirty = false;
-        }
+        if (lastPathExists) projectPath = lastPath;
+        projectDirty = changed;
         updateWindowTitle();
         log("info", "Session restored");
     } else {
@@ -10046,6 +10122,8 @@ async function showDemoScene(scene: { dbc: ParsedDbc; start_ms: number; duration
     document.querySelector<HTMLButtonElement>('[data-tab="trace"]')!.click();
     const frames = await invoke<FrameInfo[]>("get_frames", { handle: 1, limit: 10000 });
     onCanFrameBatch(frames.map(f => ({ ...f, signals: interleaveFrameSignals(f) })));
+    statistics.setRunning(true);
+    renderBusStats(await invoke<BusStats[]>("get_bus_stats"));
     viewPaused = true;
     snapshotPlotPanes();
     document.querySelectorAll<HTMLDetailsElement>("#dbc-tree details").forEach(d => { d.open = true; });

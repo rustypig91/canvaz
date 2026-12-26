@@ -85,6 +85,43 @@ sample point, clock, time quantum, prescaler, segments, and SJW. For CAN FD,
 switch the phase preview to inspect both halves of the same option. Clear the
 selection to return to automatic timing or use your own sample point and SJW.
 
+### Virtual CAN in debug builds
+
+Start a debug build with `npm run tauri dev`. In **Project → Open Project**
+select [virtual-can.canvaz](examples/debug/virtual-can.canvaz), keeping
+[virtual-can.dbc](examples/debug/virtual-can.dbc) beside it. Press **Start**.
+The project has two armed periodic messages on bus 1.
+
+| Sender | Message | Format | Period | Receiver |
+|---|---|---|---:|---|
+| Controller (1A) | `0x100` DriveCommand | Classical CAN, 8 bytes | 100 ms | Drive (1B) |
+| Drive (1B) | `0x200` DriveStatus | CAN FD with BRS, 16 bytes | 20 ms | Controller (1A) |
+
+**Trace** shows a TX and an RX for each message. **Plot** shows the received
+target speed, motor speed and torque. The two waveforms run independently.
+Use **Transmit** to change the generators or stop a schedule. Disable one
+channel to interrupt reception and enable it again to resume with a fresh queue.
+
+To set up your own test, use **Add CAN Channel** twice and select
+**Virtual CAN 1A** and **Virtual CAN 1B**. Each of the two buses has four
+endpoints (A–D). Sending on one endpoint delivers one copy to each other
+open endpoint on the same numbered bus in this Canvaz process. Choose CAN FD
+to receive both formats. Classical channels skip FD frames. Listen-only
+endpoints can receive but cannot send. Each receiver buffers up to 1,024
+frames and reports dropped frames as overruns in the bus health tooltip.
+
+Both example channels use **500 kbit/s nominal** and **2 Mbit/s data**.
+Open **Statistics → Bus Statistics** to compare their load estimates. To
+test the calculation, stop capture, edit just one endpoint to use 250 kbit/s
+and 1 Mbit/s, then start again. With the same traffic, that endpoint should
+show roughly twice the load. The data bitrate applies only to FD frames with BRS.
+
+These settings affect the estimate only. Virtual endpoints exchange frames
+even when their bitrates differ. The buses require no adapter or driver
+and do not emulate wire timing, arbitration, ACKs or transceiver faults. They
+are excluded from release and screenshot builds. Saved virtual channels
+remain offline there and never automatically bind to hardware.
+
 ### CAN FD setup
 
 1. Add or edit a channel and set **Bus mode** to **CAN FD (ISO)**. Select the
@@ -117,8 +154,8 @@ length. CAN and CAN FD frames with the same ID keep separate latest rows
 and cycle times. Data filtering covers the first 64 bytes. Frame CSV exports
 and live recordings append `frame_format`, `brs`, and `esi`. The existing
 `dlc` column contains byte length. A value of `1` in `esi` marks a received CAN FD
-frame whose transmitter had set the error state indicator. Bus load estimates
-are unavailable on CAN FD channels.
+frame whose transmitter had set the error state indicator. See
+[Bus statistics](#bus-statistics) for how bit-rate switching affects estimated load.
 
 ESI reporting depends on the adapter driver. PCAN-Basic 5.0.2.14 for Linux
 drops the received ESI flag before exposing the frame to applications.
@@ -140,6 +177,82 @@ For example, ID `0x300` and mask `0x7F0` match standard IDs `0x300` through
 `0x30F`. Only bits set in the mask are compared, including for extended IDs.
 Leave the mask blank to match all 29 identifier bits. The rule combines with
 the checked IDs and applies to live traffic and retained **All frames** history.
+
+### Bus statistics
+
+Open **Statistics → Bus Statistics** to compare open channels. The table and
+footer share one sample per second. Each row shows estimated bus load, payload
+throughput in bytes per second and frame rate in frames per second. RX and TX
+are shown separately and as a combined total. The counters include payload
+padding and exclude error frames and reassembled messages. Trace filters and
+clearing Trace do not affect these rates.
+
+Load estimates the fraction of time occupied by captured frames, including
+frame overhead and intermission. Canvaz counts bit stuffing from the CAN FD
+frame contents and uses a stuffing allowance for Classical CAN. Classical CAN
+and CAN FD without BRS use the nominal bitrate. With BRS, Canvaz calculates
+time separately at the nominal and data bitrates. Missed frames and bus errors
+can affect accuracy. A dash means the bitrate is unknown,
+as on Linux SocketCAN `vcan` and Socketcand channels. Their throughput and frame rates
+are still available.
+
+**Pause view** freezes the table while the footer stays live. **Stop** keeps
+the last completed sample until a new capture starts. Reopening a channel
+starts a fresh measurement interval.
+
+### Error statistics
+
+Open **Statistics → Error Statistics** to compare open CAN channels. **Error
+frames** counts the errors captured since Start, even after clearing Trace.
+**Bus state**, **RX error counter** (REC), **TX error counter** (TEC) and
+**Overruns** show the latest readings from each adapter or driver. The
+controller's error counters can decrease as it recovers.
+
+A dash means the channel hasn't reported that reading. For example, debug
+virtual channels report receive overruns but have no physical controller to
+report a bus state or error counters. The table shares the footer's one-second
+sample. **Pause view** freezes both statistics tables while the footer stays
+live, and **Stop** keeps the last sample until the next capture.
+
+### Timing statistics
+
+Open **Statistics → Message Timing** to compare periodic traffic. To see it
+alongside Trace, drag the Statistics tab to a workspace edge or right-click
+it and choose **Detach tab**. Closing the window docks the tab again.
+
+Each row represents a channel, CAN ID, identifier width, CAN or CAN FD format
+and direction. Click a column heading to sort, or select a row to inspect its
+interval histogram.
+**DBC (ms)** shows the expected period from `GenMsgCycleTime` when available.
+
+The table counts original data frames since **Start** or **Clear** in Trace,
+including frames hidden by filters or evicted from Trace. Error and reassembled
+rows are excluded.
+**Pause view** freezes the display while statistics continue to accumulate.
+**Stop** keeps the final results. Disabling and reopening a channel preserves
+its totals and starts a new interval series without counting downtime.
+The first 4,096 distinct groups per channel are tracked. A warning appears
+if additional groups are omitted.
+
+Message Timing and the Trace Cycle column use the same microsecond intervals.
+The first frame after Clear, a reconnect, a receive clock rollback or a change
+of clock source starts a new series and has no cycle time. Equal timestamps
+count as a zero interval. **Jitter** is the population standard deviation of
+intervals. **Hz** is 1,000 divided by the mean interval in milliseconds.
+A dash means there is no measurement yet or the mean is zero for frequency.
+For example, frames at 0, 10, 22 and 30 ms have a mean interval of 10 ms,
+jitter of 1.633 ms and a frequency of 100 Hz.
+
+The histogram combines adjacent bins as the range grows, up to 16 bins.
+Each range includes its lower bound and excludes its upper bound. Choose
+**Show longest gap** or **Show shortest gap** to open the two source frames
+in **All frames**, even if filters hide them. The source panel reports how
+many have expired from retained history.
+
+Trace also shows cycles for error frames, reassembled messages and groups
+beyond the statistics limit. It keeps the last 4,096 of these additional
+frames per channel as timing references. A dash appears if the preceding
+frame is no longer in that set.
 
 ### Trace timestamps
 

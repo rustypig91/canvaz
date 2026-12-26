@@ -411,18 +411,20 @@ kbd {
   font-family: 'Inter', system-ui, sans-serif;
   color: var(--text);
 }
+.bus-chip :is(.bus-load, .bus-fps, .bus-err-count) { text-align: right; }
+.bus-chip .bus-load { width: 6ch; }
 /* Controller fault-confinement state dot */
-.bus-chip .bus-state {
+.bus-state {
   width: 7px;
   height: 7px;
   border-radius: 50%;
   background: var(--success);
   flex-shrink: 0;
 }
-.bus-chip .bus-state.warning { background: var(--warning); }
-.bus-chip .bus-state.passive { background: var(--transmit-text); }
-.bus-chip .bus-state.busoff  { background: var(--danger); }
-.bus-chip .bus-state.unknown { background: var(--text-muted); }
+.bus-state.warning { background: var(--warning); }
+.bus-state.passive { background: var(--transmit-text); }
+.bus-state.busoff  { background: var(--danger); }
+.bus-state.unknown { background: var(--text-muted); }
 .bus-chip.has-errors { border-color: var(--danger); }
 .bus-chip.has-errors .bus-err-count { color: var(--danger-text); }
 

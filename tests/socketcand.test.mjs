@@ -209,6 +209,31 @@ test("switching between FD, virtual, and Classical-only interfaces keeps the phy
     assert.equal(h.saved[0].timing.data, undefined);
 });
 
+test("debug virtual channels expose load bitrates without hardware timing controls", async () => {
+    const iface = { backend: "virtual", name: "Virtual CAN 1A", capabilities: { fd: true, external_timing: false } };
+    const h = harness([iface]);
+    await h.context.openChannelDialog("add");
+    assert.equal(h.context.getBitrateFromDialog(), 500000);
+    assert.equal(h.element("row-data-bitrate").hidden, true);
+    assert.equal(h.element("row-advanced-timing").hidden, true);
+    h.element("select-can-mode").value = "fd";
+    h.context.updateChannelTimingInDialog();
+    assert.equal(h.context.getBitrateFromDialog("data-bitrate"), 2000000);
+    assert.equal(h.element("row-data-bitrate").hidden, false);
+    assert.equal(h.element("row-advanced-timing").hidden, true);
+    h.element("select-bitrate").value = "1000000";
+    h.element("select-data-bitrate").value = "custom";
+    h.element("input-data-bitrate-custom").value = "500000";
+    await h.context.saveChannelDialog();
+    assert.equal(h.saved.length, 0);
+    assert.match(h.element("error-can-timing").textContent, /at least as high/);
+    h.element("input-data-bitrate-custom").value = "3000000";
+    await h.context.saveChannelDialog();
+    assert.equal(h.saved[0].bitrate, 1000000);
+    assert.equal(h.saved[0].data_bitrate, 3000000);
+    assert.equal(h.saved[0].timing, undefined);
+});
+
 test("physical CAN FD channels start at an explicit 2 Mbps and keep automatic bit timing", async () => {
     const h = harness([{ backend: "pcan", name: "USB", capabilities: { fd: true, external_timing: false } }]);
     await h.context.openChannelDialog("add");

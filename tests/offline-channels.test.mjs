@@ -18,7 +18,7 @@ function harness(names, globals) {
     const code = ts.transpileModule([...constants, ...functions].map(n => n.getText(source)).join("\n"), {
         compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
     }).outputText;
-    const context = vm.createContext({ restoringProject: false, selectedGhost: null, channelToggleTasks: new Map(), pendingPaneSignals: [], pendingSimMessages: [], startingCapture: null, startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(), startupFirstFrameSequence: null, startupPreviousChannels: null, firstCaptureFrameSequence: 0, stoppingCapture: null, traceMode: "overwrite", clearTraceSourceFrames() {}, updateQuickSend() {}, ...globals });
+    const context = vm.createContext({ restoringProject: false, selectedGhost: null, channelToggleTasks: new Map(), pendingPaneSignals: [], pendingSimMessages: [], startingCapture: null, startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(), startupFirstFrameSequence: null, startupPreviousChannels: null, firstCaptureFrameSequence: 0, traceCaptureId: 0, stoppingCapture: null, traceMode: "overwrite", clearTraceSourceFrames() {}, updateQuickSend() {}, ...globals });
     mockViewLookups(context);
     context.getUdsSettings = () => undefined;
     context.traceFilterUdsTypes = null;
@@ -39,6 +39,7 @@ test("channel list renders DBC filenames and offline errors as text", async () =
     const channelConfig = { ...config(), mode: "fd", protocol: "j1939", dbc_path: '/dbcs/engine "R&D" <rev>.dbc' };
     const control = { addEventListener() {} };
     const ctx = harness(["renderChannelList", "escapeHtml"], {
+        statistics: { channelsChanged() {} },
         channels: new Map([[7, { config: channelConfig, info: channelConfig, available: true }]]),
         ghostChannels: [{ config: { ...channelConfig, backend: "CAN <adapter>" }, error: 'Driver "R&D" unavailable' }],
         selectedChannel: 7, channelName: () => channelConfig.name,
@@ -405,7 +406,7 @@ test("Start preserves duplicate offline channels, dependent entries and saved ID
             updateSimTxStatus() {}, restoreProjectEntries: async () => {}, clearTrace: () => {}, startScrollLoop: () => {}, startBusStatsPoll: () => {}, log: () => {},
             openChannelByHandle: async handle => { opened.push(handle); return true; },
             invoke: async (command) => {
-                if (command === "finish_capture_start") return Date.now();
+                if (command === "finish_capture_start") return { started_ms: Date.now(), capture_id: 1 };
                 if (command === "reload_backends") return {
                     first_frame_sequence: 1,
                     remapped: [

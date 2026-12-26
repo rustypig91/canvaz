@@ -153,7 +153,7 @@ try {
                 if (command === "reload_backends") {
                     return { remapped: [{ old_handle: 1, new_handle: 1, backend: "socketcan", available: true }], first_frame_sequence: 1 };
                 }
-                if (command === "finish_capture_start") return window.captureStart = Date.now() - 25_000;
+                if (command === "finish_capture_start") return { started_ms: window.captureStart = Date.now() - 25_000, capture_id: 1 };
                 if (command === "get_signal_history") return window.capturedSamples ?? [];
                 if (command === "uds_snapshot") return { targets: [], history: [], history_pairings: [], reads: [], settled_read_ids: [] };
                 if (["get_logs", "get_frames", "get_bus_stats"].includes(command)) return [];
@@ -171,6 +171,7 @@ try {
                     });
                 }
                 if (command === "read_text_file") throw new Error("No saved data");
+                if (command === "trace_timing") return { rows: [], limited: false };
                 return null;
             },
         };
@@ -413,6 +414,10 @@ try {
     await page.keyboard.press("s");
     assert.equal(await page.locator("#view-trace").getAttribute("aria-selected"), "true");
     await focusControl("#view-trace");
+    await page.keyboard.press("ArrowRight");
+    await focused("#view-statistics");
+    await page.getByRole("region", { name: "Message Timing" }).waitFor();
+    assert.equal(await page.locator("#timing-status").textContent(), "No data frames");
     await page.keyboard.press("ArrowRight");
     await focused("#view-diagnostics");
     assert.equal(await page.locator("#view-diagnostics").getAttribute("aria-selected"), "true");

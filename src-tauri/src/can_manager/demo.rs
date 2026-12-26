@@ -109,6 +109,11 @@ fn seed_scene(state: &mut ManagerShared, dbc: ParsedDbc, start_ms: u64) -> Resul
     // this batch with get_frames, so don't also emit it as live traffic.
     let start = Instant::now();
     for (offset, can_id, data) in frames {
+        // Freeze the same one-second bus sample as a paused live capture.
+        if offset > 29_000 {
+            let stats = &mut state.channels.get_mut(&1).unwrap().stats;
+            stats.last_query.get_or_insert((start + Duration::from_secs(29), stats.traffic));
+        }
         let at = start + Duration::from_millis(offset);
         let timestamp = start_ms + offset;
         let sequence = state.next_frame_sequence;
@@ -157,6 +162,9 @@ mod tests {
         let mut state = ManagerShared::new();
         seed_scene(&mut state, dbc, 1000).unwrap();
         let channel = &state.channels[&1];
+        let stats = channel.bus_stats(1, state.demo_time.unwrap());
+        assert_eq!(stats.tx_fps, 10.0);
+        assert!(stats.rx_bytes_per_sec > 0.0 && stats.bus_load.unwrap() > 0.0);
         assert_eq!(channel.frames.iter().filter(|frame| frame.dbc_msg_id.is_some()).count(), 903);
         assert_eq!(channel.frames.front().unwrap().timestamp_ms, 1000);
         assert_eq!(channel.frames.back().unwrap().timestamp_ms, 31000);

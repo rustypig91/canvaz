@@ -22,6 +22,10 @@ try {
     await page.addInitScript(() => {
         const callbacks = new Map(), listeners = new Map();
         const demo = new URLSearchParams(location.search).has("demo");
+        const virtual = new URLSearchParams(location.search).has("virtual");
+        const nodes = ["Virtual CAN 1A", "Virtual CAN 1B"].map(name => ({
+            name, backend: "virtual", capabilities: { fd: true, external_timing: false },
+        }));
         const canId = sequence => 0x120 + sequence % 2;
         const signal = { name: "Speed", start_bit: 0, length: 16, little_endian: true, signed: false,
             factor: 1, offset: 0, min: 0, max: 65535, unit: "km/h", enum_values: [] };
@@ -29,7 +33,9 @@ try {
             288: { id: 288, key: 288, name: "Status", transmitter: "ECU", dlc: 8, signals: [signal] },
         } };
         let sequence = 0;
+        let captureId = 0;
         let history = [];
+        window.expireThrough = end => { history = history.filter(frame => frame.sequence > end); };
         window.transmissions = [];
         window.messageEncodes = [];
         window.backendResets = 0;
@@ -69,6 +75,23 @@ try {
             metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
             transformCallback(callback) { const id = callbacks.size + 1; callbacks.set(id, callback); return id; },
             async invoke(command, args) {
+                if (virtual) {
+                    if (command === "load_project") return JSON.parse(sessionStorage.getItem(args.path));
+                    if (command === "list_can_interfaces") return nodes;
+                    if (command === "create_channel") {
+                        const index = nodes.findIndex(node => node.name === args.channelName && node.backend === args.backendName);
+                        if (index < 0) throw new Error("Unexpected virtual channel");
+                        return { ...nodes[index], available: true, handle: index + 1 };
+                    }
+                    if (command === "reload_backends") return {
+                        remapped: nodes.map((node, i) => ({ ...node, old_handle: i + 1, new_handle: i + 1, available: true })),
+                        first_frame_sequence: 1,
+                    };
+                    if (command === "open_channel") {
+                        (window.virtualOpens ??= []).push(args);
+                        return null;
+                    }
+                }
                 switch (command) {
                     case "plugin:event|listen": listeners.set(args.event, args.handler); return args.handler;
                     case "plugin:window|get_all_windows": return ["main", ...[...detachedWindows.keys()].filter(label => !detachedWindows.get(label).closed)];
@@ -116,9 +139,22 @@ try {
                     case "create_channel": return { handle: 1, backend: "socketcan", available: true };
                     case "reload_backends": return { remapped: [{ old_handle: 1, new_handle: 1, backend: "socketcan", available: true }],
                         first_frame_sequence: args.startCapture ? sequence + 1 : null };
-                    case "finish_capture_start": return start;
+                    case "finish_capture_start": return { started_ms: start, capture_id: ++captureId };
                     case "parse_dbc": case "open_channel": return dbc;
-                    case "get_last_frame_sequence": return sequence;
+                    case "clear_trace_timing": {
+                        if (args.captureId !== captureId) return 0;
+                        const boundary = sequence;
+                        window.timingRows = [];
+                        if (window.holdTraceClear) {
+                            window.holdTraceClear = false;
+                            await new Promise(resolve => { window.releaseTraceClear = resolve; });
+                        }
+                        return boundary;
+                    }
+                    case "trace_timing":
+                        return { rows: structuredClone(window.timingRows ?? []), limited: false };
+                    case "uds_trace_frames":
+                        return history.filter(frame => args.sequences.includes(frame.sequence));
                     case "get_frames":
                         window.traceHistoryLoads++;
                         return history.slice(-args.limit).map(historyFrame);
@@ -145,7 +181,8 @@ try {
                         };
                     }
                     case "get_signal_history": return demo ? [{ sequence: 1, timestamp_ms: start, value: 50 }] : [];
-                    case "get_logs": case "get_bus_stats": return [];
+                    case "get_logs": return [];
+                    case "get_bus_stats": return structuredClone(window.busRows ?? []);
                     case "uds_snapshot": return { targets: [], history: [], history_pairings: [], reads: [], settled_read_ids: [] };
                     default: return null;
                 }
@@ -747,7 +784,8 @@ try {
     }
     const traceTab = await page.locator("#view-trace").boundingBox();
     await dragTab("Plot", traceTab.x + 3, traceTab.y + traceTab.height / 2);
-    assert.deepEqual(await page.getByRole("tab").allTextContents(), ["Plot", "Trace", "Diagnostics", "Transmit"]);
+    const defaultTabs = ["Trace", "Statistics", "Diagnostics", "Plot", "Transmit"];
+    assert.deepEqual(await page.getByRole("tab").allTextContents(), ["Plot", "Trace", "Statistics", "Diagnostics", "Transmit"]);
     await page.locator("#view-trace").click();
     const content = await page.locator("#content").boundingBox();
     await dragTab("Diagnostics", content.x + content.width - 15, content.y + content.height / 2);
@@ -811,7 +849,7 @@ try {
     await diagnostics.close();
     assert.equal(await page.locator("#uds-request-id").inputValue(), "");
     assert.equal(await page.getByRole("separator", { name: "Resize tab groups" }).count(), 0);
-    assert.deepEqual(await page.getByRole("tab").allTextContents(), ["Plot", "Trace", "Transmit", "Diagnostics"],
+    assert.deepEqual(await page.getByRole("tab").allTextContents(), ["Plot", "Trace", "Statistics", "Transmit", "Diagnostics"],
         "restoring the only tab from a right split keeps it after the surviving group");
 
     await page.getByRole("tab", { name: "Trace", exact: true }).click();
@@ -871,7 +909,7 @@ try {
     await page.getByRole("button", { name: "Resume view", exact: true }).click();
 
     const windowsClosed = [];
-    for (const name of ["Plot", "Transmit"]) {
+    for (const name of ["Plot", "Transmit", "Statistics"]) {
         const opened = page.waitForEvent("popup");
         await dragTab(name, 1240, 180);
         const detached = await opened;
@@ -884,7 +922,7 @@ try {
     await page.getByRole("button", { name: "Reset Tab Layout", exact: true }).click();
     await Promise.all(windowsClosed);
     await page.waitForFunction(() => document.querySelectorAll("#content [role=tablist]").length === 1);
-    assert.deepEqual(await page.getByRole("tab").allTextContents(), ["Trace", "Diagnostics", "Plot", "Transmit"]);
+    assert.deepEqual(await page.getByRole("tab").allTextContents(), defaultTabs);
     assert.equal(await page.getByRole("tab", { name: "Trace" }).getAttribute("aria-selected"), "true");
     assert.equal(await page.evaluate(() => window.backendResets), backendResets, "resetting layout keeps the existing capture session");
     await waitForFrame(sourceFrame);
@@ -931,6 +969,7 @@ try {
     await traceFrame(bypassedSequence).waitFor();
     await detachedEnableAll.click();
     await trace.getByText("All frames are hidden by filters").waitFor();
+    assert.equal(await trace.locator("#trace-timing").count(), 0);
     await detachedDisableAll.click();
     await trace.getByRole("button", { name: "Clear filters", exact: true }).click();
     assert.equal(await detachedEnableAll.isVisible(), false);
@@ -988,7 +1027,7 @@ try {
     assert.equal(await page.getByRole("tab").first().textContent(), "Transmit");
     await page.reload();
     await run.getByText("Stop", { exact: true }).waitFor();
-    assert.deepEqual(await page.getByRole("tab").allTextContents(), ["Trace", "Diagnostics", "Plot", "Transmit"]);
+    assert.deepEqual(await page.getByRole("tab").allTextContents(), defaultTabs);
     assert.equal(await page.getByRole("tablist", { name: "Views", exact: true }).count(), 1);
 
     const openedWindows = [];
@@ -1010,7 +1049,7 @@ try {
     }
     assert.equal(await page.locator("#uds-request-menu").isVisible(), false,
         "docking Diagnostics dismisses the menu from the detached window");
-    assert.deepEqual(await page.getByRole("tab").allTextContents(), ["Trace", "Diagnostics", "Plot", "Transmit"],
+    assert.deepEqual(await page.getByRole("tab").allTextContents(), defaultTabs,
         "multiple detached tabs return to their original positions when closed in opening order");
 
     await page.getByRole("tab", { name: "Trace", exact: true }).click();
@@ -1082,7 +1121,7 @@ try {
     await page.getByRole("separator", { name: "Resize tab groups" }).waitFor({ state: "detached" });
     for (const popup of leftWindows.reverse()) await popup.close();
     await page.getByRole("tab", { name: "Trace", exact: true }).waitFor();
-    assert.deepEqual(await page.getByRole("tab").allTextContents(), ["Trace", "Diagnostics", "Plot", "Transmit"],
+    assert.deepEqual(await page.getByRole("tab").allTextContents(), ["Trace", "Diagnostics", "Statistics", "Plot", "Transmit"],
         "tabs from a collapsed left split retain their order even when closed in reverse");
 
     await page.getByRole("tab", { name: "Transmit", exact: true }).click();
@@ -1456,8 +1495,242 @@ try {
     });
     assert.equal(animations, 0, "byte highlighting respects the system reduced-motion setting");
 
+    await page.locator("#btn-clear-trace").click();
+    const gapEnd = await page.evaluate(() => {
+        window.addFrames(1, { id: 288 });
+        window.addFrames(1, { id: 288, timestampOffset: 9, cycleMs: 10 });
+        window.addFrames(1, { id: 288, timestampOffset: 20, cycleMs: 12 });
+        const end = window.addFrames(1, { id: 288, timestampOffset: 27, cycleMs: 8 });
+        window.addFrames(1, { id: 289, timestampOffset: 27, cycleMs: null });
+        const sample = {
+            channel: 1, can_id: 288, is_extended: false, format: "classical", direction: "rx",
+            frames: 4, intervals: 3, expected_ms: 10, last_us: 8000, mean_us: 10000, jitter_us: 1632.993, hz: 100,
+            min: { us: 8000, sequences: [end - 1, end] }, max: { us: 12000, sequences: [end - 2, end - 1] },
+            histogram: { start_us: 7680, width_us: 512, counts: [1, 0, 0, 0, 1, 0, 0, 0, 1] },
+        };
+        window.timingRows = [sample, { ...sample, can_id: 289, frames: 1, intervals: 0, expected_ms: null,
+            min: null, max: null, last_us: null, mean_us: 0, jitter_us: null, hz: null,
+            histogram: { start_us: 0, width_us: 0, counts: [0] } }];
+        return end;
+    });
+    const statistics = page.getByRole("tab", { name: "Statistics", exact: true });
+    const timingRows = page.locator("#timing-scroll tbody tr");
+    await statistics.click();
+    await page.getByRole("region", { name: "Message Timing" }).waitFor();
+    assert.equal(await page.locator("#tab-trace").isVisible(), false);
+    await timingRows.nth(1).waitFor();
+    const tableFontSize = table => table.evaluate(element => getComputedStyle(element).fontSize);
+    const dockedSize = await tableFontSize(page.locator("#timing-scroll table"));
+    assert.deepEqual(await timingRows.first().locator("td").allTextContents().then(cells => cells.slice(4)),
+        ["4", "3", "10", "8", "8", "10", "12", "1.633", "100"]);
+    assert.equal(await page.locator("#timing-histogram > div").evaluateAll(bins =>
+        bins.reduce((total, bin) => total + Number(bin.firstChild.textContent), 0)), 3);
+    await page.locator("#timing-scroll th").getByText("Frames", { exact: true }).click();
+    assert.equal(await timingRows.first().locator("button").textContent(), "0x121");
+    await timingRows.first().locator("button").click();
+    assert.equal(await page.locator("#timing-max").isDisabled(), true);
+    await timingRows.last().click();
+    await page.evaluate(() => {
+        // Capture has advanced since the last sample shown in Statistics.
+        window.timingRows[0].frames = 5;
+        document.querySelector("#btn-pause-view").click();
+    });
+    await page.locator("#view-trace").click();
+    await statistics.click();
+    assert.equal(await timingRows.last().locator("td").nth(4).textContent(), "4");
+    await page.locator("#btn-pause-view").click();
+    await timingRows.last().locator("td").nth(4).getByText("5", { exact: true }).waitFor();
+    await timingRows.first().getByRole("button", { name: "0x121" }).focus();
+    await page.evaluate(() => { window.timingRows[1].frames = 6; });
+    await timingRows.last().getByRole("button", { name: "0x121" }).waitFor();
+    assert.equal(await page.locator("#timing-scroll button:focus").textContent(), "0x121",
+        "live sorting keeps keyboard focus on the same CAN ID");
+    await page.keyboard.press("Enter");
+    assert.equal(await page.locator("#timing-scroll tr.selected button").textContent(), "0x121");
+    await page.evaluate(() => { window.timingRows[1].frames = 1; });
+    await timingRows.last().getByRole("button", { name: "0x120" }).click();
+    // Sorting a multi-page capture must leave the histogram and gap actions
+    // attached to a selected row on the displayed page.
+    await page.evaluate(() => {
+        const single = window.timingRows[1];
+        for (let i = 1; i <= 49; i++) window.timingRows.push({ ...single, can_id: single.can_id + i });
+    });
+    await page.locator("#timing-next").waitFor();
+    assert.equal(await page.locator("#timing-scroll tr.selected button").textContent(), "0x120");
+    await page.locator("#timing-scroll th").getByText("CAN ID", { exact: true }).click();
+    await page.locator("#timing-next").click();
+    await page.locator("#timing-scroll th").getByText("Channel", { exact: true }).click();
+    assert.equal(await page.locator("#timing-scroll tr.selected button").textContent(), "0x120");
+    await page.locator("#timing-scroll th").getByText("Frames", { exact: true }).click();
+    await page.evaluate(() => { window.timingRows.length = 2; });
+    await page.locator("#timing-next").waitFor({ state: "hidden" });
+    await timingRows.last().click();
+    await page.locator("#timing-max").click();
+    await page.locator("#trace-uds-status").getByText(/2 retained/).waitFor();
+    assert.equal(await page.locator("#btn-trace-all").getAttribute("aria-pressed"), "true");
+    assert.deepEqual(await page.locator("#trace-uds-rows tr").evaluateAll(rows => rows.map(row => Number(row.dataset.sequence))),
+        [gapEnd - 2, gapEnd - 1]);
+    await page.locator("#trace-uds-close").click();
+    await statistics.click({ button: "right" });
+    const statsOpened = page.waitForEvent("popup");
+    await detachItem.click();
+    const statsWindow = await statsOpened;
+    statsWindow.on("pageerror", error => errors.push(error.message));
+    await statsWindow.getByRole("main", { name: "Statistics" }).waitFor();
+    await statsWindow.setViewportSize({ width: 900, height: 620 });
+    assert.equal(await tableFontSize(statsWindow.locator("#timing-scroll table")), dockedSize);
+    assert.equal(await statsWindow.locator("#timing-scroll tr.selected button").textContent(), "0x120");
+    assert.equal(await page.locator("#tab-trace").isVisible(), true);
+    const columnWidths = cells => cells.evaluateAll(items => items.map(el => el.offsetWidth));
+    const timingHeaders = statsWindow.locator("#timing-scroll th");
+    const initialWidths = await columnWidths(timingHeaders);
+    await page.evaluate(() => { Object.assign(window.timingRows[0], { frames: 123456, hz: 1234.567, last_us: 1234567 }); });
+    await statsWindow.locator("#timing-scroll tr.selected td").nth(4).getByText("123456", { exact: true }).waitFor();
+    assert.deepEqual(await columnWidths(timingHeaders), initialWidths, "live readings keep timing columns aligned");
+    await page.evaluate(() => {
+        window.busRows = [{ channel_handle: 1, bus_load: null, rx_fps: 10, tx_fps: 3.5,
+            rx_bytes_per_sec: 80, tx_bytes_per_sec: 224, error_frames: 0 }];
+    });
+    await statsWindow.getByRole("button", { name: "Bus Statistics" }).click();
+    const busTable = statsWindow.getByRole("table", { name: "Bus statistics per CAN channel" });
+    await busTable.getByText("—", { exact: true }).waitFor();
+    assert.match(await statsWindow.locator("#bus-statistics-status").textContent(), /known bitrate/);
+    await page.evaluate(() => { window.busRows[0].bus_load = 12.5; });
+    await busTable.getByText("12.5%", { exact: true }).waitFor();
+    assert.equal(await statsWindow.locator("#trace-timing").isVisible(), false);
+    assert.deepEqual(await busTable.locator("tbody td").allTextContents(), ["12.5%", "80", "224", "304", "10", "3.5", "13.5"]);
+    assert.equal(await page.locator("#bus-stats .bus-load").textContent(), "12.5%");
+    const busCells = busTable.locator("tbody tr > *");
+    const chip = page.locator("#bus-stats .bus-chip");
+    const baseWidths = await columnWidths(busCells);
+    const chipWidths = await columnWidths(chip);
+    await page.evaluate(() => { Object.assign(window.busRows[0], { bus_load: 100, rx_fps: 9876, rx_bytes_per_sec: 123456.7 }); });
+    await busTable.getByText("100.0%", { exact: true }).waitFor();
+    assert.deepEqual(await columnWidths(busCells), baseWidths, "changing digits and separators keep bus columns aligned");
+    assert.deepEqual(await columnWidths(chip), chipWidths, "the live footer stays put");
+    await page.evaluate(() => { Object.assign(window.busRows[0], { rx_fps: 125000, rx_bytes_per_sec: 1234567890.5 }); });
+    await busTable.getByText("1,234,567,890.5", { exact: true }).waitFor();
+    const expandedWidths = await columnWidths(busCells);
+    const expandedChip = await columnWidths(chip);
+    assert.ok(expandedWidths[2] > baseWidths[2], "a wider value can expand its column");
+    await page.evaluate(() => { Object.assign(window.busRows[0], { bus_load: 12.5, rx_fps: 10, rx_bytes_per_sec: 80 }); });
+    await busTable.getByText("12.5%", { exact: true }).waitFor();
+    assert.deepEqual(await columnWidths(busCells), expandedWidths, "a smaller sample does not immediately shrink the columns");
+    assert.deepEqual(await columnWidths(chip), expandedChip, "the footer retains space for high frame rates");
+    await statsWindow.setViewportSize({ width: 1200, height: 620 });
+    assert.ok((await columnWidths(busCells))[2] > expandedWidths[2], "the table still adapts to a wider window");
+    await page.locator("#btn-pause-view").click();
+    await page.evaluate(() => { window.busRows[0].bus_load = 25; });
+    await page.locator("#bus-stats .bus-load").getByText("25.0%", { exact: true }).waitFor();
+    assert.equal(await busTable.locator("tbody td").first().textContent(), "12.5%", "pause freezes Statistics while the footer stays live");
+    await page.locator("#btn-pause-view").click();
+    await busTable.getByText("25.0%", { exact: true }).waitFor();
+    const showErrors = statsWindow.getByRole("button", { name: "Error Statistics" });
+    await showErrors.click();
+    const errorTable = statsWindow.getByRole("table", { name: "Error statistics per CAN channel" });
+    const errorCells = errorTable.locator("tbody td");
+    assert.equal(await showErrors.getAttribute("aria-pressed"), "true");
+    assert.equal(await busTable.isVisible(), false);
+    assert.deepEqual(await errorCells.allTextContents(), ["—", "0", "—", "—", "—"]);
+    const errorWidths = await columnWidths(errorCells);
+    await page.evaluate(() => {
+        Object.assign(window.busRows[0], { error_frames: 12345,
+            status: { bus_state: "passive", rx_err: 130, tx_err: 8, overrun: 3 } });
+    });
+    await errorTable.getByText("Error passive").waitFor();
+    assert.deepEqual(await errorCells.allTextContents(), ["Error passive", "12,345", "130", "8", "3"]);
+    assert.deepEqual(await columnWidths(errorCells), errorWidths, "state and counter updates keep error columns aligned");
+    await page.locator("#btn-pause-view").click();
+    await page.evaluate(() => {
+        window.busRows[0].status = { bus_state: "busoff", rx_err: 0, tx_err: null, overrun: 4 };
+    });
+    await chip.locator(".bus-state.busoff").waitFor();
+    assert.equal(await errorCells.first().textContent(), "Error passive", "paused errors retain the previous sample");
+    await page.locator("#btn-pause-view").click();
+    await errorTable.getByText("Bus off").waitFor();
+    assert.deepEqual(await errorCells.allTextContents(), ["Bus off", "12,345", "0", "—", "4"]);
+    await statsWindow.getByRole("button", { name: "Message Timing" }).click();
+    assert.equal(await statsWindow.locator("#timing-scroll tr.selected button").textContent(), "0x120");
+    const secondTraceOpened = page.waitForEvent("popup");
+    await page.locator("#view-trace").click({ button: "right" });
+    await detachItem.click();
+    const traceWindow = await secondTraceOpened;
+    await traceWindow.getByRole("main", { name: "Trace" }).waitFor();
+    await statsWindow.locator("#timing-min").click();
+    await traceWindow.locator("#trace-uds-status").getByText(/2 retained/).waitFor();
+    assert.deepEqual(await traceWindow.locator("#trace-uds-rows tr").evaluateAll(rows => rows.map(row => Number(row.dataset.sequence))),
+        [gapEnd - 1, gapEnd]);
+    await traceWindow.close();
+    await page.locator("#trace-uds-close").click();
+    // The time window can expire while All frames still holds both rows by count.
+    await waitForFrame(gapEnd - 2);
+    await page.locator("#btn-pause-view").click();
+    await page.evaluate(end => window.expireThrough(end - 2), gapEnd);
+    await statsWindow.locator("#timing-max").click();
+    assert.deepEqual(await page.locator("#trace-uds-rows tr").evaluateAll(rows => rows.map(row => Number(row.dataset.sequence))),
+        [gapEnd - 2, gapEnd - 1], "the paused All frames view retains both sources in capture order");
+    await page.locator("#btn-pause-view").click();
+    // Switching to Latest releases the local All frames buffer.
+    await page.locator("#btn-trace-latest").click();
+    await statsWindow.locator("#timing-max").click();
+    await page.locator("#trace-uds-status").getByText(/1 retained · 1 expired from Trace/).waitFor();
+    await page.locator("#btn-trace-latest").click();
+    await page.evaluate(end => window.expireThrough(end - 1), gapEnd);
+    await statsWindow.locator("#timing-max").click();
+    await page.locator("#trace-uds-status").getByText(/2 expired from Trace/).waitFor();
+    await statsWindow.locator("#timing-min").click();
+    await page.locator("#trace-uds-status").getByText(/1 retained · 1 expired from Trace/).waitFor();
+    await page.locator("#btn-trace-latest").click();
+    const latestEnd = await page.evaluate(() => {
+        const end = window.addFrames(2, { id: 288, timestampOffset: 30, subMsUs: 789, cycleMs: 1 });
+        Object.assign(window.timingRows[0], { frames: 123458, min: { us: 1000, sequences: [end - 1, end] } });
+        window.expireThrough(end);
+        return end;
+    });
+    await waitForFrame(latestEnd);
+    await statsWindow.locator("#timing-scroll tr.selected td").nth(4).getByText("123458", { exact: true }).waitFor();
+    await statsWindow.locator("#timing-min").click();
+    const latestSource = page.locator("#trace-uds-rows tr");
+    assert.equal(await latestSource.getAttribute("data-sequence"), String(latestEnd), "capture the Latest row before switching modes");
+    assert.match(await latestSource.locator("td").nth(1).textContent(), /789$/);
+    await page.evaluate(() => { window.holdTraceClear = true; });
+    await page.locator("#btn-clear-trace").click();
+    await page.waitForFunction(() => window.releaseTraceClear !== undefined);
+    const betweenClears = await page.evaluate(() => {
+        window.timingRows = [{ channel: 1, can_id: 288, is_extended: false, format: "classical", direction: "rx",
+            frames: 1, intervals: 0, histogram: { start_us: 0, width_us: 0, counts: [0] } }];
+        return window.addFrames(1, { id: 288 });
+    });
+    await page.locator("#btn-clear-trace").click();
+    await page.evaluate(() => window.releaseTraceClear());
+    await page.waitForFunction(() => window.timingRows.length === 0, undefined, { timeout: 5000 });
+    const afterClears = await page.evaluate(() => window.addFrames(1, { id: 288 }));
+    await waitForFrame(afterClears);
+    assert.equal(await frame(betweenClears).count(), 0, "the second Clear removes frames captured after the first boundary");
+    await statsWindow.getByText("No data frames", { exact: true }).waitFor();
+    assert.equal(await page.locator("#trace-uds-source").isVisible(), false, "Clear dismisses the old gap");
+    assert.equal(await page.locator("#trace-uds-rows tr").count(), 0);
+    await statsWindow.close();
+    await statistics.waitFor();
+    assert.equal(await statistics.getAttribute("aria-selected"), "true");
+    assert.equal(await timingRows.count(), 0);
+    await page.locator("#statistics-show-bus").click();
+    await run.click();
+    await run.getByText("Start", { exact: true }).waitFor();
+    assert.equal(await page.locator("#statistics-scope").textContent(), "Stopped · Last sample");
+    assert.equal(await page.locator("#bus-statistics-rows td").first().textContent(), "25.0%");
+    await page.locator("#statistics-show-errors").click();
+    assert.deepEqual(await page.locator("#error-statistics-rows td").allTextContents(), ["Bus off", "12,345", "0", "—", "4"]);
+    await page.evaluate(() => { window.busRows = []; });
+    await run.click();
+    await run.getByText("Stop", { exact: true }).waitFor();
+    assert.equal(await page.locator("#error-statistics-rows tr").count(), 0, "restart drops the stopped errors");
+    await page.locator("#statistics-show-bus").click();
+    assert.equal(await page.locator("#bus-statistics-rows tr").count(), 0, "restart drops the stopped sample");
+    await page.locator("#view-trace").click();
+
     const captureControls = "#btn-app-run, #btn-pause-view, #btn-add-channel, #btn-reload-backends, #btn-remove-channel, .btn-edit-ch, .btn-toggle-ch";
-    const controlStyles = () => page.locator(captureControls).evaluateAll(controls => controls.map(button => {
+    const controlStyles = () => page.locator(captureControls + ", #view-statistics").evaluateAll(controls => controls.map(button => {
         const style = getComputedStyle(button);
         return [style.opacity, style.cursor, style.color, style.backgroundColor, style.borderColor];
     }));
@@ -1485,6 +1758,56 @@ try {
     assert.equal(await page.locator("#pause-status").isVisible(), true);
     await page.mouse.move(0, 0);
     assert.deepEqual(await controlStyles(), liveControlStyles);
+
+    await page.evaluate(() => sessionStorage.clear());
+    await page.goto(`http://127.0.0.1:${server.address().port}/?virtual`);
+    const iface = page.locator("#select-iface");
+    for (const name of ["Virtual CAN 1A", "Virtual CAN 1B"]) {
+        await page.locator("#btn-add-channel").click();
+        await iface.selectOption({ label: name });
+        if (name.endsWith("B")) {
+            assert.equal(await iface.locator("option", { hasText: "Virtual CAN 1A" }).count(), 0);
+            await page.locator("#input-listen-only").check();
+        }
+        assert.equal(await page.locator("#row-bitrate").isVisible(), true);
+        assert.equal(await page.locator("#select-bitrate").inputValue(), "500000");
+        assert.equal(await page.locator("#row-data-bitrate").isVisible(), false);
+        await page.locator("#select-can-mode").selectOption("fd");
+        assert.match(await page.locator("#hint-can-mode").textContent(), /same bus number.*bus load/);
+        assert.equal(await page.locator("#row-data-bitrate").isVisible(), true);
+        assert.equal(await page.locator("#select-data-bitrate").inputValue(), "2000000");
+        assert.equal(await page.locator("#row-advanced-timing").isVisible(), false);
+        if (name.endsWith("B")) {
+            await page.locator("#select-bitrate").selectOption("250000");
+            await page.locator("#select-data-bitrate").selectOption("1000000");
+        }
+        await page.locator("#btn-channel-apply").click();
+        await page.locator(".ch-name", { hasText: name }).waitFor();
+    }
+    await page.waitForFunction(() => JSON.parse(sessionStorage.getItem("/mock/last-session.canvaz"))?.channels.length === 2);
+    await page.reload();
+    await page.getByRole("button", { name: "Stop", exact: true }).waitFor();
+    assert.deepEqual(await page.evaluate(() => window.virtualOpens.map(o => [o.channelHandle, o.mode, o.listenOnly, o.bitrate, o.dataBitrate])),
+        [[1, "fd", false, 500000, 2000000], [2, "fd", true, 250000, 1000000]]);
+    await page.evaluate(() => {
+        window.busRows = [1, 2].map(channel_handle => ({ channel_handle, bus_load: channel_handle * 0.2, error_frames: 0,
+            rx_fps: 10, tx_fps: 0, rx_bytes_per_sec: 160, tx_bytes_per_sec: 0, status: { overrun: channel_handle - 1 } }));
+    });
+    await statistics.click();
+    await page.locator("#statistics-show-bus").click();
+    const busRows = page.locator("#bus-statistics-rows tr");
+    await busRows.nth(1).waitFor();
+    assert.deepEqual(await busRows.locator("th").allTextContents(), ["Virtual CAN 1A", "Virtual CAN 1B"]);
+    assert.deepEqual(await busRows.last().locator("td").allTextContents(), ["0.4%", "160", "0", "160", "10", "0", "10"]);
+    assert.deepEqual(await page.locator("#bus-stats .bus-load").allTextContents(), ["0.2%", "0.4%"]);
+    assert.match(await page.locator("#bus-stats .bus-chip").first().getAttribute("data-tip"), /BRS use the data bitrate/);
+    assert.equal(await page.locator("#bus-statistics-status").textContent(), "");
+    await page.locator("#statistics-show-errors").click();
+    const errorRows = page.locator("#error-statistics-rows tr");
+    assert.deepEqual(await errorRows.locator("th").allTextContents(), ["Virtual CAN 1A", "Virtual CAN 1B"]);
+    assert.deepEqual(await errorRows.first().locator("td").allTextContents(), ["—", "0", "—", "—", "0"]);
+    assert.deepEqual(await errorRows.last().locator("td").allTextContents(), ["—", "0", "—", "—", "1"]);
+    assert.equal(await page.locator("#bus-stats .bus-state.unknown").count(), 2);
 
     assert.deepEqual(errors, []);
     console.log("Quick Send, drag feedback, split resizing, context-menu detach, detached view state, and layout reset passed.");

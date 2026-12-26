@@ -1,0 +1,48 @@
+#trace-timing:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  overflow: auto;
+  font-size: 12px;
+}
+#trace-timing .toolbar { flex-wrap: wrap; }
+#trace-timing > .toolbar:has(#timing-status:empty):has(#timing-pages[hidden]) { display: none; }
+#timing-pages { margin-left: auto; }
+#timing-pages[hidden] { display: none; }
+#timing-status { color: var(--text-muted); }
+#timing-scroll { flex: 1; min-height: 100px; overflow: auto; }
+#timing-scroll table { width: 100%; border-spacing: 0; white-space: nowrap; font: inherit; font-variant-numeric: tabular-nums; }
+#timing-scroll :is(th, td) { padding: 6px; text-align: right; border-bottom: 1px solid var(--border); }
+#timing-scroll :is(th, td):nth-child(-n+4) { text-align: left; }
+#timing-scroll th { position: sticky; top: 0; background: var(--bg3); color: var(--text-muted); }
+#timing-scroll th[aria-sort="ascending"] button::after { content: " ▲"; }
+#timing-scroll th[aria-sort="descending"] button::after { content: " ▼"; }
+#timing-scroll button { background: none; border: 0; color: inherit; cursor: pointer; font: inherit; padding: 0; }
+#timing-scroll tbody button { font-family: monospace; color: var(--accent-text); }
+#timing-scroll tbody tr { cursor: pointer; }
+#timing-scroll tbody tr:hover { background: var(--bg3); }
+#timing-scroll tbody tr.selected { background: var(--focus-bg); box-shadow: inset 3px 0 var(--accent); }
+#timing-detail { flex-shrink: 0; border-top: 1px solid var(--border); }
+#timing-detail .toolbar-group { flex-wrap: wrap; }
+#timing-label { margin-right: auto; overflow-wrap: anywhere; }
+#timing-histogram {
+  display: flex;
+  gap: 4px;
+  overflow-x: auto;
+  padding: 12px;
+  font-variant-numeric: tabular-nums;
+  background: var(--bg2);
+  color: var(--text-muted);
+}
+#timing-histogram > div { flex: 1; min-width: max-content; max-width: 144px; text-align: center; align-self: end; white-space: nowrap; font-size: 11px; }
+#timing-histogram span {
+  display: block;
+  height: calc(var(--fraction) * clamp(48px, 13vh, 136px));
+  margin: 4px 0;
+  background: var(--accent);
+  border-radius: 2px 2px 0 0;
+}
+@media (max-height: 360px) {
+  #timing-histogram { padding-block: 6px; }
+  #timing-histogram span { height: calc(var(--fraction) * 32px); }
+}

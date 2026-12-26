@@ -1,4 +1,8 @@
 mod socketcand;
+#[cfg(all(debug_assertions, not(feature = "demo")))]
+mod virtual_can;
+#[cfg(all(debug_assertions, not(feature = "demo")))]
+pub(crate) use virtual_can::VirtualBackend;
 pub use socketcand::SocketcandBackend;
 pub(crate) use socketcand::{SocketcandConnect, SOCKETCAND_OPEN_CANCELLED};
 #[cfg(feature = "kvaser")]
@@ -48,6 +52,10 @@ pub enum FrameFormat {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct FrameMetadata {
+    /// None for host time. A new device clock origin breaks timing intervals
+    /// even if the mapped timestamps continue to increase.
+    #[serde(skip)]
+    pub(crate) device_epoch: Option<u32>,
     pub format: FrameFormat,
     pub brs: bool,
     /// Received error state indicator. TX backends leave this unset.
@@ -392,6 +400,7 @@ impl HardwareClock {
             self.host.stamp(frame, at);
             frame.metadata.set_sample_time_us(sample);
         }
+        frame.metadata.device_epoch = Some(0);
     }
 }
 
@@ -405,7 +414,8 @@ trait TxRecords: Send + Sync {
 struct TxStamp {
     id: u32,
     deadline: Instant,
-    timestamp: std::sync::OnceLock<u64>,
+    /// Publish the timestamp and device clock origin together.
+    timestamp: std::sync::OnceLock<(u64, u32)>,
 }
 
 const MAX_TX_CONFIRMATIONS: usize = 512;
@@ -450,12 +460,12 @@ impl TxTracker {
     }
 
     fn confirm(&self, id: Option<u32>, matches: impl Fn(&CanFrame) -> bool, us: u64, at: Instant) {
-        self.confirm_with(id, at, matches, || self.clock.map(us, at));
+        self.confirm_with(id, at, matches, || (self.clock.map(us, at), 0));
     }
 
     // SocketCAN supplies a per-write ID. CANlib and PCAN identify the frame,
     // so consume the oldest matching write once for identical payloads.
-    fn confirm_with(&self, id: Option<u32>, at: Instant, matches: impl Fn(&CanFrame) -> bool, timestamp: impl FnOnce() -> u64) {
+    fn confirm_with(&self, id: Option<u32>, at: Instant, matches: impl Fn(&CanFrame) -> bool, timestamp: impl FnOnce() -> (u64, u32)) {
         let mut pending = self.pending.lock().unwrap();
         if !self.clock.enabled() { return; }
         // The dispatcher may not have polled yet. Once the oldest write has
@@ -506,7 +516,7 @@ impl TxConfirmation {
     pub(crate) fn simulated(frame: &CanFrame) -> (Self, impl FnOnce(u64)) {
         let confirmation = TxTracker::new(true, None).register(frame).unwrap();
         let stamp = confirmation.stamp.clone();
-        (confirmation, move |us| stamp.timestamp.set(us).unwrap())
+        (confirmation, move |us| stamp.timestamp.set((us, 0)).unwrap())
     }
 
     #[cfg(feature = "pcan")]
@@ -531,8 +541,9 @@ impl TxConfirmation {
     /// when either direction has to fall back to the host clock.
     pub(crate) fn resolve(&self, frame: &mut CanFrame, expired: bool) -> bool {
         if !self.poll(expired) { return false; }
-        if let Some(&us) = self.stamp.timestamp.get() {
+        if let Some(&(us, epoch)) = self.stamp.timestamp.get() {
             frame.set_timestamp_us(us);
+            frame.metadata.device_epoch = Some(epoch);
         }
         true
     }
@@ -563,11 +574,13 @@ impl ReceiveClock {
         } else {
             frame.metadata.set_sample_time_us(sample);
         }
+        frame.metadata.device_epoch = Some(0);
     }
 }
 
 impl CanFrame {
     fn set_timestamp_us(&mut self, timestamp_us: u64) {
+        self.metadata.device_epoch = None;
         self.timestamp_ms = Some(timestamp_us / 1000);
         self.metadata.timestamp_sub_ms_us = Some((timestamp_us % 1000) as u16);
         self.metadata.sample_timestamp_ms = None;

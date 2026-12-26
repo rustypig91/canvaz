@@ -25,12 +25,14 @@ function harness(names, globals = {}) {
         compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
     }).outputText;
     const context = vm.createContext({
+        statistics: { resetTiming() {} },
+        failedSessionSave: null,
         channelToggleTasks: new Map(), selectedGhost: null, resumeIsoTpChannel: async () => {},
         log() {}, clearTraceSourceFrames() {}, updateUdsCaptureState() {}, firstCaptureFrameSequence: 0, startupFirstFrameSequence: null, startupPreviousChannels: null,
         channelDialogGeneration: 0, traceColHidden: new Set(), traceCounts: new Map(), traceRowEls: new Map(), preferences: {},
         traceReducedMotion: { matches: false },
         nextChannelOpenAttempt: 0, traceAppendRenderPending: false, tracePendingAppend: [], traceSeenNoMsg: false,
-        lastTraceSequence: 0, clearedTraceSequence: 0, pendingTraceClear: null, viewPaused: false, signalLastSequences: new Map(),
+        lastTraceSequence: 0, clearedTraceSequence: 0, pendingTraceClear: null, traceCaptureId: 0, viewPaused: false, signalLastSequences: new Map(),
         appStartTime: 0, stoppedPlotWindowEnd: 0, plotPanes: [], tracePlots: new Map(), tracePlotPause: null,
         traceMode: "overwrite", tipTarget: null, traceEntryVisible: () => true, queueAppendTraceRender() {},
         traceLocalBuffer: [], traceHistorySearchGeneration: null, traceHistoryFilter: () => null, refreshAppendTrace() {},
@@ -180,6 +182,91 @@ test("canceling Open Project preserves unsaved work and project identity", async
     assert.equal(prompted, true);
     assert.equal(ctx.projectPath, "current.canvaz");
     assert.equal(ctx.projectDirty, true);
+});
+
+test("a delayed bus sample cannot restore readings from a disabled or reopened channel", async () => {
+    let poll;
+    const pending = deferred();
+    const channels = new Map([1, 2, 3].map(h => [h, { open: true, openAttempt: h }]));
+    let displayed;
+    const ctx = harness(["startBusStatsPoll"], {
+        appRunning: true, busStatsTimer: null, channels, stopBusStatsPoll() {},
+        statistics: { setRunning() {} }, setInterval(callback) { poll = callback; return 1; },
+        invoke: () => pending.promise, renderBusStats(sample) { displayed = sample; },
+    });
+    ctx.startBusStatsPoll();
+    const loading = poll();
+    channels.get(1).open = false;
+    channels.get(2).openAttempt = 4;
+    pending.resolve([1, 2, 3].map(channel_handle => ({ channel_handle })));
+    await loading;
+    assert.deepEqual(displayed, [{ channel_handle: 3 }]);
+});
+
+test("opening the virtual project keeps the resolved session clean before the first edit", async () => {
+    const example = JSON.parse(readFileSync(new URL("../examples/debug/virtual-can.canvaz", import.meta.url), "utf8"));
+    for (const channel of example.channels) channel.dbc_path = "/projects/" + channel.dbc_path;
+    let session;
+    const armed = { ...example.simulate_messages[0], kind: "message", channel: 1, messageId: 256, periodMs: 100, dlc: 8, periodicHandle: null };
+    const ctx = harness(["openProject", "saveProject", "scheduleAutoSave", "syncSavedSession", "queueSessionSave", "flushSessionAutosave",
+        "startSim", "queueSimOperation"], {
+        appRunning: true, channels: new Map([[1, { open: true, config: example.channels[0] }]]),
+        simEntries: new Map([["command", armed]]), simSignalValues: () => ({}), simGenerators: () => ({}), updateSimTxStatus() {},
+        dialogOpen: async () => "/projects/virtual-can.canvaz", structuredClone,
+        projectDirty: false, projectRevision: 0, projectPath: null, restoringProject: false,
+        autoSaveTimer: null, sessionFilePath: "/sessions/last-session.canvaz", sessionSaveQueue: Promise.resolve(),
+        setTimeout, clearTimeout, persistLastProjectPath() {}, updateWindowTitle() {},
+        applyProject: async project => { project.plot_panes[0].signals.splice(0); },
+        buildProject: () => ({ ...example, trace_filters: { max_rows: 1000 } }),
+        invoke: async (command, args) => {
+            if (command === "load_project") return structuredClone(example);
+            if (command === "add_periodic_message") return 42;
+            if (command === "project_has_changes") return JSON.stringify(args.project) !== JSON.stringify(example);
+            if (command === "save_project" && args.path === ctx.sessionFilePath) session = args.project;
+        },
+    });
+    await ctx.openProject();
+    // Start and reconnect both register the already armed example schedules.
+    await ctx.startSim("command");
+    assert.equal(armed.periodicHandle, 42);
+    await ctx.flushSessionAutosave();
+    assert.equal(ctx.projectDirty, false);
+    assert.deepEqual(session, example);
+    await ctx.saveProject();
+    await ctx.flushSessionAutosave();
+    assert.deepEqual(session, ctx.buildProject(), "explicit Save also updates the restored project");
+    ctx.buildProject = () => ({ ...example, trace_filters: { max_rows: 2000 } });
+    ctx.scheduleAutoSave("change row limit");
+    await ctx.flushSessionAutosave();
+    assert.equal(ctx.projectDirty, true);
+    assert.equal(session.trace_filters.max_rows, 2000);
+});
+
+test("session restore compares resolved DBC paths and still detects edits", async () => {
+    const saved = "/projects/example.canvaz";
+    for (const bitrate of [500000, 250000]) {
+        const session = { channels: [{ dbc_path: "/projects/example.dbc", bitrate }] };
+        const ctx = harness(["restoreLastSession"], {
+            projectDirty: false, projectPath: null, sessionFilePath: null, lastProjectIndexPath: null,
+            applyProject: async () => {}, updateWindowTitle() {},
+            invoke: async (command, args) => {
+                if (command === "get_app_data_dir") return "/sessions";
+                if (command === "file_exists") return args.path === saved;
+                if (command === "load_project") return session;
+                if (command === "read_text_file") {
+                    if (args.path.endsWith("last-project.txt")) return saved;
+                    return JSON.stringify(args.path === saved
+                        ? { channels: [{ dbc_path: "example.dbc", bitrate: 500000 }] } : session);
+                }
+                assert.equal(command, "project_has_changes");
+                assert.equal(args.path, saved);
+                assert.equal(args.project.channels[0].dbc_path, "/projects/example.dbc");
+                return args.project.channels[0].bitrate !== 500000;
+            },
+        });
+        await ctx.restoreLastSession();
+        assert.equal(ctx.projectDirty, bitrate !== 500000);
+    }
 });
 
 test("New Project keeps session saving and dirty tracking active for subsequent edits", async () => {
@@ -1395,7 +1482,7 @@ for (const traceMode of ["append", "overwrite"]) test(`Trace keeps startup CAN F
         simEntries: new Map(), plotPanes: [], document: { getElementById: () => ({ value: "", classList: { add() {} }, appendChild() {} }) },
         invoke: async command => {
             assert.equal(command, "finish_capture_start");
-            return 80;
+            return { started_ms: 80, capture_id: 1 };
         },
         openConfiguredChannels: () => { ctx.startupFirstFrameSequence = 1; return opened.promise; },
         restoreProjectEntries: () => { restoring.resolve(); return restore.promise; },
@@ -1473,7 +1560,7 @@ for (const delayed of [false, true]) test(delayed
         reconcileSimMessages() {}, renderDbcTree() {}, updatePauseViewBtn() {}, updateSimTxStatus() {},
         setPaneCursors() {}, clearPaneZoom() {}, startScrollLoop() {}, startBusStatsPoll() {}, markPaneDirty() {}, syncDatasets() {},
         invoke: async (command, args) => {
-            if (command === "finish_capture_start") return 102;
+            if (command === "finish_capture_start") return { started_ms: 102, capture_id: 1 };
             assert.equal(command, "get_signal_history");
             assert.equal(args.dbcRevision, 1);
             return [1, 2, 3, 4].map(sequence => ({ sequence, timestamp_ms: 100 + sequence, value: sequence }));
@@ -1621,10 +1708,11 @@ test("a local channel opening during restart keeps the stopped Trace's DBC and p
 
 test("clearing the stopped Trace during restart preserves incoming startup frames", async () => {
     const ctx = harness(["clearCapturedTrace"], {
-        startupFirstFrameSequence: 5, lastTraceSequence: 4,
-        invoke: async command => {
-            assert.equal(command, "get_last_frame_sequence");
-            return 8;
+        traceCaptureId: 3, startupFirstFrameSequence: 5, lastTraceSequence: 3,
+        invoke: async (command, args) => {
+            assert.equal(command, "clear_trace_timing");
+            assert.equal(args.captureId, 3);
+            return 4;
         },
         clearTrace() {}, applyTraceEntries() {},
     });
@@ -1644,7 +1732,7 @@ test("the first Socketcand connection after a restart rebinds Trace plots even a
     let response = oldDbc;
     const ctx = harness(["refreshHardware", "openChannelByHandle", "rebindChannelPlots", "onCanFrameBatch"], {
         channels: new Map([[1, channel]]), firstCaptureFrameSequence: 10,
-        appRunning: true, pendingTraceClear: [], dbcMessageFor: () => null,
+        appRunning: true, pendingTraceClear: { entries: [], repeat: false }, dbcMessageFor: () => null,
         sigKeyCache: new Map(), pgnMapCache: new Map(), plotPanes: [{ series: new Map([["Value", series]]) }],
         ghostChannels: [], pendingPaneSignals: [], pendingSimMessages: [], simEntries: new Map(),
         startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(),
@@ -1687,7 +1775,7 @@ test("the first Socketcand connection after a restart rebinds Trace plots even a
         format: "fd", data: [sequence], dlc: 1, timestamp_ms: 100, signals: [],
     });
     ctx.onCanFrameBatch([frame(9, 1), frame(11, 3), frame(12, 4), frame(13, 5)]);
-    assert.deepEqual(ctx.pendingTraceClear.map(entry => entry.sequence), [11, 12]);
+    assert.deepEqual(ctx.pendingTraceClear.entries.map(entry => entry.sequence), [11, 12]);
 });
 
 test("stopping capture fills in the final frames before freezing Append Trace", async () => {
@@ -1724,7 +1812,7 @@ for (const connected of [true, false]) test(connected
     const dbc = { revision: 1, messages: {} };
     const ctx = harness(["openChannelByHandle", "finishStoppingCapture", "onCanFrameBatch", "traceKey"], {
         appRunning: true, startingCapture: null, channels: new Map([[1, channel]]),
-        traceMode: "overwrite", traceRowEls: new Map(), pendingTraceClear: [],
+        traceMode: "overwrite", traceRowEls: new Map(), pendingTraceClear: { entries: [], repeat: false },
         channelRecoveryTimers: new Map(), channelRecoveryTasks: new Map(), failedChannelCloses: new Map(),
         sigKeyCache: new Map(), pgnMapCache: new Map(), simEntries: new Map(),
         dbcMessageFor() { return channel.dbc === dbc ? { name: "Status" } : null; },
@@ -1757,14 +1845,14 @@ for (const connected of [true, false]) test(connected
         await stopping;
         assert.equal(await opening, true);
         ctx.onCanFrameBatch([frame(3)]);
-        assert.deepEqual(Array.from(ctx.pendingTraceClear, entry => [entry.sequence, entry.messageName]), [
+        assert.deepEqual(Array.from(ctx.pendingTraceClear.entries, entry => [entry.sequence, entry.messageName]), [
             [1, "Status"], [2, "Status"], [3, "Status"],
         ]);
     } else {
         await stopping;
         openReply.reject(new Error("Socketcand open cancelled"));
         assert.equal(await opening, false);
-        assert.equal(ctx.pendingTraceClear.length, 0);
+        assert.equal(ctx.pendingTraceClear.entries.length, 0);
     }
     assert.equal(channel.open, false);
     assert.equal(channel.opening, undefined);
@@ -1931,7 +2019,7 @@ test("the only local channel can disconnect before its open response without abo
                 return opened.promise;
             }
             assert.equal(command, "finish_capture_start");
-            return 100;
+            return { started_ms: 100, capture_id: 1 };
         },
     });
     const frame = sequence => ({
@@ -1981,7 +2069,9 @@ test("clearing trace invalidates an in-flight fetch from the previous project", 
 
 test("the Trace Clear button discards in-flight frames up to the backend boundary", async () => {
     const handlers = new Map();
-    const boundary = deferred();
+    const firstBoundary = deferred();
+    const secondBoundary = deferred();
+    let clearRequests = 0;
     const frame = sequence => ({
         sequence, channel_handle: 1, can_id: sequence, is_extended: false, format: "fd",
         direction: "rx", timestamp_ms: sequence * 10, cycle_time_ms: null, dlc: 0, data: [], signals: [],
@@ -1995,7 +2085,10 @@ test("the Trace Clear button discards in-flight frames up to the backend boundar
         document: { getElementById: id => ({ addEventListener: (event, fn) => handlers.set(`${id}:${event}`, fn) }) },
         rebuildTraceColumns() {}, updateTraceEmptyState() {}, updateTraceModeControls() {},
         destroyAllTracePlots() {}, trimTraceRows() {}, dbcMessageFor: () => null, interleaveFrameSignals: () => [],
-        invoke: async command => command === "get_last_frame_sequence" ? boundary.promise : [frame(1), frame(2), frame(3)],
+        invoke: async command => {
+            if (command !== "clear_trace_timing") return [frame(1), frame(2), frame(3)];
+            return (++clearRequests === 1 ? firstBoundary : secondBoundary).promise;
+        },
         renderAppendTrace() { ctx.traceAppendRenderPending = false; },
     });
     ctx.setupTrace();
@@ -2003,12 +2096,17 @@ test("the Trace Clear button discards in-flight frames up to the backend boundar
     assert.equal(await ctx.loadTraceFrames(), true);
     const clear = handlers.get("btn-clear-trace:click");
     const clearing = clear();
+    ctx.onCanFrameBatch([frame(4)]);
+    await clear();
+    assert.equal(clearRequests, 1);
     assert.equal(await ctx.loadTraceFrames(), false);
-    // Both frames arrive while Clear waits for IPC, but only 5 was captured
-    // after the backend processed Clear. Frame 4 had never reached the UI.
-    ctx.onCanFrameBatch([frame(4), frame(5)]);
+    // The second Clear suppresses frame 4, even though the first reply is pending.
+    ctx.onCanFrameBatch([frame(5)]);
     assert.equal(ctx.traceLocalBuffer.length, 0);
-    boundary.resolve(4);
+    firstBoundary.resolve(3);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(clearRequests, 2);
+    secondBoundary.resolve(4);
     await clearing;
     ctx.onCanFrameBatch([frame(3), frame(4)]);
     ctx.invoke = async () => [frame(3), frame(4), frame(5), frame(6)];
@@ -2036,7 +2134,7 @@ test("the Trace Clear button discards in-flight frames up to the backend boundar
     assert.equal(ctx.clearedTraceSequence, 7);
 
     const waitingForDbc = { ...frame(8), dbc_revision: 2 };
-    ctx.invoke = async command => command === "get_last_frame_sequence" ? 8 : [buffered, waitingForDbc];
+    ctx.invoke = async command => command === "clear_trace_timing" ? 8 : [buffered, waitingForDbc];
     const loading = ctx.loadTraceFrames();
     await new Promise(resolve => setImmediate(resolve));
     await clear();

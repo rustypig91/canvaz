@@ -31,11 +31,11 @@ function harness(kind = "raw", invoke = async () => 42) {
     const row = { querySelector: selector => controls[selector] };
     const ctx = vm.createContext({
         channels: new Map([[1, ch]]), simEntries: new Map([["entry", entry]]), appRunning: true, demoMode: false,
-        firstCaptureFrameSequence: 0, startupFirstFrameSequence: null, startupPreviousChannels: null,
+        firstCaptureFrameSequence: 0, traceCaptureId: 0, startupFirstFrameSequence: null, startupPreviousChannels: null,
         appStartTime: 0, stoppedPlotWindowEnd: 0, tracePlots: new Map(),
         startingCapture: null, startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(), stoppingCapture: null, nextChannelOpenAttempt: 0, traceMode: "overwrite",
         document: { querySelector: () => row, getElementById: id => id === "sim-tx-status" ? footer : count },
-        invoke: async (command, args) => command === "finish_capture_start" ? Date.now() : invoke(command, args),
+        invoke: async (command, args) => command === "finish_capture_start" ? { started_ms: Date.now(), capture_id: 1 } : invoke(command, args),
         scheduleAutoSave() {}, updateQuickSend() {}, getIsoTpPeriodicSummaries: () => [], log() {}, channelName: () => "CAN 1", simSignalValues: () => ({}), simGenerators: () => [],
         viewPaused: false, updatePauseViewBtn() {}, clearTraceSourceFrames() {}, updateUdsCaptureState() {}, stopBusStatsPoll() {}, renderChannelList() {},
         sigKeyCache: new Map(), pgnMapCache: new Map(), plotPanes: [],

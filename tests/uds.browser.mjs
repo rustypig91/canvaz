@@ -94,7 +94,7 @@ try {
                             network.holdStartupRestoration = true;
                             await new Promise(resolve => { network.finishStartupCapture = resolve; });
                         }
-                        return Date.now() - 1000;
+                        return { started_ms: Date.now() - 1000, capture_id: network.captureCount };
                     case "add_periodic_frame":
                         if (network.holdStartupRestoration) {
                             network.holdStartupRestoration = false;
@@ -213,7 +213,7 @@ try {
     });
     await page.goto(`http://127.0.0.1:${server.address().port}`);
     await page.getByRole("button", { name: "Stop", exact: true }).waitFor();
-    assert.deepEqual(await page.locator("#tab-bar button").allTextContents(), ["Trace", "Diagnostics", "Plot", "Transmit"]);
+    assert.deepEqual(await page.locator("#tab-bar button").allTextContents(), ["Trace", "Statistics", "Diagnostics", "Plot", "Transmit"]);
 
     await page.evaluate(() => {
         const base = { channel_handle: 1, can_id: 0x7e8, is_extended: false, format: "classical", dlc: 5, timestamp_ms: Date.now(),

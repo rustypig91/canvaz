@@ -26,7 +26,7 @@ function harness() {
     const listeners = new Map();
     for (const id of ["capture-status", "pause-status", "trace-row-limit"]) buttons.set(id, button());
     const context = vm.createContext({
-        demoMode: false, traceSortCol: null,
+        demoMode: false, traceSortCol: null, statistics: { setPaused() {} },
         document: { getElementById: id => Object.assign(buttons.get(id) ?? {}, {
             addEventListener: (event, listener) => listeners.set(`${id}:${event}`, listener),
         }) },

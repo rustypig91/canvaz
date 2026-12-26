@@ -541,9 +541,11 @@ struct KvaserOsHandle {
 
 impl KvaserOsHandle {
     fn stamp(&mut self, frame: &mut CanFrame, tick: Option<u32>, at: Instant) {
-        let us = self.clock.lock().unwrap().timestamp(tick, at, self.last_us);
+        let mut clock = self.clock.lock().unwrap();
+        let us = clock.timestamp(tick, at, self.last_us);
         if tick.is_some() { self.last_us = us; }
         frame.set_timestamp_us(us);
+        frame.metadata.device_epoch = tick.map(|_| clock.generation);
     }
 
     fn read(&self, timeout_ms: u64) -> Result<CanlibMessage, i32> {
@@ -603,7 +605,15 @@ fn acknowledge(tracker: &TxTracker, clock: &Mutex<KvaserClock>, ack: CanlibMessa
         ack.flags & mask == (transmit_flags(frame) | CAN_MSG_TXACK)
             && ack.id == frame.can_id as c_long
             && ack.data.get(..ack.dlc as usize) == Some(frame.data.as_slice())
-    }, || clock.lock().unwrap().timestamp(Some(ack.timestamp as u32), at, 0));
+    }, || {
+        let mut clock = clock.lock().unwrap();
+        // ACKs share their own CANlib read queue. Compare against its last
+        // timestamp so a delayed ACK can still predate an RX from the other handle.
+        let last = clock.last_ack_us;
+        let timestamp = clock.timestamp(Some(ack.timestamp as u32), at, last);
+        clock.last_ack_us = timestamp;
+        (timestamp, clock.generation)
+    });
 }
 
 impl KvaserTxHandle {
@@ -688,6 +698,8 @@ pub(crate) struct KvaserRxHandle(KvaserOsHandle);
 struct KvaserClock {
     host: HostClock,
     tick: Option<u32>,
+    generation: u32,
+    last_ack_us: u64,
     epoch_us: u64,
     at: Instant,
     stalled: bool,
@@ -695,7 +707,7 @@ struct KvaserClock {
 
 impl KvaserClock {
     fn new(host: HostClock) -> Self {
-        Self { host, tick: None, epoch_us: host.epoch_us, at: host.start, stalled: false }
+        Self { host, tick: None, generation: 0, last_ack_us: 0, epoch_us: host.epoch_us, at: host.start, stalled: false }
     }
 
     fn timestamp(&mut self, tick: Option<u32>, at: Instant, last_us: u64) -> u64 {
@@ -712,7 +724,10 @@ impl KvaserClock {
             let error = tick.wrapping_sub(expected) as i32;
             let device_us = estimate.saturating_add_signed(i64::from(error));
             if device_us == self.epoch_us {
-                if elapsed >= 20_000 { self.stalled = true; }
+                if elapsed >= 20_000 && !self.stalled {
+                    self.stalled = true;
+                    self.generation = self.generation.wrapping_add(1);
+                }
                 return if self.stalled { estimate.max(last_us) } else { device_us };
             }
             if !self.stalled && device_us >= last_us {
@@ -723,6 +738,7 @@ impl KvaserClock {
             } else {
                 // A backwards jump within one handle, or a stalled timer
                 // resuming, requires a new shared origin.
+                self.generation = self.generation.wrapping_add(1);
                 timestamp = estimate.max(last_us);
             }
         }
@@ -1064,9 +1080,61 @@ mod tests {
         assert!(!second.resolve(&mut frame.clone(), false));
         acknowledge(&tracker, &clock, message(0x123, CAN_MSG_TXACK, 42, 450), at);
         for (confirmation, offset) in [(first, 400), (second, 50), (other, 440)] {
-            assert_eq!(confirmation.stamp.timestamp.get().copied(), Some(reply - offset));
+            assert_eq!(confirmation.stamp.timestamp.get().copied(), Some((reply - offset, 0)));
         }
         assert!(tracker.pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn confirmations_do_not_bridge_a_reanchored_canlib_timer() {
+        let tracker = TxTracker::new(true, None);
+        let clock = Mutex::new(test_clock());
+        let start = clock.lock().unwrap().at;
+        let confirmed = |tick, ms| {
+            let mut frame = CanFrame {
+                can_id: 0x123, is_extended: false, data: vec![42], metadata: Default::default(),
+                timestamp_ms: None, error: None,
+            };
+            let ticket = tracker.register(&frame).unwrap();
+            let ack = CanlibMessage { id: 0x123, flags: CAN_MSG_TXACK, data: [42; 64], dlc: 1, timestamp: tick };
+            acknowledge(&tracker, &clock, ack, start + Duration::from_millis(ms));
+            assert!(ticket.resolve(&mut frame, false));
+            frame.metadata.device_epoch
+        };
+        let before = confirmed(100_000, 0);
+        let mut rx = clock.lock().unwrap();
+        let previous = rx.timestamp(Some(101_000), start + Duration::from_millis(1), 0);
+        // A reset is hidden by the CANlib mapping to increasing host timestamps.
+        assert!(rx.timestamp(Some(100), start + Duration::from_millis(2), previous) > previous);
+        drop(rx);
+        let after = confirmed(1_100, 3);
+        assert_ne!(before, after);
+        assert_eq!(after, confirmed(2_100, 4));
+    }
+
+    #[test]
+    fn tx_acknowledgements_can_detect_a_timer_reset_without_any_rx_frames() {
+        let tracker = TxTracker::new(true, None);
+        let clock = Mutex::new(test_clock());
+        let start = clock.lock().unwrap().at;
+        let mut frame = CanFrame {
+            can_id: 0x123, is_extended: false, data: vec![42], metadata: Default::default(),
+            timestamp_ms: None, error: None,
+        };
+        let mut confirmed = |tick, ms| {
+            let ticket = tracker.register(&frame).unwrap();
+            let ack = CanlibMessage { id: 0x123, flags: CAN_MSG_TXACK, data: [42; 64], dlc: 1, timestamp: tick };
+            acknowledge(&tracker, &clock, ack, start + Duration::from_millis(ms));
+            assert!(ticket.resolve(&mut frame, false));
+            let us = frame.metadata.sample_time_us(frame.timestamp_ms.unwrap());
+            (us, frame.metadata.device_epoch)
+        };
+        let before = confirmed(100_000, 0);
+        assert_eq!(confirmed(101_000, 1), (before.0 + 1000, before.1));
+        let reset = confirmed(100, 2);
+        assert_ne!(before.1, reset.1);
+        assert!(reset.0 > before.0 + 1000);
+        assert_eq!(confirmed(1100, 3), (reset.0 + 1000, reset.1));
     }
 
     #[test]

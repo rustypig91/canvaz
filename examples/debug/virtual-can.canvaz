@@ -1,0 +1,69 @@
+{
+  "version": 3,
+  "channels": [
+    {
+      "name": "Virtual CAN 1A",
+      "display_name": "Controller",
+      "backend": "virtual",
+      "mode": "fd",
+      "bitrate": 500000,
+      "data_bitrate": 2000000,
+      "dbc_path": "virtual-can.dbc"
+    },
+    {
+      "name": "Virtual CAN 1B",
+      "display_name": "Drive",
+      "backend": "virtual",
+      "mode": "fd",
+      "bitrate": 500000,
+      "data_bitrate": 2000000,
+      "dbc_path": "virtual-can.dbc"
+    }
+  ],
+  "window_size_sec": 30,
+  "plot_panes": [
+    {
+      "signals": [
+        { "channel": "virtual:Virtual CAN 1B", "message_id": 256, "signal_name": "TargetRPM" },
+        { "channel": "virtual:Virtual CAN 1A", "message_id": 512, "signal_name": "MotorRPM" }
+      ]
+    },
+    {
+      "signals": [
+        { "channel": "virtual:Virtual CAN 1A", "message_id": 512, "signal_name": "Torque" }
+      ]
+    }
+  ],
+  "simulate_messages": [
+    {
+      "name": "Controller command",
+      "channel": "virtual:Virtual CAN 1A",
+      "message_id": 256,
+      "format": "classical",
+      "period_ms": 100,
+      "running": true,
+      "signals": [
+        { "name": "TargetRPM", "value": 1500, "generator": { "mode": "ramp", "min": 500, "max": 4500, "period_ms": 8000 } },
+        { "name": "Enable", "value": 1 },
+        { "name": "CommandCounter", "value": 0, "generator": { "mode": "counter" } },
+        { "name": "CommandChecksum", "value": 0, "generator": { "mode": "checksum", "algorithm": "xor8" } }
+      ]
+    },
+    {
+      "name": "Drive feedback",
+      "channel": "virtual:Virtual CAN 1B",
+      "message_id": 512,
+      "format": "fd",
+      "brs": true,
+      "period_ms": 20,
+      "running": true,
+      "signals": [
+        { "name": "MotorRPM", "value": 2500, "generator": { "mode": "sine", "min": 750, "max": 4250, "period_ms": 8000 } },
+        { "name": "Torque", "value": 0, "generator": { "mode": "sine", "min": -60, "max": 120, "period_ms": 4000 } },
+        { "name": "Temperature", "value": 65, "generator": { "mode": "ramp", "min": 45, "max": 90, "period_ms": 20000 } },
+        { "name": "StatusCounter", "value": 0, "generator": { "mode": "counter" } },
+        { "name": "StatusChecksum", "value": 0, "generator": { "mode": "checksum", "algorithm": "crc8_sae" } }
+      ]
+    }
+  ]
+}

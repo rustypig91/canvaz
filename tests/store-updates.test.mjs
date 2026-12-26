@@ -5,7 +5,8 @@ import vm from "node:vm";
 import ts from "typescript";
 
 const source = ts.createSourceFile("main.ts", readFileSync(new URL("../src/main.ts", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
-const names = ["initializeUpdates", "fetchLatestRelease", "openUpdateDialog", "checkForUpdates", "performUpdateCheck", "isNewerVersion"];
+const names = ["initializeUpdates", "fetchLatestRelease", "openUpdateDialog", "checkForUpdates", "performUpdateCheck", "isNewerVersion",
+    "queueSessionSave", "flushSessionAutosave"];
 const code = ts.transpileModule(source.statements.filter(n => ts.isFunctionDeclaration(n) && names.includes(n.name?.text)).map(n => n.getText(source)).join("\n"), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
 }).outputText;
@@ -26,7 +27,8 @@ function harness(channel, { policyError = false, storeError = false } = {}) {
         currentVersion: "v0.6.4", preferences: { skippedVersion: "v0.6.5" },
         RELEASES_LATEST_API: "https://api.github.com/repos/rustypig91/canvaz/releases/latest",
         RELEASES_PAGE_URL: "https://github.com/rustypig91/canvaz/releases/latest",
-        AbortSignal, autoSaveTimer: null, sessionSaveQueue: Promise.resolve(), sessionFilePath: "/mock/last-session.canvaz",
+        AbortSignal, clearTimeout, autoSaveTimer: null, sessionSaveQueue: Promise.resolve(), failedSessionSave: null,
+        sessionFilePath: "/mock/last-session.canvaz", restoringProject: false,
         document: { getElementById: element, querySelector: () => action },
         invoke: async (command, args) => {
             calls.push([command, args]);
@@ -169,6 +171,7 @@ test("direct downloads retain startup checks, skipped notices, and manual instal
     assert.equal(h.element("dialog-update").open, true);
     assert.equal(h.element("btn-update-download").style.display, "");
     assert.equal(h.element("btn-update-manual").textContent, "Downloads page");
+    h.context.autoSaveTimer = setTimeout(() => assert.fail("Update did not flush the pending session save"), 5000);
     let finishPreferences;
     let startedFlushing;
     const flushing = new Promise(resolve => { startedFlushing = resolve; });
@@ -182,5 +185,39 @@ test("direct downloads retain startup checks, skipped notices, and manual instal
     assert.deepEqual(h.calls.slice(-3).map(([command]) => command), ["download_update", "save_project", "flushPreferences"]);
     finishPreferences();
     await updating;
+    assert.equal(h.calls.at(-1)[0], "install_update");
+});
+
+test("installing an update preserves the queued session from a clean project open", async () => {
+    const h = harness("github");
+    await h.context.initializeUpdates();
+    await h.context.checkForUpdates(true);
+    h.context.buildProject = () => ({ trace_filters: { max_rows: 1000 } });
+    const opened = { channels: [{ dbc_path: "/projects/virtual-can.dbc" }] };
+    h.context.queueSessionSave(h.context.sessionFilePath, opened);
+    h.context.flushPreferences = async () => {};
+    await h.element("btn-update-download").onclick();
+    assert.deepEqual(h.calls.filter(([command]) => command === "save_project").map(([, args]) => args.project), [opened]);
+    assert.equal(h.calls.at(-1)[0], "install_update");
+});
+
+test("the updater retries the same session if autosave failed", async () => {
+    const h = harness("github");
+    const project = { channels: [{ dbc_path: "/projects/virtual-can.dbc" }] };
+    const invoke = h.context.invoke;
+    const writes = [];
+    h.context.invoke = async (command, args) => {
+        if (command === "save_project") {
+            writes.push(args.project);
+            if (writes.length === 1) throw new Error("Temporary write error");
+        }
+        return invoke(command, args);
+    };
+    await h.context.initializeUpdates();
+    await h.context.checkForUpdates(true);
+    h.context.flushPreferences = async () => {};
+    h.context.queueSessionSave(h.context.sessionFilePath, project);
+    await h.element("btn-update-download").onclick();
+    assert.deepEqual(writes, [project, project]);
     assert.equal(h.calls.at(-1)[0], "install_update");
 });

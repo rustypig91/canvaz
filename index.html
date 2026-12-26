@@ -184,6 +184,7 @@
         <!-- Tab bar -->
         <nav id="tab-bar" role="tablist" aria-label="Views">
           <button class="tab-btn active" data-tab="trace" id="view-trace" role="tab" aria-controls="tab-trace" aria-selected="true" tabindex="0">Trace</button>
+          <button class="tab-btn" data-tab="statistics" id="view-statistics" role="tab" aria-controls="tab-statistics" aria-selected="false" tabindex="-1">Statistics</button>
           <button class="tab-btn" data-tab="diagnostics" id="view-diagnostics" role="tab" aria-controls="tab-diagnostics" aria-selected="false" tabindex="-1">Diagnostics</button>
           <button class="tab-btn" data-tab="plot" id="view-plot" role="tab" aria-controls="tab-plot" aria-selected="false" tabindex="-1">Plot</button>
           <button class="tab-btn" data-tab="simulate" id="view-simulate" role="tab" aria-controls="tab-simulate" aria-selected="false" tabindex="-1">Transmit</button>
@@ -281,7 +282,7 @@
               <input id="input-trace-max" type="number" value="1000" min="100" max="10000" step="100" class="small-input" title="Maximum matching frames in All frames" />
             </div>
             <button id="btn-trace-cols" class="btn" title="Show/hide columns" aria-haspopup="dialog">Columns ▾</button>
-            <button id="btn-clear-trace" class="btn" title="Clear Trace rows and counts. Capture continues.">Clear</button>
+            <button id="btn-clear-trace" class="btn" title="Clear Trace rows, counts and timing statistics. Capture continues.">Clear</button>
           </div>
           <div id="trace-filter-summary" class="toolbar" role="group" aria-label="Trace filter settings" hidden>
             <div class="toolbar-group" role="group" aria-label="All Trace filters">
@@ -321,6 +322,82 @@
               <button id="trace-empty-action" class="btn btn-sm" hidden></button>
             </div>
           </div>
+        </div>
+        <div id="tab-statistics" role="tabpanel" aria-labelledby="view-statistics" class="tab-content">
+          <div class="toolbar" role="group" aria-label="Statistics views">
+            <button type="button" class="btn active" id="statistics-show-timing" aria-pressed="true" aria-controls="trace-timing">Message Timing</button>
+            <button type="button" class="btn" id="statistics-show-bus" aria-pressed="false" aria-controls="statistics-bus">Bus Statistics</button>
+            <button type="button" class="btn" id="statistics-show-errors" aria-pressed="false" aria-controls="statistics-errors">Error Statistics</button>
+            <span class="label-muted" id="statistics-scope">Unfiltered · Since Start or Clear in Trace</span>
+          </div>
+          <section id="trace-timing" aria-labelledby="statistics-show-timing">
+            <div class="toolbar">
+              <span id="timing-status" role="status"></span>
+              <div id="timing-pages" class="toolbar-group" hidden>
+                <button id="timing-prev" class="btn btn-sm" type="button">Previous</button>
+                <span id="timing-page"></span>
+                <button id="timing-next" class="btn btn-sm" type="button">Next</button>
+              </div>
+            </div>
+            <div id="timing-scroll">
+              <table aria-label="Cycle times by CAN ID">
+                <thead><tr></tr></thead>
+                <tbody></tbody>
+              </table>
+            </div>
+            <div id="timing-detail" hidden>
+              <div class="toolbar">
+                <strong id="timing-label"></strong>
+                <div class="toolbar-group">
+                  <button class="btn btn-sm" id="timing-min" type="button" title="Show the two frames bounding the shortest interval in All frames">Show shortest gap</button>
+                  <button class="btn btn-sm" id="timing-max" type="button" title="Show the two frames bounding the longest interval in All frames">Show longest gap</button>
+                </div>
+              </div>
+              <div id="timing-histogram" role="group" aria-label="Interval histogram in milliseconds"></div>
+            </div>
+          </section>
+          <section id="statistics-bus" class="channel-statistics" aria-labelledby="statistics-show-bus" hidden>
+            <div class="statistics-scroll">
+              <table aria-label="Bus statistics per CAN channel">
+                <thead>
+                  <tr>
+                    <th scope="col" rowspan="2">Channel</th>
+                    <th scope="col" rowspan="2" title="Estimated share of bus time used by captured data frames, including frame overhead and bit stuffing">Bus load (est.)</th>
+                    <th scope="colgroup" colspan="3" title="Payload bytes per second, including padding and excluding frame overhead">Throughput (B/s)</th>
+                    <th scope="colgroup" colspan="3" title="Data frames per second, excluding errors and reassembled messages">Frame rate (frames/s)</th>
+                  </tr>
+                  <tr>
+                    <th scope="col" title="Received payload bytes per second">RX</th>
+                    <th scope="col" title="Transmitted payload bytes per second">TX</th>
+                    <th scope="col">Total</th>
+                    <th scope="col" title="Received frames per second">RX</th>
+                    <th scope="col" title="Transmitted frames per second">TX</th>
+                    <th scope="col">Total</th>
+                  </tr>
+                </thead>
+                <tbody id="bus-statistics-rows"></tbody>
+              </table>
+            </div>
+            <p id="bus-statistics-status" role="status"></p>
+          </section>
+          <section id="statistics-errors" class="channel-statistics" aria-labelledby="statistics-show-errors" hidden>
+            <div class="statistics-scroll">
+              <table aria-label="Error statistics per CAN channel">
+                <thead>
+                  <tr>
+                    <th scope="col">Channel</th>
+                    <th scope="col" title="Last state reported by the CAN controller">Bus state</th>
+                    <th scope="col" title="Error frames captured since Start, including those cleared from Trace">Error frames</th>
+                    <th scope="col" title="Last reported receive error counter (REC)">RX error counter</th>
+                    <th scope="col" title="Last reported transmit error counter (TEC)">TX error counter</th>
+                    <th scope="col" title="Receive overruns reported by the adapter or driver">Overruns</th>
+                  </tr>
+                </thead>
+                <tbody id="error-statistics-rows"></tbody>
+              </table>
+            </div>
+            <p id="error-statistics-status" role="status"></p>
+          </section>
         </div>
         <div id="tab-diagnostics" role="tabpanel" aria-labelledby="view-diagnostics" class="tab-content">
           <div class="toolbar" role="group" aria-label="Diagnostic views">
