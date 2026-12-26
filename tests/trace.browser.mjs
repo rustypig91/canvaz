@@ -1529,6 +1529,22 @@ try {
     assert.equal(await timingRows.last().locator("td").nth(4).textContent(), "4");
     await page.locator("#btn-pause-view").click();
     await timingRows.last().locator("td").nth(4).getByText("5", { exact: true }).waitFor();
+    // Sorting a multi-page capture must leave the histogram and gap actions
+    // attached to a selected row on the displayed page.
+    await page.evaluate(() => {
+        const single = window.timingRows[1];
+        for (let i = 1; i <= 49; i++) window.timingRows.push({ ...single, can_id: single.can_id + i });
+    });
+    await page.locator("#timing-next").waitFor();
+    assert.equal(await page.locator("#timing-scroll tr.selected button").textContent(), "0x120");
+    await page.locator("#timing-scroll th").getByText("CAN ID", { exact: true }).click();
+    await page.locator("#timing-next").click();
+    await page.locator("#timing-scroll th").getByText("Channel", { exact: true }).click();
+    assert.equal(await page.locator("#timing-scroll tr.selected button").textContent(), "0x120");
+    await page.locator("#timing-scroll th").getByText("Frames", { exact: true }).click();
+    await page.evaluate(() => { window.timingRows.length = 2; });
+    await page.locator("#timing-next").waitFor({ state: "hidden" });
+    await timingRows.last().click();
     await page.locator("#timing-max").click();
     await page.locator("#trace-uds-status").getByText(/2 retained/).waitFor();
     assert.equal(await page.locator("#btn-trace-all").getAttribute("aria-pressed"), "true");

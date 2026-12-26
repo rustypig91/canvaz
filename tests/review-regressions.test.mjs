@@ -183,6 +183,25 @@ test("canceling Open Project preserves unsaved work and project identity", async
     assert.equal(ctx.projectDirty, true);
 });
 
+test("a delayed bus sample cannot restore readings from a disabled or reopened channel", async () => {
+    let poll;
+    const pending = deferred();
+    const channels = new Map([1, 2, 3].map(h => [h, { open: true, openAttempt: h }]));
+    let displayed;
+    const ctx = harness(["startBusStatsPoll"], {
+        appRunning: true, busStatsTimer: null, channels, stopBusStatsPoll() {},
+        statistics: { setRunning() {} }, setInterval(callback) { poll = callback; return 1; },
+        invoke: () => pending.promise, renderBusStats(sample) { displayed = sample; },
+    });
+    ctx.startBusStatsPoll();
+    const loading = poll();
+    channels.get(1).open = false;
+    channels.get(2).openAttempt = 4;
+    pending.resolve([1, 2, 3].map(channel_handle => ({ channel_handle })));
+    await loading;
+    assert.deepEqual(displayed, [{ channel_handle: 3 }]);
+});
+
 test("opening the virtual project keeps the resolved session clean before the first edit", async () => {
     const example = JSON.parse(readFileSync(new URL("../examples/debug/virtual-can.canvaz", import.meta.url), "utf8"));
     for (const channel of example.channels) channel.dbc_path = "/projects/" + channel.dbc_path;

@@ -1,7 +1,7 @@
 //! Capture-wide interval statistics, independent of Trace retention and bus-rate polling.
 use super::{ManagerShared, TraceFrameKey};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 const GROUP_LIMIT: usize = 4096;
 const BINS: usize = 16;
@@ -115,6 +115,10 @@ impl StreamClock {
 #[derive(Default)]
 pub(super) struct Timing {
     groups: HashMap<TraceFrameKey, Series>,
+    // Trace also shows cycles for error rows, reassembly and IDs beyond the
+    // statistics limit. Only these rows need a separate previous timestamp.
+    trace_only: HashMap<TraceFrameKey, (u64, u64)>,
+    trace_order: VecDeque<(TraceFrameKey, u64)>,
     rx: StreamClock,
     tx: StreamClock,
     limited: bool,
@@ -125,32 +129,56 @@ impl Timing {
     pub(super) fn disconnect(&mut self) {
         self.rx = StreamClock::default();
         self.tx = StreamClock::default();
+        self.trace_only.clear();
+        self.trace_order.clear();
     }
 
-    pub(super) fn record(&mut self, key: TraceFrameKey, sequence: u64, time_us: u64, device_epoch: Option<u32>, expected_ms: Option<u32>) {
-        if sequence <= self.cleared_through || key.reassembled.is_some() {
-            return;
+    /// Return the same interval for Trace that feeds Message Timing.
+    pub(super) fn record(
+        &mut self,
+        key: TraceFrameKey,
+        sequence: u64,
+        time_us: u64,
+        device_epoch: Option<u32>,
+        expected_ms: Option<u32>,
+    ) -> Option<u64> {
+        if sequence <= self.cleared_through {
+            return None;
         }
+        let mut clock_start = 0;
         if key.direction == "err" {
             // A device-stamped bus error is part of the ordered RX stream.
             // A host-stamped error has no information about the device clock.
             if device_epoch.is_some() {
-                self.rx.observe(sequence, time_us, device_epoch, true);
+                clock_start = self.rx.observe(sequence, time_us, device_epoch, true);
             }
-            return;
-        }
-        // TX is published in submission order. A confirmation can predate
-        // intervening RX frames or even an earlier write with another ID.
-        let rx = key.direction == "rx";
-        let clock = if rx { &mut self.rx } else { &mut self.tx };
-        let clock_start = clock.observe(sequence, time_us, device_epoch, rx);
-        if self.groups.len() >= GROUP_LIMIT && !self.groups.contains_key(&key) {
+        } else if key.reassembled.is_none() {
+            // TX is published in submission order. A confirmation can predate
+            // intervening RX frames or even an earlier write with another ID.
+            let rx = key.direction == "rx";
+            let clock = if rx { &mut self.rx } else { &mut self.tx };
+            clock_start = clock.observe(sequence, time_us, device_epoch, rx);
+            if self.groups.len() < GROUP_LIMIT || self.groups.contains_key(&key) {
+                let series = self.groups.entry(key).or_default();
+                series.expected_ms = expected_ms;
+                series.observe(sequence, time_us, clock_start);
+                return series.last_us;
+            }
             self.limited = true;
-            return;
         }
-        let series = self.groups.entry(key).or_default();
-        series.expected_ms = expected_ms;
-        series.observe(sequence, time_us, clock_start);
+        // Bound the extra Trace references even on a stream of unique extended
+        // IDs. Expiring an older occurrence must preserve a more recent one.
+        let previous = self.trace_only.insert(key, (sequence, time_us));
+        if self.trace_order.len() == GROUP_LIMIT {
+            let (old, seq) = self.trace_order.pop_front().unwrap();
+            if self.trace_only.get(&old).is_some_and(|&(last, _)| last == seq) {
+                self.trace_only.remove(&old);
+            }
+        }
+        self.trace_order.push_back((key, sequence));
+        let (from, then) = previous?;
+        if from < clock_start { return None; }
+        time_us.checked_sub(then)
     }
 }
 
@@ -347,6 +375,25 @@ mod tests {
     }
 
     #[test]
+    fn trace_cycles_and_timing_skip_the_same_clock_discontinuities() {
+        let mut state = setup();
+        for (id, us, epoch) in [
+            (1, 1000, Some(0)), (2, 2000, Some(0)), (2, 900, Some(0)),
+            (1, 1100, Some(0)), (1, 1300, Some(0)), (1, 1500, Some(1)),
+            (1, 1800, None), (1, 1900, None),
+        ] {
+            let mut f = frame(&state, us);
+            f.raw.can_id = id;
+            f.raw.metadata.device_epoch = epoch;
+            state.capture(f);
+        }
+        let cycles = state.channels[&1].frames.iter().map(|f| f.cycle_time_ms).collect::<Vec<_>>();
+        assert_eq!(cycles, [None, None, None, None, Some(0.2), None, None, Some(0.1)]);
+        let row = state.timing_snapshot().rows.into_iter().find(|r| r.key.can_id == 1).unwrap();
+        assert_eq!((row.series.intervals, row.series.mean_us), (2, 150.0));
+    }
+
+    #[test]
     fn timestamped_bus_errors_can_reveal_a_receive_clock_rollback() {
         let mut state = setup();
         // Socketcand can report errors with a server timestamp or without one.
@@ -433,12 +480,18 @@ mod tests {
     #[test]
     fn group_limit_keeps_existing_ids_and_reports_omissions_until_clear() {
         let mut state = setup();
-        for id in 0..=GROUP_LIMIT {
+        for id in 0..=GROUP_LIMIT * 2 {
             let mut f = frame(&state, id as u64);
             f.raw.is_extended = true;
             f.raw.can_id = id as u32;
             state.capture(f);
         }
+        let mut overflow = frame(&state, (GROUP_LIMIT * 2) as u64 + 500);
+        overflow.raw.is_extended = true;
+        overflow.raw.can_id = (GROUP_LIMIT * 2) as u32;
+        state.capture(overflow);
+        assert_eq!(state.pending_events.last().unwrap().cycle_time_ms, Some(0.5));
+        assert!(state.channels[&1].timing.trace_only.len() <= GROUP_LIMIT);
         let mut existing = frame(&state, 10_000);
         existing.raw.is_extended = true;
         state.capture(existing);

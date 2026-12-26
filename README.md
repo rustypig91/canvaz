@@ -234,8 +234,9 @@ its totals and starts a new interval series without counting downtime.
 The first 4,096 distinct groups per channel are tracked. A warning appears
 if additional groups are omitted.
 
-Intervals use the same microsecond clock as the Trace Cycle column. Backward
-timestamps and clock-source changes start a new series. Equal timestamps
+Message Timing and the Trace Cycle column use the same microsecond intervals.
+The first frame after Clear, a reconnect, a receive clock rollback or a change
+of clock source starts a new series and has no cycle time. Equal timestamps
 count as a zero interval. **Jitter** is the population standard deviation of
 intervals. **Hz** is 1,000 divided by the mean interval in milliseconds.
 A dash means there is no measurement yet or the mean is zero for frequency.
@@ -247,6 +248,11 @@ Each range includes its lower bound and excludes its upper bound. Choose
 **Show longest gap** or **Show shortest gap** to open the two source frames
 in **All frames**, even if filters hide them. The source panel reports how
 many have expired from retained history.
+
+Trace also shows cycles for error frames, reassembled messages and groups
+beyond the statistics limit. It keeps the last 4,096 of these additional
+frames per channel as timing references. A dash appears if the preceding
+frame is no longer in that set.
 
 ### Trace timestamps
 

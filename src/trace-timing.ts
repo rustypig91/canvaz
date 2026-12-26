@@ -89,7 +89,7 @@ export function setupTraceTiming(channelName: (channel: number) => string, fmtId
         histogram.replaceChildren(...bins);
     }
 
-    function render() {
+    function render(sorting = false) {
         const { rows, limited } = snapshot;
         const value = columns[sort].value;
         rows.sort((a, b) => {
@@ -98,7 +98,13 @@ export function setupTraceTiming(channelName: (channel: number) => string, fmtId
             if (left == null || right == null) return left == null ? 1 : -1;
             return order * (typeof left === "number" ? left - Number(right) : left.localeCompare(String(right)));
         });
-        page = Math.min(page, Math.max(0, Math.ceil(rows.length / pageSize) - 1));
+        const selectedKey = selected && key(selected);
+        const index = selectedKey ? rows.findIndex(r => key(r) === selectedKey) : -1;
+        // A live update can move the selected group across a page boundary.
+        // Keep inspecting that group until the user chooses another page or sort.
+        if (sorting) page = 0;
+        else if (index >= 0) page = Math.floor(index / pageSize);
+        else page = Math.min(page, Math.max(0, Math.ceil(rows.length / pageSize) - 1));
         const first = page * pageSize;
         const slice = rows.slice(first, first + pageSize);
         find("pages").hidden = rows.length <= pageSize;
@@ -125,8 +131,7 @@ export function setupTraceTiming(channelName: (channel: number) => string, fmtId
             });
             tr.onclick = () => select(row);
         });
-        const selectedKey = selected && key(selected);
-        select(rows.find(r => key(r) === selectedKey) ?? slice[0]);
+        select(slice[index - first] ?? slice[0]);
     }
 
     columns.forEach((column, i) => {
@@ -140,9 +145,8 @@ export function setupTraceTiming(channelName: (channel: number) => string, fmtId
             order = sort === i ? -order : 1;
             sort = i;
             th.setAttribute("aria-sort", order === 1 ? "ascending" : "descending");
-            page = 0;
             find("scroll").scrollTop = 0;
-            render();
+            render(true);
         };
         if (i === sort) th.setAttribute("aria-sort", "ascending");
         th.append(button);

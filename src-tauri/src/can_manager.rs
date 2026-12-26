@@ -381,7 +381,6 @@ struct TraceFrameKey {
 struct ChannelData {
     frames: VecDeque<StoredFrame>,
     startup_frames: Option<VecDeque<StoredFrame>>,
-    last_frame_timestamps: HashMap<TraceFrameKey, u64>,
     timing: timing::Timing,
     stopped_timing: Option<timing::Timing>,
     dbc: Option<Arc<ParsedDbc>>,
@@ -450,7 +449,6 @@ impl ChannelData {
             self.stats.bus_status = None;
         } else {
             self.timing = timing::Timing::default();
-            self.last_frame_timestamps.clear();
             self.stats = ChannelStats::default();
         }
     }
@@ -479,7 +477,6 @@ impl ChannelData {
         Self {
             frames: VecDeque::new(),
             startup_frames: None,
-            last_frame_timestamps: HashMap::new(),
             timing: timing::Timing::default(),
             stopped_timing: None,
             dbc: None,
@@ -501,15 +498,6 @@ impl ChannelData {
     /// hardware name.
     fn display_name(&self) -> &str {
         self.display_name.as_deref().unwrap_or(if self.info.backend == "none" { "Unassigned" } else { &self.info.name })
-    }
-
-    // Measure against the preceding captured frame even if it is later evicted
-    // or the webview receives the history and live batches in a different order.
-    fn track_cycle_time(&mut self, key: TraceFrameKey, timestamp_us: u64) -> Option<f64> {
-        self.last_frame_timestamps.insert(key, timestamp_us)
-            // A reanchored device or adjusted server clock starts a new interval.
-            .and_then(|previous| timestamp_us.checked_sub(previous))
-            .map(|elapsed| elapsed as f64 / 1000.0)
     }
 
     /// Apply the rolling window to startup traffic independently of the visible capture.
@@ -1889,15 +1877,6 @@ fn ingest_frame(lock: &mut ManagerShared, frame: PendingCapture) {
         reassembled,
     };
     let time_us = raw.metadata.sample_time_us(ts);
-    // Only the original fragments contribute to wire traffic and load.
-    let cycle_time_ms = lock.channels.get_mut(&handle).and_then(|ch| {
-        if is_error {
-            ch.stats.error_frames += 1;
-        } else if reassembled.is_none() {
-            ch.stats.traffic.record(&raw, direction);
-        }
-        ch.track_cycle_time(key, time_us)
-    });
 
     let j1939_info = (protocol == Protocol::J1939 && raw.metadata.format == FrameFormat::Classical && raw.is_extended && !is_error).then(|| j1939::decode_id(raw.can_id));
 
@@ -1913,6 +1892,17 @@ fn ingest_frame(lock: &mut ManagerShared, frame: PendingCapture) {
     };
     let message_name = decoded_msg.as_ref().map(|m| m.name.clone());
     let dbc_revision = dbc.filter(|_| dbc_msg_id.is_some()).map(|dbc| dbc.revision);
+    let cycle_time_ms = lock.channels.get_mut(&handle).and_then(|ch| {
+        // Only the original fragments contribute to wire traffic and load.
+        if is_error {
+            ch.stats.error_frames += 1;
+        } else if reassembled.is_none() {
+            ch.stats.traffic.record(&raw, direction);
+        }
+        let expected = dbc_msg_id.and_then(|id| dbc?.messages.get(&id)?.cycle_time_ms);
+        ch.timing.record(key, sequence, time_us, raw.metadata.device_epoch, expected)
+            .map(|us| us as f64 / 1000.0)
+    });
 
     // Interleaved [value, raw] pairs covering *every* signal of the DBC message
     // (decode preserves order), so the frontend's position-based name lookup
@@ -1984,8 +1974,6 @@ fn ingest_frame(lock: &mut ManagerShared, frame: PendingCapture) {
         lock.recorder.record(&name, &stored);
     }
     if let Some(ch) = lock.channels.get_mut(&handle) {
-        let expected = dbc_msg_id.and_then(|id| dbc?.messages.get(&id)?.cycle_time_ms);
-        ch.timing.record(key, sequence, time_us, raw.metadata.device_epoch, expected);
         ch.push(stored, Duration::from_millis(window_ms));
     }
     lock.pending_events.push(event);
@@ -2171,22 +2159,27 @@ mod tests {
         let transmitted = TraceFrameKey { direction: "tx", ..fd };
         let reassembled = TraceFrameKey { reassembled: Some(Transport::J1939), ..classic };
 
-        assert_eq!(channel.track_cycle_time(fd, 10_000), None);
-        assert_eq!(channel.track_cycle_time(classic, 11_000), None);
-        assert_eq!(channel.track_cycle_time(extended, 12_000), None);
-        assert_eq!(channel.track_cycle_time(transmitted, 13_000), None);
-        assert_eq!(channel.track_cycle_time(reassembled, 14_000), None);
-        assert_eq!(channel.track_cycle_time(fd, 20_000), Some(10.0));
-        assert_eq!(channel.track_cycle_time(fd, 26_000), Some(6.0));
-        assert_eq!(channel.track_cycle_time(classic, 30_000), Some(19.0));
+        let mut sequence = 0;
+        let mut cycle = |ch: &mut ChannelData, key, time_us| {
+            sequence += 1;
+            ch.timing.record(key, sequence, time_us, None, None)
+        };
+        assert_eq!(cycle(&mut channel, fd, 10_000), None);
+        assert_eq!(cycle(&mut channel, classic, 11_000), None);
+        assert_eq!(cycle(&mut channel, extended, 12_000), None);
+        assert_eq!(cycle(&mut channel, transmitted, 13_000), None);
+        assert_eq!(cycle(&mut channel, reassembled, 14_000), None);
+        assert_eq!(cycle(&mut channel, fd, 20_000), Some(10_000));
+        assert_eq!(cycle(&mut channel, fd, 26_000), Some(6_000));
+        assert_eq!(cycle(&mut channel, classic, 30_000), Some(19_000));
 
         channel.prepare_capture(true);
-        assert_eq!(channel.track_cycle_time(fd, 40_000), Some(14.0));
-        assert_eq!(channel.track_cycle_time(fd, 40_000), Some(0.0));
-        assert_eq!(channel.track_cycle_time(fd, 35_000), None);
-        assert_eq!(channel.track_cycle_time(fd, 42_000), Some(7.0));
+        assert_eq!(cycle(&mut channel, fd, 40_000), None, "exclude disconnected time");
+        assert_eq!(cycle(&mut channel, fd, 40_000), Some(0));
+        assert_eq!(cycle(&mut channel, fd, 35_000), None);
+        assert_eq!(cycle(&mut channel, fd, 42_000), Some(7_000));
         channel.prepare_capture(false);
-        assert_eq!(channel.track_cycle_time(fd, 55_000), None);
+        assert_eq!(cycle(&mut channel, fd, 55_000), None);
     }
 
     #[test]

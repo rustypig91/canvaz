@@ -9545,8 +9545,18 @@ function startBusStatsPoll() {
         if (!appRunning || loading) return;
         loading = true;
         try {
+            // The handle survives a reconnect. Only publish readings from
+            // channels that stayed open throughout this poll.
+            const attempts = new Map<number, number | undefined>();
+            for (const [handle, channel] of channels) {
+                if (channel.open) attempts.set(handle, channel.openAttempt);
+            }
             const sample = await invoke<BusStats[]>("get_bus_stats");
-            if (busStatsTimer === timer) renderBusStats(sample);
+            if (busStatsTimer !== timer) return;
+            renderBusStats(sample.filter(({ channel_handle }) => {
+                const channel = channels.get(channel_handle);
+                return channel?.open && attempts.has(channel_handle) && attempts.get(channel_handle) === channel.openAttempt;
+            }));
         } catch (e) {
             log("debug", `get_bus_stats failed: ${e}`);
         } finally {
