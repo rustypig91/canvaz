@@ -48,7 +48,7 @@ try {
                         })) };
                     case "open_channel": network.live = true; break;
                     case "stop_capture_protocols": network.live = false; break;
-                    case "finish_capture_start": return Date.now() - 1000;
+                    case "finish_capture_start": return { started_ms: Date.now() - 1000, capture_id: 1 };
                     case "get_logs": case "get_signal_history": case "get_frames": case "get_bus_stats": return [];
                     case "uds_snapshot": return { targets: [], history: [], reads: [], history_pairings: [], settled_read_ids: [] };
                     case "j1939_snapshot": return channels.map((channel, index) => ({

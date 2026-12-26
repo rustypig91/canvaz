@@ -507,6 +507,7 @@ const startupSignalFrames = new Map<string, { min: CanFrameEvent; max: CanFrameE
 let startupFirstFrameSequence: number | null = null;
 let startupPreviousChannels: Map<number, Channel> | null = null;
 let firstCaptureFrameSequence = 0;
+let traceCaptureId = 0;
 let stoppingCapture: Promise<void> | null = null;
 let nextChannelOpenAttempt = 0;
 let appStartTime = Date.now();
@@ -5458,10 +5459,14 @@ async function finishStartingCapture(reportMissing: boolean) {
     }
 
     // Hardware can receive frames before its first event batch reaches the webview.
-    appStartTime = await invoke<number>("finish_capture_start").catch(error => {
+    try {
+        const capture = await invoke<{ started_ms: number; capture_id: number }>("finish_capture_start");
+        appStartTime = capture.started_ms;
+        traceCaptureId = capture.capture_id;
+    } catch (error) {
         log("debug", `Could not finalize capture startup: ${error}`);
-        return requestedStartMs;
-    });
+        appStartTime = requestedStartMs;
+    }
     clearTraceSourceFrames();
     firstCaptureFrameSequence = startupFirstFrameSequence ?? firstCaptureFrameSequence;
     startupFirstFrameSequence = null;
@@ -7820,17 +7825,16 @@ let clearedTraceSequence = 0;
 let pendingTraceClear: TraceEntry[] | null = null;
 
 async function clearCapturedTrace() {
+    if (pendingTraceClear !== null) return;
     clearedTraceSequence = Math.max(clearedTraceSequence, lastTraceSequence);
     clearTraceSourceFrames();
     clearTrace();
     const entries: TraceEntry[] = [];
     pendingTraceClear = entries;
     try {
-        const lastCapturedSequence = await invoke<number>("clear_trace_timing");
+        const lastCapturedSequence = await invoke<number>("clear_trace_timing", { captureId: traceCaptureId });
         if (pendingTraceClear !== entries) return;
-        const lastVisibleSequence = startupFirstFrameSequence === null
-            ? lastCapturedSequence : Math.min(lastCapturedSequence, startupFirstFrameSequence - 1);
-        clearedTraceSequence = Math.max(clearedTraceSequence, lastVisibleSequence);
+        clearedTraceSequence = Math.max(clearedTraceSequence, lastCapturedSequence);
     } catch (error) {
         log("debug", `Could not read the Trace clear boundary: ${error}`);
     } finally {

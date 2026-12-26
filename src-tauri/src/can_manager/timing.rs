@@ -219,9 +219,14 @@ impl ManagerShared {
         TimingSnapshot { rows, limited }
     }
 
-    pub(crate) fn clear_timing(&mut self) -> u64 {
+    pub(crate) fn clear_timing(&mut self, capture_id: u64) -> u64 {
+        if capture_id != self.capture_id {
+            // A restart committed after the user cleared the stopped Trace.
+            return 0;
+        }
         // Include pending confirmations in the same boundary used by Trace Clear.
-        let cleared_through = self.last_frame_sequence();
+        let cleared_through = self.startup_first_frame_sequence
+            .map_or_else(|| self.last_frame_sequence(), |first| first - 1);
         for data in self.channels.values_mut() {
             *data.stopped_timing.as_mut().unwrap_or(&mut data.timing) = Timing {
                 cleared_through,
@@ -436,7 +441,7 @@ mod tests {
         let row = state.timing_snapshot().rows.pop().unwrap();
         assert_eq!((row.series.frames, row.series.intervals, row.series.max.unwrap().us), (9, 4, 125));
 
-        assert_eq!(state.clear_timing(), 9);
+        assert_eq!(state.clear_timing(0), 9);
         assert!(state.timing_snapshot().rows.is_empty());
         state.capture(frame(&state, 11_000));
         state.channels.get_mut(&1).unwrap().begin_capture();
@@ -462,7 +467,7 @@ mod tests {
         pending.confirmation = Some(ticket);
         state.capture(pending);
         state.capture(frame(&state, 1500));
-        assert_eq!(state.clear_timing(), 2);
+        assert_eq!(state.clear_timing(0), 2);
         confirm(1050);
         state.publish_captures(Instant::now(), false);
         assert_eq!(state.channels[&1].frames.len(), 2);
@@ -475,6 +480,33 @@ mod tests {
         assert_eq!(row["frames"], 1);
         assert_eq!(row["intervals"], 0);
         assert!(row["last_us"].is_null());
+    }
+
+    #[test]
+    fn clearing_the_stopped_capture_cannot_erase_the_new_capture_timing() {
+        let mut state = setup();
+        state.capture(frame(&state, 1000));
+        assert_eq!(state.begin_capture(), 2);
+        state.capture(frame(&state, 3000));
+        state.register_channel_info(3, ChannelInfo { name: "can3".into(), backend: "test".into(), capabilities: None });
+        let mut discovered = frame(&state, 3200);
+        discovered.handle = 3;
+        state.capture(discovered);
+        assert_eq!(state.timing_snapshot().rows.len(), 1);
+        assert_eq!(state.clear_timing(0), 1);
+        assert!(state.timing_snapshot().rows.is_empty());
+        state.capture(frame(&state, 4000));
+        state.finish_capture();
+
+        assert_eq!(state.clear_timing(0), 0);
+
+        let snapshot = state.timing_snapshot();
+        assert_eq!(snapshot.rows.len(), 2);
+        let series = &snapshot.rows.iter().find(|row| row.channel == 1).unwrap().series;
+        assert_eq!((series.frames, series.intervals), (2, 1));
+        assert_eq!(series.max.unwrap().sequences, [2, 4]);
+        assert_eq!(state.clear_timing(1), 4);
+        assert!(state.timing_snapshot().rows.is_empty());
     }
 
     #[test]
@@ -499,7 +531,7 @@ mod tests {
         assert!(snapshot.limited);
         assert_eq!(snapshot.rows.len(), GROUP_LIMIT);
         assert!(snapshot.rows.iter().any(|r| r.key.can_id == 0x123 && r.series.frames == 2));
-        state.clear_timing();
+        state.clear_timing(0);
         assert!(!state.timing_snapshot().limited);
     }
 

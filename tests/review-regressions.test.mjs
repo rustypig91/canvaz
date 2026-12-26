@@ -31,7 +31,7 @@ function harness(names, globals = {}) {
         channelDialogGeneration: 0, traceColHidden: new Set(), traceCounts: new Map(), traceRowEls: new Map(), preferences: {},
         traceReducedMotion: { matches: false },
         nextChannelOpenAttempt: 0, traceAppendRenderPending: false, tracePendingAppend: [], traceSeenNoMsg: false,
-        lastTraceSequence: 0, clearedTraceSequence: 0, pendingTraceClear: null, viewPaused: false, signalLastSequences: new Map(),
+        lastTraceSequence: 0, clearedTraceSequence: 0, pendingTraceClear: null, traceCaptureId: 0, viewPaused: false, signalLastSequences: new Map(),
         appStartTime: 0, stoppedPlotWindowEnd: 0, plotPanes: [], tracePlots: new Map(), tracePlotPause: null,
         traceMode: "overwrite", tipTarget: null, traceEntryVisible: () => true, queueAppendTraceRender() {},
         traceLocalBuffer: [], traceHistorySearchGeneration: null, traceHistoryFilter: () => null, refreshAppendTrace() {},
@@ -1481,7 +1481,7 @@ for (const traceMode of ["append", "overwrite"]) test(`Trace keeps startup CAN F
         simEntries: new Map(), plotPanes: [], document: { getElementById: () => ({ value: "", classList: { add() {} }, appendChild() {} }) },
         invoke: async command => {
             assert.equal(command, "finish_capture_start");
-            return 80;
+            return { started_ms: 80, capture_id: 1 };
         },
         openConfiguredChannels: () => { ctx.startupFirstFrameSequence = 1; return opened.promise; },
         restoreProjectEntries: () => { restoring.resolve(); return restore.promise; },
@@ -1559,7 +1559,7 @@ for (const delayed of [false, true]) test(delayed
         reconcileSimMessages() {}, renderDbcTree() {}, updatePauseViewBtn() {}, updateSimTxStatus() {},
         setPaneCursors() {}, clearPaneZoom() {}, startScrollLoop() {}, startBusStatsPoll() {}, markPaneDirty() {}, syncDatasets() {},
         invoke: async (command, args) => {
-            if (command === "finish_capture_start") return 102;
+            if (command === "finish_capture_start") return { started_ms: 102, capture_id: 1 };
             assert.equal(command, "get_signal_history");
             assert.equal(args.dbcRevision, 1);
             return [1, 2, 3, 4].map(sequence => ({ sequence, timestamp_ms: 100 + sequence, value: sequence }));
@@ -1707,10 +1707,11 @@ test("a local channel opening during restart keeps the stopped Trace's DBC and p
 
 test("clearing the stopped Trace during restart preserves incoming startup frames", async () => {
     const ctx = harness(["clearCapturedTrace"], {
-        startupFirstFrameSequence: 5, lastTraceSequence: 4,
-        invoke: async command => {
+        traceCaptureId: 3, startupFirstFrameSequence: 5, lastTraceSequence: 3,
+        invoke: async (command, args) => {
             assert.equal(command, "clear_trace_timing");
-            return 8;
+            assert.equal(args.captureId, 3);
+            return 4;
         },
         clearTrace() {}, applyTraceEntries() {},
     });
@@ -2017,7 +2018,7 @@ test("the only local channel can disconnect before its open response without abo
                 return opened.promise;
             }
             assert.equal(command, "finish_capture_start");
-            return 100;
+            return { started_ms: 100, capture_id: 1 };
         },
     });
     const frame = sequence => ({
@@ -2068,6 +2069,7 @@ test("clearing trace invalidates an in-flight fetch from the previous project", 
 test("the Trace Clear button discards in-flight frames up to the backend boundary", async () => {
     const handlers = new Map();
     const boundary = deferred();
+    let clearRequests = 0;
     const frame = sequence => ({
         sequence, channel_handle: 1, can_id: sequence, is_extended: false, format: "fd",
         direction: "rx", timestamp_ms: sequence * 10, cycle_time_ms: null, dlc: 0, data: [], signals: [],
@@ -2081,7 +2083,11 @@ test("the Trace Clear button discards in-flight frames up to the backend boundar
         document: { getElementById: id => ({ addEventListener: (event, fn) => handlers.set(`${id}:${event}`, fn) }) },
         rebuildTraceColumns() {}, updateTraceEmptyState() {}, updateTraceModeControls() {},
         destroyAllTracePlots() {}, trimTraceRows() {}, dbcMessageFor: () => null, interleaveFrameSignals: () => [],
-        invoke: async command => command === "clear_trace_timing" ? boundary.promise : [frame(1), frame(2), frame(3)],
+        invoke: async command => {
+            if (command !== "clear_trace_timing") return [frame(1), frame(2), frame(3)];
+            clearRequests++;
+            return boundary.promise;
+        },
         renderAppendTrace() { ctx.traceAppendRenderPending = false; },
     });
     ctx.setupTrace();
@@ -2089,6 +2095,8 @@ test("the Trace Clear button discards in-flight frames up to the backend boundar
     assert.equal(await ctx.loadTraceFrames(), true);
     const clear = handlers.get("btn-clear-trace:click");
     const clearing = clear();
+    await clear();
+    assert.equal(clearRequests, 1);
     assert.equal(await ctx.loadTraceFrames(), false);
     // Both frames arrive while Clear waits for IPC, but only 5 was captured
     // after the backend processed Clear. Frame 4 had never reached the UI.

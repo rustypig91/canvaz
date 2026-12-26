@@ -307,7 +307,7 @@ impl Project {
         let Ok(mut current) = serde_json::from_str::<Self>(&current_json) else { return true };
         // Match load() even for v3 files containing the old ISO-TP draft.
         current.migrate();
-        current.resolve_dbc_paths(path);
+        if current.resolve_dbc_paths(path).is_err() { return true; }
         serde_json::to_string_pretty(&current).map_or(true, |current| current != json)
     }
 
@@ -332,18 +332,20 @@ impl Project {
         let json = std::fs::read_to_string(path).map_err(|e| format!("Read error: {e}"))?;
         let mut project: Self = serde_json::from_str(&json).map_err(|e| format!("Parse error: {e}"))?;
         project.migrate();
-        project.resolve_dbc_paths(path);
+        project.resolve_dbc_paths(path).map_err(|e| format!("Project path error: {e}"))?;
         Ok(project)
     }
 
     // Resolve beside the opened project before autosave moves it to the app data directory.
-    fn resolve_dbc_paths(&mut self, path: &str) {
-        let Some(dir) = std::path::Path::new(path).parent() else { return };
+    fn resolve_dbc_paths(&mut self, path: &str) -> std::io::Result<()> {
+        let path = std::path::absolute(path)?;
+        let Some(dir) = path.parent() else { return Ok(()) };
         for dbc in self.channels.iter_mut().filter_map(|ch| ch.dbc_path.as_mut()) {
             if !dbc.is_empty() && std::path::Path::new(dbc).is_relative() {
                 *dbc = dir.join(&*dbc).to_string_lossy().into_owned();
             }
         }
+        Ok(())
     }
 
     fn migrate(&mut self) {
@@ -414,6 +416,25 @@ fn project_endpoint(endpoint: Option<Endpoint>) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relative_project_path_keeps_the_dbc_location_when_saved_to_the_session() {
+        let project_dir = tempfile::tempdir_in(".").unwrap();
+        let project_path = project_dir.path().join("project.canvaz");
+        std::fs::write(&project_path, r#"{"version":3,"channels":[{"name":"can0","dbc_path":"example.dbc"}],"plot_panes":[]}"#).unwrap();
+        let project_path = project_path.strip_prefix(std::env::current_dir().unwrap()).unwrap_or(&project_path);
+        assert!(project_path.is_relative());
+
+        let project = Project::load(project_path.to_str().unwrap()).unwrap();
+        let session_dir = tempfile::tempdir().unwrap();
+        let session = session_dir.path().join("last-session.canvaz");
+        project.save(session.to_str().unwrap()).unwrap();
+        let restored = Project::load(session.to_str().unwrap()).unwrap();
+
+        let dbc = std::path::Path::new(restored.channels[0].dbc_path.as_deref().unwrap());
+        assert_eq!(dbc, std::path::absolute(project_path.parent().unwrap()).unwrap().join("example.dbc"));
+        assert!(!restored.has_changes(project_path.to_str().unwrap()));
+    }
 
     #[test]
     fn migrates_the_old_iso_tp_draft_without_requiring_a_uds_target_after_load() {

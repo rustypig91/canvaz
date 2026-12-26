@@ -33,6 +33,7 @@ try {
             288: { id: 288, key: 288, name: "Status", transmitter: "ECU", dlc: 8, signals: [signal] },
         } };
         let sequence = 0;
+        let captureId = 0;
         let history = [];
         window.expireThrough = end => { history = history.filter(frame => frame.sequence > end); };
         window.transmissions = [];
@@ -138,9 +139,10 @@ try {
                     case "create_channel": return { handle: 1, backend: "socketcan", available: true };
                     case "reload_backends": return { remapped: [{ old_handle: 1, new_handle: 1, backend: "socketcan", available: true }],
                         first_frame_sequence: args.startCapture ? sequence + 1 : null };
-                    case "finish_capture_start": return start;
+                    case "finish_capture_start": return { started_ms: start, capture_id: ++captureId };
                     case "parse_dbc": case "open_channel": return dbc;
                     case "clear_trace_timing":
+                        if (args.captureId !== captureId) return 0;
                         window.timingRows = [];
                         return sequence;
                     case "trace_timing":

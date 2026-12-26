@@ -567,6 +567,8 @@ pub(crate) struct ManagerShared {
     capture_wake: Option<std::sync::mpsc::SyncSender<()>>,
     pending_events: Vec<CanFrameEvent>,
     next_frame_sequence: u64,
+    capture_id: u64,
+    startup_first_frame_sequence: Option<u64>,
     recorder: recording::Recorder,
     pub(crate) uds: crate::uds::Uds,
     pub(crate) isotp: crate::isotp::Sender,
@@ -587,6 +589,8 @@ impl ManagerShared {
             capture_wake: None,
             pending_events: Vec::new(),
             next_frame_sequence: 1,
+            capture_id: 0,
+            startup_first_frame_sequence: None,
             recorder: recording::Recorder::default(),
             uds: crate::uds::Uds::default(),
             isotp: crate::isotp::Sender::default(),
@@ -601,7 +605,11 @@ impl ManagerShared {
 
     fn register_channel_info(&mut self, handle: u32, info: ChannelInfo) {
         let Some(channel) = self.channels.get_mut(&handle) else {
-            self.channels.insert(handle, ChannelData::new(info));
+            let mut channel = ChannelData::new(info);
+            if self.startup_first_frame_sequence.is_some() {
+                channel.begin_capture();
+            }
+            self.channels.insert(handle, channel);
             return;
         };
         let changed = channel.info.backend != info.backend || channel.info.name != info.name;
@@ -617,6 +625,28 @@ impl ManagerShared {
 
     pub(crate) fn last_frame_sequence(&self) -> u64 {
         self.next_frame_sequence - 1
+    }
+
+    fn begin_capture(&mut self) -> u64 {
+        self.isotp.start_capture();
+        self.uds.start_capture();
+        self.j1939_suspended = false;
+        // Keep startup traffic separate until the capture commits.
+        for channel in self.channels.values_mut() {
+            channel.begin_capture();
+        }
+        self.startup_first_frame_sequence = Some(self.next_frame_sequence);
+        self.next_frame_sequence
+    }
+
+    fn finish_capture(&mut self) {
+        let now = Instant::now();
+        let window = Duration::from_millis(self.window_ms);
+        for channel in self.channels.values_mut() {
+            channel.finish_capture(now, window);
+        }
+        self.startup_first_frame_sequence = None;
+        self.capture_id += 1;
     }
 
     pub(crate) fn set_editor_dbc(&mut self, handle: u32, dbc: Option<Arc<ParsedDbc>>) -> Result<(), String> {
@@ -775,6 +805,12 @@ fn build_cans(shared: &Arc<Mutex<ManagerShared>>, app: &AppHandle) -> BTreeMap<S
         diagnostics::channel_opened("socketcand".into(), Arc::clone(shared)),
     ));
     cans
+}
+
+#[derive(Serialize)]
+pub(crate) struct CaptureStart {
+    started_ms: u64,
+    capture_id: u64,
 }
 
 pub struct CanManager {
@@ -1262,6 +1298,7 @@ impl CanManager {
             if !keep_history {
                 #[cfg(feature = "demo")]
                 { lock.demo_time = None; }
+                lock.startup_first_frame_sequence = None;
                 lock.channels.clear();
                 lock.pending_events.clear();
             }
@@ -1292,16 +1329,7 @@ impl CanManager {
         }
         let first_frame_sequence = {
             let mut lock = self.shared.lock().map_err(|_| "Lock poisoned".to_string())?;
-            start_capture.then(|| {
-                lock.isotp.start_capture();
-                lock.uds.start_capture();
-                lock.j1939_suspended = false;
-                // Collect startup traffic separately until the restart commits.
-                for channel in lock.channels.values_mut() {
-                    channel.begin_capture();
-                }
-                lock.next_frame_sequence
-            })
+            start_capture.then(|| lock.begin_capture())
         };
 
         // canUnloadLibrary() resets the "already initialised" flag inside CANlib
@@ -1448,14 +1476,13 @@ impl CanManager {
 
     // ── Queries ───────────────────────────────────────────────────────────────
 
-    pub fn finish_capture_start(&mut self) -> Result<u64, String> {
+    pub(crate) fn finish_capture_start(&mut self) -> Result<CaptureStart, String> {
         let mut shared = self.shared.lock().map_err(|e| e.to_string())?;
-        let now = Instant::now();
-        let window = Duration::from_millis(shared.window_ms);
-        for channel in shared.channels.values_mut() {
-            channel.finish_capture(now, window);
-        }
-        Ok(*self.capture_start_ms.get_or_insert_with(now_ms))
+        shared.finish_capture();
+        Ok(CaptureStart {
+            started_ms: *self.capture_start_ms.get_or_insert_with(now_ms),
+            capture_id: shared.capture_id,
+        })
     }
 
     /// Trace can read retained frames while a hardware open holds the manager lock.

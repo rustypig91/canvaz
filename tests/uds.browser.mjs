@@ -94,7 +94,7 @@ try {
                             network.holdStartupRestoration = true;
                             await new Promise(resolve => { network.finishStartupCapture = resolve; });
                         }
-                        return Date.now() - 1000;
+                        return { started_ms: Date.now() - 1000, capture_id: network.captureCount };
                     case "add_periodic_frame":
                         if (network.holdStartupRestoration) {
                             network.holdStartupRestoration = false;

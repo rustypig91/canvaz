@@ -426,7 +426,7 @@ fn remove_periodic(cmd: RemovePeriodicCmd, state: State<'_, TauriState>) -> Resu
 // ── Query commands ────────────────────────────────────────────────────────────
 
 #[tauri::command]
-fn finish_capture_start(state: State<'_, TauriState>) -> Result<u64, String> {
+fn finish_capture_start(state: State<'_, TauriState>) -> Result<can_manager::CaptureStart, String> {
     state.can_manager.lock().map_err(|e| e.to_string())?.finish_capture_start()
 }
 
@@ -535,10 +535,10 @@ async fn uds_trace_frames(channel: u32, sequences: Vec<u64>, state: State<'_, Ta
 }
 
 #[tauri::command]
-async fn clear_trace_timing(state: State<'_, TauriState>) -> Result<u64, String> {
+async fn clear_trace_timing(capture_id: u64, state: State<'_, TauriState>) -> Result<u64, String> {
     let capture = Arc::clone(&state.capture_state);
     tauri::async_runtime::spawn_blocking(move || {
-        Ok(capture.lock().map_err(|e| e.to_string())?.clear_timing())
+        Ok(capture.lock().map_err(|e| e.to_string())?.clear_timing(capture_id))
     })
     .await
     .map_err(|e| e.to_string())?
