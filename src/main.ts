@@ -7511,7 +7511,7 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
     }
 
     if (pendingTraceClear) {
-        for (const entry of traceEntries) pendingTraceClear.push(entry);
+        for (const entry of traceEntries) pendingTraceClear.entries.push(entry);
     } else {
         applyTraceEntries(traceEntries);
     }
@@ -7832,28 +7832,36 @@ let traceLoadGeneration = 0;
 let traceHistorySearchGeneration: number | null = null;
 let lastTraceSequence = 0;
 let clearedTraceSequence = 0;
-let pendingTraceClear: TraceEntry[] | null = null;
+let pendingTraceClear: { entries: TraceEntry[]; repeat: boolean } | null = null;
 
 async function clearCapturedTrace() {
-    if (pendingTraceClear !== null) return;
     clearedTraceSequence = Math.max(clearedTraceSequence, lastTraceSequence);
     clearTraceSourceFrames();
-    clearTrace();
-    const entries: TraceEntry[] = [];
-    pendingTraceClear = entries;
-    try {
-        const lastCapturedSequence = await invoke<number>("clear_trace_timing", { captureId: traceCaptureId });
-        if (pendingTraceClear !== entries) return;
-        clearedTraceSequence = Math.max(clearedTraceSequence, lastCapturedSequence);
-    } catch (error) {
-        log("debug", `Could not read the Trace clear boundary: ${error}`);
-    } finally {
-        if (pendingTraceClear === entries) {
-            pendingTraceClear = null;
-            entries.sort((a, b) => a.sequence - b.sequence);
-            applyTraceEntries(entries);
-        }
+    if (pendingTraceClear) {
+        // The previous request may already have cleared an older boundary.
+        // Send the newest request after it completes to keep backend clears ordered.
+        pendingTraceClear.repeat = true;
+        pendingTraceClear.entries.length = 0;
+        return;
     }
+    clearTrace();
+    const clear = { entries: [] as TraceEntry[], repeat: false };
+    pendingTraceClear = clear;
+    const captureId = traceCaptureId;
+    do {
+        clear.repeat = false;
+        try {
+            const lastCapturedSequence = await invoke<number>("clear_trace_timing", { captureId });
+            if (pendingTraceClear !== clear) return;
+            clearedTraceSequence = Math.max(clearedTraceSequence, lastCapturedSequence);
+        } catch (error) {
+            log("debug", `Could not read the Trace clear boundary: ${error}`);
+        }
+        if (pendingTraceClear !== clear) return;
+    } while (clear.repeat);
+    pendingTraceClear = null;
+    clear.entries.sort((a, b) => a.sequence - b.sequence);
+    applyTraceEntries(clear.entries);
 }
 
 function traceHistoryFilter() {
@@ -8013,8 +8021,8 @@ function clearTrace(keepCounts = false) {
     if (!keepCounts) {
         traceCounts.clear();
         statistics.resetTiming();
+        pendingTraceClear = null;
     }
-    pendingTraceClear = null;
     ++traceLoadGeneration;
     traceHistorySearchGeneration = null;
     traceAppendRenderPending = false;
@@ -9341,10 +9349,7 @@ function setTraceMode(mode: TraceMode) {
     if (traceMode === mode) return;
     traceMode = mode;
     updateTraceModeControls();
-    // Carry an in-flight Clear over to the newly selected Trace mode.
-    const clearing = pendingTraceClear;
     clearTrace(true);
-    pendingTraceClear = clearing;
     if (traceSortCol === "count") traceSortCol = null;
     rebuildTraceColumns();
     if (mode === "append") void refreshAppendTrace();

@@ -141,10 +141,16 @@ try {
                         first_frame_sequence: args.startCapture ? sequence + 1 : null };
                     case "finish_capture_start": return { started_ms: start, capture_id: ++captureId };
                     case "parse_dbc": case "open_channel": return dbc;
-                    case "clear_trace_timing":
+                    case "clear_trace_timing": {
                         if (args.captureId !== captureId) return 0;
+                        const boundary = sequence;
                         window.timingRows = [];
-                        return sequence;
+                        if (window.holdTraceClear) {
+                            window.holdTraceClear = false;
+                            await new Promise(resolve => { window.releaseTraceClear = resolve; });
+                        }
+                        return boundary;
+                    }
                     case "trace_timing":
                         return { rows: structuredClone(window.timingRows ?? []), limited: false };
                     case "uds_trace_frames":
@@ -1687,7 +1693,20 @@ try {
     const latestSource = page.locator("#trace-uds-rows tr");
     assert.equal(await latestSource.getAttribute("data-sequence"), String(latestEnd), "capture the Latest row before switching modes");
     assert.match(await latestSource.locator("td").nth(1).textContent(), /789$/);
+    await page.evaluate(() => { window.holdTraceClear = true; });
     await page.locator("#btn-clear-trace").click();
+    await page.waitForFunction(() => window.releaseTraceClear !== undefined);
+    const betweenClears = await page.evaluate(() => {
+        window.timingRows = [{ channel: 1, can_id: 288, is_extended: false, format: "classical", direction: "rx",
+            frames: 1, intervals: 0, histogram: { start_us: 0, width_us: 0, counts: [0] } }];
+        return window.addFrames(1, { id: 288 });
+    });
+    await page.locator("#btn-clear-trace").click();
+    await page.evaluate(() => window.releaseTraceClear());
+    await page.waitForFunction(() => window.timingRows.length === 0, undefined, { timeout: 5000 });
+    const afterClears = await page.evaluate(() => window.addFrames(1, { id: 288 }));
+    await waitForFrame(afterClears);
+    assert.equal(await frame(betweenClears).count(), 0, "the second Clear removes frames captured after the first boundary");
     await statsWindow.getByText("No data frames", { exact: true }).waitFor();
     assert.equal(await page.locator("#trace-uds-source").isVisible(), false, "Clear dismisses the old gap");
     assert.equal(await page.locator("#trace-uds-rows tr").count(), 0);

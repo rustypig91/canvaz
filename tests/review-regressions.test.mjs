@@ -1732,7 +1732,7 @@ test("the first Socketcand connection after a restart rebinds Trace plots even a
     let response = oldDbc;
     const ctx = harness(["refreshHardware", "openChannelByHandle", "rebindChannelPlots", "onCanFrameBatch"], {
         channels: new Map([[1, channel]]), firstCaptureFrameSequence: 10,
-        appRunning: true, pendingTraceClear: [], dbcMessageFor: () => null,
+        appRunning: true, pendingTraceClear: { entries: [], repeat: false }, dbcMessageFor: () => null,
         sigKeyCache: new Map(), pgnMapCache: new Map(), plotPanes: [{ series: new Map([["Value", series]]) }],
         ghostChannels: [], pendingPaneSignals: [], pendingSimMessages: [], simEntries: new Map(),
         startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(),
@@ -1775,7 +1775,7 @@ test("the first Socketcand connection after a restart rebinds Trace plots even a
         format: "fd", data: [sequence], dlc: 1, timestamp_ms: 100, signals: [],
     });
     ctx.onCanFrameBatch([frame(9, 1), frame(11, 3), frame(12, 4), frame(13, 5)]);
-    assert.deepEqual(ctx.pendingTraceClear.map(entry => entry.sequence), [11, 12]);
+    assert.deepEqual(ctx.pendingTraceClear.entries.map(entry => entry.sequence), [11, 12]);
 });
 
 test("stopping capture fills in the final frames before freezing Append Trace", async () => {
@@ -1812,7 +1812,7 @@ for (const connected of [true, false]) test(connected
     const dbc = { revision: 1, messages: {} };
     const ctx = harness(["openChannelByHandle", "finishStoppingCapture", "onCanFrameBatch", "traceKey"], {
         appRunning: true, startingCapture: null, channels: new Map([[1, channel]]),
-        traceMode: "overwrite", traceRowEls: new Map(), pendingTraceClear: [],
+        traceMode: "overwrite", traceRowEls: new Map(), pendingTraceClear: { entries: [], repeat: false },
         channelRecoveryTimers: new Map(), channelRecoveryTasks: new Map(), failedChannelCloses: new Map(),
         sigKeyCache: new Map(), pgnMapCache: new Map(), simEntries: new Map(),
         dbcMessageFor() { return channel.dbc === dbc ? { name: "Status" } : null; },
@@ -1845,14 +1845,14 @@ for (const connected of [true, false]) test(connected
         await stopping;
         assert.equal(await opening, true);
         ctx.onCanFrameBatch([frame(3)]);
-        assert.deepEqual(Array.from(ctx.pendingTraceClear, entry => [entry.sequence, entry.messageName]), [
+        assert.deepEqual(Array.from(ctx.pendingTraceClear.entries, entry => [entry.sequence, entry.messageName]), [
             [1, "Status"], [2, "Status"], [3, "Status"],
         ]);
     } else {
         await stopping;
         openReply.reject(new Error("Socketcand open cancelled"));
         assert.equal(await opening, false);
-        assert.equal(ctx.pendingTraceClear.length, 0);
+        assert.equal(ctx.pendingTraceClear.entries.length, 0);
     }
     assert.equal(channel.open, false);
     assert.equal(channel.opening, undefined);
@@ -2069,7 +2069,8 @@ test("clearing trace invalidates an in-flight fetch from the previous project", 
 
 test("the Trace Clear button discards in-flight frames up to the backend boundary", async () => {
     const handlers = new Map();
-    const boundary = deferred();
+    const firstBoundary = deferred();
+    const secondBoundary = deferred();
     let clearRequests = 0;
     const frame = sequence => ({
         sequence, channel_handle: 1, can_id: sequence, is_extended: false, format: "fd",
@@ -2086,8 +2087,7 @@ test("the Trace Clear button discards in-flight frames up to the backend boundar
         destroyAllTracePlots() {}, trimTraceRows() {}, dbcMessageFor: () => null, interleaveFrameSignals: () => [],
         invoke: async command => {
             if (command !== "clear_trace_timing") return [frame(1), frame(2), frame(3)];
-            clearRequests++;
-            return boundary.promise;
+            return (++clearRequests === 1 ? firstBoundary : secondBoundary).promise;
         },
         renderAppendTrace() { ctx.traceAppendRenderPending = false; },
     });
@@ -2096,14 +2096,17 @@ test("the Trace Clear button discards in-flight frames up to the backend boundar
     assert.equal(await ctx.loadTraceFrames(), true);
     const clear = handlers.get("btn-clear-trace:click");
     const clearing = clear();
+    ctx.onCanFrameBatch([frame(4)]);
     await clear();
     assert.equal(clearRequests, 1);
     assert.equal(await ctx.loadTraceFrames(), false);
-    // Both frames arrive while Clear waits for IPC, but only 5 was captured
-    // after the backend processed Clear. Frame 4 had never reached the UI.
-    ctx.onCanFrameBatch([frame(4), frame(5)]);
+    // The second Clear suppresses frame 4, even though the first reply is pending.
+    ctx.onCanFrameBatch([frame(5)]);
     assert.equal(ctx.traceLocalBuffer.length, 0);
-    boundary.resolve(4);
+    firstBoundary.resolve(3);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(clearRequests, 2);
+    secondBoundary.resolve(4);
     await clearing;
     ctx.onCanFrameBatch([frame(3), frame(4)]);
     ctx.invoke = async () => [frame(3), frame(4), frame(5), frame(6)];
