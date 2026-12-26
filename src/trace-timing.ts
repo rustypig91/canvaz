@@ -90,7 +90,10 @@ export function setupTraceTiming(channelName: (channel: number) => string, fmtId
         histogram.replaceChildren(...bins);
     }
 
-    function render(sorting = false) {
+    function render(reason: "refresh" | "sort" | "page" = "refresh") {
+        const active = body.ownerDocument.activeElement;
+        const focusedRow = active?.closest<HTMLTableRowElement>("tr");
+        const focusedKey = focusedRow && body.contains(focusedRow) ? focusedRow.dataset.key : undefined;
         const { rows, limited } = snapshot;
         const value = columns[sort].value;
         rows.sort((a, b) => {
@@ -101,10 +104,11 @@ export function setupTraceTiming(channelName: (channel: number) => string, fmtId
         });
         const selectedKey = selected && key(selected);
         const index = selectedKey ? rows.findIndex(r => key(r) === selectedKey) : -1;
-        // A live update can move the selected group across a page boundary.
-        // Keep inspecting that group until the user chooses another page or sort.
-        if (sorting) page = 0;
-        else if (index >= 0) page = Math.floor(index / pageSize);
+        const focusedIndex = focusedKey ? rows.findIndex(r => key(r) === focusedKey) : -1;
+        const anchor = focusedIndex >= 0 ? focusedIndex : index;
+        // Live sorting can move a focused or selected group to another page.
+        if (reason === "sort") page = 0;
+        else if (reason === "refresh" && anchor >= 0) page = Math.floor(anchor / pageSize);
         else page = Math.min(page, Math.max(0, Math.ceil(rows.length / pageSize) - 1));
         const first = page * pageSize;
         const slice = rows.slice(first, first + pageSize);
@@ -132,7 +136,13 @@ export function setupTraceTiming(channelName: (channel: number) => string, fmtId
             });
             tr.onclick = () => select(row);
         });
-        select(slice[index - first] ?? slice[0]);
+        select(slice[index - first] ?? slice[focusedIndex - first] ?? slice[0]);
+        if (focusedKey) {
+            // Rows are reused by position. Restore focus by group before the
+            // next keyboard action can target the new occupant of that row.
+            const button = body.rows[focusedIndex - first]?.querySelector("button") ?? head.cells[sort].querySelector("button")!;
+            if (button !== active) button.focus();
+        }
     }
 
     columns.forEach((column, i) => {
@@ -147,7 +157,7 @@ export function setupTraceTiming(channelName: (channel: number) => string, fmtId
             sort = i;
             th.setAttribute("aria-sort", order === 1 ? "ascending" : "descending");
             find("scroll").scrollTop = 0;
-            render(true);
+            render("sort");
         };
         if (i === sort) th.setAttribute("aria-sort", "ascending");
         th.append(button);
@@ -159,7 +169,7 @@ export function setupTraceTiming(channelName: (channel: number) => string, fmtId
         page += delta;
         selected = undefined;
         find("scroll").scrollTop = 0;
-        render();
+        render("page");
     }
     prev.onclick = () => changePage(-1);
     next.onclick = () => changePage(1);

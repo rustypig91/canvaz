@@ -1534,6 +1534,15 @@ try {
     assert.equal(await timingRows.last().locator("td").nth(4).textContent(), "4");
     await page.locator("#btn-pause-view").click();
     await timingRows.last().locator("td").nth(4).getByText("5", { exact: true }).waitFor();
+    await timingRows.first().getByRole("button", { name: "0x121" }).focus();
+    await page.evaluate(() => { window.timingRows[1].frames = 6; });
+    await timingRows.last().getByRole("button", { name: "0x121" }).waitFor();
+    assert.equal(await page.locator("#timing-scroll button:focus").textContent(), "0x121",
+        "live sorting keeps keyboard focus on the same CAN ID");
+    await page.keyboard.press("Enter");
+    assert.equal(await page.locator("#timing-scroll tr.selected button").textContent(), "0x121");
+    await page.evaluate(() => { window.timingRows[1].frames = 1; });
+    await timingRows.last().getByRole("button", { name: "0x120" }).click();
     // Sorting a multi-page capture must leave the histogram and gap actions
     // attached to a selected row on the displayed page.
     await page.evaluate(() => {
