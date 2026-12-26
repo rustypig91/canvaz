@@ -26,6 +26,7 @@ function harness(names, globals = {}) {
     }).outputText;
     const context = vm.createContext({
         statistics: { resetTiming() {} },
+        failedSessionSave: null,
         channelToggleTasks: new Map(), selectedGhost: null, resumeIsoTpChannel: async () => {},
         log() {}, clearTraceSourceFrames() {}, updateUdsCaptureState() {}, firstCaptureFrameSequence: 0, startupFirstFrameSequence: null, startupPreviousChannels: null,
         channelDialogGeneration: 0, traceColHidden: new Set(), traceCounts: new Map(), traceRowEls: new Map(), preferences: {},

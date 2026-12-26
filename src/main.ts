@@ -2007,12 +2007,15 @@ function sidebarValueText(key: string, value: number, raw: number | undefined, u
 let sessionFilePath: string | null = null;
 let autoSaveTimer: ReturnType<typeof setTimeout> | null = null;
 let sessionSaveQueue = Promise.resolve();
+let failedSessionSave: { path: string; project: Project } | null = null;
 
 function queueSessionSave(path: string, project: Project) {
     sessionSaveQueue = sessionSaveQueue.then(async () => {
         try {
             await invoke("save_project", { path, project });
+            failedSessionSave = null;
         } catch (e) {
+            failedSessionSave = { path, project };
             log("warn", `Session auto-save failed: ${e}`);
         }
     });
@@ -6198,10 +6201,17 @@ function openUpdateDialog(opts: {
                 await invoke("restart_demo");
                 return;
             }
-            if (autoSaveTimer) clearTimeout(autoSaveTimer);
-            await sessionSaveQueue;
-            const sessionPath = sessionFilePath ?? `${await invoke<string>("get_app_data_dir")}/last-session.canvaz`;
-            await invoke("save_project", { path: sessionPath, project: buildProject() });
+            // Use the same session as a normal restart. A newly opened project
+            // keeps its saved settings until the user edits them.
+            await flushSessionAutosave();
+            if (failedSessionSave) {
+                const retry = failedSessionSave;
+                await invoke("save_project", retry);
+                if (failedSessionSave === retry) failedSessionSave = null;
+            } else if (!sessionFilePath) {
+                const path = `${await invoke<string>("get_app_data_dir")}/last-session.canvaz`;
+                await invoke("save_project", { path, project: buildProject() });
+            }
             await flushPreferences();
             await invoke("install_update");
         } catch (e) {

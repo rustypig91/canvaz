@@ -607,7 +607,12 @@ fn acknowledge(tracker: &TxTracker, clock: &Mutex<KvaserClock>, ack: CanlibMessa
             && ack.data.get(..ack.dlc as usize) == Some(frame.data.as_slice())
     }, || {
         let mut clock = clock.lock().unwrap();
-        (clock.timestamp(Some(ack.timestamp as u32), at, 0), clock.generation)
+        // ACKs share their own CANlib read queue. Compare against its last
+        // timestamp so a delayed ACK can still predate an RX from the other handle.
+        let last = clock.last_ack_us;
+        let timestamp = clock.timestamp(Some(ack.timestamp as u32), at, last);
+        clock.last_ack_us = timestamp;
+        (timestamp, clock.generation)
     });
 }
 
@@ -694,6 +699,7 @@ struct KvaserClock {
     host: HostClock,
     tick: Option<u32>,
     generation: u32,
+    last_ack_us: u64,
     epoch_us: u64,
     at: Instant,
     stalled: bool,
@@ -701,7 +707,7 @@ struct KvaserClock {
 
 impl KvaserClock {
     fn new(host: HostClock) -> Self {
-        Self { host, tick: None, generation: 0, epoch_us: host.epoch_us, at: host.start, stalled: false }
+        Self { host, tick: None, generation: 0, last_ack_us: 0, epoch_us: host.epoch_us, at: host.start, stalled: false }
     }
 
     fn timestamp(&mut self, tick: Option<u32>, at: Instant, last_us: u64) -> u64 {
@@ -1104,6 +1110,31 @@ mod tests {
         let after = confirmed(1_100, 3);
         assert_ne!(before, after);
         assert_eq!(after, confirmed(2_100, 4));
+    }
+
+    #[test]
+    fn tx_acknowledgements_can_detect_a_timer_reset_without_any_rx_frames() {
+        let tracker = TxTracker::new(true, None);
+        let clock = Mutex::new(test_clock());
+        let start = clock.lock().unwrap().at;
+        let mut frame = CanFrame {
+            can_id: 0x123, is_extended: false, data: vec![42], metadata: Default::default(),
+            timestamp_ms: None, error: None,
+        };
+        let mut confirmed = |tick, ms| {
+            let ticket = tracker.register(&frame).unwrap();
+            let ack = CanlibMessage { id: 0x123, flags: CAN_MSG_TXACK, data: [42; 64], dlc: 1, timestamp: tick };
+            acknowledge(&tracker, &clock, ack, start + Duration::from_millis(ms));
+            assert!(ticket.resolve(&mut frame, false));
+            let us = frame.metadata.sample_time_us(frame.timestamp_ms.unwrap());
+            (us, frame.metadata.device_epoch)
+        };
+        let before = confirmed(100_000, 0);
+        assert_eq!(confirmed(101_000, 1), (before.0 + 1000, before.1));
+        let reset = confirmed(100, 2);
+        assert_ne!(before.1, reset.1);
+        assert!(reset.0 > before.0 + 1000);
+        assert_eq!(confirmed(1100, 3), (reset.0 + 1000, reset.1));
     }
 
     #[test]
