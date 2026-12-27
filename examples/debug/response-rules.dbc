@@ -1,0 +1,19 @@
+VERSION "1.0"
+
+NS_ :
+
+BS_:
+
+BU_: Controller Drive
+
+BO_ 768 TemperatureRequest: 1 Controller
+ SG_ Sensor : 0|8@1+ (1,0) [1|2] "" Drive
+
+BO_ 769 MotorTemperature: 2 Drive
+ SG_ Temperature : 0|16@1- (0.1,0) [-50|200] "degC" Controller
+
+BA_DEF_ BO_ "VFrameFormat" ENUM "StandardCAN","StandardCAN_FD";
+BA_DEF_DEF_ "VFrameFormat" "StandardCAN";
+BA_ "VFrameFormat" BO_ 768 0;
+BA_ "VFrameFormat" BO_ 769 1;
+VAL_ 768 Sensor 1 "Motor" 2 "Inverter" ;

@@ -503,10 +503,12 @@ mod tests {
     fn arm() -> Arm {
         let project = project();
         let reply = &project.simulate_raw_frames[2];
+        // Saved frames can include unused editor bytes. Match Transmit's wire payload.
+        let data = &reply.data[..usize::from(reply.dlc)];
         serde_json::from_value(json!({
             "rule": project.response_rules[0], "capture_id": 1, "source": 2, "output": 2,
             "entry_id": reply.entry_id, "format": "classical", "brs": false,
-            "target": {"kind":"raw", "can_id":reply.can_id, "is_extended":false, "data":reply.data}
+            "target": {"kind":"raw", "can_id":reply.can_id, "is_extended":reply.is_extended, "data":data}
         }))
         .unwrap()
     }
@@ -856,14 +858,14 @@ mod tests {
         assert!(!reopened.has_changes(path.to_str().unwrap()));
         assert!(serde_json::to_value(rule).unwrap().get("armed").is_none());
         assert!(reopened.simulate_raw_frames.iter().all(|f| !f.running));
+        assert!(reopened.simulate_messages.iter().all(|m| !m.running));
+        assert_eq!(reopened.response_rules[1].entry_id, reopened.simulate_messages[1].entry_id);
     }
 
     #[cfg(all(debug_assertions, not(feature = "demo")))]
-    #[test]
-    fn virtual_pair_is_silent_until_armed_and_replies_exactly_once() {
+    fn virtual_pair(shared: &Shared) -> crate::can_communication::Can {
         use crate::can_communication::{Can, VirtualBackend};
         use crate::can_manager::{diagnostics, make_capture_callback, make_status_callback};
-        let shared = fixture();
         let mut can = Can::new(
             VirtualBackend::default(),
             make_frame_callback("virtual".into(), shared.clone(), "rx"),
@@ -875,20 +877,30 @@ mod tests {
         for index in 0..2 {
             can.open(index, settings(), None).unwrap();
         }
-        let wait = |count| {
-            let end = Instant::now() + Duration::from_secs(3);
-            while shared.lock().unwrap().last_frame_sequence() < count {
-                assert!(Instant::now() < end);
-                std::thread::sleep(Duration::from_millis(2));
-            }
-        };
+        can
+    }
+
+    #[cfg(all(debug_assertions, not(feature = "demo")))]
+    fn wait_for_frames(shared: &Shared, count: u64) {
+        let end = Instant::now() + Duration::from_secs(3);
+        while shared.lock().unwrap().last_frame_sequence() < count {
+            assert!(Instant::now() < end, "Expected {count} virtual CAN frames");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[cfg(all(debug_assertions, not(feature = "demo")))]
+    #[test]
+    fn virtual_pair_is_silent_until_armed_and_replies_exactly_once() {
+        let shared = fixture();
+        let mut can = virtual_pair(&shared);
         can.send_once(0, request()).unwrap();
-        wait(2);
+        wait_for_frames(&shared, 2);
         let mut cmd = arm();
         cmd.rule.delay_ms = 10;
         shared.lock().unwrap().arm_response(cmd).unwrap();
         can.send_once(0, request()).unwrap();
-        wait(6);
+        wait_for_frames(&shared, 6);
         for index in 0..2 {
             can.close(index).unwrap();
         }
@@ -897,5 +909,68 @@ mod tests {
         let status = &state.responses.snapshot()[0];
         assert_eq!((status.matched, status.accepted), (1, 1));
         assert_eq!(state.channels[&1].frames.back().unwrap().data, [129, 0]);
+    }
+
+    #[cfg(all(debug_assertions, not(feature = "demo")))]
+    #[test]
+    fn example_dbc_request_triggers_one_decoded_fd_reply_for_the_motor_only() {
+        use crate::dbc_parser::ParsedDbc;
+        let project = project();
+        let shared = fixture();
+        let mut can = virtual_pair(&shared);
+        for (index, channel) in project.channels.iter().enumerate() {
+            let handle = index as u32 + 1;
+            let dbc = Arc::new(ParsedDbc::new(channel.dbc_path.as_deref().unwrap()).unwrap());
+            let mut state = shared.lock().unwrap();
+            state.channels.get_mut(&handle).unwrap().dbc = Some(dbc.clone());
+            state.set_editor_dbc(handle, Some(dbc)).unwrap();
+        }
+        let request = &project.simulate_messages[0];
+        let reply = &project.simulate_messages[1];
+        let rule = &project.response_rules[1];
+        assert_eq!(request.channel, "virtual:Virtual CAN 1A");
+        assert_eq!(reply.channel, rule.channel);
+        let values =
+            |entry: &crate::project::SimulateMessage| entry.signals.iter().map(|s| (s.name.clone(), s.value)).collect::<HashMap<_, _>>();
+        let send = |signals| {
+            let tx = TxFormat {
+                format: request.format,
+                brs: Some(request.brs),
+            };
+            let frame = ManagerShared::encode_message_once(&shared, 1, request.message_id, &signals, &HashMap::new(), tx, None).unwrap();
+            can.send_once(0, frame).unwrap();
+        };
+        send(values(request));
+        wait_for_frames(&shared, 2);
+        let revision = shared.lock().unwrap().channels[&2].dbc.as_ref().unwrap().revision;
+        let cmd = serde_json::from_value(json!({
+            "rule": rule, "capture_id": 1, "source": 2, "output": 2, "entry_id": reply.entry_id,
+            "format": reply.format, "brs": reply.brs,
+            "target": {"kind":"message", "revision":revision, "message_id":reply.message_id,
+                       "signal_values":values(reply), "generators":{}}
+        }))
+        .unwrap();
+        shared.lock().unwrap().arm_response(cmd).unwrap();
+        let mut inverter = values(request);
+        inverter.insert("Sensor".into(), 2.0);
+        send(inverter);
+        wait_for_frames(&shared, 4);
+        assert_eq!(shared.lock().unwrap().responses.snapshot()[0].matched, 0);
+        send(values(request));
+        wait_for_frames(&shared, 8);
+        for index in 0..2 {
+            can.close(index).unwrap();
+        }
+        let state = shared.lock().unwrap();
+        let status = &state.responses.snapshot()[0];
+        assert_eq!((status.matched, status.accepted), (1, 1));
+        let frame = state.channels[&1].frames.back().unwrap();
+        assert_eq!(frame.message_name.as_deref(), Some("MotorTemperature"));
+        assert_eq!(
+            (frame.can_id, frame.metadata.format, frame.metadata.brs),
+            (0x301, FrameFormat::Fd, true)
+        );
+        assert_eq!(frame.data, [0x8a, 0x02]);
+        assert_eq!(frame.signals[0].value, 65.0);
     }
 }

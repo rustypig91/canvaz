@@ -167,12 +167,28 @@ A deleted frame leaves a disabled rule you can edit to choose a replacement.
 Opening a project or restoring a session loads definitions only. Choose
 **Arm rule** again before Canvaz can reply.
 
-For a hardware-free example, open [response-rules.canvaz](examples/debug/response-rules.canvaz)
-in a debug build and start capture. The two endpoints start silent. Arm
-**Reply with drive status** and use **Quick Send** on **Status request**.
-Controller sends `0x100 01 00` and Drive responds with `0x200 81 00` after
-500 ms. **Version request** starts with `02` and gets no reply. Disarm
-during the delay to cancel a pending response.
+#### Try the response rules on Virtual CAN
+
+Open [response-rules.canvaz](examples/debug/response-rules.canvaz) in a debug
+build with [response-rules.dbc](examples/debug/response-rules.dbc) beside it.
+Start capture. Both endpoints stay silent until you send a request. In
+**Transmit → Response rules**, arm the rule you want to try, then use
+**Quick Send** on the Controller.
+
+| Arm this rule | Send once | Expected reply from Drive |
+|---|---|---|
+| Reply with drive status | Status request (`0x100 01 00`) | Raw frame `0x200 81 00` after 500 ms |
+| Reply with motor temperature | Read motor temperature (`0x300 01`) | CAN FD with BRS `0x301 8A 02` after 100 ms. Trace decodes **65 °C**. |
+
+For the raw rule, send **Version request** instead or disarm during the
+delay. Neither should produce a reply.
+
+For the DBC rule, the Controller encodes **TemperatureRequest** with
+**Sensor** set to **Motor**. The rule matches the received Classical CAN
+ID and byte `01`. The Drive encodes its reply from the **MotorTemperature**
+message. Change **Sensor** to **Inverter** in **Transmit → Frames**
+and send again. Byte `02` gets no reply. To change the returned temperature,
+disarm the rule, edit **Motor temperature**, then arm it again.
 
 ### CAN FD setup
 
