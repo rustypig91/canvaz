@@ -11,7 +11,7 @@ export interface ResponseRule {
 }
 export interface ResponseFrame {
     entryId: string; label: string; error: string;
-    output: number; id: number; extended: boolean; format: Format | null; brs: boolean;
+    output: number; revision?: number; id: number; extended: boolean; format: Format | null; brs: boolean;
     target: object; bytes(): Promise<number[]>; focus(): void;
 }
 interface Snapshot {
@@ -92,6 +92,8 @@ function matcher(r: ResponseRule) {
 export class ResponseRules {
     private rules: ResponseRule[] = [];
     private status = new Map<string, Snapshot>();
+    // Session only. The backend cancels every ticket and drops its runs on restart.
+    private waiting = new Map<string, { output: number; revision?: number }>();
     private busy = new Set<string>();
     private errors = new Map<string, string>();
     private pollTimer?: number;
@@ -115,6 +117,7 @@ export class ResponseRules {
         this.generation++;
         window.clearTimeout(this.pollTimer);
         this.status.clear();
+        this.waiting.clear();
         this.busy.clear();
         this.errors.clear();
         this.expanded.clear();
@@ -126,16 +129,66 @@ export class ResponseRules {
     }
 
     remap(ids: Map<string, string>) {
+        const channels = this.ctx.channels();
+        for (const [from, to] of ids) {
+            if (from === to) continue;
+            const channel = channels.find(c => c.id === to);
+            if (channel) this.channelDisabled(channel.handle, from);
+        }
         for (const r of this.rules) r.channel = ids.get(r.channel) ?? r.channel;
         this.refresh();
     }
 
-    captureStarted() {
+    channelDisabled(handle: number, source = this.ctx.channels().find(c => c.handle === handle)?.id) {
+        if (!this.waiting.size) return;
+        for (const r of this.rules) {
+            const binding = this.waiting.get(r.id);
+            if (binding && (r.channel === source || binding.output === handle)) this.waiting.delete(r.id);
+        }
+        this.indicators();
+        this.updateActivity();
+    }
+
+    private armed(id: string) {
+        return this.waiting.has(id) || !!this.status.get(id)?.armed;
+    }
+
+    async captureStopped(stopped: Promise<string[]>) {
+        if (!this.rules.length) {
+            await stopped;
+            return;
+        }
+        // Take candidates before awaiting IPC so Disarm during Stop still wins.
+        const frames = this.ctx.entries();
+        for (const r of this.rules) {
+            if (!this.armed(r.id) && !this.busy.has(r.id)) continue;
+            const frame = this.findFrame(r.entry_id, frames);
+            if (frame) this.waiting.set(r.id, {output: frame.output, revision: frame.revision});
+        }
+        const armed = new Set(await stopped);
+        for (const id of this.waiting.keys()) if (!armed.has(id)) this.waiting.delete(id);
+        if (this.status.size || this.waiting.size) await this.poll();
+        this.indicators();
+    }
+
+    async captureStarted() {
         this.generation++;
         window.clearTimeout(this.pollTimer);
         this.status.clear();
         this.errors.clear();
+        const resume = this.rules.filter(r => this.waiting.has(r.id));
+        await Promise.all(resume.map(r => {
+            const binding = this.waiting.get(r.id)!;
+            this.waiting.delete(r.id);
+            const frame = this.findFrame(r.entry_id);
+            if (frame && (frame.output !== binding.output || frame.revision !== binding.revision)) {
+                this.errors.set(r.id, "Channel or DBC changed. Review the response.");
+                return;
+            }
+            return this.arm(r, true);
+        }));
         this.indicators();
+        if (resume.length) await this.poll();
     }
 
     frames() { this.show(false); }
@@ -175,7 +228,7 @@ export class ResponseRules {
 
     private markFrame(row: HTMLElement) {
         const used = this.rules.filter(r => r.entry_id === row.dataset.responseEntry);
-        const locked = used.some(r => this.status.get(r.id)?.armed || this.busy.has(r.id));
+        const locked = used.some(r => this.armed(r.id) || this.busy.has(r.id));
         const link = row.querySelector<HTMLButtonElement>(".response-link")!;
         link.hidden = !used.length;
         link.textContent = locked ? "Disarm to edit" : `Used by ${used.length} rule${used.length === 1 ? "" : "s"}`;
@@ -185,7 +238,7 @@ export class ResponseRules {
     }
 
     private indicators() {
-        const armed = this.rules.filter(r => this.status.get(r.id)?.armed).length;
+        const armed = this.rules.filter(r => this.armed(r.id)).length;
         const stop = button("response-stop");
         stop.hidden = !armed;
         stop.textContent = `${armed} rule${armed === 1 ? "" : "s"} armed · Disarm all rules`;
@@ -196,10 +249,11 @@ export class ResponseRules {
     async disarmFrame(id: string) {
         const linked = this.rules.filter(r => r.entry_id === id);
         if (linked.some(r => this.busy.has(r.id))) throw Error("Wait for the rule update to finish");
-        for (const r of linked) if (this.status.get(r.id)?.armed) await this.disarm(r.id);
+        for (const r of linked) if (this.armed(r.id)) await this.disarm(r.id);
     }
 
     private async disarm(id?: string) {
+        if (id) this.waiting.delete(id); else this.waiting.clear();
         await invoke("disarm_response", {id: id ?? null});
         for (const s of this.status.values()) if (!id || id === s.id) s.armed = false;
         this.indicators();
@@ -213,7 +267,7 @@ export class ResponseRules {
             const snapshots = await invoke<Snapshot[]>("response_snapshot");
             if (token !== this.generation) return;
             // Editing a definition clears the previous run's history in this view.
-            const snapshot = snapshots.filter(s => s.armed || this.status.has(s.id));
+            const snapshot = snapshots.filter(s => s.armed || this.waiting.has(s.id) || this.status.has(s.id));
             const changed = snapshot.some(s => s.armed !== this.status.get(s.id)?.armed)
                 || snapshot.length !== this.status.size;
             this.status = new Map(snapshot.map(s => [s.id, s]));
@@ -236,7 +290,7 @@ export class ResponseRules {
             : !channel.open ? "Source channel disabled or disconnected" : "");
     }
 
-    private async arm(r: ResponseRule) {
+    private async arm(r: ResponseRule, resuming = false) {
         const frame = this.findFrame(r.entry_id);
         const source = this.ctx.channels().find(c => c.id === r.channel);
         if (!frame || !source || this.reason(r, frame) || this.busy.has(r.id)) return;
@@ -251,13 +305,13 @@ export class ResponseRules {
             if (!this.rules.includes(r)) return;
             // Keep Disarm available even if a subsequent status read fails.
             this.status.set(r.id, {id:r.id, armed:true, reason:"", matched:0, accepted:0, failed:0, throttled:0, pending:0, events:[]});
-            this.expanded.add(r.id);
+            if (!resuming) this.expanded.add(r.id);
         } catch (e) { this.errors.set(r.id, String(e)); }
         finally {
             this.busy.delete(r.id);
             this.indicators();
             this.updateActivity();
-            await this.poll();
+            if (!resuming) await this.poll();
         }
     }
 
@@ -294,12 +348,12 @@ export class ResponseRules {
                 this.updateActivity();
             };
             row.querySelector<HTMLButtonElement>(".response-toggle")!.onclick = () => {
-                if (this.status.get(r.id)?.armed) void this.disarm(r.id).catch(e => this.ctx.error(String(e)));
+                if (this.armed(r.id)) void this.disarm(r.id).catch(e => this.ctx.error(String(e)));
                 else void this.arm(r);
             };
             row.querySelector<HTMLButtonElement>(".response-edit")!.onclick = async () => {
                 try {
-                    if (this.status.get(r.id)?.armed) await this.disarm(r.id);
+                    if (this.armed(r.id)) await this.disarm(r.id);
                     if (this.rules.includes(r)) this.edit(r);
                 } catch (e) { this.ctx.error(String(e)); }
             };
@@ -326,7 +380,7 @@ export class ResponseRules {
         this.rules.forEach((r, index) => {
             const row = el("response-list").children[index];
             if (!row) return;
-            const s = this.status.get(r.id), armed = !!s?.armed, expanded = this.expanded.has(r.id);
+            const s = this.status.get(r.id), armed = this.armed(r.id), expanded = this.expanded.has(r.id);
             const busy = this.busy.has(r.id);
             const btn = (name: string) => row.querySelector<HTMLButtonElement>(".response-" + name)!;
             btn("expand").textContent = (expanded ? "▾ " : "▸ ") + r.name;
@@ -341,7 +395,10 @@ export class ResponseRules {
             btn("toggle").textContent = armed ? "Disarm" : "Arm rule";
             btn("toggle").className = "btn response-toggle " + (armed ? "btn-danger" : "btn-primary");
             btn("toggle").disabled = busy || !armed && (!!reason || !!this.editor);
-            row.querySelector(".response-reason")!.textContent = this.errors.get(r.id) || (!armed && (reason || s?.reason)) || "";
+            const detail = row.querySelector(".response-reason")!;
+            detail.classList.toggle("waiting", this.waiting.has(r.id));
+            detail.textContent = this.waiting.has(r.id) ? "Waiting for capture to start"
+                : this.errors.get(r.id) || (!armed && (reason || s?.reason)) || "";
             row.querySelector<HTMLElement>(".response-detail")!.hidden = !expanded;
             row.querySelector<HTMLElement>(".response-summary")!.hidden = expanded;
             if (!expanded) return;

@@ -155,14 +155,17 @@ as throttled. Defaults are 0 ms delay, 100 ms cooldown, 10 replies/s and
 8 pending. Limits are 60 seconds per timer, 1,000 replies/s and 64 pending
 per rule, with up to 32 armed rules and 128 pending responses overall.
 
-**Pause view** and Trace filters leave rules active. Use **Disarm** on a
-rule or **Disarm all rules** in the footer to cancel queued replies.
-Writes already handed to a driver cannot be recalled. Editing a rule or its
-frame requires disarming it. Stopping capture, disabling or losing either
-channel, or replacing the response DBC disarms affected rules. A deleted
-frame leaves a disabled rule you can edit to choose a replacement.
-Projects and session restore keep definitions only. Reconnects and capture
-restarts always require a fresh **Arm rule**.
+**Pause view** and Trace filters leave rules active. **Stop** cancels
+pending replies and keeps armed rules waiting for capture. On **Start**,
+they respond only to new requests. Use **Disarm** or **Disarm all rules**
+to cancel queued replies and prevent automatic restart. You can disarm
+while stopped. Writes already handed to a driver cannot be recalled.
+
+Editing a rule or its frame requires disarming it. Disabling or losing
+either channel or replacing the response DBC disarms affected rules.
+A deleted frame leaves a disabled rule you can edit to choose a replacement.
+Opening a project or restoring a session loads definitions only. Choose
+**Arm rule** again before Canvaz can reply.
 
 For a hardware-free example, open [response-rules.canvaz](examples/debug/response-rules.canvaz)
 in a debug build and start capture. The two endpoints start silent. Arm

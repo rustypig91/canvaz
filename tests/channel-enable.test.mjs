@@ -59,6 +59,7 @@ test("removing a stopped channel requires confirmation and cancellation preserve
     let approve = false;
     const ctx = harness(["removeChannel"], {
         channels: new Map([[1, channel()]]), selectedChannel: 1,
+        responses: { channelDisabled: handle => calls.push(["disarm", handle]) },
         restoringProject: false, startingCapture: null, stoppingCapture: null, appRunning: false,
         showConfirm: async (message, action) => { calls.push([message, action]); return approve; },
         confirmAndStop: async () => true,
@@ -72,7 +73,7 @@ test("removing a stopped channel requires confirmation and cancellation preserve
     approve = true;
     await ctx.removeChannel(1, "Powertrain");
     assert.equal(ctx.channels.has(1), false);
-    assert.equal(calls.at(-1), "remove_channel");
+    assert.deepEqual(calls.slice(-2), ["remove_channel", ["disarm", 1]]);
 });
 
 test("removing an unavailable channel also requires confirmation", async () => {

@@ -4590,7 +4590,7 @@ function responseFrames(): ResponseFrame[] {
             || (appRunning && !channel.open ? "Response channel disconnected" : "");
         return {
             entryId: entry.entryId, label, error, id, extended, format: entry.format, brs: entry.brs,
-            output: entry.channel, target,
+            output: entry.channel, revision: raw ? undefined : revision, target,
             bytes: async () => data ?? (await invoke<{data: number[]}>("encode_message", { cmd: target, dbcRevision: revision })).data,
             focus: () => {
                 const row = viewQuery<HTMLElement>(`[data-sim-key="${key}"]`);
@@ -5526,11 +5526,12 @@ async function finishStartingCapture(reportMissing: boolean) {
     }
 
     // Hardware can receive frames before its first event batch reaches the webview.
+    let committed = false;
     try {
         const capture = await invoke<{ started_ms: number; capture_id: number }>("finish_capture_start");
         appStartTime = capture.started_ms;
         traceCaptureId = capture.capture_id;
-        responses.captureStarted();
+        committed = true;
     } catch (error) {
         log("debug", `Could not finalize capture startup: ${error}`);
         appStartTime = requestedStartMs;
@@ -5602,6 +5603,7 @@ async function finishStartingCapture(reportMissing: boolean) {
         }));
     }
     await restoreProjectEntries();
+    if (committed) await responses.captureStarted();
 
     // Register backend periodics for all entries the user has marked as running
     // (covers both restored entries and entries that survived a stop/start cycle).
@@ -5641,7 +5643,10 @@ async function stopApp() {
 
 async function finishStoppingCapture() {
     // Cancel delayed transmissions before flushing a possibly large paused view.
-    const stopProtocols = invoke("stop_capture_protocols").catch(error => log("debug", `Could not stop CAN protocol capture: ${error}`));
+    const stopProtocols = responses.captureStopped(invoke<string[]>("stop_capture_protocols").catch(error => {
+        log("debug", `Could not stop CAN protocol capture: ${error}`);
+        return [];
+    }));
     // If the view is paused, resume it first so pending trace/plot/sidebar
     // updates are flushed and the final live state is shown before stopping.
     if (viewPaused) {
@@ -5773,6 +5778,7 @@ async function removeChannel(handle: number, name: string) {
         log("error", `Remove channel error: ${e}`);
         return;
     }
+    responses.channelDisabled(handle);
     channels.delete(handle);
     if (selectedChannel === handle) selectChannel(null);
     renderChannelList();
@@ -5819,6 +5825,7 @@ async function finishChannelToggle(handle: number, ch: Channel, enabled: boolean
     renderChannelList();
     try {
         if (!enabled) {
+            responses.channelDisabled(handle);
             if (responses.definitions().length && wasOpen) await invoke("disable_response_channel", { channel: handle });
             await pauseIsoTpChannel(handle);
             if (opening) {

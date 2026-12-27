@@ -66,6 +66,7 @@
 .response-flow span, .response-flow code, .response-delay { color: var(--text-muted); font-size: 12px; }
 .response-summary, .response-counts, .response-limits, .response-reason:not(:empty) { padding: 8px 14px; }
 .response-reason { color: var(--warning); }
+.response-reason.waiting { color: var(--text-muted); }
 .response-limits { background: var(--focus-bg); font-size: 12px; }
 .response-counts { white-space: pre-wrap; font-variant-numeric: tabular-nums; }
 .response-events > div {

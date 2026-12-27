@@ -486,14 +486,14 @@ fn disable_response_channel(channel: u32, state: State<'_, TauriState>) -> Resul
 }
 
 #[tauri::command]
-fn stop_capture_protocols(state: State<'_, TauriState>) -> Result<(), String> {
+fn stop_capture_protocols(state: State<'_, TauriState>) -> Result<Vec<String>, String> {
     let mut capture = state.capture_state.lock().map_err(|error| error.to_string())?;
     capture.isotp.stop_capture();
-    capture.responses.stop();
+    let armed = capture.responses.stop();
     capture.uds.stop_capture();
     capture.capture_deferred_isotp(std::time::Instant::now());
     capture.stop_j1939();
-    Ok(())
+    Ok(armed)
 }
 
 #[tauri::command]

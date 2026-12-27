@@ -287,11 +287,16 @@ impl Responses {
         self.running = true;
     }
 
-    pub(crate) fn stop(&mut self) {
+    // Only the user's armed selection survives a deliberate stop. Take it under
+    // the same lock as cancellation so a stale UI poll cannot revive a lost channel.
+    pub(crate) fn stop(&mut self) -> Vec<String> {
         self.running = false;
-        for run in self.rules.values_mut() {
+        let mut armed = Vec::new();
+        for run in self.rules.values_mut().filter(|run| run.status.armed) {
+            armed.push(run.rule.id.clone());
             run.cancel("Capture stopped");
         }
+        armed
     }
 
     pub(super) fn open(&mut self, handle: u32, live: LiveChannel) {
@@ -720,6 +725,45 @@ mod tests {
         first.complete(&Ok(()), None);
         assert!(second.begin(instance, second.due).is_none());
         assert_eq!(shared.lock().unwrap().responses.rules["reply"].status.throttled, 1);
+    }
+
+    #[test]
+    fn restart_only_resumes_armed_rules_and_never_replays_pending_requests() {
+        let shared = fixture();
+        let mut cmd = arm();
+        cmd.rule.delay_ms = 500;
+        let id = cmd.rule.id.clone();
+        let instance = {
+            let mut state = shared.lock().unwrap();
+            let mut other = arm();
+            other.rule.id = "other".into();
+            state.arm_response(other).unwrap();
+            state.responses.disarm(Some("other"));
+            state.arm_response(cmd).unwrap();
+            state.responses.live[&2].instance
+        };
+        let before_stop = Instant::now();
+        let pending = receive(&shared, before_stop, 1).unwrap();
+        {
+            let mut state = shared.lock().unwrap();
+            assert_eq!(state.responses.stop(), [id.clone()]);
+            let stopped = &state.responses.rules[&id].status;
+            assert_eq!(stopped.pending, 0);
+            assert_eq!(stopped.events[0].result, "Cancelled");
+            state.begin_capture();
+            state.finish_capture();
+            let mut next = arm();
+            next.capture_id = state.capture_id;
+            next.rule.delay_ms = 500;
+            state.arm_response(next).unwrap();
+        }
+        assert!(receive(&shared, before_stop, 1).is_none());
+        let fresh = receive(&shared, Instant::now(), 2).unwrap();
+        assert!(pending.begin(instance, pending.due).is_none());
+        assert!(fresh.begin(instance, fresh.due).is_some());
+        let mut state = shared.lock().unwrap();
+        state.responses.close(2, Some(instance));
+        assert!(state.responses.stop().is_empty());
     }
 
     #[test]

@@ -78,6 +78,7 @@ try {
             transformCallback(callback) { const id = callbacks.size + 1; callbacks.set(id, callback); return id; },
             async invoke(command, args) {
                 if (virtual) {
+                    if (command === "plugin:dialog|open") return "/mock/bench.canvaz";
                     if (command === "load_project") return JSON.parse(sessionStorage.getItem(args.path));
                     if (command === "list_can_interfaces") return nodes;
                     if (command === "create_channel") {
@@ -99,7 +100,7 @@ try {
                     case "plugin:window|get_all_windows": return ["main", ...[...detachedWindows.keys()].filter(label => !detachedWindows.get(label).closed)];
                     case "plugin:window|destroy": detachedWindows.get(args.label)?.close(); return null;
                     case "plugin:webview|set_webview_zoom": window.webviewZooms[args.label] = args.value; return null;
-                    case "reset_backend": window.backendResets++; return null;
+                    case "reset_backend": window.backendResets++; window.responses = []; return null;
                     case "get_version": return "dev";
                     case "update_channel": return demo ? "demo" : "github";
                     case "demo_scene": {
@@ -148,7 +149,16 @@ try {
                             accepted: 0, pending: 0, throttled: 0, failed: 0, events: [] }];
                         return;
                     case "response_snapshot": return structuredClone(window.responses);
-                    case "stop_capture_protocols": case "disable_response_channel": case "disarm_response":
+                    case "stop_capture_protocols": {
+                        const armed = window.responses.filter(s => s.armed).map(s => s.id);
+                        for (const s of window.responses) {
+                            s.armed = false;
+                            s.pending = 0;
+                            for (const event of s.events) if (event.result === "Pending") event.result = "Cancelled";
+                        }
+                        return armed;
+                    }
+                    case "disable_response_channel": case "disarm_response":
                         for (const s of window.responses) if (!args?.id || args.id === s.id) s.armed = false;
                         return;
                     case "parse_dbc": case "open_channel": return dbc;
@@ -1865,8 +1875,33 @@ try {
     await page.getByText(/1 expired from Trace/).waitFor();
     assert.match(await rules.locator(".response-counts").innerText(), /Matched 1.*TX accepted 1/);
     assert.equal(await page.locator("#pause-status").textContent(), "View paused");
+    await page.evaluate(() => {
+        window.responses[0].pending = 1;
+        window.responses[0].events[0].result = "Pending";
+    });
+    await rules.getByText(/Pending 1/).waitFor();
+    const captureButton = page.locator("#btn-app-run");
+    await captureButton.click();
+    await page.locator("#btn-app-run:text-is('Start')").waitFor();
+    assert.equal(await rules.locator(".response-toggle").textContent(), "Disarm");
+    assert.match(await rules.locator(".response-reason").textContent(), /Waiting for capture/);
+    assert.match(await rules.locator(".response-counts").innerText(), /Pending 0/);
+    await rules.getByText(/Cancelled/).waitFor();
+    assert.equal(await page.locator("#response-stop").isVisible(), true);
+    await captureButton.click();
+    await page.locator("#btn-app-run:text-is('Stop')").waitFor();
+    assert.deepEqual(await page.evaluate(() => window.responseArms), [cmd, {...cmd, capture_id:cmd.capture_id + 1}]);
+    assert.match(await rules.locator(".response-counts").innerText(), /Matched 0.*Pending 0/);
+    assert.equal(await rules.locator(".response-events").innerText(), "");
+    await captureButton.click();
+    await page.locator("#btn-app-run:text-is('Start')").waitFor();
     await page.locator("#response-stop").click();
     await rules.getByRole("button", { name: "Arm rule" }).waitFor();
+    await captureButton.click();
+    await page.locator("#btn-app-run:text-is('Stop')").waitFor();
+    assert.equal(await page.evaluate(() => window.responseArms.length), 2);
+    await rules.getByRole("button", { name: "Arm rule" }).click();
+    await page.locator("#response-stop").waitFor();
     await rules.close();
     await page.locator("#view-simulate").waitFor();
     await page.reload();
@@ -1875,6 +1910,19 @@ try {
     await page.locator("#show-responses").click();
     await page.getByText("Disarmed", {exact:true}).waitFor();
     assert.deepEqual(await page.evaluate(() => [window.responseArms, window.transmissions]), [[], []]);
+    await page.locator(".response-toggle").click();
+    await page.locator("#response-stop").waitFor();
+    // Reopen the same definitions in this webview, with the same rule and frame IDs.
+    await captureButton.click();
+    await page.getByText("Waiting for capture to start", {exact:true}).waitFor();
+    await page.evaluate(project => sessionStorage.setItem("/mock/bench.canvaz", JSON.stringify(project)), savedRules);
+    await page.keyboard.press("Control+o");
+    await page.locator("#response-stop").waitFor({state:"hidden"});
+    await captureButton.click();
+    await page.locator("#btn-app-run:text-is('Stop')").waitFor();
+    await page.locator("#show-responses").click();
+    await page.getByText("Disarmed", {exact:true}).waitFor();
+    assert.deepEqual(await page.evaluate(() => [window.responseArms.length, window.transmissions]), [1, []]);
     await page.locator(".response-toggle").click();
     await page.locator("#response-stop").waitFor();
     await page.getByRole("button", {name:"Disarm & edit"}).click();
@@ -1889,7 +1937,7 @@ try {
     await page.locator("#show-responses").click();
     await page.getByText(/Response frame missing/).waitFor();
     assert.equal(await page.locator(".response-toggle").isDisabled(), true);
-    console.log("Response rules, paused activity, detached controls, autosave, restore and deletion passed.");
+    console.log("Response rules, paused activity, detached controls, stop/restart, autosave, restore and deletion passed.");
 
     assert.deepEqual(errors, []);
     console.log("Quick Send, drag feedback, split resizing, context-menu detach, detached view state, and layout reset passed.");
