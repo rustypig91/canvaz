@@ -18,7 +18,11 @@ type ReadResult = {
     status: string; done: boolean; sent: boolean; reply: number[]; decoded: Decoded | null; detail: string | null;
 };
 type Snapshot = { targets: Target[]; history: Message[]; reads: ReadResult[] };
-type SnapshotUpdate = Snapshot & { history_pairings: [number, Message["pairing"]][]; settled_read_ids: number[] };
+type SnapshotUpdate = Snapshot & {
+    history_pairings: [number, Message["pairing"]][];
+    history_sources?: [number, Message["sequences"]][];
+    settled_read_ids: number[];
+};
 export type SourceFrame = {
     timestamp_sub_ms_us?: number;
     sequence: number; timestamp_ms: number; direction: string; can_id: number; is_extended: boolean; format: LinkFormat; data: number[];
@@ -489,6 +493,11 @@ export async function setupDiagnostics(
             });
             if (generation !== projectGeneration) return;
             const messages = new Map([...snapshot.history, ...next.history].map(message => [message.id, message]));
+            // Existing Trace buttons hold the message object from their first render.
+            for (const [id, sequences] of next.history_sources ?? []) {
+                const message = messages.get(id);
+                if (message) message.sequences = sequences;
+            }
             const history = next.history_pairings.flatMap(([id, pairing]) => {
                 const message = messages.get(id);
                 if (!message) return [];

@@ -111,6 +111,7 @@ try {
                             targets: network.targets.map(target => ({ ...target, live: network.live, can_read: network.transmit && network.live })),
                             history: network.history.filter(message => args?.afterHistoryId == null || message.id > args.afterHistoryId),
                             history_pairings: network.history.map(message => [message.id, message.pairing]),
+                            history_sources: network.historySources,
                             reads: network.reads.filter(read => !read.done || !args?.knownSettledReads?.includes(read.id)),
                             settled_read_ids: network.reads.filter(read => read.done).map(read => read.id),
                         });
@@ -522,7 +523,7 @@ try {
         bus.targets[0].seen = true;
         bus.history = [
             { ...base, id: 8, sid: 0x62, service: "ReadDataByIdentifier", service_sid: 0x22, result: "positive", pairing: "unmatched",
-                decoded: { kind: "did_header", did: 0xf190 }, payload: [0x62, 0xf1, 0x90, 0x42], sequences: [11, 12] },
+                decoded: { kind: "did_header", did: 0xf190 }, payload: [0x62, 0xf1, 0x90, 0x42], sequences: [11] },
             { ...base, id: 7, sid: 0xaa, service: null, service_sid: null, result: "unknown", pairing: "uncertain",
                 decoded: null, payload: [0xaa, 0x53], sequences: [10] },
             { ...base, id: 6, endpoint: { id: 0x7e0, extended: false }, sid: 0x3e, service: "TesterPresent", service_sid: 0x3e, direction: "request", result: "request",
@@ -556,15 +557,20 @@ try {
     await sourceButton.hover();
     await page.mouse.down();
     await page.evaluate(() => {
-        window.testUds.history[0].pairing = "uncertain";
-        window.testUds.changed();
+        const bus = window.testUds;
+        const message = bus.history[0];
+        message.pairing = "uncertain";
+        message.sequences.push(12);
+        bus.historySources = [[message.id, message.sequences]];
+        bus.changed();
     });
     await page.locator("#uds-history").getByText("Pairing uncertain", { exact: false }).waitFor();
     assert.equal(await page.evaluate(() => window.testUds.calls.findLast(([command]) => command === "uds_snapshot")[1]?.afterHistoryId), 8);
     await page.locator("#uds-history").getByText("62 F1 90 42", { exact: false }).waitFor();
     assert.equal(await sourceButton.getAttribute("data-retained"), "true");
     await page.mouse.up();
-    await page.getByText("1 expired from Trace", { exact: false }).waitFor();
+    await page.locator("#trace-uds-rows tr").first().waitFor();
+    assert.match(await page.locator("#trace-uds-status").innerText(), /1 expired from Trace/);
     assert.deepEqual(await page.locator("#trace-uds-rows tr").evaluateAll(rows => rows.map(row => row.dataset.sequence)), ["11"]);
     assert.match(await page.locator("#trace-uds-rows td").nth(1).innerText(), /\.100007$/);
     assert.match(await page.locator("#trace-uds-rows").innerText(), /04 62 F1 90 42/);

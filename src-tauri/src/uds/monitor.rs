@@ -78,7 +78,15 @@ pub(super) struct Message {
     payload: Vec<u8>,
     sequences: Vec<u64>,
     #[serde(skip)]
+    sources_updated: bool,
+    #[serde(skip)]
     retained_at: Instant,
+}
+
+impl Message {
+    pub(super) fn updated_sources(&self) -> Option<(u64, Vec<u64>)> {
+        self.sources_updated.then(|| (self.id, self.sequences.clone()))
+    }
 }
 
 struct Transfer {
@@ -361,6 +369,7 @@ impl Target {
                             message.id == first.message_id && message.sequences.len() < MAX_SOURCE_FRAMES
                         }) {
                             message.sequences.push(stamp.sequence);
+                            message.sources_updated = true;
                             *log.changed = true;
                         }
                         if matches!(flow, Flow::Overflow | Flow::Reserved) {
@@ -554,6 +563,7 @@ impl Target {
             decoded,
             payload,
             sequences,
+            sources_updated: false,
             retained_at: end,
         });
         log.history.truncate(HISTORY_LIMIT);

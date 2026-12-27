@@ -559,6 +559,9 @@ fn oversized_matching_first_frame_gets_flow_control_overflow_without_allocating_
     bus.input(1, live.instance, 3, &target, true, &[0x10, 0, 0, 1, 0, 1, 0x62, 0xf2]);
     assert!(bus.uds.take_dispatches().is_empty());
     bus.input(1, live.instance, 4, &target, true, &[0x10, 0, 0, 1, 0, 1, 0x62, 0xf1]);
+    let initial = bus.snapshot();
+    let history_id = initial["history"][0]["id"].as_u64().unwrap();
+    assert_eq!(initial["history"][0]["sequences"], json!([3]));
     let flow = bus.uds.take_dispatches().pop().unwrap();
     assert_eq!(flow.frame.data, [0x32, 0, 0, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc]);
     bus.input(1, live.instance, 5, &target, false, &[0x31, 0, 0]);
@@ -570,6 +573,9 @@ fn oversized_matching_first_frame_gets_flow_control_overflow_without_allocating_
     assert_eq!(view["reads"][0]["reply"], json!([0x62, 0xf1]));
     assert_eq!(view["history"][0]["detail"], "ISO-TP payload exceeds 65536 bytes");
     assert_eq!(view["history"][0]["sequences"], json!([3, 4, 5]));
+    let update = serde_json::to_value(bus.uds.snapshot_since(Some(history_id), &[])).unwrap();
+    assert_eq!(update["history"], json!([]));
+    assert_eq!(update["history_sources"], json!([[history_id, [3, 4, 5]]]));
     assert!(bus.uds.take_completed().is_empty());
 }
 
