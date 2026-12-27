@@ -1,0 +1,21 @@
+{
+  "version": 3,
+  "channels": [
+    { "name": "Virtual CAN 1A", "display_name": "Controller", "backend": "virtual", "mode": "fd" },
+    { "name": "Virtual CAN 1B", "display_name": "Drive", "backend": "virtual", "mode": "fd" }
+  ],
+  "plot_panes": [],
+  "simulate_raw_frames": [
+    { "entry_id": "request", "name": "Status request", "channel": "virtual:Virtual CAN 1A", "can_id": 256, "is_extended": false, "dlc": 2, "data": [1, 0], "period_ms": 100 },
+    { "entry_id": "near", "name": "Version request", "channel": "virtual:Virtual CAN 1A", "can_id": 256, "is_extended": false, "dlc": 2, "data": [2, 0], "period_ms": 100 },
+    { "entry_id": "status", "name": "Drive status", "channel": "virtual:Virtual CAN 1B", "can_id": 512, "is_extended": false, "dlc": 2, "data": [129, 0], "period_ms": 100 }
+  ],
+  "response_rules": [
+    {
+      "id": "reply", "name": "Reply with drive status", "channel": "virtual:Virtual CAN 1B",
+      "can_id": 256, "id_mask": 2047, "is_extended": false, "format": "classical",
+      "value": [1], "mask": [255], "entry_id": "status",
+      "delay_ms": 500, "cooldown_ms": 1000, "max_rate": 10, "max_pending": 8
+    }
+  ]
+}

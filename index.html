@@ -203,9 +203,19 @@
         <!-- Transmit tab -->
         <div id="tab-simulate" role="tabpanel" aria-labelledby="view-simulate" class="tab-content">
           <div id="sim-toolbar" class="toolbar">
+            <div class="segmented-control" role="group" aria-label="Transmit view">
+              <button id="show-frames" class="btn" aria-pressed="true">Frames</button>
+              <button id="show-responses" class="btn" aria-pressed="false">Response rules</button>
+            </div>
             <button id="btn-add-raw-frame" class="btn">+ Raw Frame</button>
             <button id="btn-add-isotp-frame" type="button" class="btn">+ ISO-TP Frame</button>
+            <button id="add-response" class="btn" hidden>+ Response rule</button>
+            <button id="disarm-responses" class="btn btn-danger" hidden>Disarm all rules</button>
           </div>
+          <section id="responses" aria-label="Response rules" hidden>
+            <div id="response-editor"></div>
+            <div id="response-list"></div>
+          </section>
           <div id="drop-zone-sim" class="drop-zone">
             <span>Drop a signal or message here, or double-click it in the DBC sidebar</span>
           </div>
@@ -676,6 +686,7 @@
         <span id="j1939-footer-tip" role="tooltip"></span>
       </span>
       <span id="sim-tx-status" class="bus-chip"><span class="bus-state"></span><span id="sim-tx-text"></span></span>
+      <button id="response-stop" type="button" class="bus-chip" hidden></button>
     </footer>
 
     <!-- Channel dialog (add + edit) -->

@@ -461,10 +461,35 @@ fn uds_cancel(id: u64, state: State<'_, TauriState>) -> Result<(), String> {
     Ok(())
 }
 
+use can_manager::response_rules::{Arm, Snapshot};
+
+#[tauri::command]
+fn arm_response(cmd: Arm, state: State<'_, TauriState>) -> Result<(), String> {
+    state.capture_state.lock().map_err(|e| e.to_string())?.arm_response(cmd)
+}
+
+#[tauri::command]
+fn disarm_response(id: Option<String>, state: State<'_, TauriState>) -> Result<(), String> {
+    state.capture_state.lock().map_err(|e| e.to_string())?.responses.disarm(id.as_deref());
+    Ok(())
+}
+
+#[tauri::command]
+fn response_snapshot(state: State<'_, TauriState>) -> Result<Vec<Snapshot>, String> {
+    Ok(state.capture_state.lock().map_err(|e| e.to_string())?.responses.snapshot())
+}
+
+#[tauri::command]
+fn disable_response_channel(channel: u32, state: State<'_, TauriState>) -> Result<(), String> {
+    state.capture_state.lock().map_err(|e| e.to_string())?.responses.close(channel, None);
+    Ok(())
+}
+
 #[tauri::command]
 fn stop_capture_protocols(state: State<'_, TauriState>) -> Result<(), String> {
     let mut capture = state.capture_state.lock().map_err(|error| error.to_string())?;
     capture.isotp.stop_capture();
+    capture.responses.stop();
     capture.uds.stop_capture();
     capture.capture_deferred_isotp(std::time::Instant::now());
     capture.stop_j1939();
@@ -888,6 +913,10 @@ pub fn run() {
             uds_read,
             uds_cancel,
             stop_capture_protocols,
+            arm_response,
+            disarm_response,
+            response_snapshot,
+            disable_response_channel,
             j1939_snapshot,
             j1939_request,
             j1939_trace_frame,

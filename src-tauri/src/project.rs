@@ -21,6 +21,8 @@ pub struct Project {
     pub simulate_messages: Vec<SimulateMessage>,
     #[serde(default)]
     pub simulate_raw_frames: Vec<SimulateRawFrame>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub response_rules: Vec<ResponseRule>,
     #[serde(default)]
     pub trace_filters: Option<TraceFiltersConfig>,
     /// Data-retention window in seconds; samples older than this are discarded.
@@ -177,6 +179,8 @@ pub struct PlotSignalEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SimulateMessage {
+    #[serde(default)]
+    pub entry_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default)]
@@ -206,6 +210,8 @@ pub struct SimulateMessageSignal {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SimulateRawFrame {
+    #[serde(default)]
+    pub entry_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default)]
@@ -220,6 +226,25 @@ pub struct SimulateRawFrame {
     pub period_ms: u64,
     #[serde(default, skip_serializing_if = "is_false")]
     pub running: bool,
+}
+
+/// Only configuration crosses the persistence boundary. Arming is per capture.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResponseRule {
+    pub id: String,
+    pub name: String,
+    pub channel: String,
+    pub can_id: u32,
+    pub id_mask: u32,
+    pub is_extended: bool,
+    pub format: FrameFormat,
+    pub value: Vec<u8>,
+    pub mask: Vec<u8>,
+    pub entry_id: String,
+    pub delay_ms: u32,
+    pub cooldown_ms: u32,
+    pub max_rate: u32,
+    pub max_pending: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -364,6 +389,20 @@ impl Project {
     }
 
     fn migrate(&mut self) {
+        // Deterministic for has_changes(). Never reuse an orphaned rule reference.
+        let mut used: std::collections::HashSet<_> = self.response_rules.iter().map(|r| r.entry_id.clone())
+            .chain(self.simulate_messages.iter().map(|m| m.entry_id.clone()))
+            .chain(self.simulate_raw_frames.iter().map(|m| m.entry_id.clone())).collect();
+        let mut next = 0;
+        for id in self.simulate_messages.iter_mut().map(|m| &mut m.entry_id)
+            .chain(self.simulate_raw_frames.iter_mut().map(|m| &mut m.entry_id))
+            .filter(|id| id.is_empty()) {
+            loop {
+                next += 1;
+                *id = format!("legacy-{next}");
+                if used.insert(id.clone()) { break; }
+            }
+        }
         if self.simulate_isotp_frames.is_empty() {
             self.simulate_isotp_frames.extend(self.legacy_isotp.take());
         }
@@ -666,6 +705,12 @@ mod tests {
         assert_eq!(reopened.simulate_messages[0].name.as_deref(), Some("Engine request"));
         assert_eq!(reopened.simulate_raw_frames[0].name.as_deref(), Some("Wake up"));
         assert_eq!(reopened.simulate_raw_frames[1].name, None);
+        assert_eq!(reopened.simulate_messages[0].entry_id, "legacy-1");
+        assert_eq!(reopened.simulate_raw_frames[0].entry_id, "legacy-2");
+        assert_eq!(reopened.simulate_raw_frames[1].entry_id, "legacy-3");
+        assert!(!reopened.has_changes(path.to_str().unwrap()));
+        let mut project = project;
+        project.migrate();
         assert_eq!(serde_json::to_value(&reopened).unwrap(), serde_json::to_value(&project).unwrap());
     }
 

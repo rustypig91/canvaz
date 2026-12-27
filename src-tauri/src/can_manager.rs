@@ -1,6 +1,7 @@
 #[cfg(feature = "demo")]
 mod demo;
 mod recording;
+pub(crate) mod response_rules;
 mod diagnostics;
 mod trace_history;
 mod timing;
@@ -572,6 +573,7 @@ pub(crate) struct ManagerShared {
     recorder: recording::Recorder,
     pub(crate) uds: crate::uds::Uds,
     pub(crate) isotp: crate::isotp::Sender,
+    pub(crate) responses: response_rules::Responses,
     j1939_suspended: bool,
 }
 
@@ -594,6 +596,7 @@ impl ManagerShared {
             recorder: recording::Recorder::default(),
             uds: crate::uds::Uds::default(),
             isotp: crate::isotp::Sender::default(),
+            responses: Default::default(),
             j1939_suspended: false,
         }
     }
@@ -628,6 +631,7 @@ impl ManagerShared {
     }
 
     fn begin_capture(&mut self) -> u64 {
+        self.responses.stop();
         self.isotp.start_capture();
         self.uds.start_capture();
         self.j1939_suspended = false;
@@ -647,9 +651,11 @@ impl ManagerShared {
         }
         self.startup_first_frame_sequence = None;
         self.capture_id += 1;
+        self.responses.start();
     }
 
     pub(crate) fn set_editor_dbc(&mut self, handle: u32, dbc: Option<Arc<ParsedDbc>>) -> Result<(), String> {
+        self.responses.dbc_changed(handle);
         self.channels.get_mut(&handle).ok_or("Channel not found")?.editor_dbc = dbc;
         Ok(())
     }
@@ -1245,6 +1251,7 @@ impl CanManager {
         {
             let mut shared = self.shared.lock().map_err(|e| e.to_string())?;
             shared.isotp.close(handle, None);
+            shared.responses.close(handle, None);
             shared.uds.stopped(handle);
             shared.capture_deferred_isotp(Instant::now());
             if let Some(channel) = shared.channels.get_mut(&handle) {
@@ -1279,6 +1286,7 @@ impl CanManager {
         let indices: Vec<(String, u8)> = match self.shared.lock() {
             Ok(mut lock) => {
                 lock.isotp.close_all(keep_history);
+                lock.responses = Default::default();
                 lock.uds.clear_live(keep_history);
                 lock.stop_j1939();
                 lock.handle_to_index.values().cloned().collect()
@@ -1657,6 +1665,11 @@ fn make_capture_callback(
 
         let sequence = lock.next_frame_sequence;
         let local = direction == "tx";
+        let responses = if !local && raw.error.is_none() {
+            lock.responses.receive(&shared, handle, boundary, sequence, &raw)
+        } else {
+            Vec::new()
+        };
         let state = &mut *lock;
         let (standalone, payload) = state.isotp.frame(handle, &raw, boundary, local);
         if let Some(payload) = payload {
@@ -1700,6 +1713,10 @@ fn make_capture_callback(
                 captured_at, confirmation: reassembled_confirmation,
             });
         }
+        drop(lock);
+        for (output, ticket) in responses {
+            output.enqueue_response(ticket);
+        }
     }
 }
 
@@ -1727,6 +1744,7 @@ fn make_error_callback(backend: String, shared: Arc<Mutex<ManagerShared>>, app: 
             let Some(&handle) = lock.index_to_handle.get(&(backend.clone(), hw_index)) else { return };
             if fatal {
                 lock.isotp.close(handle, Some(instance));
+                lock.responses.close(handle, Some(instance));
                 lock.uds.disconnected(handle, instance);
                 lock.capture_deferred_isotp(Instant::now());
                 if let Some(channel) = lock.channels.get_mut(&handle) {

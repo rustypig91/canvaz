@@ -11,6 +11,7 @@ import {
 } from "./uds";
 import { udsFrameTooltip, udsFrameTypes } from "./uds-format";
 import { setupJ1939 } from "./j1939";
+import { ResponseRules, type ResponseRule, type ResponseFrame } from "./response-rules";
 import { busStateLabels, setupStatistics, unknownLoad, type BusStats } from "./statistics";
 import type { TimingGroup } from "./trace-timing";
 import { reserveReadingWidth } from "./reading-width";
@@ -208,6 +209,7 @@ interface Channel {
 interface ChannelErrorEvent { channel_handle: number; open_attempt?: number; error: string; fatal: boolean; }
 // One simulated message instance; the same message can appear multiple times.
 interface SimMessageConfig {
+    entry_id?: string;
     name?: string;
     format?: FrameFormat | null;
     brs?: boolean;
@@ -217,6 +219,7 @@ interface SimMessageConfig {
 }
 
 interface SimRawFrameConfig {
+    entry_id?: string;
     name?: string;
     format?: FrameFormat | null;
     brs?: boolean;
@@ -262,6 +265,7 @@ interface Project {
     plot_panes: PlotPaneConfig[];
     simulate_messages?: SimMessageConfig[];
     simulate_raw_frames?: SimRawFrameConfig[];
+    response_rules?: ResponseRule[];
     trace_filters?: TraceFiltersConfig;
     trace_columns?: TraceColumnsConfig;
     window_size_sec?: number;
@@ -515,6 +519,7 @@ let stoppedPlotWindowEnd = 0;
 let demoMode = false;
 let plotTabActive = false; // trace tab is the default active tab (see index.html)
 let tabs: ReturnType<typeof setupTabs>;
+let responses: ResponseRules;
 
 function plotWindowEnd(): number {
     return appRunning ? (Date.now() - appStartTime) / 1000 : stoppedPlotWindowEnd;
@@ -2773,6 +2778,7 @@ async function changeChannelAssignment(handle: number, target: ChannelInfo | nul
         for (const entry of pendingSimMessages) entry.channel = ids.get(entry.channel) ?? entry.channel;
         for (const entry of simEntries.values()) if (entry.kind === "raw" && entry.pendingChannelId) entry.pendingChannelId = ids.get(entry.pendingChannelId) ?? entry.pendingChannelId;
         remapIsoTpChannel(ids);
+        responses.remap(ids);
         await restoreUdsTargets(ids);
         return true;
     } catch (e) {
@@ -3693,6 +3699,7 @@ interface SimGen {
 }
 
 interface SimMessageEntry {
+    entryId: string;
     format: FrameFormat | null;
     brs: boolean;
     kind: "message";
@@ -3715,6 +3722,7 @@ interface SimMessageEntry {
 }
 
 interface SimRawEntry {
+    entryId: string;
     format: FrameFormat;
     brs: boolean;
     kind: "raw";
@@ -4171,6 +4179,9 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
             });
         }
         items.push({
+            label: "Create response rule…",
+            action: () => responses.create(entry.entryId),
+        }, {
             label: "Remove", danger: true, action: remove,
             disabledReason: entry.pendingStarts || entry.pendingStops ? "Transmission update in progress" : undefined,
         });
@@ -4188,6 +4199,7 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
         openMenu(rect.left, rect.bottom, trigger);
     });
     updateSimEntryStatus(el, entry);
+    responses.bindFrame(el, entry.entryId);
     return el;
 }
 
@@ -4480,6 +4492,7 @@ function updateSimEntryStatus(el: HTMLElement, entry: SimEntry) {
 // not user intent (running): entries marked running while capture is stopped
 // transmit nothing. The tooltip lists each transmission.
 function updateSimTxStatus() {
+    responses.refresh();
     for (const [key, entry] of simEntries) {
         const row = viewQuery<HTMLElement>(`[data-sim-key="${key}"]`);
         if (row) updateSimEntryStatus(row, entry);
@@ -4521,9 +4534,11 @@ function simDefaultValue(sig: DbcSignal): number {
 // this also covers messages with zero signals — they get an entry with an
 // empty signal list, sending a zero-filled frame of the message's DLC.
 function addSimMessage(handle: number, msg: DbcMessage) {
+    responses.frames();
     const key = `msg::${++msgEntryCounter}`;
 
     const entry: SimMessageEntry = {
+        entryId: crypto.randomUUID(),
         kind: "message", channel: handle,
         messageId: msg.key ?? msg.id, messageName: msg.name, dlc: msg.dlc, dbcFormat: msg.frame_format,
         format: defaultSimFormat(msg), brs: false,
@@ -4540,6 +4555,7 @@ function addSimMessage(handle: number, msg: DbcMessage) {
 function addRawFrame() {
     const key = `raw::${++rawEntryCounter}`;
     const entry: SimRawEntry = {
+        entryId: crypto.randomUUID(),
         kind: "raw",
         channel: channels.size ? channels.keys().next().value as number : 0,
         canId: 0x100, isExtended: false, dlc: 8, format: "classical", brs: false,
@@ -4550,6 +4566,39 @@ function addRawFrame() {
     viewElement("sim-entries")!.appendChild(createSimEntryEl(key, entry));
     updateQuickSend();
     scheduleAutoSave("sim raw entry added");
+    return entry.entryId;
+}
+
+function responseFrames(): ResponseFrame[] {
+    return [...simEntries].map(([key, entry]) => {
+        const channel = channels.get(entry.channel);
+        const raw = entry.kind === "raw";
+        const id = raw ? entry.canId : entry.messageId & 0x1fffffff;
+        const extended = raw ? entry.isExtended : entry.messageId > 0x7ff;
+        const revision = channel?.dbc?.revision;
+        const data = raw ? entry.data.slice(0, entry.dlc) : undefined;
+        const target = raw ? { kind: "raw", can_id: id, is_extended: extended, data }
+            : { ...simMessageCommand(entry), kind: "message", revision };
+        const name = entry.name || (raw ? "Raw frame" : entry.messageName);
+        const label = `${name} · ${fmtId(id, extended)} · ${channelName(entry.channel)}`;
+        const error = !raw && (!revision || entry.unresolvedSignals?.length) ? "Review missing DBC signals or definitions"
+            : !channel ? "Response channel missing"
+            : channel.config.enabled === false ? "Response channel disabled"
+            : channel.config.listen_only ? "Response channel is listen-only"
+            : simFormatError(entry, channel.config.mode)
+            || (entry.pendingStops || entry.pendingStarts || (!raw && convertingSimMessages.has(entry)) ? "Frame update in progress" : "")
+            || (appRunning && !channel.open ? "Response channel disconnected" : "");
+        return {
+            entryId: entry.entryId, label, error, id, extended, format: entry.format, brs: entry.brs,
+            output: entry.channel, target,
+            bytes: async () => data ?? (await invoke<{data: number[]}>("encode_message", { cmd: target, dbcRevision: revision })).data,
+            focus: () => {
+                const row = viewQuery<HTMLElement>(`[data-sim-key="${key}"]`);
+                row?.scrollIntoView({ block: "nearest" });
+                row?.focus();
+            },
+        };
+    });
 }
 
 function simMessageCommand(entry: SimMessageEntry) {
@@ -4567,6 +4616,9 @@ async function convertSimMessage(key: string, entry: SimMessageEntry, owner: Doc
     )) return;
     if (simEntries.get(key) !== entry || convertingSimMessages.has(entry) || simConversionError(entry)) return;
 
+    try { await responses.disarmFrame(entry.entryId); }
+    catch (error) { log("error", String(error)); return; }
+    if (simEntries.get(key) !== entry || convertingSimMessages.has(entry) || simConversionError(entry)) return;
     const channel = channels.get(entry.channel)!;
     const dbcRevision = channel.dbc!.revision;
     const cmd = simMessageCommand(entry);
@@ -4584,6 +4636,7 @@ async function convertSimMessage(key: string, entry: SimMessageEntry, owner: Doc
         }
 
         const raw: SimRawEntry = {
+            entryId: entry.entryId,
             kind: "raw", name: entry.name ?? entry.messageName, channel: entry.channel,
             canId: frame.can_id, isExtended: frame.is_extended, format: frame.format, brs: frame.brs,
             dlc: frame.data.length,
@@ -4609,7 +4662,7 @@ function duplicateSimEntry(entry: SimEntry) {
     const key = config.kind === "message" ? `msg::${++msgEntryCounter}` : `raw::${++rawEntryCounter}`;
     const fallbackName = config.kind === "message" ? config.messageName
         : `0x${config.canId.toString(16).toUpperCase().padStart(3, "0")}`;
-    const initialState = { name: `${config.name || fallbackName} (copy)`, running: false, periodicHandle: null };
+    const initialState = { entryId: crypto.randomUUID(), name: `${config.name || fallbackName} (copy)`, running: false, periodicHandle: null };
     const copy: SimEntry = config.kind === "message" ? {
         ...config,
         ...initialState,
@@ -4632,6 +4685,7 @@ function duplicateSimEntry(entry: SimEntry) {
 
 async function removeSimEntry(key: string) {
     const entry = simEntries.get(key);
+    if (entry) await responses.disarmFrame(entry.entryId);
     if (entry) await stopSim(key);
     simEntries.delete(key);
     viewQuery(`[data-sim-key="${key}"]`)?.remove();
@@ -4821,9 +4875,11 @@ function buildProject(): Project {
             y_min: pane.yLock?.min ?? null,
             y_max: pane.yLock?.max ?? null,
         })),
+        response_rules: responses.definitions(),
         simulate_messages: [...pendingSimMessages, ...[...simEntries.values()]
             .filter((e): e is SimMessageEntry => e.kind === "message")
             .map(e => ({
+                entry_id: e.entryId,
                 name: e.name,
                 channel: handleToId(e.channel),
                 message_id: e.messageId,
@@ -4835,7 +4891,7 @@ function buildProject(): Project {
             }))],
         simulate_raw_frames: [...simEntries.values()]
             .filter((e): e is SimRawEntry => e.kind === "raw")
-            .map(e => ({ name: e.name, channel: e.pendingChannelId ?? handleToId(e.channel), can_id: e.canId, is_extended: e.isExtended, format: e.format, brs: e.brs, dlc: e.dlc, data: e.data, period_ms: e.periodMs, running: e.running })),
+            .map(e => ({ entry_id: e.entryId, name: e.name, channel: e.pendingChannelId ?? handleToId(e.channel), can_id: e.canId, is_extended: e.isExtended, format: e.format, brs: e.brs, dlc: e.dlc, data: e.data, period_ms: e.periodMs, running: e.running })),
         trace_filters: {
             channels: traceFilterChannels ? [...traceFilterChannels].map(handleToId) : null,
             can_ids: traceFilterCanIds ? [...traceFilterCanIds] : null,
@@ -4885,6 +4941,7 @@ async function newProject() {
         selectedGhost = null;
         resetDiagnostics();
         applyIsoTpSettings();
+        responses.restore();
 
         while (plotPanes.length) closePlotPane(plotPanes[0].id);
         pendingPaneSignals = [];
@@ -5004,6 +5061,7 @@ async function applyProject(project: Project) {
     selectedGhost = null;
     resetDiagnostics();
     applyIsoTpSettings();
+    responses.restore();
 
     const renamedIds = new Map<string, string>();
     for (const ch of project.channels) {
@@ -5061,6 +5119,8 @@ async function applyProject(project: Project) {
 
     // Restore simulation entries below, once all saved pane settings are loaded.
     pendingSimMessages = project.simulate_messages ?? [];
+    for (const msg of pendingSimMessages) msg.entry_id ??= crypto.randomUUID();
+    responses.restore(project.response_rules, renamedIds);
 
     // Restore raw sim frames immediately (they don't need a DBC).
     // Preserve running intent: entry shows "Stop" if it was running when saved.
@@ -5070,6 +5130,7 @@ async function applyProject(project: Project) {
         const format = raw.format ?? "classical";
         const capacity = format === "fd" ? 64 : Math.min(64, Math.max(8, raw.data.length));
         const entry: SimRawEntry = {
+            entryId: raw.entry_id || crypto.randomUUID(),
             kind: "raw", channel: rawHandle ?? 0,
             name: raw.name?.trim() || undefined,
             pendingChannelId: rawHandle === undefined ? raw.channel : undefined,
@@ -5238,6 +5299,7 @@ async function restoreProjectEntries() {
                 transmission.txError = "The saved CAN ID matches an extended DBC message. Review the identifier before starting transmission.";
             }
             const simEntry: SimMessageEntry = {
+                entryId: m.entry_id!,
                 kind: "message", channel: handle,
                 name: m.name?.trim() || undefined,
                 messageId: msg.key ?? msg.id, messageName: msg.name, dlc: msg.dlc, dbcFormat: msg.frame_format,
@@ -5338,6 +5400,7 @@ async function refreshHardware(startCapture = false): Promise<boolean> {
     if (resolvedRawChannel) renderSimEntries();
     await restoreUdsTargets(renamedIds);
     remapIsoTpChannel(renamedIds);
+    responses.remap(renamedIds);
     renderChannelList();
     return true;
 }
@@ -5415,6 +5478,7 @@ function reconcileSimMessages(handle: number) {
             // Keep values, generators and armed state with the unresolved
             // project entries until the DBC contains this message again.
             pendingSimMessages.push({
+                entry_id: entry.entryId,
                 name: entry.name,
                 channel: handleToId(handle), message_id: entry.messageId,
                 message_is_extended: entry.messageId > 0x7FF, format: entry.format, brs: entry.brs,
@@ -5466,6 +5530,7 @@ async function finishStartingCapture(reportMissing: boolean) {
         const capture = await invoke<{ started_ms: number; capture_id: number }>("finish_capture_start");
         appStartTime = capture.started_ms;
         traceCaptureId = capture.capture_id;
+        responses.captureStarted();
     } catch (error) {
         log("debug", `Could not finalize capture startup: ${error}`);
         appStartTime = requestedStartMs;
@@ -5575,6 +5640,8 @@ async function stopApp() {
 }
 
 async function finishStoppingCapture() {
+    // Cancel delayed transmissions before flushing a possibly large paused view.
+    const stopProtocols = invoke("stop_capture_protocols").catch(error => log("debug", `Could not stop CAN protocol capture: ${error}`));
     // If the view is paused, resume it first so pending trace/plot/sidebar
     // updates are flushed and the final live state is shown before stopping.
     if (viewPaused) {
@@ -5590,7 +5657,7 @@ async function finishStoppingCapture() {
     stopBusStatsPoll();
     for (const timer of channelRecoveryTimers.values()) clearTimeout(timer);
     channelRecoveryTimers.clear();
-    await invoke("stop_capture_protocols").catch(error => log("debug", `Could not stop CAN protocol capture: ${error}`));
+    await stopProtocols;
     const cancelledOpens = [];
     for (const [handle, ch] of channels) {
         const opening = ch.opening;
@@ -5752,6 +5819,7 @@ async function finishChannelToggle(handle: number, ch: Channel, enabled: boolean
     renderChannelList();
     try {
         if (!enabled) {
+            if (responses.definitions().length && wasOpen) await invoke("disable_response_channel", { channel: handle });
             await pauseIsoTpChannel(handle);
             if (opening) {
                 if (ch.info.backend === "socketcand") {
@@ -10002,6 +10070,22 @@ window.addEventListener("DOMContentLoaded", async () => {
 
     // Trace
     setupTrace();
+    responses = new ResponseRules({
+        channels: () => [...channels].map(([handle, ch]) => ({
+            id: handleToId(handle), name: channelName(handle), handle, open: ch.open && ch.config.enabled !== false,
+            fd: ch.config.mode === "fd", selected: handle === selectedChannel,
+        })),
+        entries: responseFrames,
+        capture: () => appRunning && !stoppingCapture && !restoringProject ? traceCaptureId : null,
+        save: () => scheduleAutoSave("response rules"),
+        createFrame: addRawFrame,
+        confirm: message => showConfirm(message, "Remove", "Cancel", viewDocument("simulate")),
+        source: (channel, sequence) => showTraceSourceFrames("Response request", channelName(channel), 1, async () => {
+            if (sequence <= clearedTraceSequence || sequence < firstCaptureFrameSequence) return [];
+            return invoke<SourceFrame[]>("uds_trace_frames", { channel, sequences: [sequence] });
+        }, { selectExact: true }),
+        error: message => log("error", message),
+    });
     setupIsoTp(
         () => [...channels].filter(([, channel]) => channel.info.backend !== "none").map(([handle, channel]) => ({
             id: handleToId(handle), handle, name: channelName(handle), open: channel.open,

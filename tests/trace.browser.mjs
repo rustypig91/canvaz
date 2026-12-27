@@ -37,6 +37,8 @@ try {
         let history = [];
         window.expireThrough = end => { history = history.filter(frame => frame.sequence > end); };
         window.transmissions = [];
+        window.responseArms = [];
+        window.responses = [];
         window.messageEncodes = [];
         window.backendResets = 0;
         window.traceHistoryLoads = 0;
@@ -140,6 +142,15 @@ try {
                     case "reload_backends": return { remapped: [{ old_handle: 1, new_handle: 1, backend: "socketcan", available: true }],
                         first_frame_sequence: args.startCapture ? sequence + 1 : null };
                     case "finish_capture_start": return { started_ms: start, capture_id: ++captureId };
+                    case "arm_response":
+                        window.responseArms.push(args.cmd);
+                        window.responses = [{ id: args.cmd.rule.id, armed: true, reason: "", matched: 0,
+                            accepted: 0, pending: 0, throttled: 0, failed: 0, events: [] }];
+                        return;
+                    case "response_snapshot": return structuredClone(window.responses);
+                    case "stop_capture_protocols": case "disable_response_channel": case "disarm_response":
+                        for (const s of window.responses) if (!args?.id || args.id === s.id) s.armed = false;
+                        return;
                     case "parse_dbc": case "open_channel": return dbc;
                     case "clear_trace_timing": {
                         if (args.captureId !== captureId) return 0;
@@ -685,7 +696,7 @@ try {
     await message.getByRole("button", { name: "Stop", exact: true }).waitFor();
     const sendsBeforeDuplicate = await page.evaluate(() => window.transmissions.length);
     await message.getByText("MSG", { exact: true }).click({ button: "right" });
-    assert.deepEqual(await transmitMenu.getByRole("menuitem").allTextContents(), ["Duplicate", "Convert to Raw", "Remove"]);
+    assert.deepEqual(await transmitMenu.getByRole("menuitem").allTextContents(), ["Duplicate", "Convert to Raw", "Create response rule…", "Remove"]);
     assert.equal(await transmitMenu.getByRole("menuitem", { name: "Convert to Raw" }).isDisabled(), true);
     await transmitMenu.getByRole("menuitem", { name: "Duplicate" }).click();
     const messageCopy = messageEntries.last();
@@ -703,8 +714,9 @@ try {
     const byte = { name: "Data byte 1 in hexadecimal", exact: true };
     await raw.getByRole("textbox", byte).fill("AB");
     await raw.press("Shift+F10");
-    assert.deepEqual(await transmitMenu.getByRole("menuitem").allTextContents(), ["Duplicate", "Remove"]);
+    assert.deepEqual(await transmitMenu.getByRole("menuitem").allTextContents(), ["Duplicate", "Create response rule…", "Remove"]);
     const removeAction = transmitMenu.getByRole("menuitem", { name: "Remove", exact: true });
+    await page.keyboard.press("ArrowDown");
     await page.keyboard.press("ArrowDown");
     assert.equal(await removeAction.evaluate(item => item === document.activeElement), true);
     await page.keyboard.press("Escape");
@@ -1808,6 +1820,76 @@ try {
     assert.deepEqual(await errorRows.first().locator("td").allTextContents(), ["—", "0", "—", "—", "0"]);
     assert.deepEqual(await errorRows.last().locator("td").allTextContents(), ["—", "0", "—", "—", "1"]);
     assert.equal(await page.locator("#bus-stats .bus-state.unknown").count(), 2);
+
+    // Build a response in the ordinary frame menu. The source can be listen-only.
+    await page.locator("#view-simulate").click();
+    await page.locator("#btn-add-raw-frame").click();
+    const responseFrame = page.locator("#sim-entries .sim-group").first();
+    await responseFrame.locator(".sim-name").fill("Drive status");
+    await responseFrame.locator(".sim-canid-input").fill("200");
+    await responseFrame.locator(".sim-byte").first().fill("81");
+    await responseFrame.press("Shift+F10");
+    await page.getByRole("menuitem", { name: "Create response rule…" }).click();
+    const editor = page.locator("#response-editor");
+    await editor.locator('[name="name"]').fill("Status reply");
+    await editor.locator('[name="channel"]').selectOption("virtual:Virtual CAN 1B");
+    await editor.locator('[name="value"]').fill("01 ?? 12");
+    await editor.locator("summary").click();
+    assert.equal(await editor.getByLabel("Match byte 2 in hexadecimal").inputValue(), "12");
+    await editor.getByLabel("Match byte 2 in hexadecimal").fill("13");
+    assert.equal(await editor.locator('[name="value"]').inputValue(), "01 ?? 13");
+    await editor.locator('[name="mask"]').fill("FF 00 F0");
+    await editor.locator('[name="delay"]').fill("250");
+    await editor.getByText(/81 00 00/).waitFor();
+    await editor.getByRole("button", { name: "Save rule" }).click();
+    await page.waitForFunction(() => JSON.parse(sessionStorage.getItem("/mock/last-session.canvaz"))?.response_rules?.length);
+    const savedRules = await page.evaluate(() => JSON.parse(sessionStorage.getItem("/mock/last-session.canvaz")));
+    assert.equal(savedRules.response_rules[0].entry_id, savedRules.simulate_raw_frames[0].entry_id);
+    assert.deepEqual(savedRules.response_rules[0].mask, [255, 0, 240]);
+    assert.equal("armed" in savedRules.response_rules[0], false);
+    assert.deepEqual(await page.evaluate(() => [window.responseArms, window.transmissions]), [[], []]);
+    await page.locator("#btn-pause-view").click();
+    const ruleWindow = page.waitForEvent("popup");
+    await page.locator("#view-simulate").press("Shift+F10");
+    await detachItem.click();
+    const rules = await ruleWindow;
+    await rules.getByRole("button", { name: "Arm rule" }).click();
+    await page.locator("#response-stop").waitFor();
+    const cmd = await page.evaluate(() => window.responseArms[0]);
+    assert.deepEqual([cmd.source, cmd.output, cmd.target.can_id, cmd.target.data[0], cmd.rule.delay_ms], [2,1,512,129,250]);
+    await page.evaluate(() => Object.assign(window.responses[0], { matched: 1, accepted: 1,
+        events: [{sequence: 71, source: 2, can_id: 256, data: [1, 0, 18], result: "TX accepted"}] }));
+    await rules.getByRole("button", { name: "RX #71" }).waitFor();
+    await rules.getByRole("button", { name: "RX #71" }).click();
+    await page.getByText("Response request", {exact:true}).waitFor();
+    await page.getByText(/1 expired from Trace/).waitFor();
+    assert.match(await rules.locator(".response-counts").innerText(), /Matched 1.*TX accepted 1/);
+    assert.equal(await page.locator("#pause-status").textContent(), "View paused");
+    await page.locator("#response-stop").click();
+    await rules.getByRole("button", { name: "Arm rule" }).waitFor();
+    await rules.close();
+    await page.locator("#view-simulate").waitFor();
+    await page.reload();
+    await page.getByRole("button", { name: "Stop", exact: true }).waitFor();
+    await page.locator("#view-simulate").click();
+    await page.locator("#show-responses").click();
+    await page.getByText("Disarmed", {exact:true}).waitFor();
+    assert.deepEqual(await page.evaluate(() => [window.responseArms, window.transmissions]), [[], []]);
+    await page.locator(".response-toggle").click();
+    await page.locator("#response-stop").waitFor();
+    await page.getByRole("button", {name:"Disarm & edit"}).click();
+    await page.locator("#response-stop").waitFor({state:"hidden"});
+    await editor.getByRole("button", {name:"Save rule"}).click();
+    await page.locator(".response-toggle").click();
+    await page.locator("#response-stop").waitFor();
+    await page.locator("#show-frames").click();
+    assert.equal(await responseFrame.locator(".sim-group-body").evaluate(node => node.inert), true);
+    await responseFrame.locator(".sim-remove").click();
+    await page.locator("#response-stop").waitFor({state:"hidden"});
+    await page.locator("#show-responses").click();
+    await page.getByText(/Response frame missing/).waitFor();
+    assert.equal(await page.locator(".response-toggle").isDisabled(), true);
+    console.log("Response rules, paused activity, detached controls, autosave, restore and deletion passed.");
 
     assert.deepEqual(errors, []);
     console.log("Quick Send, drag feedback, split resizing, context-menu detach, detached view state, and layout reset passed.");

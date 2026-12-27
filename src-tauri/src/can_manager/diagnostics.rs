@@ -111,6 +111,7 @@ pub(super) fn channel_opened(backend: String, shared: Arc<Mutex<ManagerShared>>)
                 }
             }
             shared.isotp.open(handle, live.clone());
+            shared.responses.open(handle, live.clone());
             shared.uds.open(handle, live);
         }
     }
