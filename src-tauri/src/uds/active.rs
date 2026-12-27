@@ -358,9 +358,10 @@ impl Transaction {
             // A new message on this address terminates the old reception even
             // if its UDS service differs. The monitor processes it separately.
             let interruption = match &packet {
-                Ok(Packet::First { .. }) => Some("A second First Frame interrupted the ISO-TP reply"),
+                Ok(Packet::First { .. }) | Err(isotp::Invalid { kind: isotp::InvalidKind::Overflow(_), .. }) => {
+                    Some("A second First Frame interrupted the ISO-TP reply")
+                }
                 Ok(Packet::Single(_)) => Some("A Single Frame interrupted the ISO-TP reply"),
-                Err(error) if matches!(error.kind, isotp::InvalidKind::Overflow(_)) => Some(error.reason),
                 _ => None,
             };
             if let Some(reason) = interruption {

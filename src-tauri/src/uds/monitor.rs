@@ -87,9 +87,23 @@ struct Transfer {
     last: Instant,
     sequences: Vec<u64>,
     sources_truncated: bool,
-    awaiting_flow: bool,
-    block_remaining: Option<u8>,
+    block: Block,
     missing_flow: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Block {
+    AwaitingFlow,
+    // A CF arrived without a captured CTS. The next block boundary is unknown.
+    Unknown,
+    Unlimited,
+    Remaining(u8),
+}
+
+impl Block {
+    fn accepts_flow(self) -> bool {
+        matches!(self, Self::AwaitingFlow | Self::Unknown)
+    }
 }
 
 impl Transfer {
@@ -168,7 +182,7 @@ impl Target {
     }
 
     fn timed_out(&self, transfer: &Transfer, now: Instant) -> bool {
-        let timeout = if transfer.awaiting_flow { FLOW_CONTROL_TIMEOUT } else { self.config.timing.n_cr() };
+        let timeout = if transfer.block == Block::AwaitingFlow { FLOW_CONTROL_TIMEOUT } else { self.config.timing.n_cr() };
         now >= transfer.last + timeout || now >= transfer.start.at + self.config.timing.overall()
     }
 
@@ -178,7 +192,7 @@ impl Target {
                 .as_ref()
                 .filter(|transfer| self.timed_out(transfer, now))
             {
-                let reason = if transfer.awaiting_flow {
+                let reason = if transfer.block == Block::AwaitingFlow {
                     "ISO-TP transfer expired waiting for Flow Control or further fragments"
                 } else {
                     "ISO-TP transfer expired waiting for a Consecutive Frame"
@@ -263,8 +277,7 @@ impl Target {
                     last: stamp.at,
                     sequences: vec![stamp.sequence],
                     sources_truncated: false,
-                    awaiting_flow: true,
-                    block_remaining: None,
+                    block: Block::AwaitingFlow,
                     missing_flow: false,
                 });
                 *log.changed = true;
@@ -286,17 +299,15 @@ impl Target {
                         return;
                     }
                 };
-                if transfer.awaiting_flow {
-                    transfer.missing_flow = true;
-                    transfer.awaiting_flow = false;
-                }
-                if let Some(remaining) = transfer.block_remaining.as_mut() {
-                    *remaining -= 1;
-                    if *remaining == 0 {
-                        transfer.block_remaining = None;
-                        transfer.awaiting_flow = true;
+                transfer.block = match transfer.block {
+                    Block::AwaitingFlow => {
+                        transfer.missing_flow = true;
+                        Block::Unknown
                     }
-                }
+                    Block::Remaining(1) => Block::AwaitingFlow,
+                    Block::Remaining(n) => Block::Remaining(n - 1),
+                    block => block,
+                };
                 transfer.last = transfer.last.max(stamp.at);
                 if complete {
                     let transfer = self.transfers[slot].take().unwrap();
@@ -341,7 +352,7 @@ impl Target {
                     self.record(single(Vec::new(), Some("Flow Control without a captured First Frame"), true), log);
                     return;
                 };
-                if !transfer.awaiting_flow {
+                if !transfer.block.accepts_flow() {
                     return;
                 }
                 transfer.record_source(stamp.sequence);
@@ -349,14 +360,9 @@ impl Target {
                 match *flow {
                     Flow::Reserved => self.interrupt(sender, "Reserved ISO-TP Flow Control status", stamp.at, log),
                     Flow::Overflow => self.interrupt(sender, "Receiver reported ISO-TP Flow Control Overflow", stamp.at, log),
-                    Flow::Wait => {
-                        transfer.awaiting_flow = true;
-                        transfer.block_remaining = None;
-                    }
-                    Flow::Continue { block, .. } => {
-                        transfer.awaiting_flow = false;
-                        transfer.block_remaining = (block != 0).then_some(block);
-                    }
+                    Flow::Wait => transfer.block = Block::AwaitingFlow,
+                    Flow::Continue { block: 0, .. } => transfer.block = Block::Unlimited,
+                    Flow::Continue { block, .. } => transfer.block = Block::Remaining(block),
                 }
             }
             Err(error) if matches!(error.kind, isotp::InvalidKind::Ignore) => {}
@@ -370,7 +376,7 @@ impl Target {
                 let flow = frame.data.first().is_some_and(|pci| pci >> 4 == 3);
                 let sender = if flow { direction.opposite() } else { direction };
                 if let Some(transfer) = self.transfers[sender.index()].as_mut() {
-                    if flow && !transfer.awaiting_flow {
+                    if flow && !transfer.block.accepts_flow() {
                         return;
                     }
                     transfer.record_source(stamp.sequence);

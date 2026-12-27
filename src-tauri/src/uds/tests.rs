@@ -645,6 +645,23 @@ fn oversized_replacement_has_its_own_history_entry() {
 }
 
 #[test]
+fn oversized_replacement_does_not_assign_its_length_error_to_the_active_reply() {
+    let clock = Clock::new();
+    let (mut tx, send) = read_transaction(&clock, DID);
+    assert!(send.begin(clock.at(1)));
+    send.complete(clock.at(2), Ok(()));
+    receive(&mut tx, &clock, 3, DID_FIRST);
+    let flow = tx.take_dispatch().unwrap();
+    receive(&mut tx, &clock, 4, &[0x10, 0, 0, 1, 0, 1, 0x62, 0xf2]);
+    assert!(!flow.ticket.begin(clock.at(5)));
+    assert!(tx.take_dispatch().is_none());
+    let view = serde_json::to_value(&tx.view).unwrap();
+    assert_eq!(view["status"], "malformed");
+    assert_eq!(view["reply"], json!(&DID_FIRST[2..]));
+    assert_eq!(view["detail"], "A second First Frame interrupted the ISO-TP reply");
+}
+
+#[test]
 fn unrelated_single_frame_prevents_splicing_a_later_fragment_into_an_active_reply() {
     let clock = Clock::new();
     let (mut tx, send) = read_transaction(&clock, DID);
@@ -1513,6 +1530,33 @@ fn changing_target_endpoints_keeps_previous_reads_bound_to_the_original_target()
     assert_eq!(view["targets"][0]["id"], retargeted);
     assert_eq!(view["reads"][0]["id"], read);
     assert_eq!(view["reads"][0]["target"], id);
+}
+
+#[test]
+fn passive_monitor_recovers_block_boundaries_after_a_missed_flow_control() {
+    let mut bus = Bus::new();
+    let channel = LiveChannel::new(settings(true));
+    bus.uds.open(1, channel.clone());
+    let mut target = config(1, FrameFormat::Classical, false);
+    target.timing.n_cr_ms = 10;
+    bus.uds.save_target(None, target.clone(), "CAN".into()).unwrap();
+
+    // The first CTS was lost. The next block starts with Wait, then CTS.
+    bus.input(1, channel.instance, 1, &target, true, &[0x10, 14, 0x62, 0xf1, 0x90, 1, 2, 3]);
+    bus.input(1, channel.instance, 2, &target, true, &[0x21, 4, 5, 6, 7, 8, 9, 10]);
+    bus.input(1, channel.instance, 3, &target, false, &[0x31, 0, 0]);
+    bus.input(1, channel.instance, 30, &target, false, &[0x30, 1, 0]);
+    bus.input(1, channel.instance, 31, &target, false, &[0x32, 0, 0]);
+    bus.input(1, channel.instance, 32, &target, true, &[0x22, 11]);
+
+    let completed = bus.uds.take_completed();
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].frame.data, [0x62, 0xf1, 0x90, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    let view = bus.snapshot();
+    assert_eq!(view["history"][0]["pairing"], "uncertain");
+    assert_eq!(view["history"][0]["sequences"], json!([1, 2, 3, 4, 6]));
+    assert_eq!(view["history"][0]["detail"], "Expected Flow Control was absent from the capture");
+    assert!(bus.uds.take_dispatches().is_empty());
 }
 
 #[test]
