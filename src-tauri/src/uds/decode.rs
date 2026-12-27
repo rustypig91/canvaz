@@ -55,18 +55,13 @@ impl Read {
             return self.is_negative(prefix);
         }
         if let Self::Custom { payload, response_prefix, .. } = self {
-            if let ([0x3d, parameters @ ..], [0x7d, echo @ ..]) = (payload.as_slice(), prefix) {
-                if response_prefix.is_empty() {
-                    return write_memory_echo(parameters)
-                        .is_some_and(|expected| length == expected.len() + 1 && expected.starts_with(echo));
-                }
+            if response_prefix.is_empty() {
+                return relates_prefix(payload, prefix, length);
             }
         }
         self.identifies(prefix)
             || matches!(self, Self::Did { did } if length > 4095 && prefix == [0x62, (did >> 8) as u8])
             || self.custom_response_prefix().is_some_and(|expected| length >= expected.len() && expected.starts_with(prefix))
-            || matches!(self, Self::Custom { response_prefix, .. } if response_prefix.is_empty()
-                && length > 4095 && self.sid().checked_add(0x40) == prefix.first().copied())
     }
 
     pub(super) fn custom_response_prefix(&self) -> Option<&[u8]> {
@@ -318,6 +313,10 @@ fn write_memory_echo(parameters: &[u8]) -> Option<&[u8]> {
 }
 
 pub(super) fn relates(request: &[u8], reply: &[u8]) -> bool {
+    relates_prefix(request, reply, reply.len())
+}
+
+fn relates_prefix(request: &[u8], reply: &[u8], length: usize) -> bool {
     let Some((&sid, parameters)) = request.split_first() else { return false };
     if !matches_service(sid, reply) {
         return false;
@@ -326,18 +325,23 @@ pub(super) fn relates(request: &[u8], reply: &[u8]) -> bool {
         return true;
     }
     let echo = &reply[1..];
+    // A 32-bit First Frame on Classical CAN carries only the SID and one
+    // echo byte. Check every available byte before authorizing Flow Control.
+    let matches_echo = |expected: &[u8]| {
+        length > expected.len() && (echo.starts_with(expected) || expected.starts_with(echo))
+    };
     match sid {
-        0x22 => echo.get(..2).is_some_and(|did| parameters.chunks_exact(2).any(|requested| requested == did)),
-        0x24 | 0x2e | 0x2f => parameters.get(..2).is_some_and(|did| echo.starts_with(did)),
-        0x2c => match (parameters, echo) {
+        0x22 => parameters.chunks_exact(2).any(matches_echo),
+        0x24 | 0x2e | 0x2f => parameters.get(..2).is_some_and(matches_echo),
+        0x2c => length == reply.len() && match (parameters, echo) {
             ([sub], [0x03]) => sub & 0x7f == 0x03,
             ([sub, high, low, ..], [echo_sub, echo_high, echo_low]) => sub & 0x7f == *echo_sub && high == echo_high && low == echo_low,
             _ => false,
         },
-        0x31 => matches!((parameters, echo), ([sub, high, low, ..], [echo_sub, echo_high, echo_low, ..])
-            if sub & 0x7f == *echo_sub && high == echo_high && low == echo_low),
+        0x31 => matches!(parameters, [sub, high, low, ..] if matches_echo(&[sub & 0x7f, *high, *low])),
         0x36 | 0x38 => parameters.first().is_some_and(|value| echo.first() == Some(value)),
-        0x3d => write_memory_echo(parameters) == Some(echo),
+        0x3d => write_memory_echo(parameters)
+            .is_some_and(|expected| length == expected.len() + 1 && expected.starts_with(echo)),
         sid if has_echoed_subfunction(sid) => {
             matches!((parameters.first(), echo.first()), (Some(sub), Some(echo_sub)) if sub & 0x7f == *echo_sub)
         }

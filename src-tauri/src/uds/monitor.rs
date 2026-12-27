@@ -360,13 +360,19 @@ impl Target {
                 }
             }
             Err(error) if matches!(error.kind, isotp::InvalidKind::Ignore) => {}
+            Err(error) if matches!(error.kind, isotp::InvalidKind::Overflow(_)) => {
+                // This is a separate First Frame, even though we cannot buffer its message.
+                self.interrupt(direction, "ISO-TP transfer interrupted by another First Frame", stamp.at, log);
+                self.make_uncertain(stamp.at, log.history);
+                self.record(single(error.prefix.to_vec(), Some(error.reason), true), log);
+            }
             Err(error) => {
-                let sender = if frame.data.first().is_some_and(|pci| pci >> 4 == 3) {
-                    direction.opposite()
-                } else {
-                    direction
-                };
+                let flow = frame.data.first().is_some_and(|pci| pci >> 4 == 3);
+                let sender = if flow { direction.opposite() } else { direction };
                 if let Some(transfer) = self.transfers[sender.index()].as_mut() {
+                    if flow && !transfer.awaiting_flow {
+                        return;
+                    }
                     transfer.record_source(stamp.sequence);
                     self.interrupt(sender, error.reason, stamp.at, log);
                 } else {

@@ -318,7 +318,15 @@ impl Transaction {
             return;
         }
         if let Some(sending) = self.sending.as_mut() {
-            if matches!(sending.kind, SendKind::Overflow(_)) {
+            if let SendKind::Overflow(reason) = sending.kind {
+                // A queued Overflow must not abort a newer transfer on the same address.
+                if sending.ticket.state().started.is_none() && matches!(
+                    isotp::parse(self.config.format, data),
+                    Ok(Packet::First { .. } | Packet::Single(_))
+                        | Err(isotp::Invalid { kind: isotp::InvalidKind::Overflow(_), .. })
+                ) {
+                    self.finish(Status::Malformed, Some(reason.into()), at);
+                }
                 return;
             }
             if sending.ticket.state().started.is_some_and(|started| started <= at) {

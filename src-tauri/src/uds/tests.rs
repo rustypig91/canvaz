@@ -572,6 +572,79 @@ fn oversized_matching_first_frame_gets_flow_control_overflow_without_allocating_
 }
 
 #[test]
+fn custom_reads_check_available_echo_bytes_before_sending_overflow() {
+    let clock = Clock::new();
+    for (format, unrelated, matching) in [
+        (FrameFormat::Classical, &[0x62, 0xf2][..], &[0x62, 0xf1][..]),
+        (FrameFormat::Fd, &[0x62, 0xf1, 0x91, 1, 2, 3][..], &[0x62, 0xf1, 0x90, 1, 2, 3][..]),
+    ] {
+        let read = Read::Custom { payload: DID.payload(), response_prefix: vec![], send_only: false };
+        let mut tx = Transaction::new(1, 1, config(1, format, false), LiveChannel::new(settings(false)), read, clock.at(0));
+        let request = tx.take_dispatch().unwrap();
+        assert!(request.ticket.begin(clock.at(1)));
+        request.ticket.complete(clock.at(2), Ok(()));
+        let header = &[0x10, 0, 0, 1, 0, 1][..];
+        receive(&mut tx, &clock, 3, &[header, unrelated].concat());
+        assert!(tx.take_dispatch().is_none(), "{format:?}");
+        assert!(tx.view.status == Status::Waiting);
+        receive(&mut tx, &clock, 4, &[header, matching].concat());
+        assert_eq!(tx.take_dispatch().unwrap().frame.data, [0x32, 0, 0]);
+    }
+}
+
+#[test]
+fn standard_first_frame_matching_distinguishes_partial_and_exact_echoes() {
+    let standard = |payload| Read::Custom { payload, response_prefix: vec![], send_only: false };
+    let routine = standard(vec![0x31, 0x81, 0x12, 0x34]);
+    assert!(routine.identifies_first(&[0x71, 0x01], 4096));
+    assert!(!routine.identifies_first(&[0x71, 0x02], 4096));
+    assert!(!routine.identifies(&[0x71, 0x01]));
+
+    let clear = standard(vec![0x2c, 0x03]);
+    assert!(clear.identifies(&[0x6c, 0x03]));
+    assert!(!clear.identifies_first(&[0x6c, 0x03], 65537));
+}
+
+#[test]
+fn a_replacement_message_cancels_queued_overflow() {
+    let clock = Clock::new();
+    for replacement in [DID_FIRST, DID_REPLY] {
+        let (mut tx, send) = read_transaction(&clock, DID);
+        assert!(send.begin(clock.at(1)));
+        send.complete(clock.at(2), Ok(()));
+        receive(&mut tx, &clock, 3, &[0x10, 0, 0, 1, 0, 1, 0x62, 0xf1]);
+        let overflow = tx.take_dispatch().unwrap();
+        receive(&mut tx, &clock, 4, &[0x10, 7, 0x62, 0xf1, 0x90, 1, 2, 3]);
+        assert!(tx.view.status == Status::FlowControlQueued);
+        receive(&mut tx, &clock, 5, replacement);
+        assert!(!overflow.ticket.begin(clock.at(6)));
+        assert!(tx.view.status == Status::Malformed);
+        assert_eq!(tx.view.reply, [0x62, 0xf1]);
+    }
+}
+
+#[test]
+fn oversized_replacement_has_its_own_history_entry() {
+    let mut bus = Bus::new();
+    let live = LiveChannel::new(settings(true));
+    bus.uds.open(1, live.clone());
+    let target = config(1, FrameFormat::Classical, false);
+    bus.uds.save_target(None, target.clone(), "CAN".into()).unwrap();
+    bus.input(1, live.instance, 1, &target, true, DID_FIRST);
+    bus.input(1, live.instance, 2, &target, true, &[0x10, 0, 0, 1, 0, 1, 0x62, 0xf2]);
+    let view = bus.snapshot();
+    let history = &view["history"];
+    assert_eq!(history[0]["sequences"], json!([2]));
+    assert_eq!(history[0]["payload"], json!([0x62, 0xf2]));
+    assert_eq!(history[0]["detail"], "ISO-TP payload exceeds 65536 bytes");
+    assert_eq!(history[1]["sequences"], json!([1]));
+    assert_eq!(history[1]["payload"], json!(&DID_FIRST[2..]));
+    assert_eq!(history[1]["result"], "incomplete");
+    assert!(bus.uds.take_dispatches().is_empty());
+    assert!(bus.uds.take_completed().is_empty());
+}
+
+#[test]
 fn unrelated_single_frame_prevents_splicing_a_later_fragment_into_an_active_reply() {
     let clock = Clock::new();
     let (mut tx, send) = read_transaction(&clock, DID);
@@ -1322,11 +1395,12 @@ fn invalid_first_frames_unknown_types_and_unexpected_flow_do_not_break_reassembl
     bus.input(1, live.instance, 7, &target, true, &[0x40, 0]);
     // Block size zero authorized the entire response. No more FC is expected.
     bus.input(1, live.instance, 8, &target, false, &[0x32, 0, 0]);
+    bus.input(1, live.instance, 8, &target, false, &[0x30]);
     bus.input(1, live.instance, 9, &target, true, DID_LAST);
     bus.uds.tick(bus.clock.at(10));
     let view = bus.snapshot();
     assert_eq!(view["history"][0]["pairing"], "matched");
-    assert_eq!(view["history"][0]["sequences"], json!([2, 3, 7]));
+    assert_eq!(view["history"][0]["sequences"], json!([2, 3, 8]));
     assert_eq!(view["reads"][0]["status"], "positive");
     let completed = bus.uds.take_completed();
     assert_eq!(completed.len(), 1);
