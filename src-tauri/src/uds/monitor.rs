@@ -126,11 +126,18 @@ struct Pending {
     response_prefix: Option<Vec<u8>>,
 }
 
+struct OversizedFirstFrame {
+    // Keep the History row available for Overflow without allocating an Assembly.
+    message_id: u64,
+    deadline: Instant,
+}
+
 pub(super) struct Target {
     pub config: TargetConfig,
     pub channel_name: String,
     pub seen: bool,
     transfers: [Option<Transfer>; 2],
+    oversized_first: [Option<OversizedFirstFrame>; 2],
     pending: Option<Pending>,
     unmatched_pending: HashMap<u8, Instant>,
     uncertain: Option<Instant>,
@@ -143,6 +150,7 @@ impl Target {
             channel_name,
             seen: false,
             transfers: [None, None],
+            oversized_first: [None, None],
             pending: None,
             unmatched_pending: HashMap::new(),
             uncertain: None,
@@ -188,6 +196,7 @@ impl Target {
 
     fn expire(&mut self, now: Instant, log: &mut Log<'_>) {
         for direction in [Direction::Request, Direction::Response] {
+            self.oversized_first[direction.index()].take_if(|first| now >= first.deadline);
             if let Some(transfer) = self.transfers[direction.index()]
                 .as_ref()
                 .filter(|transfer| self.timed_out(transfer, now))
@@ -234,6 +243,7 @@ impl Target {
     fn close(&mut self, now: Instant, reason: &'static str, log: &mut Log<'_>) {
         self.interrupt(Direction::Request, reason, now, log);
         self.interrupt(Direction::Response, reason, now, log);
+        self.oversized_first = [None, None];
         self.resolve_pending(log.history, Pairing::Unmatched);
         self.unmatched_pending.clear();
         self.uncertain = None;
@@ -261,12 +271,14 @@ impl Target {
         };
         match packet {
             Ok(Packet::Single(payload)) => {
+                self.oversized_first[slot] = None;
                 self.interrupt(direction, "ISO-TP transfer interrupted by a Single Frame", stamp.at, log);
                 self.record(single(payload.to_vec(), None, false), log);
             }
             Ok(Packet::First { length, data, link_len }) => {
                 // Table 24 restarts transport reception. The interrupted UDS
                 // exchange still cannot be paired with the new message.
+                self.oversized_first[slot] = None;
                 self.interrupt(direction, "ISO-TP transfer interrupted by another First Frame", stamp.at, log);
                 if direction == Direction::Request {
                     self.observe_request_start(data[0], stamp.at, log);
@@ -283,6 +295,7 @@ impl Target {
                 *log.changed = true;
             }
             Ok(Packet::Consecutive { sequence, data }) => {
+                self.oversized_first[slot] = None;
                 let Some(transfer) = self.transfers[slot].as_mut() else {
                     self.make_uncertain(stamp.at, log.history);
                     self.record(
@@ -341,9 +354,13 @@ impl Target {
             }
             Ok(Packet::Flow(flow)) => {
                 let sender = direction.opposite();
-                let Some(transfer) = self.transfers[sender.index()].as_mut() else {
-                    // A local Overflow follows an oversized FF already logged as incomplete.
-                    if *flow == Flow::Overflow && log.read.is_some() {
+                let sender_slot = sender.index();
+                let Some(transfer) = self.transfers[sender_slot].as_mut() else {
+                    if let (Flow::Overflow, Some(first)) = (*flow, self.oversized_first[sender_slot].take()) {
+                        if let Some(message) = log.history.iter_mut().find(|message| message.id == first.message_id) {
+                            message.sequences.push(stamp.sequence);
+                            *log.changed = true;
+                        }
                         return;
                     }
                     if *flow != Flow::Overflow {
@@ -370,7 +387,11 @@ impl Target {
                 // This is a separate First Frame, even though we cannot buffer its message.
                 self.interrupt(direction, "ISO-TP transfer interrupted by another First Frame", stamp.at, log);
                 self.make_uncertain(stamp.at, log.history);
-                self.record(single(error.prefix.to_vec(), Some(error.reason), true), log);
+                let message_id = self.record(single(error.prefix.to_vec(), Some(error.reason), true), log);
+                self.oversized_first[slot] = Some(OversizedFirstFrame {
+                    message_id,
+                    deadline: stamp.at + FLOW_CONTROL_TIMEOUT.min(self.config.timing.overall()),
+                });
             }
             Err(error) => {
                 let flow = frame.data.first().is_some_and(|pci| pci >> 4 == 3);
@@ -389,7 +410,7 @@ impl Target {
         }
     }
 
-    fn record(&mut self, message: MessageInput, log: &mut Log<'_>) {
+    fn record(&mut self, message: MessageInput, log: &mut Log<'_>) -> u64 {
         let MessageInput {
             direction,
             start,
@@ -531,6 +552,7 @@ impl Target {
             retained_at: end,
         });
         log.history.truncate(HISTORY_LIMIT);
+        id
     }
 }
 

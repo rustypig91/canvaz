@@ -568,7 +568,23 @@ fn oversized_matching_first_frame_gets_flow_control_overflow_without_allocating_
     assert_eq!(view["reads"][0]["status"], "malformed");
     assert_eq!(view["reads"][0]["reply"], json!([0x62, 0xf1]));
     assert_eq!(view["history"][0]["detail"], "ISO-TP payload exceeds 65536 bytes");
+    assert_eq!(view["history"][0]["sequences"], json!([3, 4]));
     assert!(bus.uds.take_completed().is_empty());
+}
+
+#[test]
+fn oversized_first_frames_with_impossible_uds_lengths_do_not_get_flow_control() {
+    let clock = Clock::new();
+    for (read, prefix) in [(DID, [0x7f, 0x22]), (Read::Dtcs { mask: 8 }, [0x59, 0x02])] {
+        let (mut tx, send) = read_transaction(&clock, read);
+        assert!(send.begin(clock.at(1)));
+        send.complete(clock.at(2), Ok(()));
+        // A negative response is three bytes. A DTC reply is 3 + 4n bytes.
+        receive(&mut tx, &clock, 3, &[0x10, 0, 0, 1, 0, 1, prefix[0], prefix[1]]);
+        assert!(tx.take_dispatch().is_none());
+        assert!(tx.view.status == Status::Malformed);
+        assert_eq!(tx.view.reply, prefix);
+    }
 }
 
 #[test]
@@ -642,6 +658,52 @@ fn oversized_replacement_has_its_own_history_entry() {
     assert_eq!(history[1]["result"], "incomplete");
     assert!(bus.uds.take_dispatches().is_empty());
     assert!(bus.uds.take_completed().is_empty());
+}
+
+#[test]
+fn passive_overflow_links_to_the_oversized_first_frame_in_the_opposite_direction() {
+    let mut bus = Bus::new();
+    let live = LiveChannel::new(settings(true));
+    bus.uds.open(1, live.clone());
+    let target = config(1, FrameFormat::Classical, false);
+    bus.uds.save_target(None, target.clone(), "CAN".into()).unwrap();
+    bus.input(1, live.instance, 1, &target, false, &[0x10, 0, 0, 1, 0, 1, 0x2e, 0xf1]);
+    bus.input(1, live.instance, 2, &target, true, &[0x10, 0, 0, 1, 0, 1, 0x62, 0xf2]);
+    bus.input(1, live.instance, 3, &target, false, &[0x32, 0, 0]);
+    bus.input(1, live.instance, 4, &target, true, &[0x32, 0, 0]);
+    let view = bus.snapshot();
+    let history = view["history"].as_array().unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0]["sequences"], json!([2, 3]));
+    assert_eq!(history[1]["sequences"], json!([1, 4]));
+    for message in history {
+        assert_eq!(message["result"], "incomplete");
+        assert_eq!(message["detail"], "ISO-TP payload exceeds 65536 bytes");
+    }
+    assert!(bus.uds.take_dispatches().is_empty());
+    assert!(bus.uds.take_completed().is_empty());
+}
+
+#[test]
+fn passive_overflow_links_to_the_latest_first_frame() {
+    let mut bus = Bus::new();
+    let live = LiveChannel::new(settings(true));
+    bus.uds.open(1, live.clone());
+    let target = config(1, FrameFormat::Classical, false);
+    bus.uds.save_target(None, target.clone(), "CAN".into()).unwrap();
+    bus.input(1, live.instance, 1, &target, true, &[0x10, 0, 0, 1, 0, 1, 0x62, 0xf2]);
+    bus.input(1, live.instance, 2, &target, true, DID_FIRST);
+    bus.input(1, live.instance, 3, &target, false, &[0x32, 0, 0]);
+    let view = bus.snapshot();
+    assert_eq!(view["history"][0]["sequences"], json!([2, 3]));
+    assert_eq!(view["history"][0]["detail"], "Receiver reported ISO-TP Flow Control Overflow");
+    assert_eq!(view["history"][1]["sequences"], json!([1]));
+
+    bus.input(1, live.instance, 4, &target, false, &[0x32, 0, 0]);
+    let view = bus.snapshot();
+    assert_eq!(view["history"][0]["detail"], "Flow Control without a captured First Frame");
+    assert_eq!(view["history"][0]["sequences"], json!([4]));
+    assert_eq!(view["history"][2]["sequences"], json!([1]));
 }
 
 #[test]

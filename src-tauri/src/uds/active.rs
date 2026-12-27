@@ -401,34 +401,43 @@ impl Transaction {
             return;
         }
 
-        match packet {
-            Ok(Packet::Single(payload)) if self.view.read.identifies(payload) => self.reply(payload.to_vec(), at),
-            Ok(Packet::First { length, data, link_len }) if self.view.read.identifies_first(data, length) => {
-                if self.view.read.is_negative(data)
-                    || (matches!(&self.view.read, Read::Dtcs { .. }) && (length - 3) % 4 != 0)
-                {
-                    self.malformed_reply(data, "Invalid length announced by the matching First Frame", at);
-                    return;
-                }
+        let (length, data, link_len) = match packet {
+            Ok(Packet::Single(payload)) if self.view.read.identifies(payload) => {
+                self.reply(payload.to_vec(), at);
+                return;
+            }
+            Ok(Packet::First { length, data, link_len }) => (length, data, Ok(link_len)),
+            Err(isotp::Invalid { kind: isotp::InvalidKind::Overflow(length), prefix, reason }) => (length, prefix, Err(reason)),
+            _ => return,
+        };
+        if !self.view.read.identifies_first(data, length) {
+            return;
+        }
+        if self.view.read.is_negative(data)
+            || (matches!(&self.view.read, Read::Dtcs { .. }) && (length - 3) % 4 != 0)
+        {
+            self.malformed_reply(data, "Invalid length announced by the matching First Frame", at);
+            return;
+        }
+        let previous_status = self.view.status;
+        self.status(Status::FlowControlQueued);
+        let flow_deadline = (at + FLOW_CONTROL_TIMEOUT).min(self.overall);
+        match link_len {
+            Ok(link_len) => {
                 self.reply_transfer = Some(ReplyTransfer {
                     assembly: Assembly::new(length, link_len, data),
-                    previous_status: self.view.status,
+                    previous_status,
                     response_window: (earliest, deadline),
                     previous_reply: mem::take(&mut self.view.reply),
                     previous_decoded: self.view.decoded.take(),
                 });
-                self.status(Status::FlowControlQueued);
-                self.send(vec![0x30, 0, 0], SendKind::Continue, (at + FLOW_CONTROL_TIMEOUT).min(self.overall));
+                self.send(vec![0x30, 0, 0], SendKind::Continue, flow_deadline);
             }
-            Err(isotp::Invalid { kind: isotp::InvalidKind::Overflow(length), prefix, reason })
-                if self.view.read.identifies_first(prefix, length) =>
-            {
-                self.view.reply = prefix.to_vec();
+            Err(reason) => {
+                self.view.reply = data.to_vec();
                 self.view.decoded = None;
-                self.status(Status::FlowControlQueued);
-                self.send(vec![0x32, 0, 0], SendKind::Overflow(reason), (at + FLOW_CONTROL_TIMEOUT).min(self.overall));
+                self.send(vec![0x32, 0, 0], SendKind::Overflow(reason), flow_deadline);
             }
-            _ => {}
         }
     }
 
