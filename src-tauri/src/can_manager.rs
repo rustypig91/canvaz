@@ -407,6 +407,15 @@ struct ChannelData {
 }
 
 impl ChannelData {
+    // Rules can be armed against the editor DBC before the first capture.
+    // Keep that revision only if reopening verifies the same file and contents.
+    fn dbc_for_open(&self, parsed: Arc<ParsedDbc>) -> Arc<ParsedDbc> {
+        self.editor_dbc.iter().chain(&self.dbc)
+            .find(|previous| previous.same_source(&parsed))
+            .cloned()
+            .unwrap_or(parsed)
+    }
+
     fn set_bus_bitrates(&mut self, settings: ChannelSettings, capabilities: ChannelCapabilities) -> Result<(), String> {
         self.bitrate = if capabilities.external_timing { 0 } else { settings.bitrate };
         self.data_bitrate = if !capabilities.external_timing && settings.mode == FrameFormat::Fd {
@@ -1168,9 +1177,7 @@ impl CanManager {
             let mut lock = guard.shared.lock().map_err(|_| "Lock poisoned".to_string())?;
             let ch = lock.channels.get_mut(&handle).ok_or("Channel not found")?;
             ch.prepare_capture(resume_capture);
-            if let Some(previous) = ch.dbc.as_ref().filter(|old| dbc.as_ref().is_some_and(|new| old.same_source(new))) {
-                dbc = Some(Arc::clone(previous));
-            }
+            dbc = dbc.map(|parsed| ch.dbc_for_open(parsed));
             ch.dbc = dbc.clone();
             ch.protocol = protocol;
             ch.listen_only = settings.listen_only;
@@ -2337,10 +2344,14 @@ mod tests {
         let info = ChannelInfo { backend: "test".into(), name: "test".into(), capabilities: None };
         shared.channels.insert(1, ChannelData::new(info));
         shared.set_editor_dbc(1, Some(Arc::clone(&loaded))).unwrap();
+        let reopened = Arc::new(ParsedDbc::new(path.to_str().unwrap()).unwrap());
+        assert_ne!(reopened.revision, loaded.revision);
+        assert_eq!(shared.channels[&1].dbc_for_open(reopened).revision, loaded.revision);
         let shared = Mutex::new(shared);
 
         std::fs::write(&path, definition(8)).unwrap();
         let from_disk = Arc::new(ParsedDbc::new(path.to_str().unwrap()).unwrap());
+        assert_eq!(shared.lock().unwrap().channels[&1].dbc_for_open(from_disk.clone()).revision, from_disk.revision);
         let values = HashMap::from([("Value".into(), 42.0)]);
         let convert = |revision| {
             ManagerShared::encode_message_once(&shared, 1, 0x123, &values, &HashMap::new(), TxFormat::default(), Some(revision))

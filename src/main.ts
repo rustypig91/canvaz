@@ -4583,6 +4583,7 @@ function responseFrames(): ResponseFrame[] {
         const label = `${name} · ${fmtId(id, extended)} · ${channelName(entry.channel)}`;
         const error = !raw && (!revision || entry.unresolvedSignals?.length) ? "Review missing DBC signals or definitions"
             : !channel ? "Response channel missing"
+            : channel.info.backend === "none" ? "Assign the response channel to an interface"
             : channel.config.enabled === false ? "Response channel disabled"
             : channel.config.listen_only ? "Response channel is listen-only"
             : simFormatError(entry, channel.config.mode)
@@ -5033,7 +5034,10 @@ async function openProject() {
             projectPath = path;
             persistLastProjectPath(path);
             syncSavedSession(project);
-        } finally { restoringProject = false; }
+        } finally {
+            restoringProject = false;
+            responses.updateActivity();
+        }
         projectDirty = false;
         updateWindowTitle();
         log("info", `Loaded: ${path}`);
@@ -5439,6 +5443,7 @@ async function startApp(reportMissing = true) {
     const previousChannels = new Map(channels);
     startupPreviousChannels = previousChannels;
     startingCapture = finishStartingCapture(reportMissing);
+    responses.updateActivity();
     try {
         await startingCapture;
     } finally {
@@ -5457,6 +5462,7 @@ async function startApp(reportMissing = true) {
         startupEarlierFrames.clear();
         startupSignalFrames.clear();
         startingCapture = null;
+        responses.updateActivity();
     }
 }
 
@@ -5509,7 +5515,10 @@ function reconcileSimMessages(handle: number) {
 
 async function finishStartingCapture(reportMissing: boolean) {
     const requestedStartMs = Date.now();
-    if (!await openConfiguredChannels(reportMissing)) return;
+    if (!await openConfiguredChannels(reportMissing)) {
+        responses.captureFailed();
+        return;
+    }
 
     for (const [handle, ch] of channels) {
         if (ch.info.backend !== "socketcand") reconcileSimMessages(handle);
@@ -5603,7 +5612,11 @@ async function finishStartingCapture(reportMissing: boolean) {
         }));
     }
     await restoreProjectEntries();
-    if (committed) await responses.captureStarted();
+    const remoteChannels = [...channels].filter(([, ch]) =>
+        ch.config.enabled !== false && ch.info.backend === "socketcand" && ch.available && !ch.open
+    ).map(([handle]) => handle);
+    if (committed) await responses.captureStarted(remoteChannels);
+    else responses.captureFailed();
 
     // Register backend periodics for all entries the user has marked as running
     // (covers both restored entries and entries that survived a stop/start cycle).
@@ -5617,8 +5630,9 @@ async function finishStartingCapture(reportMissing: boolean) {
     updateSimTxStatus();
     startScrollLoop();
     startBusStatsPoll();
-    for (const [handle, ch] of channels) {
-        if (ch.config.enabled !== false && ch.info.backend === "socketcand" && ch.available && !ch.open) void attemptChannelRecovery(handle, false);
+    const capture = traceCaptureId;
+    for (const handle of remoteChannels) {
+        void attemptChannelRecovery(handle, false).then(() => responses.channelStarted(handle, capture));
     }
 
     const btn = document.getElementById("btn-app-run")!;
@@ -5634,10 +5648,12 @@ async function stopApp() {
     if (stoppingCapture) return stoppingCapture;
     if (!appRunning) return;
     stoppingCapture = finishStoppingCapture();
+    responses.updateActivity();
     try {
         await stoppingCapture;
     } finally {
         stoppingCapture = null;
+        responses.updateActivity();
     }
 }
 
@@ -10080,10 +10096,12 @@ window.addEventListener("DOMContentLoaded", async () => {
     responses = new ResponseRules({
         channels: () => [...channels].map(([handle, ch]) => ({
             id: handleToId(handle), name: channelName(handle), handle, open: ch.open && ch.config.enabled !== false,
+            enabled: ch.config.enabled !== false && ch.info.backend !== "none",
             fd: ch.config.mode === "fd", selected: handle === selectedChannel,
         })),
         entries: responseFrames,
         capture: () => appRunning && !stoppingCapture && !restoringProject ? traceCaptureId : null,
+        canArm: () => !startingCapture && !stoppingCapture && !restoringProject && !demoMode,
         save: () => scheduleAutoSave("response rules"),
         createFrame: addRawFrame,
         confirm: message => showConfirm(message, "Remove", "Cancel", viewDocument("simulate")),

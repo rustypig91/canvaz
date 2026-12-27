@@ -228,7 +228,7 @@ pub struct SimulateRawFrame {
     pub running: bool,
 }
 
-/// Only configuration crosses the persistence boundary. Arming is per capture.
+/// Only configuration is saved. Arming ends on project load or session restore.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResponseRule {
     pub id: String,

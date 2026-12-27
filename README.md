@@ -136,9 +136,12 @@ remain offline there and never automatically bind to hardware.
    nibble. A missing byte fails if any of its bits are required.
 3. Choose the reply and review its bytes and output channel. The rule uses
    the same encoding as **Send once**, with generators evaluated once when
-   armed. It repeats those bytes for every accepted request. ISO-TP entries
-   and reconstructed messages are outside the scope of response rules.
-4. Choose **Save rule**, start capture and explicitly **Arm rule**. A
+   the rule becomes active. It repeats those bytes for every accepted
+   request. Rules exclude ISO-TP entries and reconstructed messages.
+4. Choose **Save rule**, then **Arm rule** before or during capture.
+   While stopped, the rule shows **Armed** and **Waiting for capture to start**.
+   On **Start**, Canvaz checks the channels, reply frame and DBC revision.
+   If a check fails, Canvaz disarms the rule and shows why. A
    listen-only source can trigger a different, writable output. Canvaz
    rejects replies matching their own request on the same channel or known
    virtual bus. Check external wiring and other rules for feedback loops.
@@ -171,9 +174,9 @@ Opening a project or restoring a session loads definitions only. Choose
 
 Open [response-rules.canvaz](examples/debug/response-rules.canvaz) in a debug
 build with [response-rules.dbc](examples/debug/response-rules.dbc) beside it.
-Start capture. Both endpoints stay silent until you send a request. In
-**Transmit → Response rules**, arm the rule you want to try, then use
-**Quick Send** on the Controller.
+In **Transmit → Response rules**, arm the rule you want to try and press
+**Start**. Both endpoints stay silent until you use **Quick Send** on the
+Controller.
 
 | Arm this rule | Send once | Expected reply from Drive |
 |---|---|---|

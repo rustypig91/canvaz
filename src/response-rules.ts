@@ -20,9 +20,10 @@ interface Snapshot {
     events: {sequence: number; source: number; can_id: number; data: number[]; result: string}[];
 }
 interface Context {
-    channels(): {id: string; handle: number; name: string; selected: boolean; open: boolean; fd: boolean}[];
+    channels(): {id: string; handle: number; name: string; selected: boolean; enabled: boolean; open: boolean; fd: boolean}[];
     entries(): ResponseFrame[];
     capture(): number | null;
+    canArm(): boolean;
     createFrame(): string;
     confirm(message: string): Promise<boolean>;
     source(channel: number, sequence: number): Promise<void>;
@@ -94,6 +95,7 @@ export class ResponseRules {
     private status = new Map<string, Snapshot>();
     // Session only. The backend cancels every ticket and drops its runs on restart.
     private waiting = new Map<string, { output: number; revision?: number }>();
+    private connecting = new Set<number>();
     private busy = new Set<string>();
     private errors = new Map<string, string>();
     private pollTimer?: number;
@@ -118,6 +120,7 @@ export class ResponseRules {
         window.clearTimeout(this.pollTimer);
         this.status.clear();
         this.waiting.clear();
+        this.connecting.clear();
         this.busy.clear();
         this.errors.clear();
         this.expanded.clear();
@@ -154,29 +157,58 @@ export class ResponseRules {
     }
 
     async captureStopped(stopped: Promise<string[]>) {
+        this.connecting.clear();
         if (!this.rules.length) {
             await stopped;
             return;
         }
+        // A rule waiting for an initial remote connection has no backend run yet.
+        const connecting = new Set(this.waiting.keys());
         // Take candidates before awaiting IPC so Disarm during Stop still wins.
         const frames = this.ctx.entries();
         for (const r of this.rules) {
-            if (!this.armed(r.id) && !this.busy.has(r.id)) continue;
+            if (!this.status.get(r.id)?.armed && !this.busy.has(r.id)) continue;
             const frame = this.findFrame(r.entry_id, frames);
             if (frame) this.waiting.set(r.id, {output: frame.output, revision: frame.revision});
         }
         const armed = new Set(await stopped);
-        for (const id of this.waiting.keys()) if (!armed.has(id)) this.waiting.delete(id);
+        for (const id of this.waiting.keys()) if (!armed.has(id) && !connecting.has(id)) this.waiting.delete(id);
         if (this.status.size || this.waiting.size) await this.poll();
         this.indicators();
     }
 
-    async captureStarted() {
+    captureFailed() {
+        for (const id of this.waiting.keys()) this.errors.set(id, "Capture could not start. Check the channels and arm again.");
+        this.waiting.clear();
+        this.indicators();
+        this.updateActivity();
+    }
+
+    async captureStarted(remoteChannels: number[]) {
         this.generation++;
         window.clearTimeout(this.pollTimer);
         this.status.clear();
         this.errors.clear();
-        const resume = this.rules.filter(r => this.waiting.has(r.id));
+        this.connecting = new Set(remoteChannels);
+        await this.activateWaiting();
+    }
+
+    // Socketcand opens asynchronously. Only the initial connection attempt
+    // can activate a waiting rule. Later reconnects require manual arming.
+    async channelStarted(handle: number, capture: number) {
+        if (this.ctx.capture() !== capture || !this.connecting.delete(handle)) return;
+        if (!this.ctx.channels().some(c => c.handle === handle && c.open)) this.channelDisabled(handle);
+        if (this.waiting.size) await this.activateWaiting();
+    }
+
+    private async activateWaiting() {
+        const channels = this.ctx.channels();
+        const resume = this.rules.filter(r => {
+            const binding = this.waiting.get(r.id);
+            if (!binding || this.connecting.has(binding.output)) return false;
+            const source = channels.find(c => c.id === r.channel);
+            return !source || !this.connecting.has(source.handle);
+        });
         await Promise.all(resume.map(r => {
             const binding = this.waiting.get(r.id)!;
             this.waiting.delete(r.id);
@@ -188,6 +220,7 @@ export class ResponseRules {
             return this.arm(r, true);
         }));
         this.indicators();
+        this.updateActivity();
         if (resume.length) await this.poll();
     }
 
@@ -284,23 +317,33 @@ export class ResponseRules {
     private reason(r: ResponseRule, frame?: ResponseFrame) {
         const channel = this.ctx.channels().find(c => c.id === r.channel);
         return validate(r) || (!frame ? "Response frame missing. Edit the rule to select another frame."
-            : !channel ? "Source channel missing" : frame.error ? frame.error
+            : !channel ? "Source channel missing" : !channel.enabled ? "Source channel disabled" : frame.error ? frame.error
             : r.format === "fd" && !channel.fd ? "Enable CAN FD on the source channel"
-            : this.ctx.capture() === null ? "Start capture to arm this rule"
-            : !channel.open ? "Source channel disabled or disconnected" : "");
+            : this.ctx.capture() !== null && !channel.open ? "Source channel disconnected"
+            : this.ctx.capture() === null && !this.waiting.has(r.id) && this.waiting.size >= 32 ? "At most 32 rules can be armed" : "");
     }
 
     private async arm(r: ResponseRule, resuming = false) {
+        if (!resuming && !this.ctx.canArm()) return;
         const frame = this.findFrame(r.entry_id);
         const source = this.ctx.channels().find(c => c.id === r.channel);
         if (!frame || !source || this.reason(r, frame) || this.busy.has(r.id)) return;
-        this.busy.add(r.id);
         this.errors.delete(r.id);
+        const capture = this.ctx.capture();
+        if (capture === null) {
+            if (resuming) return;
+            this.waiting.set(r.id, {output: frame.output, revision: frame.revision});
+            this.expanded.add(r.id);
+            this.indicators();
+            this.updateActivity();
+            return;
+        }
+        this.busy.add(r.id);
         this.indicators();
         this.updateActivity();
         try {
             const {entryId, output, format, brs, target} = frame;
-            await invoke("arm_response", {cmd:{rule:r, capture_id:this.ctx.capture(), source:source.handle,
+            await invoke("arm_response", {cmd:{rule:r, capture_id:capture, source:source.handle,
                 entry_id:entryId, output, format, brs, target}});
             if (!this.rules.includes(r)) return;
             // Keep Disarm available even if a subsequent status read fails.
@@ -374,7 +417,7 @@ export class ResponseRules {
         this.indicators();
     }
 
-    private updateActivity() {
+    updateActivity() {
         if (el("responses").hidden) return;
         const frames = this.ctx.entries();
         this.rules.forEach((r, index) => {
@@ -389,16 +432,19 @@ export class ResponseRules {
             btn("edit").disabled = btn("remove").disabled = busy || !!this.editor;
             const reason = this.reason(r, this.findFrame(r.entry_id, frames));
             const state = row.querySelector<HTMLElement>(".response-state")!;
-            const label = busy ? "Arming…" : armed ? "● Armed" : reason && reason !== "Start capture to arm this rule" ? "Disabled" : "Disarmed";
+            const label = busy ? "Arming…" : armed ? "● Armed" : reason ? "Disabled" : "Disarmed";
             if (state.textContent !== label) state.textContent = label;
             state.classList.toggle("armed", armed);
             btn("toggle").textContent = armed ? "Disarm" : "Arm rule";
             btn("toggle").className = "btn response-toggle " + (armed ? "btn-danger" : "btn-primary");
-            btn("toggle").disabled = busy || !armed && (!!reason || !!this.editor);
+            btn("toggle").disabled = busy || !armed && (!!reason || !!this.editor || !this.ctx.canArm());
+            btn("toggle").title = !armed && this.ctx.capture() === null ? "Check and activate this rule when capture starts" : "";
             const detail = row.querySelector(".response-reason")!;
             detail.classList.toggle("waiting", this.waiting.has(r.id));
-            detail.textContent = this.waiting.has(r.id) ? "Waiting for capture to start"
-                : this.errors.get(r.id) || (!armed && (reason || s?.reason)) || "";
+            const lastReason = this.ctx.capture() !== null ? s?.reason : "";
+            detail.textContent = this.waiting.has(r.id)
+                ? (this.ctx.capture() === null ? "Waiting for capture to start" : "Waiting for channel connection")
+                : this.errors.get(r.id) || (!armed && (reason || lastReason)) || "";
             row.querySelector<HTMLElement>(".response-detail")!.hidden = !expanded;
             row.querySelector<HTMLElement>(".response-summary")!.hidden = expanded;
             if (!expanded) return;
