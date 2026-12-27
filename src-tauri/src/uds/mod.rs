@@ -148,6 +148,8 @@ pub(crate) struct Snapshot {
     targets: Vec<TargetView>,
     history: Vec<Message>,
     history_pairings: Vec<(u64, Pairing)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    history_sources: Vec<(u64, Vec<u64>)>,
     reads: Vec<ResultView>,
     settled_read_ids: Vec<u64>,
 }
@@ -629,11 +631,14 @@ impl Uds {
         reads.sort_unstable_by_key(|view| std::cmp::Reverse(view.id));
         Snapshot {
             targets,
-            // Only pairing can change after a message is recorded. Keep the retained
-            // IDs and pairing current without cloning payloads the client already has.
+            // Send changes to retained entries without cloning their payloads.
             history: self.monitor.history.iter().take_while(|message| after_history_id.is_none_or(|id| message.id > id))
                 .cloned().collect(),
             history_pairings: self.monitor.history.iter().map(|message| (message.id, message.pairing)).collect(),
+            history_sources: self.monitor.history.iter()
+                .filter(|message| after_history_id.is_some_and(|id| message.id <= id))
+                .filter_map(Message::updated_sources)
+                .collect(),
             reads,
             settled_read_ids: self.results.iter().map(|(_, view)| view.id).collect(),
         }

@@ -326,6 +326,13 @@ Physical SocketCAN, Kvaser CANlib, and PCAN-Basic adapter testing remains pendin
    the receiver's Flow Control. Check the underlying CAN frames in **Trace**.
    ISO-TP entries are saved with the project.
 
+For CAN FD, **TX_DL** sets the maximum outgoing frame size in bytes, including
+the ISO-TP header. With TX_DL 64, a Single Frame carries up to 62 payload bytes.
+A 63-byte message uses a First Frame with 62 payload bytes and a Consecutive
+Frame with one. Canvaz derives **RX_DL** separately from the other sender's
+First Frame. For example, a tester using TX_DL 12 can receive 64-byte frames.
+Every Consecutive Frame except the last must match the First Frame's size.
+
 For repeated transfers, set **Period** and select **Start** on the ISO-TP entry.
 Canvaz skips a scheduled send when its channel is busy with an ISO-TP or UDS
 transfer. **Stop** cancels the entry’s transfer and ends its schedule. Stopping
@@ -382,6 +389,14 @@ A broadcast DM1 received after a request may be the ECU’s periodic update.
    keeps the last completed message separate from the latest wire frame.
    Use the **Format** filter to isolate or hide ISO-TP rows. Single frames
    and incomplete transfers keep only their original rows.
+
+   For example, on Classical CAN, `10 0A 62 F1 90 41 42 43` announces a
+   ten-byte message and carries its first six bytes. After Flow Control
+   in the opposite direction, `21 44 45 46 47 CC CC CC` supplies the last
+   four bytes. Trace shows `62 F1 90 41 42 43 44 45 46 47`. The length
+   determines where padding starts, even if the payload ends in `CC`.
+   A new First Frame on the same address starts a fresh message and leaves
+   the interrupted message incomplete in UDS History.
 
    In **Trace → Columns**, enable **UDS frame type** to see Single frame,
    First frame, Consecutive frame, or Flow control. Hover over a type for
@@ -441,10 +456,12 @@ A broadcast DM1 received after a request may be the ECU’s periodic update.
 Set overrides between 1 and 120000 ms in **Advanced timing and transmit padding**.
 Outgoing CAN frames are unpadded by default. Enter a hex byte to
 pad requests and Flow Control to eight bytes with that value. Incoming ISO-TP
-lengths delimit the UDS payload and exclude link padding. Active Flow Control
-uses Continue To Send with block size 0 and STmin 0. It has up to one second
-to transmit, subject to the overall deadline. ISO-TP payloads are capped at
-65,536 bytes.
+lengths delimit the UDS payload and exclude link padding. The final Consecutive
+Frame must use the smallest CAN data length that fits the remaining bytes and
+header, or eight bytes for a shorter padded frame. Active reads send Continue
+To Send with block size 0 and STmin 0 for matching segmented replies. If the
+announced length exceeds the 65,536-byte limit, they send Flow Control Overflow.
+Flow Control has up to one second to transmit, subject to the overall deadline.
 
 P2 and N_Cr use successful backend send boundaries. Kvaser uses CANlib
 `canWrite` acceptance into the driver queue. SocketCAN uses

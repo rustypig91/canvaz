@@ -78,7 +78,15 @@ pub(super) struct Message {
     payload: Vec<u8>,
     sequences: Vec<u64>,
     #[serde(skip)]
+    sources_updated: bool,
+    #[serde(skip)]
     retained_at: Instant,
+}
+
+impl Message {
+    pub(super) fn updated_sources(&self) -> Option<(u64, Vec<u64>)> {
+        self.sources_updated.then(|| (self.id, self.sequences.clone()))
+    }
 }
 
 struct Transfer {
@@ -87,10 +95,23 @@ struct Transfer {
     last: Instant,
     sequences: Vec<u64>,
     sources_truncated: bool,
-    awaiting_flow: bool,
-    block_remaining: Option<u8>,
+    block: Block,
     missing_flow: bool,
-    ambiguous_after: Option<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Block {
+    AwaitingFlow,
+    // A CF arrived without a captured CTS. The next block boundary is unknown.
+    Unknown,
+    Unlimited,
+    Remaining(u8),
+}
+
+impl Block {
+    fn accepts_flow(self) -> bool {
+        matches!(self, Self::AwaitingFlow | Self::Unknown)
+    }
 }
 
 impl Transfer {
@@ -100,13 +121,6 @@ impl Transfer {
         } else {
             self.sources_truncated = true;
         }
-    }
-
-    fn captured_payload(&mut self) -> Vec<u8> {
-        if let Some(length) = self.ambiguous_after {
-            self.assembly.data.truncate(length);
-        }
-        std::mem::take(&mut self.assembly.data)
     }
 }
 
@@ -120,11 +134,18 @@ struct Pending {
     response_prefix: Option<Vec<u8>>,
 }
 
+struct OversizedFirstFrame {
+    // Keep the History row available for Flow Control without allocating an Assembly.
+    message_id: u64,
+    deadline: Instant,
+}
+
 pub(super) struct Target {
     pub config: TargetConfig,
     pub channel_name: String,
     pub seen: bool,
     transfers: [Option<Transfer>; 2],
+    oversized_first: [Option<OversizedFirstFrame>; 2],
     pending: Option<Pending>,
     unmatched_pending: HashMap<u8, Instant>,
     uncertain: Option<Instant>,
@@ -137,6 +158,7 @@ impl Target {
             channel_name,
             seen: false,
             transfers: [None, None],
+            oversized_first: [None, None],
             pending: None,
             unmatched_pending: HashMap::new(),
             uncertain: None,
@@ -176,17 +198,18 @@ impl Target {
     }
 
     fn timed_out(&self, transfer: &Transfer, now: Instant) -> bool {
-        let timeout = if transfer.awaiting_flow { FLOW_CONTROL_TIMEOUT } else { self.config.timing.n_cr() };
+        let timeout = if transfer.block == Block::AwaitingFlow { FLOW_CONTROL_TIMEOUT } else { self.config.timing.n_cr() };
         now >= transfer.last + timeout || now >= transfer.start.at + self.config.timing.overall()
     }
 
     fn expire(&mut self, now: Instant, log: &mut Log<'_>) {
         for direction in [Direction::Request, Direction::Response] {
+            self.oversized_first[direction.index()].take_if(|first| now >= first.deadline);
             if let Some(transfer) = self.transfers[direction.index()]
                 .as_ref()
                 .filter(|transfer| self.timed_out(transfer, now))
             {
-                let reason = if transfer.awaiting_flow {
+                let reason = if transfer.block == Block::AwaitingFlow {
                     "ISO-TP transfer expired waiting for Flow Control or further fragments"
                 } else {
                     "ISO-TP transfer expired waiting for a Consecutive Frame"
@@ -208,16 +231,15 @@ impl Target {
     }
 
     fn interrupt(&mut self, direction: Direction, reason: &'static str, now: Instant, log: &mut Log<'_>) {
-        if let Some(mut transfer) = self.transfers[direction.index()].take() {
+        if let Some(transfer) = self.transfers[direction.index()].take() {
             self.make_uncertain(now, log.history);
-            let payload = transfer.captured_payload();
             self.record(
                 MessageInput {
                     direction,
                     start: transfer.start,
                     end: now,
                     sequences: transfer.sequences,
-                    payload,
+                    payload: transfer.assembly.data,
                     detail: Some(reason),
                     incomplete: true,
                 },
@@ -229,6 +251,7 @@ impl Target {
     fn close(&mut self, now: Instant, reason: &'static str, log: &mut Log<'_>) {
         self.interrupt(Direction::Request, reason, now, log);
         self.interrupt(Direction::Response, reason, now, log);
+        self.oversized_first = [None, None];
         self.resolve_pending(log.history, Pairing::Unmatched);
         self.unmatched_pending.clear();
         self.uncertain = None;
@@ -256,11 +279,14 @@ impl Target {
         };
         match packet {
             Ok(Packet::Single(payload)) => {
+                self.oversized_first[slot] = None;
                 self.interrupt(direction, "ISO-TP transfer interrupted by a Single Frame", stamp.at, log);
                 self.record(single(payload.to_vec(), None, false), log);
             }
             Ok(Packet::First { length, data, link_len }) => {
-                let overlaps = self.transfers[slot].is_some();
+                // Table 24 restarts transport reception. The interrupted UDS
+                // exchange still cannot be paired with the new message.
+                self.oversized_first[slot] = None;
                 self.interrupt(direction, "ISO-TP transfer interrupted by another First Frame", stamp.at, log);
                 if direction == Direction::Request {
                     self.observe_request_start(data[0], stamp.at, log);
@@ -271,14 +297,13 @@ impl Target {
                     last: stamp.at,
                     sequences: vec![stamp.sequence],
                     sources_truncated: false,
-                    awaiting_flow: true,
-                    block_remaining: None,
+                    block: Block::AwaitingFlow,
                     missing_flow: false,
-                    ambiguous_after: overlaps.then_some(data.len()),
                 });
                 *log.changed = true;
             }
             Ok(Packet::Consecutive { sequence, data }) => {
+                self.oversized_first[slot] = None;
                 let Some(transfer) = self.transfers[slot].as_mut() else {
                     self.make_uncertain(stamp.at, log.history);
                     self.record(
@@ -295,33 +320,28 @@ impl Target {
                         return;
                     }
                 };
-                if transfer.awaiting_flow {
-                    transfer.missing_flow = true;
-                    transfer.awaiting_flow = false;
-                }
-                if let Some(remaining) = transfer.block_remaining.as_mut() {
-                    *remaining -= 1;
-                    if *remaining == 0 {
-                        transfer.block_remaining = None;
-                        transfer.awaiting_flow = true;
+                transfer.block = match transfer.block {
+                    Block::AwaitingFlow => {
+                        transfer.missing_flow = true;
+                        Block::Unknown
                     }
-                }
+                    Block::Remaining(1) => Block::AwaitingFlow,
+                    Block::Remaining(n) => Block::Remaining(n - 1),
+                    block => block,
+                };
                 transfer.last = transfer.last.max(stamp.at);
                 if complete {
-                    let mut transfer = self.transfers[slot].take().unwrap();
-                    let ambiguous = transfer.ambiguous_after.is_some();
-                    if transfer.missing_flow || ambiguous {
+                    let transfer = self.transfers[slot].take().unwrap();
+                    if transfer.missing_flow {
                         self.make_uncertain(stamp.at, log.history);
                     }
-                    let payload = transfer.captured_payload();
+                    let payload = transfer.assembly.data;
                     // Several targets can share this endpoint. Emit one Trace
                     // row for the transfer, independently of UDS service decoding.
-                    if !ambiguous && completed.is_none() {
+                    if completed.is_none() {
                         *completed = Some(payload.clone());
                     }
-                    let detail = if ambiguous {
-                        Some("Overlapping First Frames make fragment ownership uncertain")
-                    } else if transfer.missing_flow {
+                    let detail = if transfer.missing_flow {
                         Some("Expected Flow Control was absent from the capture")
                     } else {
                         transfer.sources_truncated.then_some("Only the first 1280 source frames are linked")
@@ -334,7 +354,7 @@ impl Target {
                             sequences: transfer.sequences,
                             payload,
                             detail,
-                            incomplete: ambiguous,
+                            incomplete: false,
                         },
                         log,
                     );
@@ -342,34 +362,58 @@ impl Target {
             }
             Ok(Packet::Flow(flow)) => {
                 let sender = direction.opposite();
-                let Some(transfer) = self.transfers[sender.index()].as_mut() else {
+                let sender_slot = sender.index();
+                let Some(transfer) = self.transfers[sender_slot].as_mut() else {
+                    if let Some(first) = &self.oversized_first[sender_slot] {
+                        if let Some(message) = log.history.iter_mut().find(|message| {
+                            message.id == first.message_id && message.sequences.len() < MAX_SOURCE_FRAMES
+                        }) {
+                            message.sequences.push(stamp.sequence);
+                            message.sources_updated = true;
+                            *log.changed = true;
+                        }
+                        if matches!(flow, Flow::Overflow | Flow::Reserved) {
+                            self.oversized_first[sender_slot] = None;
+                        }
+                        return;
+                    }
                     if *flow != Flow::Overflow {
                         self.make_uncertain(stamp.at, log.history);
                     }
                     self.record(single(Vec::new(), Some("Flow Control without a captured First Frame"), true), log);
                     return;
                 };
+                if !transfer.block.accepts_flow() {
+                    return;
+                }
                 transfer.record_source(stamp.sequence);
                 transfer.last = transfer.last.max(stamp.at);
                 match *flow {
+                    Flow::Reserved => self.interrupt(sender, "Reserved ISO-TP Flow Control status", stamp.at, log),
                     Flow::Overflow => self.interrupt(sender, "Receiver reported ISO-TP Flow Control Overflow", stamp.at, log),
-                    Flow::Wait => {
-                        transfer.awaiting_flow = true;
-                        transfer.block_remaining = None;
-                    }
-                    Flow::Continue { block, .. } => {
-                        transfer.awaiting_flow = false;
-                        transfer.block_remaining = (block != 0).then_some(block);
-                    }
+                    Flow::Wait => transfer.block = Block::AwaitingFlow,
+                    Flow::Continue { block: 0, .. } => transfer.block = Block::Unlimited,
+                    Flow::Continue { block, .. } => transfer.block = Block::Remaining(block),
                 }
             }
+            Err(error) if matches!(error.kind, isotp::InvalidKind::Ignore) => {}
+            Err(error) if matches!(error.kind, isotp::InvalidKind::Overflow(_)) => {
+                // This is a separate First Frame, even though we cannot buffer its message.
+                self.interrupt(direction, "ISO-TP transfer interrupted by another First Frame", stamp.at, log);
+                self.make_uncertain(stamp.at, log.history);
+                let message_id = self.record(single(error.prefix.to_vec(), Some(error.reason), true), log);
+                self.oversized_first[slot] = Some(OversizedFirstFrame {
+                    message_id,
+                    deadline: stamp.at + FLOW_CONTROL_TIMEOUT.min(self.config.timing.overall()),
+                });
+            }
             Err(error) => {
-                let sender = if frame.data.first().is_some_and(|pci| pci >> 4 == 3) {
-                    direction.opposite()
-                } else {
-                    direction
-                };
+                let flow = frame.data.first().is_some_and(|pci| pci >> 4 == 3);
+                let sender = if flow { direction.opposite() } else { direction };
                 if let Some(transfer) = self.transfers[sender.index()].as_mut() {
+                    if flow && !transfer.block.accepts_flow() {
+                        return;
+                    }
                     transfer.record_source(stamp.sequence);
                     self.interrupt(sender, error.reason, stamp.at, log);
                 } else {
@@ -380,7 +424,7 @@ impl Target {
         }
     }
 
-    fn record(&mut self, message: MessageInput, log: &mut Log<'_>) {
+    fn record(&mut self, message: MessageInput, log: &mut Log<'_>) -> u64 {
         let MessageInput {
             direction,
             start,
@@ -519,9 +563,11 @@ impl Target {
             decoded,
             payload,
             sequences,
+            sources_updated: false,
             retained_at: end,
         });
         log.history.truncate(HISTORY_LIMIT);
+        id
     }
 }
 

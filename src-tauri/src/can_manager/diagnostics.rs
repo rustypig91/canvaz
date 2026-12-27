@@ -162,7 +162,7 @@ mod tests {
             timestamp_ms: Some(100), error: None,
         }, FrameBoundary { instance: live.instance, at: Instant::now(), diagnostic: None, send_started: None });
         let first = &[0x10, 9, 0x62, 0xf1, 0x90, 1, 2, 3];
-        let last = &[0x21, 4, 5, 6, 0xcc, 0xcc];
+        let last = &[0x21, 4, 5, 6, 0xcc, 0xcc, 0xcc, 0xcc];
         send(0x7e8, first);
         send(0x7e8, last);
         {
