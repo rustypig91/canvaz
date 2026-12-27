@@ -127,7 +127,7 @@ struct Pending {
 }
 
 struct OversizedFirstFrame {
-    // Keep the History row available for Overflow without allocating an Assembly.
+    // Keep the History row available for Flow Control without allocating an Assembly.
     message_id: u64,
     deadline: Instant,
 }
@@ -356,10 +356,15 @@ impl Target {
                 let sender = direction.opposite();
                 let sender_slot = sender.index();
                 let Some(transfer) = self.transfers[sender_slot].as_mut() else {
-                    if let (Flow::Overflow, Some(first)) = (*flow, self.oversized_first[sender_slot].take()) {
-                        if let Some(message) = log.history.iter_mut().find(|message| message.id == first.message_id) {
+                    if let Some(first) = &self.oversized_first[sender_slot] {
+                        if let Some(message) = log.history.iter_mut().find(|message| {
+                            message.id == first.message_id && message.sequences.len() < MAX_SOURCE_FRAMES
+                        }) {
                             message.sequences.push(stamp.sequence);
                             *log.changed = true;
+                        }
+                        if matches!(flow, Flow::Overflow | Flow::Reserved) {
+                            self.oversized_first[sender_slot] = None;
                         }
                         return;
                     }

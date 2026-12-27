@@ -236,8 +236,15 @@ pub(crate) fn parse(format: FrameFormat, bytes: &[u8]) -> Result<Packet<'_>, Inv
     match pci >> 4 {
         0 => {
             let length = if has_escape { usize::from(bytes[1]) } else { nibble };
-            // Normal addressing uses the smallest CAN FD length that fits the payload and PCI.
-            let minimum = if has_escape { (FD_LENGTHS[usize::from(dlc) - 1] - 1).max(8) } else { 1 };
+            // ISO 15765-2:2024 §9.6.2.2. Short frames use the exact size or
+            // eight-byte padding. Longer FD frames use the smallest fitting DLC.
+            let minimum = if has_escape {
+                (FD_LENGTHS[usize::from(dlc) - 1] - 1).max(8)
+            } else if bytes.len() == 8 {
+                1
+            } else {
+                (bytes.len() - 1).max(1)
+            };
             if length < minimum || (bytes.len() > 8 && !has_escape) || length > prefix.len() {
                 return Err(invalid("Invalid ISO-TP Single Frame length"));
             }
@@ -344,10 +351,18 @@ mod tests {
         assert_eq!(parse(FrameFormat::Fd, &bytes).unwrap(), Packet::Single(&bytes[2..11]));
         assert!(parse(FrameFormat::Fd, &bytes[..11]).is_err());
         assert!(parse(FrameFormat::Classical, &bytes).is_err());
-        assert_eq!(
-            parse(FrameFormat::Classical, &[2, 0x10, 1, 0xcc]).unwrap(),
-            Packet::Single(&[0x10, 1])
-        );
+        for format in [FrameFormat::Classical, FrameFormat::Fd] {
+            assert!(matches!(parse(format, &[0]).unwrap_err().kind, InvalidKind::Ignore));
+            let frame = [2, 0x10, 1, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc];
+            for link_len in 1..=8 {
+                let packet = parse(format, &frame[..link_len]);
+                if matches!(link_len, 3 | 8) {
+                    assert_eq!(packet.unwrap(), Packet::Single(&[0x10, 1]));
+                } else {
+                    assert!(matches!(packet.unwrap_err().kind, InvalidKind::Ignore));
+                }
+            }
+        }
     }
 
     #[test]

@@ -561,14 +561,15 @@ fn oversized_matching_first_frame_gets_flow_control_overflow_without_allocating_
     bus.input(1, live.instance, 4, &target, true, &[0x10, 0, 0, 1, 0, 1, 0x62, 0xf1]);
     let flow = bus.uds.take_dispatches().pop().unwrap();
     assert_eq!(flow.frame.data, [0x32, 0, 0, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc]);
-    assert!(flow.ticket.begin(bus.clock.at(5)));
-    bus.sent(&flow, bus.clock.at(5), 6);
-    bus.uds.tick(bus.clock.at(7));
+    bus.input(1, live.instance, 5, &target, false, &[0x31, 0, 0]);
+    assert!(flow.ticket.begin(bus.clock.at(6)));
+    bus.sent(&flow, bus.clock.at(6), 7);
+    bus.uds.tick(bus.clock.at(8));
     let view = bus.snapshot();
     assert_eq!(view["reads"][0]["status"], "malformed");
     assert_eq!(view["reads"][0]["reply"], json!([0x62, 0xf1]));
     assert_eq!(view["history"][0]["detail"], "ISO-TP payload exceeds 65536 bytes");
-    assert_eq!(view["history"][0]["sequences"], json!([3, 4]));
+    assert_eq!(view["history"][0]["sequences"], json!([3, 4, 5]));
     assert!(bus.uds.take_completed().is_empty());
 }
 
@@ -1456,7 +1457,7 @@ fn a_new_first_frame_restarts_reassembly_without_pairing_the_interrupted_exchang
 }
 
 #[test]
-fn invalid_first_frames_unknown_types_and_unexpected_flow_do_not_break_reassembly() {
+fn invalid_frames_and_unexpected_flow_do_not_break_reassembly() {
     let mut bus = Bus::new();
     let live = LiveChannel::new(settings(false));
     bus.uds.open(1, live.clone());
@@ -1467,9 +1468,10 @@ fn invalid_first_frames_unknown_types_and_unexpected_flow_do_not_break_reassembl
     assert!(request.ticket.begin(bus.clock.at(1)));
     bus.sent(&request, bus.clock.at(1), 2);
     bus.input(1, live.instance, 3, &target, true, DID_FIRST);
+    bus.input(1, live.instance, 4, &target, true, &[4, 0x62, 0xf1, 0x91, 0x41, 0xcc]);
     let flow = bus.uds.take_dispatches().pop().unwrap();
-    assert!(flow.ticket.begin(bus.clock.at(4)));
-    bus.sent(&flow, bus.clock.at(4), 5);
+    assert!(flow.ticket.begin(bus.clock.at(5)));
+    bus.sent(&flow, bus.clock.at(5), 6);
     bus.input(1, live.instance, 6, &target, true, &[0x10, 7, 0x62, 0xf1, 0x90, 1, 2, 3]);
     bus.input(1, live.instance, 7, &target, true, &[0x40, 0]);
     // Block size zero authorized the entire response. No more FC is expected.
@@ -1479,7 +1481,7 @@ fn invalid_first_frames_unknown_types_and_unexpected_flow_do_not_break_reassembl
     bus.uds.tick(bus.clock.at(10));
     let view = bus.snapshot();
     assert_eq!(view["history"][0]["pairing"], "matched");
-    assert_eq!(view["history"][0]["sequences"], json!([2, 3, 8]));
+    assert_eq!(view["history"][0]["sequences"], json!([2, 4, 9]));
     assert_eq!(view["reads"][0]["status"], "positive");
     let completed = bus.uds.take_completed();
     assert_eq!(completed.len(), 1);
