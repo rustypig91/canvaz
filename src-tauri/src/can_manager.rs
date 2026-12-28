@@ -663,10 +663,14 @@ impl ManagerShared {
         self.responses.start();
     }
 
-    pub(crate) fn set_editor_dbc(&mut self, handle: u32, dbc: Option<Arc<ParsedDbc>>) -> Result<(), String> {
-        self.responses.dbc_changed(handle);
-        self.channels.get_mut(&handle).ok_or("Channel not found")?.editor_dbc = dbc;
-        Ok(())
+    pub(crate) fn set_editor_dbc(&mut self, handle: u32, dbc: Option<Arc<ParsedDbc>>) -> Result<Option<Arc<ParsedDbc>>, String> {
+        let channel = self.channels.get_mut(&handle).ok_or("Channel not found")?;
+        let dbc = dbc.map(|parsed| channel.dbc_for_open(parsed));
+        if channel.editor_dbc.as_ref().map(|d| d.revision) != dbc.as_ref().map(|d| d.revision) {
+            self.responses.dbc_changed(handle);
+        }
+        channel.editor_dbc = dbc.clone();
+        Ok(dbc)
     }
 
     fn message_dbc(&self, handle: u32, editor_revision: Option<u32>) -> Result<Arc<ParsedDbc>, String> {
@@ -1225,7 +1229,7 @@ impl CanManager {
     }
 
     fn opened_channel_dbc(&self, handle: u32, dbc: Option<Arc<ParsedDbc>>) -> Result<Option<ParsedDbc>, String> {
-        self.shared.lock().map_err(|_| "Lock poisoned".to_string())?.set_editor_dbc(handle, dbc.clone())?;
+        let dbc = self.shared.lock().map_err(|_| "Lock poisoned".to_string())?.set_editor_dbc(handle, dbc)?;
         Ok(dbc.map(|d| (*d).clone()))
     }
 
@@ -2347,6 +2351,10 @@ mod tests {
         let reopened = Arc::new(ParsedDbc::new(path.to_str().unwrap()).unwrap());
         assert_ne!(reopened.revision, loaded.revision);
         assert_eq!(shared.channels[&1].dbc_for_open(reopened).revision, loaded.revision);
+        // Saving an unrelated channel setting reparses the same file.
+        let unchanged = Arc::new(ParsedDbc::new(path.to_str().unwrap()).unwrap());
+        shared.set_editor_dbc(1, Some(unchanged)).unwrap();
+        assert_eq!(shared.channels[&1].editor_dbc.as_ref().unwrap().revision, loaded.revision);
         let shared = Mutex::new(shared);
 
         std::fs::write(&path, definition(8)).unwrap();

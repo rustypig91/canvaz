@@ -2671,6 +2671,8 @@ async function onChannelError(ev: ChannelErrorEvent) {
     // Block new transmissions immediately and drain pending registrations before
     // closing, so a late IPC response cannot restore a dead periodic handle.
     ch.open = false;
+    // Rust cancels active runs. Also clear rules still waiting for a peer to connect.
+    responses.channelDisabled(ev.channel_handle);
     updateSimTxStatus();
     const socketcandAttempt = ch.info.backend === "socketcand" ? ev.open_attempt : undefined;
     const closing = closeFailedChannel(ev.channel_handle, socketcandAttempt);
@@ -5511,6 +5513,7 @@ function reconcileSimMessages(handle: number) {
         const row = simContainer.querySelector<HTMLElement>(`[data-sim-key="${key}"]`);
         row?.replaceWith(createSimEntryEl(key, entry));
     }
+    responses.checkOutputDbc(handle, dbc?.revision);
     updateQuickSend();
 }
 

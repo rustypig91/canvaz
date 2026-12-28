@@ -27,6 +27,9 @@ try {
             name, backend: "virtual", capabilities: { fd: true, external_timing: false },
         }));
         window.testNodes = nodes;
+        window.disconnect = handle => callbacks.get(listeners.get("channel-error"))({
+            payload: { channel_handle: handle, error: "Adapter unplugged", fatal: true },
+        });
         const canId = sequence => 0x120 + sequence % 2;
         const signal = { name: "Speed", start_bit: 0, length: 16, little_endian: true, signed: false,
             factor: 1, offset: 0, min: 0, max: 65535, unit: "km/h", enum_values: [] };
@@ -80,7 +83,8 @@ try {
             async invoke(command, args) {
                 if (virtual) {
                     if (window.dbcFormat) dbc.messages[288].frame_format = window.dbcFormat;
-                    if (command === "plugin:dialog|open") return "/mock/bench.canvaz";
+                    if (command === "plugin:dialog|open") return window.browsePath ?? "/mock/bench.canvaz";
+                    if (command === "parse_dbc") return {...dbc, revision: window.openRevision ?? dbc.revision};
                     if (command === "load_project") return JSON.parse(sessionStorage.getItem(args.path));
                     if (command === "list_can_interfaces") return nodes;
                     if (command === "create_channel") {
@@ -94,6 +98,7 @@ try {
                     };
                     if (command === "open_channel") {
                         (window.virtualOpens ??= []).push(args);
+                        if (args.channelHandle === 1 && window.failLocal) throw new Error("Adapter unavailable");
                         if (args.channelHandle === 2 && window.deferRemote) {
                             await new Promise(resolve => { window.connectRemote = resolve; });
                         }
@@ -2069,6 +2074,53 @@ try {
     assert.equal(await page.locator("#response-stop").isVisible(), false);
     await waitForSavedArm(false);
     assert.equal(await page.evaluate(() => window.responseArms.length), 1);
+
+    // Replacing a DBC while stopped must clear saved intent before a restart
+    // can bind the same message ID to the new file.
+    await captureButton.click();
+    await page.locator("#btn-app-run:text-is('Start')").waitFor();
+    const firstRule = page.locator(".response-rule").first();
+    await firstRule.locator(".response-toggle").click();
+    await waitForSavedArm(true);
+    await page.evaluate(() => { window.browsePath = "/mock/replacement.dbc"; window.openRevision = 3; });
+    await page.locator(".btn-edit-ch").first().click();
+    await page.locator("#btn-browse-dbc").click();
+    await page.locator("#btn-channel-apply").click();
+    await page.locator("#dialog-channel").waitFor({state:"hidden"});
+    assert.equal(await page.locator(".ch-dbc").first().textContent(), "replacement.dbc");
+    assert.equal(await page.locator("#response-stop").isVisible(), false, "Replacement must disarm while stopped");
+    assert.match(await firstRule.locator(".response-reason").textContent(), /DBC changed/);
+    await waitForSavedArm(false);
+
+    // A local channel can disconnect while its rule is waiting on Socketcand.
+    // Recovery must not be able to activate the old binding.
+    await firstRule.locator(".response-toggle").click();
+    await waitForSavedArm(true);
+    await page.evaluate(() => { window.deferRemote = true; delete window.connectRemote; });
+    await captureButton.click();
+    await page.waitForFunction(() => !!window.connectRemote);
+    await firstRule.getByText("Waiting for channel connection", {exact:true}).waitFor();
+    await page.evaluate(() => window.disconnect(1));
+    assert.equal(await page.locator("#response-stop").isVisible(), false, "Disconnect must disarm waiting rules");
+    await page.evaluate(() => window.connectRemote());
+    await waitForSavedArm(false);
+    assert.equal(await page.evaluate(() => window.responseArms.length), 1);
+
+    // A failed local open must disarm even if the user stops before the
+    // remote connection finishes.
+    await captureButton.click();
+    await page.locator("#btn-app-run:text-is('Start')").waitFor();
+    await firstRule.locator(".response-toggle").click();
+    await waitForSavedArm(true);
+    await page.evaluate(() => { window.failLocal = true; delete window.connectRemote; });
+    await captureButton.click();
+    await page.waitForFunction(() => !!window.connectRemote);
+    assert.equal(await page.locator("#response-stop").isVisible(), false);
+    assert.match(await firstRule.locator(".response-reason").textContent(), /disconnected/);
+    await captureButton.click();
+    await page.locator("#btn-app-run:text-is('Start')").waitFor();
+    await page.evaluate(() => window.connectRemote());
+    await waitForSavedArm(false);
     console.log("Response rules, detached controls, offline arming, startup checks, stop/restart, restore and deletion passed.");
 
     assert.deepEqual(errors, []);

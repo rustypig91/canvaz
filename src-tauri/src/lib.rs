@@ -228,7 +228,8 @@ fn reload_backends(start_capture: Option<bool>, state: State<'_, TauriState>) ->
 #[tauri::command]
 fn parse_dbc(channel_handle: u32, path: String, state: State<'_, TauriState>) -> Result<ParsedDbc, String> {
     let dbc = Arc::new(ParsedDbc::new(&path)?);
-    state.capture_state.lock().map_err(|e| e.to_string())?.set_editor_dbc(channel_handle, Some(Arc::clone(&dbc)))?;
+    let dbc = state.capture_state.lock().map_err(|e| e.to_string())?.set_editor_dbc(channel_handle, Some(dbc))?
+        .ok_or("No DBC loaded for this channel")?;
     Ok((*dbc).clone())
 }
 

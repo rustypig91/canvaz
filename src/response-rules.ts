@@ -125,6 +125,22 @@ export class ResponseRules {
         }
     }
 
+    // Waiting rules have no Rust run to cancel. Invalidate their saved intent
+    // before an autosave can pair it with the replacement DBC.
+    checkOutputDbc(handle: number, revision?: number) {
+        let changed = false;
+        for (const [id, binding] of this.waiting) {
+            if (binding.output !== handle || binding.revision === undefined || binding.revision === revision) continue;
+            this.waiting.delete(id);
+            this.errors.set(id, "Channel or DBC changed. Review the response.");
+            changed = true;
+        }
+        if (changed) {
+            this.syncArming();
+            this.updateActivity();
+        }
+    }
+
     restore(saved: ResponseRule[] = [], renamed = new Map<string, string>()) {
         this.generation++;
         window.clearTimeout(this.pollTimer);
@@ -178,7 +194,10 @@ export class ResponseRules {
         if (!this.waiting.size) return;
         for (const r of this.rules) {
             const binding = this.waiting.get(r.id);
-            if (binding && (r.channel === source || binding.output === handle)) this.waiting.delete(r.id);
+            if (binding && (r.channel === source || binding.output === handle)) {
+                this.waiting.delete(r.id);
+                this.errors.set(r.id, "Channel disconnected, disabled or reassigned. Review the rule.");
+            }
         }
         this.syncArming();
         this.updateActivity();
@@ -221,6 +240,10 @@ export class ResponseRules {
         window.clearTimeout(this.pollTimer);
         this.status.clear();
         this.connecting = new Set(remoteChannels);
+        // A slow remote peer must not hide an already failed local open.
+        for (const channel of this.ctx.channels()) {
+            if (!channel.open && !this.connecting.has(channel.handle)) this.channelDisabled(channel.handle, channel.id);
+        }
         await this.activateWaiting();
     }
 

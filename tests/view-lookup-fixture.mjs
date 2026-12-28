@@ -2,7 +2,7 @@
 export function mockViewLookups(context) {
     context.responses ??= { definitions: () => [], refresh() {}, bindFrame() {}, remap() {}, restore() {}, restoreArming() {}, frames() {},
         captureStarted() {}, captureStopped: stopped => stopped, captureFailed() {}, channelDisabled() {}, channelStarted() {}, responseFrameChanged() {},
-        updateActivity() {}, disarmFrame: async () => {} };
+        checkOutputDbc() {}, updateActivity() {}, disarmFrame: async () => {} };
     context.crypto ??= globalThis.crypto;
     context.viewElement = id => context.document.getElementById(id);
     context.viewQuery = selector => context.document.querySelector(selector);

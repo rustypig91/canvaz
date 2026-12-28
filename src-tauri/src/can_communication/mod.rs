@@ -1091,7 +1091,15 @@ impl Can {
         let on_rx = self.on_rx.clone();
         let on_error = self.on_error.clone();
         let on_status = self.on_status.clone();
-        let (rx_thread, start_rx) = match open_worker(rx, move |rx, live| rx_loop(rx, live, channel, on_rx, on_error, on_status)) {
+        let live = LiveChannel::new(settings);
+        // Check the thread-bound RX handle before on_open publishes the channel.
+        let safe = live.response_safe.clone();
+        let open_rx: OpenWorker<dyn RxHandle> = Box::new(move || {
+            let handle = rx()?;
+            safe.store(handle.response_safe(), Ordering::Release);
+            Ok(handle)
+        });
+        let (rx_thread, start_rx) = match open_worker(open_rx, move |rx, live| rx_loop(rx, live, channel, on_rx, on_error, on_status)) {
             Ok(worker) => worker,
             Err(error) => {
                 drop(start_tx);
@@ -1100,7 +1108,6 @@ impl Can {
             }
         };
         // Establish the capture clock before either worker can publish frames.
-        let live = LiveChannel::new(settings);
         let started_ms = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as u64;
         (self.on_open)(channel, live.clone());
         start_rx.send(live.clone()).map_err(|_| "RX worker exited before start")?;
@@ -1286,7 +1293,6 @@ fn rx_loop(
     on_status: Arc<dyn Fn(u8, BusStatus) + Send + Sync>,
 ) {
     let mut last_status_poll = Instant::now();
-    live.response_safe.store(rx.response_safe(), Ordering::Release);
     *live.pending_rx.lock().unwrap() = rx.buffered_receive_at();
     while !live.stop.load(Ordering::Acquire) {
         match rx.receive_timed(50) {
@@ -1572,6 +1578,7 @@ mod tests {
         }
         struct Idle;
         impl RxHandle for Idle {
+            fn response_safe(&self) -> bool { false }
             fn receive(&mut self, _: u64) -> Result<Option<CanFrame>, String> {
                 thread::sleep(Duration::from_millis(1));
                 Ok(None)
@@ -1588,7 +1595,10 @@ mod tests {
         };
         let opened = events.clone();
         let mut can = Can::new(UnusedBackend, |_, _, _| {}, |_, _, _, _| {}, |_, _, _, _| {}, |_, _| {},
-            move |_, _| opened.send("opened").unwrap());
+            move |_, live| {
+                assert!(!live.response_safe(), "The RX echo policy must be known before publishing the channel");
+                opened.send("opened").unwrap();
+            });
         let failure = can.start_workers(0, settings, tx(), Box::new(|| Err("RX failed".into())));
         assert!(failure.unwrap_err().to_string().contains("RX failed"));
         assert!(!can.is_open(0));
