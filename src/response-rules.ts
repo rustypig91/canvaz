@@ -94,7 +94,8 @@ export class ResponseRules {
     // Bindings are local to this session. Only the armed flag survives a reload.
     private waiting = new Map<string, { output: number; revision?: number }>();
     private connecting = new Set<number>();
-    private busy = new Set<string>();
+    private arming = new Map<string, Promise<void>>();
+    private disarming = new Map<string, symbol>();
     private errors = new Map<string, string>();
     private pollTimer?: number;
     private generation = 0;
@@ -147,7 +148,8 @@ export class ResponseRules {
         this.status.clear();
         this.waiting.clear();
         this.connecting.clear();
-        this.busy.clear();
+        this.arming.clear();
+        this.disarming.clear();
         this.errors.clear();
         this.expanded.clear();
         this.endEdit();
@@ -218,7 +220,7 @@ export class ResponseRules {
         // Take candidates before awaiting IPC so Disarm during Stop still wins.
         const frames = this.ctx.entries();
         for (const r of this.rules) {
-            if (!this.status.get(r.id)?.armed && !this.busy.has(r.id)) continue;
+            if (this.disarming.has(r.id) || (!this.status.get(r.id)?.armed && !this.arming.has(r.id))) continue;
             const frame = this.findFrame(r.entry_id, frames);
             if (frame) this.waiting.set(r.id, {output: frame.output, revision: frame.revision});
         }
@@ -315,7 +317,7 @@ export class ResponseRules {
 
     private markFrame(row: HTMLElement) {
         const used = this.rules.filter(r => r.entry_id === row.dataset.responseEntry);
-        const locked = used.some(r => this.armed(r.id) || this.busy.has(r.id));
+        const locked = used.some(r => this.armed(r.id) || this.arming.has(r.id) || this.disarming.has(r.id));
         const link = row.querySelector<HTMLButtonElement>(".response-link")!;
         link.hidden = !used.length;
         link.textContent = locked ? "Disarm to edit" : `Used by ${used.length} rule${used.length === 1 ? "" : "s"}`;
@@ -327,10 +329,10 @@ export class ResponseRules {
     private syncArming() {
         let changed = false;
         for (const rule of this.rules) {
-            // A waiting rule moves through busy while Rust validates it. Keep
-            // its saved intent even if another rule finishes arming first.
-            if (this.busy.has(rule.id)) continue;
-            const armed = this.armed(rule.id);
+            // Keep a waiting rule's saved intent while Rust validates it.
+            const disarming = this.disarming.has(rule.id);
+            if (this.arming.has(rule.id) && !disarming) continue;
+            const armed = !disarming && this.armed(rule.id);
             if (!!rule.armed === armed) continue;
             rule.armed = armed || undefined;
             changed = true;
@@ -341,26 +343,59 @@ export class ResponseRules {
 
     private renderIndicators() {
         const armed = this.rules.filter(r => this.armed(r.id)).length;
+        const canDisarm = this.rules.some(r => !this.disarming.has(r.id) && (this.armed(r.id) || this.arming.has(r.id)));
         const stop = button("response-stop");
-        stop.hidden = !armed;
-        stop.textContent = `${armed} rule${armed === 1 ? "" : "s"} armed · Disarm all rules`;
-        el("disarm-responses").hidden = !armed || el("responses").hidden;
-        el("response-editor-disarm").hidden = !armed;
+        stop.hidden = !canDisarm;
+        stop.textContent = armed ? `${armed} rule${armed === 1 ? "" : "s"} armed · Disarm all rules` : "Disarm all rules";
+        el("disarm-responses").hidden = !canDisarm || el("responses").hidden;
+        el("response-editor-disarm").hidden = !canDisarm;
         for (const row of el("sim-entries").querySelectorAll<HTMLElement>("[data-response-entry]")) this.markFrame(row);
     }
 
     async disarmFrame(id: string) {
         const linked = this.rules.filter(r => r.entry_id === id);
-        if (linked.some(r => this.busy.has(r.id))) throw Error("Wait for the rule update to finish");
+        if (linked.some(r => this.arming.has(r.id) || this.disarming.has(r.id))) throw Error("Wait for the rule update to finish");
         for (const r of linked) if (this.armed(r.id)) await this.disarm(r.id);
     }
 
     private async disarm(id?: string) {
-        if (id) this.waiting.delete(id); else this.waiting.clear();
-        await invoke("disarm_response", {id: id ?? null});
-        for (const s of this.status.values()) if (!id || id === s.id) s.armed = false;
+        const ids = new Set(this.rules.filter(rule => id === undefined ? this.armed(rule.id) || this.arming.has(rule.id) : rule.id === id)
+            .map(rule => rule.id));
+        for (const key of this.disarming.keys()) ids.delete(key);
+        if (!ids.size) return;
+        const operation = Symbol();
+        const capture = this.ctx.capture();
+        const registrations = [...ids].flatMap(key => {
+            this.waiting.delete(key);
+            this.disarming.set(key, operation);
+            const registration = this.arming.get(key);
+            return registration ? [{key, registration}] : [];
+        });
         this.syncArming();
-        await this.poll();
+        this.updateActivity();
+        try {
+            const args = {id: id ?? null};
+            await invoke("disarm_response", args);
+            // Cancel active runs immediately and cover registrations still in flight.
+            await Promise.all(registrations.map(async ({key, registration}) => {
+                await registration.catch(() => {});
+                if (this.disarming.get(key) === operation && this.ctx.capture() === capture) {
+                    await invoke("disarm_response", {id: key});
+                }
+            }));
+            for (const key of ids) {
+                if (this.disarming.get(key) !== operation) continue;
+                const snapshot = this.status.get(key);
+                if (snapshot) snapshot.armed = false;
+            }
+        } finally {
+            for (const key of ids) {
+                if (this.disarming.get(key) === operation) this.disarming.delete(key);
+            }
+            this.syncArming();
+            this.updateActivity();
+            await this.poll();
+        }
     }
 
     private async poll() {
@@ -398,7 +433,7 @@ export class ResponseRules {
         if (!resuming && !this.ctx.canArm()) return;
         const frame = this.findFrame(r.entry_id);
         const source = this.ctx.channels().find(c => c.id === r.channel);
-        if (!frame || !source || this.reason(r, frame) || this.busy.has(r.id)) return;
+        if (!frame || !source || this.reason(r, frame) || this.arming.has(r.id) || this.disarming.has(r.id)) return;
         this.errors.delete(r.id);
         const capture = this.ctx.capture();
         if (capture === null) {
@@ -409,24 +444,29 @@ export class ResponseRules {
             this.updateActivity();
             return;
         }
-        this.busy.add(r.id);
+        const {entryId, output, format, brs, target} = frame;
+        const { armed: _, ...rule } = r;
+        const registration = invoke<void>("arm_response", {cmd:{rule, capture_id:capture, source:source.handle,
+            entry_id:entryId, output, format, brs, target}});
+        this.arming.set(r.id, registration);
         this.renderIndicators();
         this.updateActivity();
         try {
-            const {entryId, output, format, brs, target} = frame;
-            const { armed: _, ...rule } = r;
-            await invoke("arm_response", {cmd:{rule, capture_id:capture, source:source.handle,
-                entry_id:entryId, output, format, brs, target}});
-            if (!this.rules.includes(r)) return;
+            await registration;
+            if (!this.rules.includes(r) || this.disarming.has(r.id)) return;
             // Keep Disarm available even if a subsequent status read fails.
             this.status.set(r.id, {id:r.id, armed:true, reason:"", matched:0, accepted:0, failed:0, throttled:0, pending:0});
             if (!resuming) this.expanded.add(r.id);
-        } catch (e) { this.errors.set(r.id, String(e)); }
+        } catch (e) {
+            if (this.rules.includes(r) && !this.disarming.has(r.id)) this.errors.set(r.id, String(e));
+        }
         finally {
-            this.busy.delete(r.id);
-            this.syncArming();
-            this.updateActivity();
-            if (!resuming) await this.poll();
+            if (this.arming.get(r.id) === registration) {
+                this.arming.delete(r.id);
+                this.syncArming();
+                this.updateActivity();
+                if (!resuming && !this.disarming.has(r.id)) await this.poll();
+            }
         }
     }
 
@@ -494,7 +534,8 @@ export class ResponseRules {
             const row = el("response-list").children[index];
             if (!row) return;
             const s = this.status.get(r.id), armed = this.armed(r.id), expanded = this.expanded.has(r.id);
-            const busy = this.busy.has(r.id);
+            const arming = this.arming.has(r.id), disarming = this.disarming.has(r.id);
+            const busy = arming || disarming;
             const btn = (name: string) => row.querySelector<HTMLButtonElement>(".response-" + name)!;
             btn("expand").textContent = (expanded ? "▾ " : "▸ ") + r.name;
             btn("expand").setAttribute("aria-expanded", String(expanded));
@@ -502,7 +543,7 @@ export class ResponseRules {
             btn("edit").disabled = btn("remove").disabled = busy;
             const reason = this.reason(r, this.findFrame(r.entry_id, frames));
             const state = row.querySelector<HTMLElement>(".response-state")!;
-            const label = busy ? "Arming…" : armed ? "● Armed" : reason ? "Disabled" : "Disarmed";
+            const label = disarming ? "Disarming…" : arming ? "Arming…" : armed ? "● Armed" : reason ? "Disabled" : "Disarmed";
             if (state.textContent !== label) state.textContent = label;
             state.classList.toggle("armed", armed);
             btn("toggle").textContent = armed ? "Disarm" : "Arm rule";

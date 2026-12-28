@@ -158,6 +158,7 @@ try {
                         window.responseArms.push(args.cmd);
                         window.responses = [{ id: args.cmd.rule.id, armed: true, reason: "", matched: 0,
                             accepted: 0, pending: 0, throttled: 0, failed: 0, events: [] }];
+                        if (window.deferArmReply) await new Promise(resolve => { window.finishArm = resolve; });
                         return;
                     case "response_snapshot": return structuredClone(window.responses);
                     case "stop_capture_protocols": {
@@ -1890,6 +1891,25 @@ try {
     assert.deepEqual(savedRules.response_rules[0].mask, [255, 0, 240]);
     assert.equal("armed" in savedRules.response_rules[0], false);
     assert.deepEqual(await page.evaluate(() => [window.responseArms, window.transmissions]), [[], []]);
+
+    // Rust can accept requests before the webview receives the arm acknowledgement.
+    await page.evaluate(() => { window.deferArmReply = true; });
+    await page.getByRole("button", { name: "Arm rule", exact: true }).click();
+    await page.waitForFunction(() => !!window.finishArm);
+    assert.equal(await page.locator("#response-stop").isVisible(), true, "Disarm all is available during registration");
+    await page.locator("#response-stop").click();
+    await page.waitForFunction(() => !window.responses[0].armed);
+    await page.evaluate(() => { window.deferArmReply = false; window.finishArm(); });
+    await page.locator(".response-toggle:enabled", { hasText: "Arm rule" }).waitFor();
+    assert.equal(await page.locator("#response-stop").isVisible(), false);
+    const captureButton = page.locator("#btn-app-run");
+    await captureButton.click();
+    await page.locator("#btn-app-run:text-is('Start')").waitFor();
+    await captureButton.click();
+    await page.locator("#btn-app-run:text-is('Stop')").waitFor();
+    assert.equal(await page.evaluate(() => window.responseArms.length), 1, "The cancelled rule stays off after restart");
+    await page.evaluate(() => { window.responseArms = []; });
+
     await page.locator("#btn-pause-view").click();
     const ruleWindow = page.waitForEvent("popup");
     await page.locator("#view-simulate").press("Shift+F10");
@@ -1917,7 +1937,6 @@ try {
         window.responses[0].events[0].result = "Pending";
     });
     await rules.getByText(/Pending 1/).waitFor();
-    const captureButton = page.locator("#btn-app-run");
     await captureButton.click();
     await page.locator("#btn-app-run:text-is('Start')").waitFor();
     assert.equal(await rules.locator(".response-toggle").textContent(), "Disarm");
