@@ -228,11 +228,13 @@ pub struct SimulateRawFrame {
     pub running: bool,
 }
 
-/// Only configuration is saved. Arming ends on project load or session restore.
+/// Saved arming is intent only. Each capture validates the rule and creates a fresh run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResponseRule {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub armed: bool,
     pub channel: String,
     pub can_id: u32,
     pub id_mask: u32,

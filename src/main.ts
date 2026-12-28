@@ -481,6 +481,8 @@ function onTabMoved(id: string, previousDocument: Document) {
         if (scrollRafId !== null) previousWindow?.cancelAnimationFrame(scrollRafId);
         if (plotRedrawRaf !== null) previousWindow?.cancelAnimationFrame(plotRedrawRaf);
         scrollRafId = plotRedrawRaf = null;
+    } else if (id === "simulate") {
+        responses.restoreEditor();
     } else if (id === "trace") {
         cancelTraceColumnDrag?.();
         colDropIndicator?.remove();
@@ -3105,7 +3107,7 @@ function setupViewInteractions(doc: Document) {
         #btn-enable-trace-filters, #btn-disable-trace-filters, #btn-clear-filters, .trace-filter-chip > button, #trace-empty-action`;
     const nonTextStops = `:is(a[href], area[href], button, select, summary, input, iframe, audio[controls], video[controls], [contenteditable]:not([contenteditable=false]), [tabindex]):not(:is(${tabStops}))`;
     const removeTabStop = (element: Element) => {
-        if (element.closest("#tab-diagnostics, #dialog-confirm")) return;
+        if (element.closest("#tab-diagnostics, #dialog-confirm, #response-editor")) return;
         if (element.getAttribute("tabindex") !== "-1") element.setAttribute("tabindex", "-1");
     };
     doc.querySelectorAll(nonTextStops).forEach(removeTabStop);
@@ -3149,7 +3151,7 @@ function setupViewInteractions(doc: Document) {
         if (event.defaultPrevented || event.isComposing) return;
         if ((event.key === "Tab" || event.code === "Tab") && !event.altKey && !event.ctrlKey && !event.metaKey) {
             if (doc.activeElement?.closest("#tab-diagnostics, #view-diagnostics[aria-selected=true], #dialog-confirm")
-                || doc.querySelector("#tab-diagnostics dialog:modal")) return;
+                || doc.querySelector("#tab-diagnostics dialog:modal, #response-editor:modal")) return;
             event.preventDefault();
             focusNextTabStop(event.shiftKey);
             return;
@@ -4566,11 +4568,10 @@ function addRawFrame() {
     viewElement("sim-entries")!.appendChild(createSimEntryEl(key, entry));
     updateQuickSend();
     scheduleAutoSave("sim raw entry added");
-    return entry.entryId;
 }
 
 function responseFrames(): ResponseFrame[] {
-    return [...simEntries].map(([key, entry]) => {
+    return [...simEntries.values()].map(entry => {
         const channel = channels.get(entry.channel);
         const raw = entry.kind === "raw";
         const id = raw ? entry.canId : entry.messageId & 0x1fffffff;
@@ -4593,11 +4594,6 @@ function responseFrames(): ResponseFrame[] {
             entryId: entry.entryId, label, error, id, extended, format: entry.format, brs: entry.brs,
             output: entry.channel, revision: raw ? undefined : revision, target,
             bytes: async () => data ?? (await invoke<{data: number[]}>("encode_message", { cmd: target, dbcRevision: revision })).data,
-            focus: () => {
-                const row = viewQuery<HTMLElement>(`[data-sim-key="${key}"]`);
-                row?.scrollIntoView({ block: "nearest" });
-                row?.focus();
-            },
         };
     });
 }
@@ -5039,6 +5035,7 @@ async function openProject() {
             responses.updateActivity();
         }
         projectDirty = false;
+        responses.restoreArming();
         updateWindowTitle();
         log("info", `Loaded: ${path}`);
     } catch (e) { log("error", `Load error: ${e}`); }
@@ -5298,7 +5295,11 @@ async function restoreProjectEntries() {
             const genByName = new Map(m.signals.map(s => [s.name, s.generator ?? null]));
             const key = `msg::${++msgEntryCounter}`;
             const transmission = restoreSimMessageTransmission(msg, m.format, m.brs, m.running);
-            if (m.running && m.legacy_dbc_key && m.message_is_extended === false && msg.is_extended) {
+            const widthChanged = m.legacy_dbc_key && m.message_is_extended === false && msg.is_extended;
+            if (widthChanged || (msg.frame_format && transmission.format !== (m.format ?? "classical"))) {
+                responses.responseFrameChanged(m.entry_id!);
+            }
+            if (m.running && widthChanged) {
                 transmission.running = false;
                 transmission.txError = "The saved CAN ID matches an extended DBC message. Review the identifier before starting transmission.";
             }
@@ -9597,7 +9598,7 @@ async function setupWindowTitlebar() {
             const dialog = target as HTMLDialogElement;
             const index = dialogs.indexOf(dialog);
             if (index !== -1) dialogs.splice(index, 1);
-            if (dialog.open) dialogs.push(dialog);
+            if (dialog.open && dialog.ownerDocument === document) dialogs.push(dialog);
         }
         moveWindowControls();
     });
@@ -10103,12 +10104,7 @@ window.addEventListener("DOMContentLoaded", async () => {
         capture: () => appRunning && !stoppingCapture && !restoringProject ? traceCaptureId : null,
         canArm: () => !startingCapture && !stoppingCapture && !restoringProject && !demoMode,
         save: () => scheduleAutoSave("response rules"),
-        createFrame: addRawFrame,
         confirm: message => showConfirm(message, "Remove", "Cancel", viewDocument("simulate")),
-        source: (channel, sequence) => showTraceSourceFrames("Response request", channelName(channel), 1, async () => {
-            if (sequence <= clearedTraceSequence || sequence < firstCaptureFrameSequence) return [];
-            return invoke<SourceFrame[]>("uds_trace_frames", { channel, sequences: [sequence] });
-        }, { selectExact: true }),
         error: message => log("error", message),
     });
     setupIsoTp(
@@ -10160,6 +10156,7 @@ window.addEventListener("DOMContentLoaded", async () => {
 
     if (!demo) await restoreLastSession();
     restoringProject = false;
+    if (!demo) responses.restoreArming();
     document.querySelectorAll<HTMLButtonElement>("#btn-app-run, #btn-add-channel, #btn-reload-backends")
         .forEach(button => { button.disabled = false; });
     if (demo) {

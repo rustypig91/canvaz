@@ -847,19 +847,28 @@ mod tests {
     }
 
     #[test]
-    fn project_session_round_trip_has_no_runtime_state() {
-        let project = project();
+    fn project_session_round_trip_preserves_arming_without_runtime_state() {
+        let mut config = project();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("last-session.canvaz");
-        project.save(path.to_str().unwrap()).unwrap();
-        let reopened = Project::load(path.to_str().unwrap()).unwrap();
+        assert!(!config.response_rules[0].armed);
+        config.response_rules[0].armed = true;
+        config.save(path.to_str().unwrap()).unwrap();
+        let mut reopened = Project::load(path.to_str().unwrap()).unwrap();
         let rule = &reopened.response_rules[0];
         assert_eq!(rule.entry_id, reopened.simulate_raw_frames[2].entry_id);
         assert!(!reopened.has_changes(path.to_str().unwrap()));
-        assert!(serde_json::to_value(rule).unwrap().get("armed").is_none());
+        let saved = serde_json::to_value(rule).unwrap();
+        assert_eq!(saved["armed"], true);
+        assert!(saved.get("events").is_none() && saved.get("pending").is_none());
+        assert!(serde_json::to_value(&reopened.response_rules[1]).unwrap().get("armed").is_none());
         assert!(reopened.simulate_raw_frames.iter().all(|f| !f.running));
         assert!(reopened.simulate_messages.iter().all(|m| !m.running));
         assert_eq!(reopened.response_rules[1].entry_id, reopened.simulate_messages[1].entry_id);
+        reopened.response_rules[0].armed = false;
+        assert!(reopened.has_changes(path.to_str().unwrap()));
+        reopened.save(path.to_str().unwrap()).unwrap();
+        assert!(!Project::load(path.to_str().unwrap()).unwrap().response_rules[0].armed);
     }
 
     #[cfg(all(debug_assertions, not(feature = "demo")))]

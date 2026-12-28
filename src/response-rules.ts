@@ -5,6 +5,7 @@ import "./response-rules.css";
 type Format = "classical" | "fd";
 export interface ResponseRule {
     id: string; name: string; channel: string;
+    armed?: boolean;
     can_id: number; id_mask: number; is_extended: boolean; format: Format;
     value: number[]; mask: number[]; entry_id: string;
     delay_ms: number; cooldown_ms: number; max_rate: number; max_pending: number;
@@ -12,21 +13,18 @@ export interface ResponseRule {
 export interface ResponseFrame {
     entryId: string; label: string; error: string;
     output: number; revision?: number; id: number; extended: boolean; format: Format | null; brs: boolean;
-    target: object; bytes(): Promise<number[]>; focus(): void;
+    target: object; bytes(): Promise<number[]>;
 }
 interface Snapshot {
     id: string; armed: boolean; reason: string;
     matched: number; accepted: number; throttled: number; failed: number; pending: number;
-    events: {sequence: number; source: number; can_id: number; data: number[]; result: string}[];
 }
 interface Context {
     channels(): {id: string; handle: number; name: string; selected: boolean; enabled: boolean; open: boolean; fd: boolean}[];
     entries(): ResponseFrame[];
     capture(): number | null;
     canArm(): boolean;
-    createFrame(): string;
     confirm(message: string): Promise<boolean>;
-    source(channel: number, sequence: number): Promise<void>;
     save(): void;
     error(message: string): void;
 }
@@ -43,10 +41,10 @@ function pattern(rule: ResponseRule) {
     return rule.value.map((v, i) => rule.mask[i] === 0 ? "??" : hex(v)).join(" ");
 }
 
-function validate(r: ResponseRule): string {
-    if (!r.name.trim()) return "Name this rule.";
+function validate(r: ResponseRule, preview = false): string {
+    if (!preview && !r.name.trim()) return "Name this rule.";
     if (!r.channel) return "Choose a source channel.";
-    if (!r.entry_id) return "Choose a response frame.";
+    if (!preview && !r.entry_id) return "Choose a response frame.";
     if (![r.can_id, r.id_mask].every(n => Number.isInteger(n) && n >= 0 && n <= fullMask(r.is_extended))) {
         return "Enter a hexadecimal CAN ID and mask within the selected width.";
     }
@@ -93,7 +91,7 @@ function matcher(r: ResponseRule) {
 export class ResponseRules {
     private rules: ResponseRule[] = [];
     private status = new Map<string, Snapshot>();
-    // Session only. The backend cancels every ticket and drops its runs on restart.
+    // Bindings are local to this session. Only the armed flag survives a reload.
     private waiting = new Map<string, { output: number; revision?: number }>();
     private connecting = new Set<number>();
     private busy = new Set<string>();
@@ -101,19 +99,31 @@ export class ResponseRules {
     private pollTimer?: number;
     private generation = 0;
     private expanded = new Set<string>();
-    private editor?: { refresh: (preferred?: string) => void };
+    private editor?: { refresh: () => void };
+    private dialog = el("response-editor") as HTMLDialogElement;
 
     constructor(private ctx: Context) {
         button("show-frames").onclick = () => this.frames();
         button("show-responses").onclick = () => this.show(true);
         button("add-response").onclick = () => this.create();
-        button("response-stop").onclick = button("disarm-responses").onclick = () => {
+        this.dialog.oncancel = e => {
+            e.preventDefault();
+            this.endEdit();
+        };
+        const disarmAll = () => {
             void this.disarm().catch(e => ctx.error(String(e)));
         };
+        for (const id of ["response-stop", "disarm-responses", "response-editor-disarm"]) button(id).onclick = disarmAll;
         this.frames();
     }
 
     definitions() { return this.rules.map(rule => ({ ...rule })); }
+
+    responseFrameChanged(entryId: string) {
+        for (const r of this.rules) {
+            if (r.armed && r.entry_id === entryId) this.errors.set(r.id, "DBC frame changed. Review the response.");
+        }
+    }
 
     restore(saved: ResponseRule[] = [], renamed = new Map<string, string>()) {
         this.generation++;
@@ -125,10 +135,32 @@ export class ResponseRules {
         this.errors.clear();
         this.expanded.clear();
         this.endEdit();
-        this.rules = saved.map(r => ({ ...r, channel: renamed.get(r.channel) ?? r.channel }));
+        this.rules = saved.map(r => {
+            const channel = renamed.get(r.channel) ?? r.channel;
+            if (r.armed && channel !== r.channel) this.errors.set(r.id, "Source channel changed. Review the rule.");
+            return { ...r, channel };
+        });
         if (this.rules.length) this.expanded.add(this.rules[0].id);
         this.frames();
-        this.indicators();
+        this.renderIndicators();
+    }
+
+    // Run after the frames and DBCs are loaded and session autosave is enabled.
+    // Opening a project only prepares bindings. Capture startup registers them.
+    restoreArming() {
+        const frames = this.ctx.entries();
+        for (const r of this.rules) {
+            if (!r.armed || this.errors.has(r.id)) continue;
+            const frame = this.findFrame(r.entry_id, frames);
+            const error = this.reason(r, frame);
+            if (error || !frame) {
+                this.errors.set(r.id, error);
+                continue;
+            }
+            this.waiting.set(r.id, {output: frame.output, revision: frame.revision});
+        }
+        this.syncArming();
+        this.updateActivity();
     }
 
     remap(ids: Map<string, string>) {
@@ -148,7 +180,7 @@ export class ResponseRules {
             const binding = this.waiting.get(r.id);
             if (binding && (r.channel === source || binding.output === handle)) this.waiting.delete(r.id);
         }
-        this.indicators();
+        this.syncArming();
         this.updateActivity();
     }
 
@@ -174,13 +206,13 @@ export class ResponseRules {
         const armed = new Set(await stopped);
         for (const id of this.waiting.keys()) if (!armed.has(id) && !connecting.has(id)) this.waiting.delete(id);
         if (this.status.size || this.waiting.size) await this.poll();
-        this.indicators();
+        this.syncArming();
     }
 
     captureFailed() {
         for (const id of this.waiting.keys()) this.errors.set(id, "Capture could not start. Check the channels and arm again.");
         this.waiting.clear();
-        this.indicators();
+        this.syncArming();
         this.updateActivity();
     }
 
@@ -188,7 +220,6 @@ export class ResponseRules {
         this.generation++;
         window.clearTimeout(this.pollTimer);
         this.status.clear();
-        this.errors.clear();
         this.connecting = new Set(remoteChannels);
         await this.activateWaiting();
     }
@@ -219,17 +250,17 @@ export class ResponseRules {
             }
             return this.arm(r, true);
         }));
-        this.indicators();
+        this.syncArming();
         this.updateActivity();
         if (resume.length) await this.poll();
     }
 
-    frames() { this.show(false); }
+    frames() { if (!this.editor) this.show(false); }
 
     private show(rules: boolean) {
         for (const id of ["btn-add-raw-frame", "btn-add-isotp-frame", "drop-zone-sim", "sim-entries"]) el(id).hidden = rules;
         el("responses").hidden = !rules;
-        el("add-response").hidden = !rules || !!this.editor;
+        el("add-response").hidden = !rules;
         for (const id of ["show-frames", "show-responses"]) {
             const active = (id === "show-responses") === rules;
             el(id).classList.toggle("active", active);
@@ -270,12 +301,28 @@ export class ResponseRules {
         for (const part of row.querySelectorAll<HTMLElement>(".sim-group-body, .sim-channel-sel, .sim-period")) part.inert = locked;
     }
 
-    private indicators() {
+    private syncArming() {
+        let changed = false;
+        for (const rule of this.rules) {
+            // A waiting rule moves through busy while Rust validates it. Keep
+            // its saved intent even if another rule finishes arming first.
+            if (this.busy.has(rule.id)) continue;
+            const armed = this.armed(rule.id);
+            if (!!rule.armed === armed) continue;
+            rule.armed = armed || undefined;
+            changed = true;
+        }
+        if (changed) this.ctx.save();
+        this.renderIndicators();
+    }
+
+    private renderIndicators() {
         const armed = this.rules.filter(r => this.armed(r.id)).length;
         const stop = button("response-stop");
         stop.hidden = !armed;
         stop.textContent = `${armed} rule${armed === 1 ? "" : "s"} armed · Disarm all rules`;
         el("disarm-responses").hidden = !armed || el("responses").hidden;
+        el("response-editor-disarm").hidden = !armed;
         for (const row of el("sim-entries").querySelectorAll<HTMLElement>("[data-response-entry]")) this.markFrame(row);
     }
 
@@ -289,7 +336,7 @@ export class ResponseRules {
         if (id) this.waiting.delete(id); else this.waiting.clear();
         await invoke("disarm_response", {id: id ?? null});
         for (const s of this.status.values()) if (!id || id === s.id) s.armed = false;
-        this.indicators();
+        this.syncArming();
         await this.poll();
     }
 
@@ -304,7 +351,7 @@ export class ResponseRules {
             const changed = snapshot.some(s => s.armed !== this.status.get(s.id)?.armed)
                 || snapshot.length !== this.status.size;
             this.status = new Map(snapshot.map(s => [s.id, s]));
-            if (changed) this.indicators();
+            if (changed) this.syncArming();
             this.updateActivity();
         } catch (e) {
             if (token === this.generation) this.ctx.error(String(e));
@@ -316,7 +363,8 @@ export class ResponseRules {
 
     private reason(r: ResponseRule, frame?: ResponseFrame) {
         const channel = this.ctx.channels().find(c => c.id === r.channel);
-        return validate(r) || (!frame ? "Response frame missing. Edit the rule to select another frame."
+        return validate(r) || (this.rules.some(other => other !== r && other.id === r.id) ? "Duplicate rule ID. Review the project."
+            : !frame ? "Response frame missing. Edit the rule to select another frame."
             : !channel ? "Source channel missing" : !channel.enabled ? "Source channel disabled" : frame.error ? frame.error
             : r.format === "fd" && !channel.fd ? "Enable CAN FD on the source channel"
             : this.ctx.capture() !== null && !channel.open ? "Source channel disconnected"
@@ -334,25 +382,26 @@ export class ResponseRules {
             if (resuming) return;
             this.waiting.set(r.id, {output: frame.output, revision: frame.revision});
             this.expanded.add(r.id);
-            this.indicators();
+            this.syncArming();
             this.updateActivity();
             return;
         }
         this.busy.add(r.id);
-        this.indicators();
+        this.renderIndicators();
         this.updateActivity();
         try {
             const {entryId, output, format, brs, target} = frame;
-            await invoke("arm_response", {cmd:{rule:r, capture_id:capture, source:source.handle,
+            const { armed: _, ...rule } = r;
+            await invoke("arm_response", {cmd:{rule, capture_id:capture, source:source.handle,
                 entry_id:entryId, output, format, brs, target}});
             if (!this.rules.includes(r)) return;
             // Keep Disarm available even if a subsequent status read fails.
-            this.status.set(r.id, {id:r.id, armed:true, reason:"", matched:0, accepted:0, failed:0, throttled:0, pending:0, events:[]});
+            this.status.set(r.id, {id:r.id, armed:true, reason:"", matched:0, accepted:0, failed:0, throttled:0, pending:0});
             if (!resuming) this.expanded.add(r.id);
         } catch (e) { this.errors.set(r.id, String(e)); }
         finally {
             this.busy.delete(r.id);
-            this.indicators();
+            this.syncArming();
             this.updateActivity();
             if (!resuming) await this.poll();
         }
@@ -368,9 +417,9 @@ export class ResponseRules {
         this.editor?.refresh();
         const list = el("response-list");
         list.replaceChildren();
-        if (!this.rules.length && !this.editor) {
+        if (!this.rules.length) {
             list.innerHTML = `<div class="response-empty"><strong>Respond to an incoming CAN frame</strong>
-                <p>Choose a request and a frame to send once for each match. Saved rules stay disarmed until you arm them.</p></div>`;
+                <p>Choose a request and a frame to send once for each match. New rules stay disarmed until you arm them.</p></div>`;
         }
         const frames = this.ctx.entries();
         for (const r of this.rules) {
@@ -381,8 +430,7 @@ export class ResponseRules {
                 <div class="sim-actions"><button class="btn response-edit">Edit</button><button class="btn response-toggle"></button>
                 <button class="btn btn-danger response-remove" aria-label="Remove rule">✕</button></div></div>
                 <div class="response-summary"></div><div class="response-reason"></div>
-                <div class="response-detail"><div class="response-preview"></div><div class="response-counts"></div>
-                <div class="response-events"></div></div>`;
+                <div class="response-detail"><div class="response-preview"></div><div class="response-counts"></div></div>`;
             const frame = this.findFrame(r.entry_id, frames);
             const source = this.ctx.channels().find(c => c.id === r.channel)?.name ?? r.channel;
             row.querySelector(".response-summary")!.textContent = `${source} · ${matcher(r)} → ${frame?.label ?? "Missing frame"}`;
@@ -406,7 +454,6 @@ export class ResponseRules {
                     await this.disarm(r.id);
                     this.rules = this.rules.filter(other => other !== r);
                     this.ctx.save();
-                    this.indicators();
                     this.refresh();
                 } catch (e) { this.ctx.error(String(e)); }
             };
@@ -414,7 +461,7 @@ export class ResponseRules {
             this.preview(row.querySelector(".response-preview")!, r, frame);
         }
         this.updateActivity();
-        this.indicators();
+        this.renderIndicators();
     }
 
     updateActivity() {
@@ -429,7 +476,7 @@ export class ResponseRules {
             btn("expand").textContent = (expanded ? "▾ " : "▸ ") + r.name;
             btn("expand").setAttribute("aria-expanded", String(expanded));
             btn("edit").textContent = armed ? "Disarm & edit" : "Edit";
-            btn("edit").disabled = btn("remove").disabled = busy || !!this.editor;
+            btn("edit").disabled = btn("remove").disabled = busy;
             const reason = this.reason(r, this.findFrame(r.entry_id, frames));
             const state = row.querySelector<HTMLElement>(".response-state")!;
             const label = busy ? "Arming…" : armed ? "● Armed" : reason ? "Disabled" : "Disarmed";
@@ -437,8 +484,9 @@ export class ResponseRules {
             state.classList.toggle("armed", armed);
             btn("toggle").textContent = armed ? "Disarm" : "Arm rule";
             btn("toggle").className = "btn response-toggle " + (armed ? "btn-danger" : "btn-primary");
-            btn("toggle").disabled = busy || !armed && (!!reason || !!this.editor || !this.ctx.canArm());
-            btn("toggle").title = !armed && this.ctx.capture() === null ? "Check and activate this rule when capture starts" : "";
+            btn("toggle").disabled = busy || !armed && (!!reason || !this.ctx.canArm());
+            btn("toggle").title = armed ? "Disarm this rule and cancel queued replies"
+                : "Enable replies during capture. Canvaz remembers this choice across restarts and in saved projects.";
             const detail = row.querySelector(".response-reason")!;
             detail.classList.toggle("waiting", this.waiting.has(r.id));
             const lastReason = this.ctx.capture() !== null ? s?.reason : "";
@@ -449,34 +497,18 @@ export class ResponseRules {
             row.querySelector<HTMLElement>(".response-summary")!.hidden = expanded;
             if (!expanded) return;
             row.querySelector(".response-counts")!.textContent = `Matched ${s?.matched ?? 0}    TX accepted ${s?.accepted ?? 0}    Throttled ${s?.throttled ?? 0}    Failed ${s?.failed ?? 0}    Pending ${s?.pending ?? 0}`;
-            const events = row.querySelector<HTMLElement>(".response-events")!;
-            const signature = JSON.stringify(s?.events ?? []);
-            if (events.dataset.rendered === signature) return;
-            events.dataset.rendered = signature;
-            events.replaceChildren();
-            for (const e of s?.events ?? []) {
-                const line = events.ownerDocument.createElement("div");
-                const link = events.ownerDocument.createElement("button");
-                link.className = "btn btn-sm"; link.textContent = `RX #${e.sequence}`;
-                link.title = "Inspect this request in Trace";
-                link.onclick = () => void this.ctx.source(e.source, e.sequence);
-                const data = events.ownerDocument.createElement("code");
-                data.textContent = `0x${hex(e.can_id,3)} · ${bytes(e.data)}`;
-                line.append(link, data, e.result);
-                events.append(line);
-            }
         });
     }
 
     private preview(host: HTMLElement, r: ResponseRule, frame?: ResponseFrame) {
         const source = this.ctx.channels().find(c => c.id === r.channel)?.name ?? r.channel;
         host.innerHTML = `<div class="response-flow"><div><b>When received</b><strong></strong><span></span></div>
-            <div class="response-delay">After ${r.delay_ms} ms →</div>
+            <div class="response-delay">${r.delay_ms ? `After ${r.delay_ms} ms` : "No delay"} →</div>
             <div><b>Send once</b><strong></strong><code></code></div></div>
             <div class="response-limits">Cooldown ${r.cooldown_ms} ms · Up to ${r.max_rate} replies/s · ${r.max_pending} pending max</div>`;
         const names = host.querySelectorAll("strong");
         names[0].textContent = source;
-        names[1].textContent = frame?.label ?? "Missing frame";
+        names[1].textContent = frame?.label ?? (r.entry_id ? "Missing frame" : "Choose a response frame");
         host.querySelector("span")!.textContent = matcher(r);
         const data = host.querySelector("code")!;
         if (!frame) return;
@@ -488,8 +520,7 @@ export class ResponseRules {
     }
 
     create(entryId?: string) {
-        this.show(true);
-        if (this.editor) { this.editor.refresh(entryId); return; }
+        if (el("responses").hidden) this.show(true);
         const channels = this.ctx.channels();
         const channel = channels.find(c => c.selected) ?? channels[0];
         this.edit({ id: crypto.randomUUID(), name: "", channel: channel?.id ?? "", can_id: 0x100, id_mask: 0x7ff,
@@ -499,49 +530,59 @@ export class ResponseRules {
 
     private endEdit() {
         this.editor = undefined;
-        el("response-editor").replaceChildren();
-        el("add-response").hidden = el("responses").hidden;
+        this.dialog.close();
+        this.dialog.querySelector("form")?.remove();
+    }
+
+    restoreEditor() {
+        // Moving the Transmit panel between documents takes the dialog out of the top layer.
+        if (!this.editor) return;
+        this.dialog.close();
+        this.dialog.showModal();
     }
 
     private edit(r: ResponseRule) {
-        const host = el("response-editor");
-        const form = host.ownerDocument.createElement("form");
+        if (this.editor) return;
+        const form = this.dialog.ownerDocument.createElement("form");
         const advanced = r.id_mask !== fullMask(r.is_extended) || r.mask.some(n => n !== 0 && n !== 255);
-        form.innerHTML = `<div class="toolbar"><strong>${this.rules.includes(r) ? "Edit response rule" : "New response rule"}</strong>
-            <span class="label-muted">Disarmed</span>
-            <div class="sim-actions"><button class="btn" type="button" id="response-cancel">Cancel</button>
-            <button type="submit" class="btn btn-primary">Save rule</button></div></div>
-            <div class="response-fields">
-            <label>Rule name<input class="control" name="name" maxlength="100" placeholder="Drive status" required></label>
+        el("response-heading").textContent = this.rules.includes(r) ? "Edit response rule" : "New response rule";
+        form.innerHTML = `<div class="response-fields">
+            <label>Rule name<input class="control" name="name" maxlength="100" placeholder="e.g. Reply with drive status" required autofocus></label>
             <fieldset><legend>When received</legend>
-            <div class="response-grid">
-            <label>Source channel<select class="control" name="channel" required></select></label>
+            <div class="response-grid response-trigger">
+            <label title="Listen for incoming frames on this channel.">Source channel<select class="control" name="channel" required></select></label>
             <label>CAN ID (hex)<input class="control" name="can_id" value="${hex(r.can_id,3)}" spellcheck="false" required></label>
             <label>Identifier width<select class="control" name="width"><option value="11">11-bit standard</option><option value="29">29-bit extended</option></select></label>
             <label>Frame format<select class="control" name="format"><option value="classical">Classical CAN</option><option value="fd">CAN FD</option></select></label>
             </div>
-            <label title="Match from byte 0. Use ?? for any byte. Leave blank for any payload.">Payload prefix (hex) · ?? matches any byte
-            <input class="control" name="value" value="${pattern(r)}" placeholder="Any payload, e.g. 03 22 ?? 90" spellcheck="false"></label>
+            <label title="Match from byte 0. Additional bytes are allowed.">Payload prefix (hex)
+            <input class="control" name="value" value="${pattern(r)}" placeholder="e.g. 03 22 ?? 90" spellcheck="false" aria-describedby="response-prefix-help"></label>
+            <p id="response-prefix-help">Leave blank for any payload. Use <code>??</code> to match any byte.</p>
             <details ${advanced ? "open" : ""}><summary>Advanced matching</summary>
             <div class="response-bytes"></div><div class="response-grid">
             <label title="A set bit must match. Blank matches the exact identifier.">ID mask (hex)<input class="control" name="id_mask" placeholder="Exact ID" value="${r.id_mask === fullMask(r.is_extended) ? "" : hex(r.id_mask)}"></label>
             <label title="Use FF for an exact byte, 00 to ignore it, or a bit mask such as F0.">Payload mask (hex)<input class="control" name="mask" placeholder="One mask per byte" value="${advanced && r.mask.length ? bytes(r.mask) : ""}"></label>
             </div></details></fieldset>
             <fieldset><legend>Send once</legend>
-            <div class="response-grid">
-            <label>Find frame<input type="search" class="control" name="filter" placeholder="Name, ID or channel"></label>
+            <div class="response-grid response-choice">
+            <label title="Filter the list of response frames.">Find frame<input type="search" class="control" name="filter" placeholder="Name, ID or channel"></label>
             <label>Response frame<select class="control" name="entry" required></select></label>
-            </div><div class="toolbar-group"><button class="btn" type="button" id="response-create-frame">+ Raw Frame</button>
-            <button type="button" class="btn" id="response-open-frame">Edit frame</button></div></fieldset>
-            <fieldset><legend>Timing and limits</legend><div class="response-grid">
+            </div><p id="response-frame-help" hidden>Create a raw or DBC frame in Frames before adding a response rule.</p></fieldset>
+            <fieldset><legend>Timing and limits</legend><div class="response-grid response-timing">
             <label title="Minimum time from reception until the reply can be sent.">Delay (ms)<input class="control" name="delay" type="number" min="0" max="60000" value="${r.delay_ms}" required></label>
             <label title="Ignore further matches during this interval after scheduling a reply.">Cooldown (ms)<input class="control" name="cooldown" type="number" min="0" max="60000" value="${r.cooldown_ms}" required></label>
             <label title="Maximum replies in a rolling second.">Max replies/s<input class="control" name="rate" type="number" min="1" max="1000" value="${r.max_rate}" required></label>
             <label title="Further matches are throttled when the queue is full.">Max pending<input class="control" name="pending" type="number" min="1" max="64" value="${r.max_pending}" required></label>
-            </div></fieldset></div>
-            <div class="response-preview"></div><div role="alert" class="response-reason"></div>`;
-        host.replaceChildren(form);
-        el("add-response").hidden = true;
+            </div></fieldset>
+            <div class="response-review">
+            <div class="response-preview" aria-label="Rule preview" role="group"></div>
+            <div role="alert" class="response-reason"></div></div></div>
+            <footer>
+            <p>This rule stays disarmed until you choose <strong>Arm rule</strong>.</p>
+            <div class="dialog-actions">
+            <button type="button" class="btn" id="response-cancel">Cancel</button>
+            <button type="submit" class="btn btn-primary">Save rule</button></div></footer>`;
+        this.dialog.append(form);
         const field = (name: string) => form.elements.namedItem(name) as HTMLInputElement;
         field("name").value = r.name;
         field("width").value = r.is_extended ? "29" : "11";
@@ -562,22 +603,27 @@ export class ResponseRules {
         const update = () => {
             const rule = readForm(form, r.id);
             const frame = this.findFrame(rule.entry_id);
-            const error = validate(rule);
-            button("response-open-frame").disabled = !frame;
+            const error = validate(rule, true);
             preview.replaceChildren();
-            if (!error || error === "Name this rule.") this.preview(preview,rule,frame);
-            reason.textContent = error === "Name this rule." ? "" : error || frame?.error || "";
+            if (!error) this.preview(preview,rule,frame);
+            reason.textContent = error || frame?.error || "";
         };
         const options = (key: string, values: [string,string][], selected: string, placeholder: string) => {
             field(key).innerHTML = `<option value="">${placeholder}</option>` + values.map(([id,label]) =>
                 `<option value="${escape(id)}">${escape(label)}</option>`).join("");
-            field(key).value = selected;
+            field(key).value = values.some(([id]) => id === selected) ? selected : "";
         };
-        const refresh = (preferred?: string) => {
+        const refresh = (selected = field("entry").value, channel = field("channel").value) => {
             const query = field("filter").value.trim().toLowerCase();
-            const frames = this.ctx.entries().filter(f => f.label.toLowerCase().includes(query));
-            options("entry", frames.map(f => [f.entryId, f.label]), preferred ?? field("entry").value, "Choose a frame…");
-            options("channel", this.ctx.channels().map(c => [c.id,c.name]), field("channel").value, "Choose a channel…");
+            const entries = this.ctx.entries();
+            const frames = entries.filter(f => f.label.toLowerCase().includes(query));
+            options("entry", frames.map(f => [f.entryId, f.label]), selected,
+                !entries.length ? "No frames available" : !frames.length ? "No matching frames" : "Choose a frame…");
+            options("channel", this.ctx.channels().map(c => [c.id,c.name]), channel, "Choose a channel…");
+            el("response-frame-help").hidden = !!entries.length;
+            field("filter").disabled = !entries.length;
+            field("entry").disabled = !frames.length;
+            form.querySelector<HTMLButtonElement>("[type=submit]")!.disabled = !frames.length;
             syncGrid();
             update();
         };
@@ -590,18 +636,7 @@ export class ResponseRules {
             } else if (e.target === field("value") || e.target === field("format")) syncGrid();
             update();
         };
-        button("response-create-frame").onclick = () => {
-            field("filter").value = "";
-            const id = this.ctx.createFrame();
-            refresh(id);
-            this.frames();
-            this.findFrame(id)?.focus();
-        };
-        button("response-open-frame").onclick = () => {
-            this.frames();
-            this.findFrame(field("entry").value)?.focus();
-        };
-        button("response-cancel").onclick = () => { this.endEdit(); this.refresh(); button("add-response").focus(); };
+        button("response-cancel").onclick = () => this.endEdit();
         form.onsubmit = e => {
             e.preventDefault();
             const rule = readForm(form, r.id);
@@ -619,11 +654,8 @@ export class ResponseRules {
             row.querySelector<HTMLButtonElement>(".response-expand")?.focus();
         };
         this.editor = { refresh };
-        this.refresh();
-        refresh(r.entry_id);
-        field("channel").value = r.channel;
-        update();
+        refresh(r.entry_id, r.channel);
+        this.dialog.showModal();
         field("name").focus();
-        el("responses").scrollTop = 0;
     }
 }

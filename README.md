@@ -145,11 +145,10 @@ remain offline there and never automatically bind to hardware.
    listen-only source can trigger a different, writable output. Canvaz
    rejects replies matching their own request on the same channel or known
    virtual bus. Check external wiring and other rules for feedback loops.
-5. Expand the rule to inspect its counters and 16 most recent events.
-   Select an RX sequence to inspect the retained request in Trace.
+5. Expand the rule to see the live counters. Use **Trace** to inspect
+   individual requests and replies.
    **TX accepted** means the driver accepted the write (a local TCP write
-   for Socketcand). **Adapter confirmed** indicates a matching hardware
-   transmit timestamp. Neither proves that a particular ECU received it.
+   for Socketcand). It does not confirm that an ECU received the reply.
 
 The delay is a minimum from reception, subject to driver and OS scheduling.
 Cooldown starts when a request schedules a reply. Further requests during
@@ -167,8 +166,15 @@ while stopped. Writes already handed to a driver cannot be recalled.
 Editing a rule or its frame requires disarming it. Disabling or losing
 either channel or replacing the response DBC disarms affected rules.
 A deleted frame leaves a disabled rule you can edit to choose a replacement.
-Opening a project or restoring a session loads definitions only. Choose
-**Arm rule** again before Canvaz can reply.
+Canvaz remembers which rules are armed in the autosaved session. Use **Save**
+to store that selection in a project file. Opening a project leaves capture
+stopped. On app restart, capture can start automatically and valid armed
+rules can reply to new requests immediately. Disarm a rule before saving
+if you want it to stay off when reopened.
+
+Rules from older files without an armed flag start disarmed. Counters and
+queued replies never carry over. A rule that fails validation stays disarmed
+until you fix the problem and arm it again.
 
 #### Try the response rules on Virtual CAN
 

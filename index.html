@@ -213,7 +213,12 @@
             <button id="disarm-responses" class="btn btn-danger" hidden>Disarm all rules</button>
           </div>
           <section id="responses" aria-label="Response rules" hidden>
-            <div id="response-editor"></div>
+            <dialog id="response-editor" aria-labelledby="response-heading">
+              <header>
+                <h2 id="response-heading"></h2>
+                <button type="button" class="btn btn-danger" id="response-editor-disarm" hidden>Disarm all rules</button>
+              </header>
+            </dialog>
             <div id="response-list"></div>
           </section>
           <div id="drop-zone-sim" class="drop-zone">
