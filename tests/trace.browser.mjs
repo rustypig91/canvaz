@@ -1845,8 +1845,15 @@ try {
     // Build a response in the ordinary frame menu. The source can be listen-only.
     await page.locator("#view-simulate").click();
     const editor = page.locator("#response-editor");
-    await page.locator("#show-responses").click();
-    await page.locator("#add-response").click();
+    const showFrames = page.locator("#show-frames");
+    const showResponses = page.locator("#show-responses");
+    await showFrames.focus();
+    await page.keyboard.press("Tab");
+    assert.equal(await showResponses.evaluate(button => button.matches(":focus")), true);
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("Tab");
+    assert.equal(await page.locator("#add-response").evaluate(button => button.matches(":focus")), true);
+    await page.keyboard.press("Enter");
     assert.equal(await editor.evaluate(dialog => dialog.matches(":modal")), true);
     await page.getByRole("dialog", { name: "New response rule" }).waitFor();
     assert.equal(await editor.getByRole("button", { name: /Raw Frame|Edit frame/i }).count(), 0);
@@ -1888,7 +1895,10 @@ try {
     await page.locator("#view-simulate").press("Shift+F10");
     await detachItem.click();
     const rules = await ruleWindow;
-    await rules.getByRole("button", { name: "Arm rule" }).click();
+    await rules.locator(".response-edit").focus();
+    await rules.keyboard.press("Tab");
+    assert.equal(await rules.locator(".response-toggle").evaluate(button => button.matches(":focus")), true);
+    await rules.keyboard.press("Enter");
     await page.locator("#response-stop").waitFor();
     const waitForSavedArm = armed => page.waitForFunction(expected => {
         const rule = JSON.parse(sessionStorage.getItem("/mock/last-session.canvaz"))?.response_rules?.[0];
@@ -1930,7 +1940,9 @@ try {
     assert.equal(await rules.locator(".response-rule").count(), 1);
     const armStopped = rules.getByRole("button", { name: "Arm rule" });
     await armStopped.click();
-    await page.locator("#response-stop").click();
+    const disarmAll = page.locator("#response-stop");
+    assert.equal(await disarmAll.evaluate(button => button.tabIndex), 0);
+    await disarmAll.press("Enter");
     await armStopped.waitFor();
     assert.equal(await armStopped.isEnabled(), true, "A stopped capture can be armed");
     await armStopped.click();

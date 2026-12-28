@@ -3106,7 +3106,8 @@ function setupViewInteractions(doc: Document) {
     const tabStops = `${textFields}, .sim-group, #j1939-footer-action, .range-filter-menu select,
         .filter-menu :is(input, button), .data-filter-menu input[type=checkbox], .trace-disclosure, .trace-chart,
         #btn-trace-cols, #tab-statistics button, .columns-menu :is(input, button), .trace-filter-button,
-        #btn-enable-trace-filters, #btn-disable-trace-filters, #btn-clear-filters, .trace-filter-chip > button, #trace-empty-action`;
+        #btn-enable-trace-filters, #btn-disable-trace-filters, #btn-clear-filters, .trace-filter-chip > button, #trace-empty-action,
+        #show-frames, #show-responses, #add-response, #disarm-responses, #response-list button, .response-link, #response-stop`;
     const nonTextStops = `:is(a[href], area[href], button, select, summary, input, iframe, audio[controls], video[controls], [contenteditable]:not([contenteditable=false]), [tabindex]):not(:is(${tabStops}))`;
     const removeTabStop = (element: Element) => {
         if (element.closest("#tab-diagnostics, #dialog-confirm, #response-editor")) return;
