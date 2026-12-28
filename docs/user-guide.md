@@ -33,6 +33,8 @@ and Enter to open it. Left returns to the Project menu.
 
 Canvaz stores the list locally in `preferences.json`. **Clear Recent Projects**
 clears the list and leaves your files and restored session intact.
+If Canvaz can't find a project you select, it asks whether to keep the entry or
+remove it from **Open Recent**.
 
 ### Appearance
 

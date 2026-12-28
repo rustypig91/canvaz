@@ -5089,8 +5089,13 @@ async function openProject(recentPath?: string) {
         log("info", `Loaded: ${path}`);
     } catch (e) {
         if (recentPath && await invoke<boolean>("file_exists", { path: recentPath }).catch(() => true) === false) {
-            setRecentProjects((preferences.recentProjects ?? []).filter(path => path !== recentPath));
-            log("error", `Project not found. Removed from Open Recent: ${recentPath}`);
+            if (await showConfirm(
+                `The project file “${recentPath}” could not be found. Remove it from Open Recent?`,
+                "Remove from Open Recent",
+                "Keep in list",
+            )) {
+                setRecentProjects((preferences.recentProjects ?? []).filter(path => path !== recentPath));
+            }
         } else {
             log("error", `Load error: ${e}`);
         }
