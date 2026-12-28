@@ -2197,7 +2197,7 @@ async function checkRecentProjects(page) {
     const ready = () => page.waitForSelector('[data-action="open-project"]:enabled', { state: "attached" });
     await ready();
     assert.equal(await opener.isDisabled(), true);
-    const first = "/projects/bench.canvaz";
+    const first = "/projects/shop\\bench.canvaz";
     const second = "C:\\Lab\\bench.canvaz";
     await page.evaluate(path => {
         sessionStorage.setItem(path, JSON.stringify({ channels: [], plot_panes: [] }));
@@ -2214,6 +2214,7 @@ async function checkRecentProjects(page) {
     await project.click();
     await opener.hover();
     assert.deepEqual(await entries.locator(".recent-directory").allInnerTexts(), ["C:\\Lab\\", "/projects/"]);
+    assert.deepEqual(await entries.locator("span:first-child").allTextContents(), ["bench.canvaz", "shop\\bench.canvaz"]);
     await opener.press("ArrowRight");
     assert.equal(await entries.first().evaluate(button => button.matches(":focus")), true);
     await page.keyboard.press("ArrowLeft");

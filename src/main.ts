@@ -2118,7 +2118,9 @@ function renderRecentProjects() {
         const name = document.createElement("span");
         const directory = document.createElement("span");
         directory.className = "recent-directory";
-        const separator = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+        // Native dialogs return absolute paths. Backslashes can be part of a Unix filename.
+        const slash = path.lastIndexOf("/");
+        const separator = path.startsWith("/") ? slash : Math.max(slash, path.lastIndexOf("\\"));
         name.textContent = path.slice(separator + 1);
         const folder = document.createElement("bdi");
         folder.textContent = path.slice(0, separator + 1);
@@ -10276,7 +10278,7 @@ async function restoreLastSession() {
     lastProjectIndexPath = `${dir}/last-project.txt`;
 
     const lastPath = await invoke<string>("read_text_file", { path: lastProjectIndexPath }).catch(() => null);
-    const lastPathExists = lastPath ? await invoke<boolean>("file_exists", { path: lastPath }) : false;
+    const lastPathExists = lastPath ? await invoke<boolean>("file_exists", { path: lastPath }).catch(() => false) : false;
 
     let sessionProject: Project | null = null;
     try { sessionProject = await invoke<Project>("load_project", { path: sess }); } catch { }

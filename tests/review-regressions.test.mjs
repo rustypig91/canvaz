@@ -193,6 +193,19 @@ for (const recentPath of [undefined, "other.canvaz"]) {
     });
 }
 
+test("Open Recent keeps a project when its filesystem cannot be accessed", async () => {
+    const path = "/offline/project.canvaz";
+    const errors = [];
+    const ctx = harness(["openProject"], {
+        preferences: { recentProjects: [path] }, projectDirty: false, projectRevision: 0,
+        invoke: async () => { throw new Error("Permission denied"); },
+        log: (level, message) => errors.push([level, message]),
+    });
+    await ctx.openProject(path);
+    assert.deepEqual(ctx.preferences.recentProjects, [path]);
+    assert.deepEqual(errors, [["error", "Load error: Error: Permission denied"]]);
+});
+
 test("a delayed bus sample cannot restore readings from a disabled or reopened channel", async () => {
     let poll;
     const pending = deferred();
