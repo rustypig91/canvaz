@@ -18,7 +18,7 @@ function harness() {
         showModal() { this.open = true; }
         close() { this.open = false; }
     }
-    const elements = new Map(["dialog-confirm", "dialog-confirm-msg", "btn-confirm-ok", "btn-confirm-cancel"].map(id => [id, new Element()]));
+    const elements = new Map(["dialog-confirm", "dialog-confirm-title", "dialog-confirm-msg", "btn-confirm-ok", "btn-confirm-cancel"].map(id => [id, new Element()]));
     let dialogOpenCalls = 0;
     const context = vm.createContext({
         document, appRunning: true, projectDirty: true, projectRevision: 7,
@@ -67,9 +67,10 @@ test("project shortcuts respect an open modal even when the project is clean", a
 
 test("confirmation uses each caller's label and initially focuses Cancel", async () => {
     const { context, elements, document } = harness();
-    for (const label of ["Discard changes", "Stop & remove channel"]) {
-        const result = context.showConfirm("Specific consequence?", label);
+    for (const [label, title] of [["Discard changes", "Unsaved changes"], ["Stop & remove channel", undefined]]) {
+        const result = context.showConfirm("Specific consequence?", label, { title });
         assert.equal(elements.get("btn-confirm-ok").textContent, label);
+        assert.equal(elements.get("dialog-confirm-title").textContent, title ?? "Confirm action");
         assert.equal(elements.get("dialog-confirm-msg").textContent, "Specific consequence?");
         assert.equal(document.activeElement, elements.get("btn-confirm-cancel"));
         elements.get("btn-confirm-ok").dispatchEvent(new Event("click"));

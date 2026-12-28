@@ -4654,7 +4654,7 @@ async function convertSimMessage(key: string, entry: SimMessageEntry, owner: Doc
     if (convertingSimMessages.has(entry) || simConversionError(entry)) return;
     if (!await showConfirm(
         "Convert this message to a raw frame? This is irreversible. The signal settings and generators will be replaced with fixed bytes.",
-        "Yes", "No", owner,
+        "Yes", { cancelLabel: "No", owner },
     )) return;
     if (simEntries.get(key) !== entry || convertingSimMessages.has(entry) || simConversionError(entry)) return;
 
@@ -5090,9 +5090,9 @@ async function openProject(recentPath?: string) {
     } catch (e) {
         if (recentPath && await invoke<boolean>("file_exists", { path: recentPath }).catch(() => true) === false) {
             if (await showConfirm(
-                `The project file “${recentPath}” could not be found. Remove it from Open Recent?`,
+                `Remove “${recentPath}” from Open Recent?`,
                 "Remove from Open Recent",
-                "Keep in list",
+                { title: "Project file not found", cancelLabel: "Keep in list" },
             )) {
                 setRecentProjects((preferences.recentProjects ?? []).filter(path => path !== recentPath));
             }
@@ -5791,7 +5791,12 @@ async function finishStoppingCapture() {
     log("info", "Stopped");
 }
 
-function showConfirm(message: string, actionLabel: string, cancelLabel = "Cancel", owner = document): Promise<boolean> {
+function showConfirm(message: string, actionLabel: string, options: {
+    title?: string;
+    cancelLabel?: string;
+    owner?: Document;
+} = {}): Promise<boolean> {
+    const { title = "Confirm action", cancelLabel = "Cancel", owner = document } = options;
     return new Promise((resolve) => {
         const mainDialog = document.getElementById("dialog-confirm") as HTMLDialogElement;
         // Global shortcuts can request another confirmation while this one is open.
@@ -5802,6 +5807,7 @@ function showConfirm(message: string, actionLabel: string, cancelLabel = "Cancel
         }
         const detached = owner !== document;
         const dialog = detached ? owner.body.appendChild(mainDialog.cloneNode(true) as HTMLDialogElement) : mainDialog;
+        owner.getElementById("dialog-confirm-title")!.textContent = title;
         owner.getElementById("dialog-confirm-msg")!.textContent = message;
 
         const ok = owner.getElementById("btn-confirm-ok")!;
@@ -10204,7 +10210,7 @@ window.addEventListener("DOMContentLoaded", async () => {
         capture: () => appRunning && !stoppingCapture && !restoringProject ? traceCaptureId : null,
         canArm: () => !startingCapture && !stoppingCapture && !restoringProject && !demoMode,
         save: () => scheduleAutoSave("response rules"),
-        confirm: message => showConfirm(message, "Remove", "Cancel", viewDocument("simulate")),
+        confirm: message => showConfirm(message, "Remove", { owner: viewDocument("simulate") }),
         error: message => log("error", message),
     });
     setupIsoTp(

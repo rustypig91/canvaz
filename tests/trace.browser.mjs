@@ -2228,11 +2228,10 @@ async function checkRecentProjects(page) {
     await project.click();
     await opener.hover();
     await entries.last().click();
-    const warning = page.getByRole("dialog", { name: "Confirm action" });
+    const warning = page.getByRole("dialog", { name: "Project file not found" });
     const keep = warning.getByRole("button", { name: "Keep in list" });
     await warning.waitFor();
-    assert.match(await warning.locator("p").innerText(), /could not be found\. Remove it from Open Recent\?/);
-    assert.ok((await warning.locator("p").innerText()).includes(second));
+    assert.equal(await warning.locator("p").innerText(), `Remove “${second}” from Open Recent?`);
     assert.equal(await keep.evaluate(button => button.matches(":focus")), true);
     await keep.click();
     assert.deepEqual(await history(), [first, second]);
