@@ -26,6 +26,10 @@ try {
         const nodes = ["Virtual CAN 1A", "Virtual CAN 1B"].map(name => ({
             name, backend: "virtual", capabilities: { fd: true, external_timing: false },
         }));
+        window.testNodes = nodes;
+        window.disconnect = handle => callbacks.get(listeners.get("channel-error"))({
+            payload: { channel_handle: handle, error: "Adapter unplugged", fatal: true },
+        });
         const canId = sequence => 0x120 + sequence % 2;
         const signal = { name: "Speed", start_bit: 0, length: 16, little_endian: true, signed: false,
             factor: 1, offset: 0, min: 0, max: 65535, unit: "km/h", enum_values: [] };
@@ -37,6 +41,8 @@ try {
         let history = [];
         window.expireThrough = end => { history = history.filter(frame => frame.sequence > end); };
         window.transmissions = [];
+        window.responseArms = [];
+        window.responses = [];
         window.messageEncodes = [];
         window.backendResets = 0;
         window.traceHistoryLoads = 0;
@@ -76,6 +82,9 @@ try {
             transformCallback(callback) { const id = callbacks.size + 1; callbacks.set(id, callback); return id; },
             async invoke(command, args) {
                 if (virtual) {
+                    if (window.dbcFormat) dbc.messages[288].frame_format = window.dbcFormat;
+                    if (command === "plugin:dialog|open") return window.browsePath ?? "/mock/bench.canvaz";
+                    if (command === "parse_dbc") return {...dbc, revision: window.openRevision ?? dbc.revision};
                     if (command === "load_project") return JSON.parse(sessionStorage.getItem(args.path));
                     if (command === "list_can_interfaces") return nodes;
                     if (command === "create_channel") {
@@ -89,7 +98,11 @@ try {
                     };
                     if (command === "open_channel") {
                         (window.virtualOpens ??= []).push(args);
-                        return null;
+                        if (args.channelHandle === 1 && window.failLocal) throw new Error("Adapter unavailable");
+                        if (args.channelHandle === 2 && window.deferRemote) {
+                            await new Promise(resolve => { window.connectRemote = resolve; });
+                        }
+                        return args.dbcPath ? {...dbc, revision: window.openRevision ?? dbc.revision} : null;
                     }
                 }
                 switch (command) {
@@ -97,7 +110,7 @@ try {
                     case "plugin:window|get_all_windows": return ["main", ...[...detachedWindows.keys()].filter(label => !detachedWindows.get(label).closed)];
                     case "plugin:window|destroy": detachedWindows.get(args.label)?.close(); return null;
                     case "plugin:webview|set_webview_zoom": window.webviewZooms[args.label] = args.value; return null;
-                    case "reset_backend": window.backendResets++; return null;
+                    case "reset_backend": window.backendResets++; window.responses = []; return null;
                     case "get_version": return "dev";
                     case "update_channel": return demo ? "demo" : "github";
                     case "demo_scene": {
@@ -140,6 +153,26 @@ try {
                     case "reload_backends": return { remapped: [{ old_handle: 1, new_handle: 1, backend: "socketcan", available: true }],
                         first_frame_sequence: args.startCapture ? sequence + 1 : null };
                     case "finish_capture_start": return { started_ms: start, capture_id: ++captureId };
+                    case "arm_response":
+                        if (window.rejectResponse) throw new Error("This reply matches its own request.");
+                        window.responseArms.push(args.cmd);
+                        window.responses = [{ id: args.cmd.rule.id, armed: true, reason: "", matched: 0,
+                            accepted: 0, pending: 0, throttled: 0, failed: 0, events: [] }];
+                        if (window.deferArmReply) await new Promise(resolve => { window.finishArm = resolve; });
+                        return;
+                    case "response_snapshot": return structuredClone(window.responses);
+                    case "stop_capture_protocols": {
+                        const armed = window.responses.filter(s => s.armed).map(s => s.id);
+                        for (const s of window.responses) {
+                            s.armed = false;
+                            s.pending = 0;
+                            for (const event of s.events) if (event.result === "Pending") event.result = "Cancelled";
+                        }
+                        return armed;
+                    }
+                    case "disable_response_channel": case "disarm_response":
+                        for (const s of window.responses) if (!args?.id || args.id === s.id) s.armed = false;
+                        return;
                     case "parse_dbc": case "open_channel": return dbc;
                     case "clear_trace_timing": {
                         if (args.captureId !== captureId) return 0;
@@ -685,7 +718,7 @@ try {
     await message.getByRole("button", { name: "Stop", exact: true }).waitFor();
     const sendsBeforeDuplicate = await page.evaluate(() => window.transmissions.length);
     await message.getByText("MSG", { exact: true }).click({ button: "right" });
-    assert.deepEqual(await transmitMenu.getByRole("menuitem").allTextContents(), ["Duplicate", "Convert to Raw", "Remove"]);
+    assert.deepEqual(await transmitMenu.getByRole("menuitem").allTextContents(), ["Duplicate", "Convert to Raw", "Create response rule…", "Remove"]);
     assert.equal(await transmitMenu.getByRole("menuitem", { name: "Convert to Raw" }).isDisabled(), true);
     await transmitMenu.getByRole("menuitem", { name: "Duplicate" }).click();
     const messageCopy = messageEntries.last();
@@ -703,8 +736,9 @@ try {
     const byte = { name: "Data byte 1 in hexadecimal", exact: true };
     await raw.getByRole("textbox", byte).fill("AB");
     await raw.press("Shift+F10");
-    assert.deepEqual(await transmitMenu.getByRole("menuitem").allTextContents(), ["Duplicate", "Remove"]);
+    assert.deepEqual(await transmitMenu.getByRole("menuitem").allTextContents(), ["Duplicate", "Create response rule…", "Remove"]);
     const removeAction = transmitMenu.getByRole("menuitem", { name: "Remove", exact: true });
+    await page.keyboard.press("ArrowDown");
     await page.keyboard.press("ArrowDown");
     assert.equal(await removeAction.evaluate(item => item === document.activeElement), true);
     await page.keyboard.press("Escape");
@@ -1808,6 +1842,335 @@ try {
     assert.deepEqual(await errorRows.first().locator("td").allTextContents(), ["—", "0", "—", "—", "0"]);
     assert.deepEqual(await errorRows.last().locator("td").allTextContents(), ["—", "0", "—", "—", "1"]);
     assert.equal(await page.locator("#bus-stats .bus-state.unknown").count(), 2);
+
+    // Build a response in the ordinary frame menu. The source can be listen-only.
+    await page.locator("#view-simulate").click();
+    const editor = page.locator("#response-editor");
+    const showFrames = page.locator("#show-frames");
+    const showResponses = page.locator("#show-responses");
+    await showFrames.focus();
+    await page.keyboard.press("Tab");
+    assert.equal(await showResponses.evaluate(button => button.matches(":focus")), true);
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("Tab");
+    assert.equal(await page.locator("#add-response").evaluate(button => button.matches(":focus")), true);
+    await page.keyboard.press("Enter");
+    assert.equal(await editor.evaluate(dialog => dialog.matches(":modal")), true);
+    await page.getByRole("dialog", { name: "New response rule" }).waitFor();
+    assert.equal(await editor.getByRole("button", { name: /Raw Frame|Edit frame/i }).count(), 0);
+    assert.equal(await editor.getByRole("button", { name: "Save rule" }).isDisabled(), true);
+    await editor.getByText(/in Frames/).waitFor();
+    await page.keyboard.press("Escape");
+    await editor.waitFor({ state: "hidden" });
+    await page.locator("#show-frames").click();
+    await page.locator("#btn-add-raw-frame").click();
+    const responseFrame = page.locator("#sim-entries .sim-group").first();
+    await responseFrame.locator(".sim-name").fill("Drive status");
+    await responseFrame.locator(".sim-canid-input").fill("200");
+    await responseFrame.locator(".sim-byte").first().fill("81");
+    await responseFrame.press("Shift+F10");
+    await page.getByRole("menuitem", { name: "Create response rule…" }).click();
+    await page.getByRole("dialog", { name: "New response rule" }).waitFor();
+    assert.equal(await editor.locator("[name=name]").evaluate(input => input.matches(":focus")), true);
+    await page.keyboard.press("Tab");
+    assert.equal(await editor.locator("[name=channel]").evaluate(input => input.matches(":focus")), true);
+    await editor.locator('[name="name"]').fill("Status reply");
+    await editor.locator('[name="channel"]').selectOption("virtual:Virtual CAN 1B");
+    await editor.locator('[name="value"]').fill("01 ?? 12");
+    await editor.locator("summary").click();
+    assert.equal(await editor.getByLabel("Match byte 2 in hexadecimal").inputValue(), "12");
+    await editor.getByLabel("Match byte 2 in hexadecimal").fill("13");
+    assert.equal(await editor.locator('[name="value"]').inputValue(), "01 ?? 13");
+    await editor.locator('[name="mask"]').fill("FF 00 F0");
+    await editor.locator('[name="delay"]').fill("250");
+    await editor.getByText(/81 00 00/).waitFor();
+    await editor.getByRole("button", { name: "Save rule" }).click();
+    await page.waitForFunction(() => JSON.parse(sessionStorage.getItem("/mock/last-session.canvaz"))?.response_rules?.length);
+    const savedRules = await page.evaluate(() => JSON.parse(sessionStorage.getItem("/mock/last-session.canvaz")));
+    assert.equal(savedRules.response_rules[0].entry_id, savedRules.simulate_raw_frames[0].entry_id);
+    assert.deepEqual(savedRules.response_rules[0].mask, [255, 0, 240]);
+    assert.equal("armed" in savedRules.response_rules[0], false);
+    assert.deepEqual(await page.evaluate(() => [window.responseArms, window.transmissions]), [[], []]);
+
+    // Rust can accept requests before the webview receives the arm acknowledgement.
+    await page.evaluate(() => { window.deferArmReply = true; });
+    await page.getByRole("button", { name: "Arm rule", exact: true }).click();
+    await page.waitForFunction(() => !!window.finishArm);
+    assert.equal(await page.locator("#response-stop").isVisible(), true, "Disarm all is available during registration");
+    await page.locator("#response-stop").click();
+    await page.waitForFunction(() => !window.responses[0].armed);
+    await page.evaluate(() => { window.deferArmReply = false; window.finishArm(); });
+    await page.locator(".response-toggle:enabled", { hasText: "Arm rule" }).waitFor();
+    assert.equal(await page.locator("#response-stop").isVisible(), false);
+    const captureButton = page.locator("#btn-app-run");
+    await captureButton.click();
+    await page.locator("#btn-app-run:text-is('Start')").waitFor();
+    await captureButton.click();
+    await page.locator("#btn-app-run:text-is('Stop')").waitFor();
+    assert.equal(await page.evaluate(() => window.responseArms.length), 1, "The cancelled rule stays off after restart");
+
+    // Stop can cancel an active Rust run before its arm acknowledgement arrives.
+    // The returned armed selection must still be restored in the next capture.
+    await page.evaluate(() => { window.deferArmReply = true; delete window.finishArm; });
+    await page.getByRole("button", { name: "Arm rule", exact: true }).click();
+    await page.waitForFunction(() => !!window.finishArm);
+    await captureButton.click();
+    await page.locator("#btn-app-run:text-is('Start')").waitFor();
+    await page.evaluate(() => { window.deferArmReply = false; });
+    await captureButton.click();
+    await page.locator("#btn-app-run:text-is('Stop')").waitFor();
+    const restartedArms = await page.evaluate(() => window.responseArms.slice(1));
+    assert.equal(restartedArms.length, 2, "Restart registers the rule while the old acknowledgement is pending");
+    assert.equal(restartedArms[1].capture_id, restartedArms[0].capture_id + 1);
+    await page.getByRole("button", { name: "Disarm", exact: true }).click();
+    await page.evaluate(() => window.finishArm());
+    await page.locator(".response-toggle:enabled", { hasText: "Arm rule" }).waitFor();
+    assert.equal(await page.locator("#response-stop").isVisible(), false);
+    await page.evaluate(() => { window.responseArms = []; });
+
+    await page.locator("#btn-pause-view").click();
+    const ruleWindow = page.waitForEvent("popup");
+    await page.locator("#view-simulate").press("Shift+F10");
+    await detachItem.click();
+    const rules = await ruleWindow;
+    await rules.locator(".response-edit").focus();
+    await rules.keyboard.press("Tab");
+    assert.equal(await rules.locator(".response-toggle").evaluate(button => button.matches(":focus")), true);
+    await rules.keyboard.press("Enter");
+    await page.locator("#response-stop").waitFor();
+    const waitForSavedArm = armed => page.waitForFunction(expected => {
+        const rule = JSON.parse(sessionStorage.getItem("/mock/last-session.canvaz"))?.response_rules?.[0];
+        return rule && (rule.armed ?? false) === expected;
+    }, armed, {timeout: 5000});
+    await waitForSavedArm(true);
+    const cmd = await page.evaluate(() => window.responseArms[0]);
+    assert.deepEqual([cmd.source, cmd.output, cmd.target.can_id, cmd.target.data[0], cmd.rule.delay_ms], [2,1,512,129,250]);
+    await page.evaluate(() => Object.assign(window.responses[0], { matched: 1, accepted: 1,
+        events: [{sequence: 71, source: 2, can_id: 256, data: [1, 0, 18], result: "TX accepted"}] }));
+    await rules.locator(".response-counts").filter({ hasText: /Matched 1.*TX accepted 1.*Throttled 0.*Failed 0.*Pending 0/ }).waitFor();
+    assert.doesNotMatch(await rules.locator(".response-rule").innerText(), /RX #71|01 00 12/);
+    assert.equal(await page.locator("#pause-status").textContent(), "View paused");
+    await page.evaluate(() => {
+        window.responses[0].pending = 1;
+        window.responses[0].events[0].result = "Pending";
+    });
+    await rules.getByText(/Pending 1/).waitFor();
+    await captureButton.click();
+    await page.locator("#btn-app-run:text-is('Start')").waitFor();
+    assert.equal(await rules.locator(".response-toggle").textContent(), "Disarm");
+    assert.match(await rules.locator(".response-reason").textContent(), /Waiting for capture/);
+    assert.match(await rules.locator(".response-counts").innerText(), /Pending 0/);
+    assert.doesNotMatch(await rules.locator(".response-rule").innerText(), /RX #71|Cancelled/);
+    assert.equal(await page.locator("#response-stop").isVisible(), true);
+    await captureButton.click();
+    await page.locator("#btn-app-run:text-is('Stop')").waitFor();
+    assert.deepEqual(await page.evaluate(() => window.responseArms), [cmd, {...cmd, capture_id:cmd.capture_id + 1}]);
+    assert.match(await rules.locator(".response-counts").innerText(), /Matched 0.*Pending 0/);
+    await captureButton.click();
+    await page.locator("#btn-app-run:text-is('Start')").waitFor();
+    await rules.locator("#add-response").click();
+    const newRule = rules.getByRole("dialog", { name: "New response rule" });
+    await newRule.getByRole("button", { name: "Disarm all rules" }).click();
+    await page.locator("#response-stop").waitFor({ state: "hidden" });
+    await waitForSavedArm(false);
+    await newRule.getByRole("button", { name: "Cancel" }).click();
+    assert.equal(await rules.locator(".response-rule").count(), 1);
+    const armStopped = rules.getByRole("button", { name: "Arm rule" });
+    await armStopped.click();
+    const disarmAll = page.locator("#response-stop");
+    assert.equal(await disarmAll.evaluate(button => button.tabIndex), 0);
+    await disarmAll.press("Enter");
+    await armStopped.waitFor();
+    assert.equal(await armStopped.isEnabled(), true, "A stopped capture can be armed");
+    await armStopped.click();
+    await rules.getByText("Waiting for capture to start", {exact:true}).waitFor();
+    assert.equal(await page.evaluate(() => window.responseArms.length), 2);
+    await rules.getByRole("button", { name: "Disarm", exact: true }).click();
+    await page.locator("#response-stop").waitFor({state:"hidden"});
+    await captureButton.click();
+    await page.locator("#btn-app-run:text-is('Stop')").waitFor();
+    assert.equal(await page.evaluate(() => window.responseArms.length), 2);
+    await captureButton.click();
+    await page.locator("#btn-app-run:text-is('Start')").waitFor();
+    await armStopped.click();
+    await page.locator("#response-stop").waitFor();
+    await captureButton.click();
+    await page.locator("#btn-app-run:text-is('Stop')").waitFor();
+    assert.deepEqual(await page.evaluate(() => window.responseArms.slice(2)), [{...cmd, capture_id:cmd.capture_id + 3}]);
+    await rules.getByRole("button", { name: "Disarm", exact: true }).click();
+    await captureButton.click();
+    await page.locator("#btn-app-run:text-is('Start')").waitFor();
+    await armStopped.click();
+    await page.evaluate(() => window.rejectResponse = true);
+    await captureButton.click();
+    await page.locator("#btn-app-run:text-is('Stop')").waitFor();
+    await rules.getByText("This reply matches its own request.").waitFor();
+    assert.equal(await page.locator("#response-stop").isVisible(), false);
+    await waitForSavedArm(false);
+    await captureButton.click();
+    await page.locator("#btn-app-run:text-is('Start')").waitFor();
+    await page.evaluate(() => window.rejectResponse = false);
+    await armStopped.click();
+    await page.locator("#response-stop").waitFor();
+    await rules.locator("#add-response").click();
+    await newRule.getByLabel("Rule name").fill("Unsaved draft");
+    await rules.close();
+    await page.locator("#view-simulate").waitFor();
+    assert.equal(await editor.evaluate(dialog => dialog.matches(":modal")), true);
+    assert.equal(await editor.getByLabel("Rule name").inputValue(), "Unsaved draft");
+    await editor.getByRole("button", { name: "Cancel" }).click();
+    await waitForSavedArm(true);
+    await page.reload();
+    await page.getByRole("button", { name: "Stop", exact: true }).waitFor();
+    await page.locator("#view-simulate").click();
+    await page.locator("#show-responses").click();
+    await page.getByRole("button", { name: "Disarm", exact: true }).waitFor();
+    assert.deepEqual(await page.evaluate(() => [window.responseArms.length, window.transmissions]), [1, []]);
+    assert.match(await page.locator(".response-counts").innerText(), /Matched 0.*Pending 0/);
+    // A legacy project must not inherit arming from a session with identical rule and frame IDs.
+    await captureButton.click();
+    await page.locator("#btn-app-run:text-is('Start')").waitFor();
+    await page.getByText("Waiting for capture to start", {exact:true}).waitFor();
+    await page.evaluate(project => sessionStorage.setItem("/mock/bench.canvaz", JSON.stringify(project)), savedRules);
+    await page.keyboard.press("Control+o");
+    await page.locator("#response-stop").waitFor({state:"hidden"});
+    await captureButton.click();
+    await page.locator("#btn-app-run:text-is('Stop')").waitFor();
+    await page.locator("#show-responses").click();
+    await page.getByText("Disarmed", {exact:true}).waitFor();
+    assert.deepEqual(await page.evaluate(() => [window.responseArms.length, window.transmissions]), [1, []]);
+    await page.locator(".response-toggle").click();
+    await page.locator("#response-stop").waitFor();
+    await waitForSavedArm(true);
+    await page.keyboard.press("Control+s");
+    await page.waitForFunction(() => JSON.parse(sessionStorage.getItem("/mock/bench.canvaz")).response_rules[0].armed);
+    await page.keyboard.press("Control+o");
+    await page.locator("#btn-app-run:text-is('Start')").waitFor();
+    await page.locator("#show-responses").click();
+    await page.getByText("Waiting for capture to start", {exact:true}).waitFor();
+    assert.equal(await page.evaluate(() => window.responseArms.length), 2);
+    await captureButton.click();
+    await page.locator("#btn-app-run:text-is('Stop')").waitFor();
+    assert.deepEqual(await page.evaluate(() => [window.responseArms.length, window.transmissions]), [3, []]);
+    await page.getByRole("button", {name:"Disarm & edit"}).click();
+    await page.locator("#response-stop").waitFor({state:"hidden"});
+    await page.getByRole("dialog", { name: "Edit response rule" }).waitFor();
+    await editor.locator('[name="name"]').fill("Discard this change");
+    await page.keyboard.press("Escape");
+    await editor.waitFor({ state: "hidden" });
+    assert.equal(await page.locator(".response-toggle").textContent(), "Arm rule");
+    await waitForSavedArm(false);
+    await page.locator(".response-edit").click();
+    assert.equal(await editor.locator('[name="name"]').inputValue(), "Status reply");
+    await editor.getByRole("button", {name:"Save rule"}).click();
+    await page.locator(".response-toggle").click();
+    await page.locator("#response-stop").waitFor();
+    await page.locator("#show-frames").click();
+    assert.equal(await responseFrame.locator(".sim-group-body").evaluate(node => node.inert), true);
+    await responseFrame.locator(".sim-remove").click();
+    await page.locator("#response-stop").waitFor({state:"hidden"});
+    await page.locator("#show-responses").click();
+    await page.getByText(/Response frame missing/).waitFor();
+    assert.equal(await page.locator(".response-toggle").isDisabled(), true);
+    // Restore an armed DBC reply from a project. A remote source
+    // connects after local capture starts, so registration must wait for it.
+    await page.evaluate(() => sessionStorage.clear());
+    await page.reload();
+    await page.locator("#btn-add-channel:enabled").waitFor();
+    await page.evaluate(project => {
+        const remote = {backend: "socketcand", name: "can://localhost/vcan0"};
+        Object.assign(window.testNodes[1], remote);
+        Object.assign(project.channels[1], remote);
+        project.channels[0].dbc_path = "mock.dbc";
+        const rule = project.response_rules[0];
+        rule.armed = true;
+        rule.channel = remote.backend + ":" + remote.name;
+        project.response_rules.push({...rule, id:"missing", name:"Missing reply", entry_id:"deleted"});
+        project.response_rules.push({...rule, id:"changed", name:"Changed format", entry_id:"old-fd"});
+        project.simulate_raw_frames = [];
+        project.simulate_messages = [{entry_id: rule.entry_id, channel: "virtual:Virtual CAN 1A",
+            message_id: 288, format: "classical", period_ms: 100, signals: [{name:"Speed", value:42}]}];
+        project.simulate_messages.push({...project.simulate_messages[0], entry_id:"old-fd", format:"fd"});
+        window.dbcFormat = "classical";
+        sessionStorage.setItem("/mock/bench.canvaz", JSON.stringify(project));
+        window.deferRemote = true;
+    }, savedRules);
+    await page.keyboard.press("Control+o");
+    await page.locator(".ch-name").nth(1).waitFor();
+    await page.locator("#view-simulate").click();
+    await page.locator("#show-responses").click();
+    await page.getByText("Waiting for capture to start", {exact:true}).waitFor();
+    await page.getByText(/Response frame missing/).waitFor();
+    await page.getByText("DBC frame changed. Review the response.").waitFor();
+    await page.waitForFunction(() => {
+        const rules = JSON.parse(sessionStorage.getItem("/mock/last-session.canvaz"))?.response_rules;
+        return rules?.length === 3 && rules[0].armed && !rules[1].armed && !rules[2].armed;
+    });
+    assert.deepEqual(await page.evaluate(() => [window.responseArms, window.transmissions]), [[], []]);
+    await captureButton.click();
+    await page.waitForFunction(() => !!window.connectRemote);
+    await page.getByText("Waiting for channel connection", {exact:true}).waitFor();
+    assert.deepEqual(await page.evaluate(() => [window.responseArms, window.transmissions]), [[], []]);
+    await page.evaluate(() => { window.deferRemote = false; window.connectRemote(); });
+    await page.waitForFunction(() => window.responseArms.length === 1);
+    const dbcArm = await page.evaluate(() => window.responseArms[0]);
+    assert.deepEqual([dbcArm.source, dbcArm.output, dbcArm.target.kind, dbcArm.target.revision], [2, 1, "message", 1]);
+    await captureButton.click();
+    await page.locator("#btn-app-run:text-is('Start')").waitFor();
+    await page.evaluate(() => window.openRevision = 2);
+    await captureButton.click();
+    await page.getByText("Channel or DBC changed. Review the response.").waitFor();
+    assert.equal(await page.locator("#response-stop").isVisible(), false);
+    await waitForSavedArm(false);
+    assert.equal(await page.evaluate(() => window.responseArms.length), 1);
+
+    // Replacing a DBC while stopped must clear saved intent before a restart
+    // can bind the same message ID to the new file.
+    await captureButton.click();
+    await page.locator("#btn-app-run:text-is('Start')").waitFor();
+    const firstRule = page.locator(".response-rule").first();
+    await firstRule.locator(".response-toggle").click();
+    await waitForSavedArm(true);
+    await page.evaluate(() => { window.browsePath = "/mock/replacement.dbc"; window.openRevision = 3; });
+    await page.locator(".btn-edit-ch").first().click();
+    await page.locator("#btn-browse-dbc").click();
+    await page.locator("#btn-channel-apply").click();
+    await page.locator("#dialog-channel").waitFor({state:"hidden"});
+    assert.equal(await page.locator(".ch-dbc").first().textContent(), "replacement.dbc");
+    assert.equal(await page.locator("#response-stop").isVisible(), false, "Replacement must disarm while stopped");
+    assert.match(await firstRule.locator(".response-reason").textContent(), /DBC changed/);
+    await waitForSavedArm(false);
+
+    // A local channel can disconnect while its rule is waiting on Socketcand.
+    // Recovery must not be able to activate the old binding.
+    await firstRule.locator(".response-toggle").click();
+    await waitForSavedArm(true);
+    await page.evaluate(() => { window.deferRemote = true; delete window.connectRemote; });
+    await captureButton.click();
+    await page.waitForFunction(() => !!window.connectRemote);
+    await firstRule.getByText("Waiting for channel connection", {exact:true}).waitFor();
+    await page.evaluate(() => window.disconnect(1));
+    assert.equal(await page.locator("#response-stop").isVisible(), false, "Disconnect must disarm waiting rules");
+    await page.evaluate(() => window.connectRemote());
+    await waitForSavedArm(false);
+    assert.equal(await page.evaluate(() => window.responseArms.length), 1);
+
+    // A failed local open must disarm even if the user stops before the
+    // remote connection finishes.
+    await captureButton.click();
+    await page.locator("#btn-app-run:text-is('Start')").waitFor();
+    await firstRule.locator(".response-toggle").click();
+    await waitForSavedArm(true);
+    await page.evaluate(() => { window.failLocal = true; delete window.connectRemote; });
+    await captureButton.click();
+    await page.waitForFunction(() => !!window.connectRemote);
+    assert.equal(await page.locator("#response-stop").isVisible(), false);
+    assert.match(await firstRule.locator(".response-reason").textContent(), /disconnected/);
+    await captureButton.click();
+    await page.locator("#btn-app-run:text-is('Start')").waitFor();
+    await page.evaluate(() => window.connectRemote());
+    await waitForSavedArm(false);
+    console.log("Response rules, detached controls, offline arming, startup checks, stop/restart, restore and deletion passed.");
 
     assert.deepEqual(errors, []);
     console.log("Quick Send, drag feedback, split resizing, context-menu detach, detached view state, and layout reset passed.");

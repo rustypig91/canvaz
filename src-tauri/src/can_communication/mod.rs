@@ -505,7 +505,17 @@ impl TxTimeout {
     }
 }
 
+/// History keeps just the stamp. The tracker can own a live driver socket.
+#[derive(Clone)]
+pub(crate) struct TxReceipt(Arc<TxStamp>);
+
+impl TxReceipt {
+    pub(crate) fn confirmed(&self) -> bool { self.0.timestamp.get().is_some() }
+}
+
 impl TxConfirmation {
+    pub(crate) fn receipt(&self) -> TxReceipt { TxReceipt(self.stamp.clone()) }
+
     pub(crate) const TIMEOUT: Duration = HardwareClock::CONFIRM_TIMEOUT;
 
     pub(crate) fn deadline(&self) -> Instant {
@@ -587,7 +597,7 @@ impl CanFrame {
         self.metadata.sample_sub_ms_us = None;
     }
 
-    fn validate_transmit(&self) -> Result<(), String> {
+    pub(crate) fn validate_transmit(&self) -> Result<(), String> {
         let max_id = if self.is_extended { 0x1FFF_FFFF } else { 0x7FF };
         if self.can_id > max_id {
             return Err("CAN ID is outside the selected frame format's range".into());
@@ -689,6 +699,8 @@ pub trait TxHandle: Send + 'static {
 }
 
 pub trait RxHandle: Send + 'static {
+    /// False if the driver failed to suppress indistinguishable local echoes.
+    fn response_safe(&self) -> bool { true }
     /// Block for at most `timeout_ms` milliseconds. Return `None` on timeout.
     fn receive(&mut self, timeout_ms: u64) -> Result<Option<CanFrame>, String>;
     /// Return the local monotonic receive time, preserving it across backend buffering.
@@ -781,7 +793,10 @@ static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
 /// generators, counters, checksums) stay jitter-free even when the UI is busy.
 pub type FrameDataSource = Box<dyn FnMut() -> Vec<u8> + Send>;
 
+use crate::can_manager::response_rules::Ticket;
+
 enum SendEntry {
+    Response(Ticket),
     OneShot(CanFrame, Option<Arc<DiagnosticTx>>),
     Periodic {
         handle: u64,
@@ -878,6 +893,7 @@ pub(crate) struct LiveChannel {
     pub settings: ChannelSettings,
     queue: SendQueue,
     stop: Arc<AtomicBool>,
+    response_safe: Arc<AtomicBool>,
     pending_rx: Arc<Mutex<Option<Instant>>>,
     diagnostic_in_driver: Arc<Mutex<Option<Arc<DiagnosticTx>>>>,
 }
@@ -889,8 +905,28 @@ impl LiveChannel {
             settings,
             queue: Arc::new((Mutex::new(Vec::new()), Condvar::new())),
             stop: Arc::new(AtomicBool::new(false)),
+            response_safe: Arc::new(AtomicBool::new(true)),
             pending_rx: Arc::new(Mutex::new(None)),
             diagnostic_in_driver: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub(crate) fn running(&self) -> bool {
+        !self.stop.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn response_safe(&self) -> bool {
+        self.response_safe.load(Ordering::Acquire) && self.running()
+    }
+
+    pub(crate) fn enqueue_response(&self, ticket: Ticket) {
+        let (lock, wake) = &*self.queue;
+        let mut queue = lock.lock().unwrap();
+        // Cancelled deadlines must not accumulate across rapid rearming.
+        queue.retain(|entry| !matches!(entry, SendEntry::Response(t) if t.cancelled()));
+        if !ticket.cancelled() && !self.stop.load(Ordering::Acquire) {
+            queue.push(SendEntry::Response(ticket));
+            wake.notify_one();
         }
     }
 
@@ -1055,7 +1091,15 @@ impl Can {
         let on_rx = self.on_rx.clone();
         let on_error = self.on_error.clone();
         let on_status = self.on_status.clone();
-        let (rx_thread, start_rx) = match open_worker(rx, move |rx, live| rx_loop(rx, live, channel, on_rx, on_error, on_status)) {
+        let live = LiveChannel::new(settings);
+        // Check the thread-bound RX handle before on_open publishes the channel.
+        let safe = live.response_safe.clone();
+        let open_rx: OpenWorker<dyn RxHandle> = Box::new(move || {
+            let handle = rx()?;
+            safe.store(handle.response_safe(), Ordering::Release);
+            Ok(handle)
+        });
+        let (rx_thread, start_rx) = match open_worker(open_rx, move |rx, live| rx_loop(rx, live, channel, on_rx, on_error, on_status)) {
             Ok(worker) => worker,
             Err(error) => {
                 drop(start_tx);
@@ -1064,7 +1108,6 @@ impl Can {
             }
         };
         // Establish the capture clock before either worker can publish frames.
-        let live = LiveChannel::new(settings);
         let started_ms = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as u64;
         (self.on_open)(channel, live.clone());
         start_rx.send(live.clone()).map_err(|_| "RX worker exited before start")?;
@@ -1206,7 +1249,7 @@ impl Can {
     }
 }
 
-fn validate_channel_frame(settings: ChannelSettings, metadata: FrameMetadata) -> Result<(), String> {
+pub(crate) fn validate_channel_frame(settings: ChannelSettings, metadata: FrameMetadata) -> Result<(), String> {
     if settings.listen_only {
         return Err("Channel is listen-only — sending is disabled".into());
     }
@@ -1236,6 +1279,7 @@ type TxCallback = Arc<dyn Fn(u8, CanFrame, FrameBoundary, Option<TxConfirmation>
 type ErrorCallback = Arc<dyn Fn(u8, String, bool, u64) + Send + Sync>;
 
 enum ReadyTx {
+    Response(Ticket),
     Once(CanFrame, Option<Arc<DiagnosticTx>>),
     Periodic(u64),
 }
@@ -1305,6 +1349,18 @@ fn tx_loop(
         let mut i = 0;
         while i < q.len() {
             match &mut q[i] {
+                SendEntry::Response(ticket) => {
+                    if ticket.cancelled() {
+                        q.remove(i);
+                    } else if now >= ticket.due {
+                        if let SendEntry::Response(ticket) = q.remove(i) {
+                            ready.push(ReadyTx::Response(ticket));
+                        }
+                    } else {
+                        next_deadline = Some(next_deadline.map_or(ticket.due, |t| t.min(ticket.due)));
+                        i += 1;
+                    }
+                }
                 SendEntry::OneShot(..) => {
                     if let SendEntry::OneShot(frame, ticket) = q.remove(i) {
                         ready.push(ReadyTx::Once(frame, ticket));
@@ -1336,7 +1392,13 @@ fn tx_loop(
         for (index, ready) in ready.drain(..).enumerate() {
             if live.stop.load(Ordering::Acquire) { break; }
             if index != 0 && index % 16 == 0 { tx.poll_confirmations(); }
+            let mut response = None;
             let (mut frame, ticket) = match ready {
+                ReadyTx::Response(ticket) => {
+                    let Some(frame) = ticket.begin(live.instance, Instant::now()) else { continue };
+                    response = Some(ticket);
+                    (frame, None)
+                }
                 ReadyTx::Once(frame, ticket) => (frame, ticket),
                 ReadyTx::Periodic(handle) => {
                     let Ok(mut queue) = lock.lock() else { break };
@@ -1367,10 +1429,14 @@ fn tx_loop(
             if let Some(ticket) = ticket.as_ref() {
                 ticket.complete(at, result.clone());
             }
+            let confirmation = result.is_ok().then(|| tx.take_confirmation()).flatten();
+            if let Some(response) = response {
+                response.complete(&result, confirmation.as_ref());
+            }
             if result.is_ok() {
                 last_tx_err = None;
                 let diagnostic = ticket.as_ref().map(|ticket| ticket.transaction);
-                on_tx(channel, frame, FrameBoundary { instance: live.instance, at, diagnostic, send_started }, tx.take_confirmation());
+                on_tx(channel, frame, FrameBoundary { instance: live.instance, at, diagnostic, send_started }, confirmation);
             }
             if ticket.is_some() {
                 live.end_diagnostic();
@@ -1512,6 +1578,7 @@ mod tests {
         }
         struct Idle;
         impl RxHandle for Idle {
+            fn response_safe(&self) -> bool { false }
             fn receive(&mut self, _: u64) -> Result<Option<CanFrame>, String> {
                 thread::sleep(Duration::from_millis(1));
                 Ok(None)
@@ -1528,7 +1595,10 @@ mod tests {
         };
         let opened = events.clone();
         let mut can = Can::new(UnusedBackend, |_, _, _| {}, |_, _, _, _| {}, |_, _, _, _| {}, |_, _| {},
-            move |_, _| opened.send("opened").unwrap());
+            move |_, live| {
+                assert!(!live.response_safe(), "The RX echo policy must be known before publishing the channel");
+                opened.send("opened").unwrap();
+            });
         let failure = can.start_workers(0, settings, tx(), Box::new(|| Err("RX failed".into())));
         assert!(failure.unwrap_err().to_string().contains("RX failed"));
         assert!(!can.is_open(0));

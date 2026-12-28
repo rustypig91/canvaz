@@ -1,6 +1,7 @@
 #[cfg(feature = "demo")]
 mod demo;
 mod recording;
+pub(crate) mod response_rules;
 mod diagnostics;
 mod trace_history;
 mod timing;
@@ -406,6 +407,15 @@ struct ChannelData {
 }
 
 impl ChannelData {
+    // Rules can be armed against the editor DBC before the first capture.
+    // Keep that revision only if reopening verifies the same file and contents.
+    fn dbc_for_open(&self, parsed: Arc<ParsedDbc>) -> Arc<ParsedDbc> {
+        self.editor_dbc.iter().chain(&self.dbc)
+            .find(|previous| previous.same_source(&parsed))
+            .cloned()
+            .unwrap_or(parsed)
+    }
+
     fn set_bus_bitrates(&mut self, settings: ChannelSettings, capabilities: ChannelCapabilities) -> Result<(), String> {
         self.bitrate = if capabilities.external_timing { 0 } else { settings.bitrate };
         self.data_bitrate = if !capabilities.external_timing && settings.mode == FrameFormat::Fd {
@@ -572,6 +582,7 @@ pub(crate) struct ManagerShared {
     recorder: recording::Recorder,
     pub(crate) uds: crate::uds::Uds,
     pub(crate) isotp: crate::isotp::Sender,
+    pub(crate) responses: response_rules::Responses,
     j1939_suspended: bool,
 }
 
@@ -594,6 +605,7 @@ impl ManagerShared {
             recorder: recording::Recorder::default(),
             uds: crate::uds::Uds::default(),
             isotp: crate::isotp::Sender::default(),
+            responses: Default::default(),
             j1939_suspended: false,
         }
     }
@@ -628,6 +640,7 @@ impl ManagerShared {
     }
 
     fn begin_capture(&mut self) -> u64 {
+        self.responses.stop();
         self.isotp.start_capture();
         self.uds.start_capture();
         self.j1939_suspended = false;
@@ -647,11 +660,17 @@ impl ManagerShared {
         }
         self.startup_first_frame_sequence = None;
         self.capture_id += 1;
+        self.responses.start();
     }
 
-    pub(crate) fn set_editor_dbc(&mut self, handle: u32, dbc: Option<Arc<ParsedDbc>>) -> Result<(), String> {
-        self.channels.get_mut(&handle).ok_or("Channel not found")?.editor_dbc = dbc;
-        Ok(())
+    pub(crate) fn set_editor_dbc(&mut self, handle: u32, dbc: Option<Arc<ParsedDbc>>) -> Result<Option<Arc<ParsedDbc>>, String> {
+        let channel = self.channels.get_mut(&handle).ok_or("Channel not found")?;
+        let dbc = dbc.map(|parsed| channel.dbc_for_open(parsed));
+        if channel.editor_dbc.as_ref().map(|d| d.revision) != dbc.as_ref().map(|d| d.revision) {
+            self.responses.dbc_changed(handle);
+        }
+        channel.editor_dbc = dbc.clone();
+        Ok(dbc)
     }
 
     fn message_dbc(&self, handle: u32, editor_revision: Option<u32>) -> Result<Arc<ParsedDbc>, String> {
@@ -1162,9 +1181,7 @@ impl CanManager {
             let mut lock = guard.shared.lock().map_err(|_| "Lock poisoned".to_string())?;
             let ch = lock.channels.get_mut(&handle).ok_or("Channel not found")?;
             ch.prepare_capture(resume_capture);
-            if let Some(previous) = ch.dbc.as_ref().filter(|old| dbc.as_ref().is_some_and(|new| old.same_source(new))) {
-                dbc = Some(Arc::clone(previous));
-            }
+            dbc = dbc.map(|parsed| ch.dbc_for_open(parsed));
             ch.dbc = dbc.clone();
             ch.protocol = protocol;
             ch.listen_only = settings.listen_only;
@@ -1212,7 +1229,7 @@ impl CanManager {
     }
 
     fn opened_channel_dbc(&self, handle: u32, dbc: Option<Arc<ParsedDbc>>) -> Result<Option<ParsedDbc>, String> {
-        self.shared.lock().map_err(|_| "Lock poisoned".to_string())?.set_editor_dbc(handle, dbc.clone())?;
+        let dbc = self.shared.lock().map_err(|_| "Lock poisoned".to_string())?.set_editor_dbc(handle, dbc)?;
         Ok(dbc.map(|d| (*d).clone()))
     }
 
@@ -1245,6 +1262,7 @@ impl CanManager {
         {
             let mut shared = self.shared.lock().map_err(|e| e.to_string())?;
             shared.isotp.close(handle, None);
+            shared.responses.close(handle, None);
             shared.uds.stopped(handle);
             shared.capture_deferred_isotp(Instant::now());
             if let Some(channel) = shared.channels.get_mut(&handle) {
@@ -1279,6 +1297,7 @@ impl CanManager {
         let indices: Vec<(String, u8)> = match self.shared.lock() {
             Ok(mut lock) => {
                 lock.isotp.close_all(keep_history);
+                lock.responses = Default::default();
                 lock.uds.clear_live(keep_history);
                 lock.stop_j1939();
                 lock.handle_to_index.values().cloned().collect()
@@ -1657,6 +1676,11 @@ fn make_capture_callback(
 
         let sequence = lock.next_frame_sequence;
         let local = direction == "tx";
+        let responses = if !local && raw.error.is_none() {
+            lock.responses.receive(&shared, handle, boundary, sequence, &raw)
+        } else {
+            Vec::new()
+        };
         let state = &mut *lock;
         let (standalone, payload) = state.isotp.frame(handle, &raw, boundary, local);
         if let Some(payload) = payload {
@@ -1700,6 +1724,10 @@ fn make_capture_callback(
                 captured_at, confirmation: reassembled_confirmation,
             });
         }
+        drop(lock);
+        for (output, ticket) in responses {
+            output.enqueue_response(ticket);
+        }
     }
 }
 
@@ -1727,6 +1755,7 @@ fn make_error_callback(backend: String, shared: Arc<Mutex<ManagerShared>>, app: 
             let Some(&handle) = lock.index_to_handle.get(&(backend.clone(), hw_index)) else { return };
             if fatal {
                 lock.isotp.close(handle, Some(instance));
+                lock.responses.close(handle, Some(instance));
                 lock.uds.disconnected(handle, instance);
                 lock.capture_deferred_isotp(Instant::now());
                 if let Some(channel) = lock.channels.get_mut(&handle) {
@@ -2319,10 +2348,18 @@ mod tests {
         let info = ChannelInfo { backend: "test".into(), name: "test".into(), capabilities: None };
         shared.channels.insert(1, ChannelData::new(info));
         shared.set_editor_dbc(1, Some(Arc::clone(&loaded))).unwrap();
+        let reopened = Arc::new(ParsedDbc::new(path.to_str().unwrap()).unwrap());
+        assert_ne!(reopened.revision, loaded.revision);
+        assert_eq!(shared.channels[&1].dbc_for_open(reopened).revision, loaded.revision);
+        // Saving an unrelated channel setting reparses the same file.
+        let unchanged = Arc::new(ParsedDbc::new(path.to_str().unwrap()).unwrap());
+        shared.set_editor_dbc(1, Some(unchanged)).unwrap();
+        assert_eq!(shared.channels[&1].editor_dbc.as_ref().unwrap().revision, loaded.revision);
         let shared = Mutex::new(shared);
 
         std::fs::write(&path, definition(8)).unwrap();
         let from_disk = Arc::new(ParsedDbc::new(path.to_str().unwrap()).unwrap());
+        assert_eq!(shared.lock().unwrap().channels[&1].dbc_for_open(from_disk.clone()).revision, from_disk.revision);
         let values = HashMap::from([("Value".into(), 42.0)]);
         let convert = |revision| {
             ManagerShared::encode_message_once(&shared, 1, 0x123, &values, &HashMap::new(), TxFormat::default(), Some(revision))

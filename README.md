@@ -11,7 +11,7 @@ Store builds use [separate settings and session data](docs/store-data.md).
 - **Trace** — live frame table with frame format and flags, with filtering by channel, CAN ID, message name, byte length, direction, cycle time, and data bytes
 - **Diagnostics → UDS** — monitor live ISO-TP conversations and test standard or OEM services without a DBC
 - **Plot** — real-time signal plots with zoom, multi-signal panes, and drag-and-drop from the DBC browser
-- **Transmit** — send DBC-defined messages or raw frames once or on a configurable interval, or send an ISO-TP payload
+- **Transmit** — send raw or DBC frames manually, periodically or in response to a request, or send an ISO-TP payload
 - **DBC browser** — load a DBC file per channel, browse messages and signals, see live decoded values (including value-table enums) and min/max
 - **J1939** — PGN / priority / SA / DA in Trace, CAN transport reassembly, and live DM1 and DM2 diagnostics without a DBC
 - **Project files** — save and restore your channel, plot, and simulator configuration (`.canvaz`)
@@ -121,6 +121,83 @@ even when their bitrates differ. The buses require no adapter or driver
 and do not emulate wire timing, arbitration, ACKs or transceiver faults. They
 are excluded from release and screenshot builds. Saved virtual channels
 remain offline there and never automatically bind to hardware.
+
+### Automatic responses on a test bus
+
+1. In **Transmit → Frames**, configure a raw or DBC reply. Leave its
+   periodic schedule off unless you also want independent periodic traffic.
+   Right-click the frame and choose **Create response rule…**, or open
+   **Response rules → + Response rule**.
+2. Name the rule and choose the receiving channel, hexadecimal CAN ID,
+   11- or 29-bit width and Classical CAN or CAN FD. Leave the payload blank
+   for any data or enter a prefix such as `03 22 ?? 90`. Extra bytes are
+   allowed. **Advanced matching** offers a byte grid and hexadecimal masks.
+   A 1 bit must match. A 0 bit is ignored. For example, `F0` checks the high
+   nibble. A missing byte fails if any of its bits are required.
+3. Choose the reply and review its bytes and output channel. The rule uses
+   the same encoding as **Send once**, with generators evaluated once when
+   the rule becomes active. It repeats those bytes for every accepted
+   request. Rules exclude ISO-TP entries and reconstructed messages.
+4. Choose **Save rule**, then **Arm rule** before or during capture.
+   While stopped, the rule shows **Armed** and **Waiting for capture to start**.
+   On **Start**, Canvaz checks the channels, reply frame and DBC revision.
+   If a check fails, Canvaz disarms the rule and shows why. A
+   listen-only source can trigger a different, writable output. Canvaz
+   rejects replies matching their own request on the same channel or known
+   virtual bus. Check external wiring and other rules for feedback loops.
+5. Expand the rule to see the live counters. Use **Trace** to inspect
+   individual requests and replies.
+   **TX accepted** means the driver accepted the write (a local TCP write
+   for Socketcand). It does not confirm that an ECU received the reply.
+
+The delay is a minimum from reception, subject to driver and OS scheduling.
+Cooldown starts when a request schedules a reply. Further requests during
+cooldown, above the rolling one-second rate or beyond the queue limit count
+as throttled. Defaults are 0 ms delay, 100 ms cooldown, 10 replies/s and
+8 pending. Limits are 60 seconds per timer, 1,000 replies/s and 64 pending
+per rule, with up to 32 armed rules and 128 pending responses overall.
+
+**Pause view** and Trace filters leave rules active. **Stop** cancels
+pending replies and keeps armed rules waiting for capture. On **Start**,
+they respond only to new requests. Use **Disarm** or **Disarm all rules**
+to cancel queued replies and prevent automatic restart. You can disarm
+while stopped. Writes already handed to a driver cannot be recalled.
+
+Editing a rule or its frame requires disarming it. Disabling or losing
+either channel or replacing the response DBC disarms affected rules.
+A deleted frame leaves a disabled rule you can edit to choose a replacement.
+Canvaz remembers which rules are armed in the autosaved session. Use **Save**
+to store that selection in a project file. Opening a project leaves capture
+stopped. On app restart, capture can start automatically and valid armed
+rules can reply to new requests immediately. Disarm a rule before saving
+if you want it to stay off when reopened.
+
+Rules from older files without an armed flag start disarmed. Counters and
+queued replies never carry over. A rule that fails validation stays disarmed
+until you fix the problem and arm it again.
+
+#### Try the response rules on Virtual CAN
+
+Open [response-rules.canvaz](examples/debug/response-rules.canvaz) in a debug
+build with [response-rules.dbc](examples/debug/response-rules.dbc) beside it.
+In **Transmit → Response rules**, arm the rule you want to try and press
+**Start**. Both endpoints stay silent until you use **Quick Send** on the
+Controller.
+
+| Arm this rule | Send once | Expected reply from Drive |
+|---|---|---|
+| Reply with drive status | Status request (`0x100 01 00`) | Raw frame `0x200 81 00` after 500 ms |
+| Reply with motor temperature | Read motor temperature (`0x300 01`) | CAN FD with BRS `0x301 8A 02` after 100 ms. Trace decodes **65 °C**. |
+
+For the raw rule, send **Version request** instead or disarm during the
+delay. Neither should produce a reply.
+
+For the DBC rule, the Controller encodes **TemperatureRequest** with
+**Sensor** set to **Motor**. The rule matches the received Classical CAN
+ID and byte `01`. The Drive encodes its reply from the **MotorTemperature**
+message. Change **Sensor** to **Inverter** in **Transmit → Frames**
+and send again. Byte `02` gets no reply. To change the returned temperature,
+disarm the rule, edit **Motor temperature**, then arm it again.
 
 ### CAN FD setup
 

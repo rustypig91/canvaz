@@ -681,6 +681,8 @@ test("removing a Socketcand channel keeps it configured until backend removal su
     const h = harness();
     const name = "can://localhost/vcan0";
     h.context.channels.set(7, { info: { backend: "socketcand", name } });
+    const disabled = [];
+    h.context.responses = { channelDisabled: handle => disabled.push(handle) };
     h.context.confirmAndStop = async () => true;
     h.context.showConfirm = async () => true;
     h.context.restoringProject = false;
@@ -698,7 +700,9 @@ test("removing a Socketcand channel keeps it configured until backend removal su
     };
     await h.context.removeChannel(7, name);
     assert.equal(h.context.channels.has(7), true);
+    assert.deepEqual(disabled, []);
     fail = false;
     await h.context.removeChannel(7, name);
     assert.equal(h.context.channels.has(7), false);
+    assert.deepEqual(disabled, [7]);
 });

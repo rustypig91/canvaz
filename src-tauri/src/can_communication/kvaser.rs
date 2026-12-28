@@ -532,6 +532,7 @@ fn kvaser_channel_name(lib: &CanLib, index: i32) -> Option<String> {
 // frames that were sent by the TX handle on the same physical channel.
 
 struct KvaserOsHandle {
+    echo_suppressed: bool,
     lib: Arc<CanLib>,
     handle: i32,
     clock: Arc<Mutex<KvaserClock>>,
@@ -748,6 +749,7 @@ impl KvaserClock {
 }
 
 impl RxHandle for KvaserRxHandle {
+    fn response_safe(&self) -> bool { self.0.echo_suppressed }
     fn receive(&mut self, timeout_ms: u64) -> Result<Option<CanFrame>, String> {
         let h = &mut self.0;
         let CanlibMessage { id, data, dlc, flags, timestamp } = match h.read(timeout_ms) {
@@ -982,6 +984,7 @@ impl KvaserChannel {
             if s < CAN_OK {
                 log::warn!("canIoCtl(SET_LOCAL_TXECHO) failed: {} — sent frames may echo as RX", canlib_err(s));
             }
+            s >= CAN_OK
         };
 
         // CANlib normally zeroes each handle's timer independently at bus-on.
@@ -1010,9 +1013,10 @@ impl KvaserChannel {
         if handle < 0 {
             return Err(format!("Failed to open Kvaser channel {idx} ({direction}, {:?}): {}", settings.mode, canlib_err(handle)).into());
         }
-        let start = || -> Result<(), CanOpenError> {
+        let mut echo_suppressed = false;
+        let mut start = || -> Result<(), CanOpenError> {
             if tx { configure(handle)?; }
-            set_echo_off(handle);
+            echo_suppressed = set_echo_off(handle);
             if !(tx && listen_only) && self.tracker.clock.enabled()
                 && (!configure_clock(handle) || (tx && !set_option(handle, CANIOCTL_SET_TXACK, 1)))
             {
@@ -1031,6 +1035,7 @@ impl KvaserChannel {
             return Err(error);
         }
         Ok(KvaserOsHandle {
+            echo_suppressed,
             lib: lib.clone(), handle, clock: self.clock.clone(), tracker: self.tracker.clone(), last_us: 0,
         })
     }
