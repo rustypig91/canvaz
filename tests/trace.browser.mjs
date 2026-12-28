@@ -1908,6 +1908,24 @@ try {
     await captureButton.click();
     await page.locator("#btn-app-run:text-is('Stop')").waitFor();
     assert.equal(await page.evaluate(() => window.responseArms.length), 1, "The cancelled rule stays off after restart");
+
+    // Stop can cancel an active Rust run before its arm acknowledgement arrives.
+    // The returned armed selection must still be restored in the next capture.
+    await page.evaluate(() => { window.deferArmReply = true; delete window.finishArm; });
+    await page.getByRole("button", { name: "Arm rule", exact: true }).click();
+    await page.waitForFunction(() => !!window.finishArm);
+    await captureButton.click();
+    await page.locator("#btn-app-run:text-is('Start')").waitFor();
+    await page.evaluate(() => { window.deferArmReply = false; });
+    await captureButton.click();
+    await page.locator("#btn-app-run:text-is('Stop')").waitFor();
+    const restartedArms = await page.evaluate(() => window.responseArms.slice(1));
+    assert.equal(restartedArms.length, 2, "Restart registers the rule while the old acknowledgement is pending");
+    assert.equal(restartedArms[1].capture_id, restartedArms[0].capture_id + 1);
+    await page.getByRole("button", { name: "Disarm", exact: true }).click();
+    await page.evaluate(() => window.finishArm());
+    await page.locator(".response-toggle:enabled", { hasText: "Arm rule" }).waitFor();
+    assert.equal(await page.locator("#response-stop").isVisible(), false);
     await page.evaluate(() => { window.responseArms = []; });
 
     await page.locator("#btn-pause-view").click();

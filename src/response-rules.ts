@@ -224,6 +224,9 @@ export class ResponseRules {
             const frame = this.findFrame(r.entry_id, frames);
             if (frame) this.waiting.set(r.id, {output: frame.output, revision: frame.revision});
         }
+        // Stop's Rust snapshot settles which registrations took effect. Their
+        // acknowledgements may arrive after the next capture has started.
+        this.arming.clear();
         const armed = new Set(await stopped);
         for (const id of this.waiting.keys()) if (!armed.has(id) && !connecting.has(id)) this.waiting.delete(id);
         if (this.status.size || this.waiting.size) await this.poll();
@@ -453,12 +456,12 @@ export class ResponseRules {
         this.updateActivity();
         try {
             await registration;
-            if (!this.rules.includes(r) || this.disarming.has(r.id)) return;
+            if (this.arming.get(r.id) !== registration || this.disarming.has(r.id)) return;
             // Keep Disarm available even if a subsequent status read fails.
             this.status.set(r.id, {id:r.id, armed:true, reason:"", matched:0, accepted:0, failed:0, throttled:0, pending:0});
             if (!resuming) this.expanded.add(r.id);
         } catch (e) {
-            if (this.rules.includes(r) && !this.disarming.has(r.id)) this.errors.set(r.id, String(e));
+            if (this.arming.get(r.id) === registration && !this.disarming.has(r.id)) this.errors.set(r.id, String(e));
         }
         finally {
             if (this.arming.get(r.id) === registration) {
