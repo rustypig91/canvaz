@@ -17,6 +17,9 @@ function harness(names, globals = {}) {
     if (names.includes("traceFormatLabel")) names.push("traceFormatKey", "traceFormatName");
     if (names.includes("updateTraceDataCell")) names.push("traceIsoTpPreview");
     if (names.includes("finishStoppingCapture") && !names.includes("plotWindowEnd")) names.push("plotWindowEnd");
+    if (names.some(name => ["openProject", "saveProject", "saveProjectAs"].includes(name))) {
+        names.push("rememberProject", "setRecentProjects", "recentProjectPaths");
+    }
     const constants = source.statements.filter(n => ts.isVariableStatement(n)
         && n.declarationList.declarations.some(d => ["FD_LENGTHS", "MAX_HIGHLIGHT_BYTES"].includes(d.name.getText(source))));
     const functions = source.statements.filter(n => ts.isFunctionDeclaration(n) && names.includes(n.name?.text));
@@ -25,7 +28,7 @@ function harness(names, globals = {}) {
         compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
     }).outputText;
     const context = vm.createContext({
-        statistics: { resetTiming() {} },
+        statistics: { resetTiming() {} }, renderRecentProjects() {}, savePreferences() {},
         failedSessionSave: null,
         channelToggleTasks: new Map(), selectedGhost: null, resumeIsoTpChannel: async () => {},
         log() {}, clearTraceSourceFrames() {}, updateUdsCaptureState() {}, firstCaptureFrameSequence: 0, startupFirstFrameSequence: null, startupPreviousChannels: null,
@@ -153,6 +156,7 @@ test("failed Save As preserves the old path and unsaved state", async () => {
     await ctx.saveProjectAs();
     assert.equal(ctx.projectPath, "old.canvaz");
     assert.equal(ctx.projectDirty, true);
+    assert.equal(ctx.preferences.recentProjects, undefined);
 });
 
 test("edits made during Save As remain dirty after the write completes", async () => {
@@ -169,20 +173,25 @@ test("edits made during Save As remain dirty after the write completes", async (
     await saving;
     assert.equal(ctx.projectPath, "new.canvaz");
     assert.equal(ctx.projectDirty, true);
+    assert.deepEqual([...ctx.preferences.recentProjects], ["new.canvaz"]);
 });
 
-test("canceling Open Project preserves unsaved work and project identity", async () => {
-    let prompted = false;
-    const ctx = harness(["openProject"], {
-        dialogOpen: async () => "other.canvaz", invoke: async () => ({}), projectDirty: true, projectPath: "current.canvaz",
-        showConfirm: async () => { prompted = true; return false; },
-        applyProject: () => assert.fail("must not replace the project"),
+for (const recentPath of [undefined, "other.canvaz"]) {
+    test(`canceling ${recentPath ? "Open Recent" : "Open Project"} preserves unsaved work and project history`, async () => {
+        let prompted = false;
+        const history = ["current.canvaz", "other.canvaz"];
+        const ctx = harness(["openProject"], {
+            preferences: { recentProjects: [...history] }, projectDirty: true, projectPath: "current.canvaz",
+            showConfirm: async () => { prompted = true; return false; },
+            log: () => assert.fail("must not attempt loading after cancellation"),
+        });
+        await ctx.openProject(recentPath);
+        assert.deepEqual(ctx.preferences.recentProjects, history);
+        assert.equal(prompted, true);
+        assert.equal(ctx.projectPath, "current.canvaz");
+        assert.equal(ctx.projectDirty, true);
     });
-    await ctx.openProject();
-    assert.equal(prompted, true);
-    assert.equal(ctx.projectPath, "current.canvaz");
-    assert.equal(ctx.projectDirty, true);
-});
+}
 
 test("a delayed bus sample cannot restore readings from a disabled or reopened channel", async () => {
     let poll;
@@ -226,6 +235,7 @@ test("opening the virtual project keeps the resolved session clean before the fi
         },
     });
     await ctx.openProject();
+    assert.deepEqual([...ctx.preferences.recentProjects], ["/projects/virtual-can.canvaz"]);
     // Start and reconnect both register the already armed example schedules.
     await ctx.startSim("command");
     assert.equal(armed.periodicHandle, 42);

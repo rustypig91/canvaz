@@ -85,7 +85,13 @@ try {
                     if (window.dbcFormat) dbc.messages[288].frame_format = window.dbcFormat;
                     if (command === "plugin:dialog|open") return window.browsePath ?? "/mock/bench.canvaz";
                     if (command === "parse_dbc") return {...dbc, revision: window.openRevision ?? dbc.revision};
-                    if (command === "load_project") return JSON.parse(sessionStorage.getItem(args.path));
+                    if (command === "plugin:dialog|save") return window.savePath;
+                    if (command === "file_exists") return sessionStorage.getItem(args.path) !== null;
+                    if (command === "load_project") {
+                        const content = sessionStorage.getItem(args.path);
+                        if (content === null) throw new Error("Missing project");
+                        return JSON.parse(content);
+                    }
                     if (command === "list_can_interfaces") return nodes;
                     if (command === "create_channel") {
                         const index = nodes.findIndex(node => node.name === args.channelName && node.backend === args.backendName);
@@ -222,6 +228,9 @@ try {
             },
         };
     });
+    await page.goto(`http://127.0.0.1:${server.address().port}/?virtual`);
+    await checkRecentProjects(page);
+    await page.evaluate(() => sessionStorage.clear());
     await page.goto(`http://127.0.0.1:${server.address().port}`);
     const frames = page.locator("#trace-tbody tr[data-sequence]");
     const viewport = page.locator("#trace-container");
@@ -2177,4 +2186,80 @@ try {
 } finally {
     await browser?.close();
     await new Promise(resolve => server.close(resolve));
+}
+
+async function checkRecentProjects(page) {
+    const project = page.locator("#menu-project .menu-trigger");
+    const opener = page.locator("#open-recent");
+    const entries = page.locator("#recent-project-list button");
+    const history = () => entries.evaluateAll(buttons => buttons.map(button => button.title));
+    const current = () => page.evaluate(() => sessionStorage.getItem("/mock/last-project.txt"));
+    const ready = () => page.waitForSelector('[data-action="open-project"]:enabled', { state: "attached" });
+    await ready();
+    assert.equal(await opener.isDisabled(), true);
+    const first = "/projects/bench.canvaz";
+    const second = "C:\\Lab\\bench.canvaz";
+    await page.evaluate(path => {
+        sessionStorage.setItem(path, JSON.stringify({ channels: [], plot_panes: [] }));
+        window.browsePath = path;
+    }, first);
+    await page.keyboard.press("Control+o");
+    await entries.first().waitFor({ state: "attached" });
+    await page.evaluate(path => { window.savePath = path; }, second);
+    await project.click();
+    await page.locator('[data-action="save-as-project"]').click();
+    assert.deepEqual(await history(), [second, first]);
+    await page.reload();
+    await ready();
+    await project.click();
+    await opener.hover();
+    assert.deepEqual(await entries.locator(".recent-directory").allInnerTexts(), ["C:\\Lab\\", "/projects/"]);
+    await opener.press("ArrowRight");
+    assert.equal(await entries.first().evaluate(button => button.matches(":focus")), true);
+    await page.keyboard.press("ArrowLeft");
+    assert.equal(await opener.getAttribute("aria-expanded"), "false");
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("ArrowDown");
+    await page.keyboard.press("Enter");
+    assert.equal(await current(), first);
+    assert.deepEqual(await history(), [first, second]);
+    await page.evaluate(path => sessionStorage.removeItem(path), second);
+    await project.click();
+    await opener.hover();
+    await entries.last().click();
+    assert.deepEqual(await history(), [first]);
+    assert.equal(await current(), first);
+    await project.click();
+    await opener.hover();
+    await page.locator('[data-action="clear-recent"]').click();
+    await page.reload();
+    await ready();
+    assert.equal(await opener.isDisabled(), true);
+    assert.equal(await current(), first);
+    await page.keyboard.press("Control+s");
+    await entries.first().waitFor({ state: "attached" });
+    assert.deepEqual(await history(), [first]);
+    // At 200% zoom in the minimum window, long paths and a full list must fit.
+    const viewport = page.viewportSize();
+    await page.setViewportSize({ width: 450, height: 300 });
+    await page.evaluate(() => {
+        const paths = Array.from({ length: 11 }, (_, i) => "/long-folder/".repeat(10) + i + ".canvaz");
+        sessionStorage.setItem("/mock/preferences.json", JSON.stringify({ recentProjects: [null, paths[0], ...paths] }));
+    });
+    await page.reload();
+    await ready();
+    await project.click();
+    await opener.hover();
+    assert.equal(await entries.count(), 10);
+    assert.equal(await page.locator("#recent-projects").evaluate(menu => {
+        const bounds = menu.getBoundingClientRect();
+        return bounds.right <= innerWidth && bounds.bottom <= innerHeight && menu.scrollWidth === menu.clientWidth;
+    }), true);
+    await opener.press("ArrowRight");
+    await page.keyboard.press("End");
+    assert.equal(await page.locator('[data-action="clear-recent"]').evaluate(button => button.matches(":focus")), true);
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("Escape");
+    await page.setViewportSize(viewport);
+    console.log("Recent projects, keyboard navigation, missing files and clearing history passed.");
 }

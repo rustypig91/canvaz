@@ -20,6 +20,16 @@ Store builds use [separate settings and session data](docs/store-data.md).
 - **Enable/disable channels** — use each channel’s switch or right-click menu to suspend its capture and transmissions without removing its settings or captured data. Other channels keep running. Periodic transmissions stay armed and resume when the channel is enabled again; use **Disarm** to cancel them. The enabled state is saved in the project. To remove a channel, select it and use **−** beside **+**, then confirm removal.
 - **System resources** — built-in dialog showing the app's CPU and memory usage
 
+## Recent projects
+
+**Project → Open Recent** lists the last 10 distinct projects you opened or
+saved, newest first. Hover over an entry to see its full path. With the
+keyboard, press Right to enter the submenu, Up or Down to select a project,
+and Enter to open it. Left returns to the Project menu.
+
+Canvaz stores the list locally in `preferences.json`. **Clear Recent Projects**
+clears the list and leaves your files and restored session intact.
+
 ## Appearance
 
 Under **View > Theme**, choose **Light**, **Dark**, or **Use system theme**.
