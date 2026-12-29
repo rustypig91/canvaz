@@ -928,7 +928,7 @@ test("Trace expansion uses the definition that decoded the row's signals", () =>
     const ctx = harness(["buildTraceRow", "entryFromRow", "expandTraceRow", "traceSignalRanges", "dbcMessageFor", "escapeHtml", "enumLabelForRaw"], {
         channels: new Map([[1, channel]]), traceEntryRows: new WeakMap(), traceRowDecoded: new WeakMap(),
         traceRowVisible: () => true, visibleTraceCols: () => [],
-        plotKey: () => "signal", signalMinValues: new Map(), signalMaxValues: new Map(),
+        plotKey: () => "signal", signalMinValues: new Map(), signalMaxValues: new Map(), rawReading: (_sig, raw) => String(raw),
         formatSigValue: String,
         document: { createElement: () => ({
             dataset: {}, classList: { add() {}, contains: name => name === "dbc-match" },
@@ -978,7 +978,7 @@ test("Trace actions retain the signal, source and DBC revision after a reload", 
     const ctx = harness(["setupTrace", "traceSignalForRow", "dbcMessageFor"], {
         channels: new Map([[1, channel]]), traceRowDecoded: new WeakMap(),
         traceAppendExpanded: new Map(), traceAppendVisible: [], traceSignalRanges: () => [[2, 4]],
-        inspectorSource: () => "Status", inspector: { open: info => inspections.push(info) },
+        inspector: { open: info => inspections.push(info) },
         document: { getElementById: id => ({
             addEventListener: (event, callback) => handlers.set(`${id}:${event}`, callback),
         }) },
@@ -1200,7 +1200,7 @@ test("the paused DBC sidebar keeps its signal definitions and values across reco
         signalMinValues: new Map(), signalMaxValues: new Map(), signalValueEls: new Map(), signalRangeEls: new Map(),
         signalEnums: new Map(), signalUnits: new Map(), plotPanes: [], traceMode: "overwrite", tracePendingOverwrite: new Map(),
         updateSignalHighlights() {}, isKeyPlotted: () => false, escapeHtml: String,
-        sidebarValueText: (_key, value, _raw, unit) => `${value} ${unit}`,
+        sidebarValueText: (_key, value, unit) => `${value} ${unit}`,
         refreshSidebarValues() {}, applyTraceSort() {}, updateTraceEmptyState() {}, startScrollLoop() {},
     });
 

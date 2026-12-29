@@ -65,9 +65,14 @@ try {
             dbc.nodes.push("Backup");
             dbc.messages[290] = { id: 290, key: 290, name: "Counters", transmitter: "ECU", dlc: 8, signals: [
                 { ...signal, name: "Count64", message_id: 290, length: 64 },
-                { ...signal, name: "Signed64", message_id: 290, length: 64, start_bit: 7, little_endian: false, signed: true },
-                { ...signal, name: "Float", message_id: 290, length: 32, float_bits: 32, offset: 10 },
+                { ...signal, name: "Signed64", message_id: 290, length: 64, start_bit: 7, little_endian: false, signed: true,
+                    enum_values: ["72057594037928064", "72057594037928065"].map((exact_value, i) =>
+                        ({ value: Number(exact_value), exact_value, description: i ? "Next" : "Match" })) },
+                { ...signal, name: "Float", message_id: 290, length: 32, float_bits: 32, offset: 10,
+                    enum_values: [{ value: 0, description: "Zero" }] },
             ] };
+            dbc.messages[291] = { id: 291, key: 291, name: "Transport", transmitter: "ECU", dlc: 1680,
+                signals: [{ ...signal, message_id: 291, name: "LastBit", start_bit: 13432, length: 1 }] };
             dbc.messages[289] = { id: 289, key: 289, name: "LongPayload", transmitter: "ECU", dlc: 67,
                 signals: [{ ...signal, message_id: 289, message_name: "LongPayload", name: "Tail", start_bit: 512, length: 8 }] };
             dbc.messages[288].signals.push(
@@ -170,6 +175,7 @@ try {
                     }
                 }
                 switch (command) {
+                    case "list_can_interfaces": return [{ backend: "socketcan", name: "vcan0", capabilities: { fd: true, external_timing: true } }];
                     case "plugin:event|listen": listeners.set(args.event, args.handler); return args.handler;
                     case "plugin:window|get_all_windows": return ["main", ...[...detachedWindows.keys()].filter(label => !detachedWindows.get(label).closed)];
                     case "plugin:window|destroy": detachedWindows.get(args.label)?.close(); return null;
@@ -432,6 +438,17 @@ try {
     await inspector.locator(".di-legend").getByText("Flag").press("Enter");
     assert.ok(await inspector.locator(".di-selection").evaluate(el =>
         document.activeElement === el && el.getBoundingClientRect().top >= el.closest(".di-body").getBoundingClientRect().top));
+    await page.getByRole("button", { name: "Inspect Transport" }).click();
+    await inspector.locator(".di-selection").selectOption({ label: "LastBit" });
+    const lastBit = inspector.locator(".di-grid button[aria-pressed=true]");
+    assert.equal(await lastBit.textContent(), "13432");
+    assert.ok(await lastBit.evaluate(cell => cell.offsetHeight <= parseFloat(getComputedStyle(cell).lineHeight) + 2),
+        "a bit position must stay on a single line");
+    assert.ok(await lastBit.evaluate(cell => cell.getBoundingClientRect().right <= cell.parentElement.getBoundingClientRect().right + 1),
+        "selecting a signal reveals its bit even in a horizontally scrolling grid");
+    assert.ok(await inspector.locator(".di-grid").evaluate(grid =>
+        grid.children[grid.childElementCount - 9].getBoundingClientRect().left >= grid.getBoundingClientRect().left),
+        "the row's byte number stays visible when scrolled right");
     await page.setViewportSize({ width: 1200, height: 800 });
     await inspector.locator(".di-selection").press("Escape");
     assert.equal(await inspector.isVisible(), false);
@@ -496,6 +513,20 @@ try {
     await page.locator("#btn-app-run").click();
     await page.waitForSelector("#btn-app-run:not(.running)");
     assert.equal(await enumLabel.textContent(), "Idle", "Stop keeps the latest sample");
+    async function renameChannel(name) {
+        await page.locator(".btn-edit-ch").click();
+        await page.locator("#input-channel-name").fill(name);
+        await page.locator("#btn-channel-apply").click();
+        await page.locator("#dialog-channel").waitFor({ state: "hidden" });
+    }
+    await renameChannel("Bench");
+    assert.match(await inspector.locator(".di-source").textContent(), /^Bench · Status/);
+    assert.equal(await enumLabel.textContent(), "Idle");
+    await databaseButton.click();
+    await renameChannel("Drive");
+    assert.equal(await overview.locator("dd").first().textContent(), "Drive");
+    await statusGroup.locator("summary").click();
+    await inspectSpeed.click();
     await page.locator("#btn-app-run").click();
     await page.waitForSelector("#btn-app-run.running");
     assert.equal(await inspector.locator(".di-capture dd").first().textContent(), "—");
@@ -510,13 +541,22 @@ try {
     assert.equal(await rawValue.textContent(), "-72057594037927808");
     await page.locator("#btn-pause-view").click();
     assert.equal(await rawValue.textContent(), "72057594037928064");
+    assert.match(await inspector.locator(".di-capture dd").first().textContent(), /^72057594037928064 /);
+    assert.deepEqual(await inspector.locator(".di-enums dt").allTextContents(), ["72057594037928064", "72057594037928065"]);
+    assert.equal(await enumLabel.textContent(), "Match");
     await inspector.locator(".di-selection").selectOption({ label: "Float" });
     assert.equal(await rawValue.textContent(), "1.401298464324817e-45");
+    assert.equal(await enumLabel.count(), 0, "a nonzero float must not match the rounded integer zero");
+    assert.doesNotMatch(await page.locator('#dbc-tree [data-signal="Float"] .sig-value').textContent(), /Zero/);
     await closeInspector.click();
     await page.locator('#trace-tbody tr[data-canid="290"]').click();
+    const floatRow = page.locator('#trace-tbody [data-sig="Float"]');
+    assert.equal(await floatRow.locator(".te-enum").textContent(), "—");
+    assert.equal(await floatRow.locator(".te-val").getAttribute("data-tip"), "Raw: 1.401298464324817e-45");
     await page.locator("#trace-tbody").getByRole("button", { name: "Inspect Count64" }).click();
     await page.evaluate(() => window.addCounter(2));
     assert.equal(await rawValue.textContent(), "9223372036854775809");
+    assert.equal(await floatRow.locator(".te-val").getAttribute("data-tip"), "Raw: 2.802596928649634e-45");
     // Reload with the inspector still open and the saved session intact.
     await page.reload();
     await page.waitForSelector("#btn-app-run.running");

@@ -278,7 +278,7 @@ export function databaseOverview(parent: HTMLElement, dbc: ParsedDbc, channel: s
     parent.append(heading);
     const messages = Object.values(dbc.messages);
     const list = entries(parent);
-    field(list, "Channel", channel);
+    field(list, "Channel", channel).className = "di-channel";
     if (meta?.version) field(list, "Version", meta.version);
     field(list, "Network nodes", String(dbc.nodes.length));
     field(list, "Messages", String(messages.length));

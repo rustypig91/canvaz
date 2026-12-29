@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { setupInspector } from "./dbc-inspector";
+import { rawReading, setupInspector } from "./dbc-inspector";
 import { listen } from "@tauri-apps/api/event";
 import { open as dialogOpen, save as dialogSave } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -67,6 +67,7 @@ export interface DbcSignal {
 
 interface SignalEnumValue {
     value: number;
+    exact_value?: string;
     description: string;
 }
 
@@ -1599,13 +1600,13 @@ function renderDbcTree(filter = "") {
         row.dataset.messageId = String(sig.message_id);
         row.dataset.channel = String(selectedChannel!);
         const key = plotKey(selectedChannel!, sig.message_id, sig.name, dbc.revision);
-        if (sig.enum_values?.length) signalEnums.set(key, sig.enum_values);
+        if (sig.enum_values?.length) signalEnums.set(key, sig);
         signalUnits.set(key, sig.unit);
         // While paused, build from the pause-time snapshot so lazily expanded
         // messages match the frozen view.
         const snap = viewPaused ? sidebarSnapshot : null;
         const lastVal = (snap?.values ?? signalLastValues).get(key);
-        const valText = lastVal != null ? sidebarValueText(key, lastVal, (snap?.raw ?? signalLastRaw).get(key), sig.unit) : (sig.unit || "");
+        const valText = lastVal != null ? sidebarValueText(key, lastVal, sig.unit, snap) : (sig.unit || "");
         const mn = (snap?.min ?? signalMinValues).get(key);
         const mx = (snap?.max ?? signalMaxValues).get(key);
         const rangeText = mn !== undefined ? `↓${formatSigValue(mn, "")} ↑${formatSigValue(mx!, "")}` : "↓— ↑—";
@@ -1822,7 +1823,7 @@ function setupDbcTree() {
         if (!dbc || !message) return;
         const name = button.closest(".dbc-signal")?.querySelector<HTMLElement>(".signal-row")?.dataset.signal;
         inspector.open({
-            message, metadata: dbc.metadata, source: inspectorSource(handle, message), frame: false, handle, revision: dbc.revision,
+            message, metadata: dbc.metadata, frame: false, handle, revision: dbc.revision,
             read(index) {
                 const key = plotKey(handle, message.key ?? message.id, message.signals[index].name, dbc.revision);
                 const snap = viewPaused ? sidebarSnapshot : null;
@@ -2045,9 +2046,8 @@ const signalMinValues = new Map<string, number>();
 const signalMaxValues = new Map<string, number>();
 // A shared message can have a visible signal row under each transmitting ECU.
 const signalValueEls = new Map<string, { value: HTMLElement; range: HTMLElement }[]>();
-// Enum (VAL_) tables for signals currently shown in the sidebar tree, keyed by
-// plotKey. Populated when the tree rows are built; used to append the named value.
-const signalEnums = new Map<string, SignalEnumValue[]>();
+// Keep the definition with each visible VAL_ table for exact raw lookups.
+const signalEnums = new Map<string, DbcSignal>();
 // Unit per sidebar-visible signal (plotKey → unit); frame events no longer carry it.
 const signalUnits = new Map<string, string>();
 // Copies of the DBCs and signal value maps taken when the view is paused. Signal rows
@@ -2066,11 +2066,13 @@ let selectedChannel: number | null = null;
 
 // Sidebar value text: physical value plus its DBC named value when the raw value
 // maps to one (e.g. "3 (Third)").
-function sidebarValueText(key: string, value: number, raw: number | undefined, unit: string): string {
+function sidebarValueText(key: string, value: number, unit: string, snapshot?: SidebarSnapshot | null): string {
     const base = formatSigValue(value, unit);
-    const enums = signalEnums.get(key);
-    if (enums && raw !== undefined) {
-        const label = enums.find(e => e.value === raw)?.description;
+    const sig = signalEnums.get(key);
+    if (sig) {
+        const raw = (snapshot?.raw ?? signalLastRaw).get(key);
+        const data = (snapshot?.payloads ?? signalLastPayload).get(key);
+        const label = enumLabelForRaw(sig, rawReading(sig, raw, data));
         if (label) return `${base} (${label})`;
     }
     return base;
@@ -3603,6 +3605,7 @@ async function renderChannelList() {
     list.innerHTML = "";
     for (const [h, ch] of channels) {
         const name = channelName(h);
+        inspector.updateChannel(h, name);
         const hwName = ch.info.backend === "none" ? "Unassigned" : ch.info.name;
         const unassigned = ch.info.backend === "none";
         const channelLabel = unassigned ? (ch.config.display_name ? `${ch.config.display_name}: no hardware channel assigned` : "No hardware channel assigned")
@@ -3756,10 +3759,8 @@ function fmtNum(n: number): string {
 
 // DBC named value (VAL_) label for a signal's raw integer value, or "" if none.
 // VAL_ entries key on the raw value, so callers must pass the raw integer.
-function enumLabelForRaw(sig: DbcSignal, raw: number): string {
-    const enums = sig.enum_values ?? [];
-    if (!enums.length) return "";
-    return enums.find(e => e.value === raw)?.description ?? "";
+function enumLabelForRaw(sig: DbcSignal, raw: string): string {
+    return sig.enum_values?.find(e => (e.exact_value ?? String(e.value)) === raw)?.description ?? "";
 }
 
 // Physical signal-value map for a message entry, clamped to each signal's limits
@@ -7550,7 +7551,7 @@ function buildTraceRow(entry: TraceEntry): HTMLTableRowElement {
     return tr;
 }
 
-function updateTraceSignalCell(cell: HTMLElement | undefined, value: number | undefined, raw: number | undefined) {
+function updateTraceSignalCell(cell: HTMLElement | undefined, value: number | undefined, raw: number | string | undefined) {
     if (!cell) return;
     cell.textContent = value === undefined ? "—" : formatSigValue(value, "");
     if (raw === undefined) {
@@ -7632,7 +7633,8 @@ function updateTraceRowEl(tr: HTMLTableRowElement, entry: TraceEntry) {
             msg.signals.forEach((sig: DbcSignal, i: number) => {
                 // Null pairs mark signals of a multiplexer group not active in this frame.
                 const hasVal = 2 * i + 1 < vals.length && vals[2 * i] != null;
-                updateTraceSignalCell(valCells[i], hasVal ? vals[2 * i]! : undefined, hasVal ? vals[2 * i + 1]! : undefined);
+                const raw = hasVal ? rawReading(sig, vals[2 * i + 1], entry.data) : undefined;
+                updateTraceSignalCell(valCells[i], hasVal ? vals[2 * i]! : undefined, raw);
                 // Keyed by the DBC message id (not the wire id): J1939 frames from
                 // different senders share the same signal series.
                 const key = plotKey(entry.channelHandle, msg.key ?? msg.id, sig.name, entry.dbcRevision);
@@ -7640,7 +7642,7 @@ function updateTraceRowEl(tr: HTMLTableRowElement, entry: TraceEntry) {
                 const mx = signalMaxValues.get(key);
                 updateTraceSignalCell(minCells[i], mn, mn === undefined ? undefined : physToRaw(sig, mn));
                 updateTraceSignalCell(maxCells[i], mx, mx === undefined ? undefined : physToRaw(sig, mx));
-                if (enumCells[i]) enumCells[i].textContent = hasVal ? (enumLabelForRaw(sig, vals[2 * i + 1]!) || "—") : "—";
+                if (enumCells[i]) enumCells[i].textContent = raw ? (enumLabelForRaw(sig, raw) || "—") : "—";
             });
         }
     }
@@ -9217,6 +9219,7 @@ function expandTraceRow(tr: HTMLTableRowElement, savedRanges?: TraceSignalRange[
         const sig = msg.signals[i];
         // Null pairs mark signals of a multiplexer group not active in this frame.
         const hasVal = 2 * i + 1 < vals.length && vals[2 * i] != null;
+        const raw = hasVal ? rawReading(sig, vals[2 * i + 1], decoded.data) : undefined;
         const [mn, mx] = ranges[i];
         const fmt = (v: number | undefined) => v !== undefined ? formatSigValue(v, "") : "—";
         const rawTip = (v: number | undefined) => v !== undefined ? ` data-tip="Raw: ${physToRaw(sig, v)}"` : "";
@@ -9225,11 +9228,11 @@ function expandTraceRow(tr: HTMLTableRowElement, savedRanges?: TraceSignalRange[
         <td class="te-name">${traceMode === "overwrite" ? `<button type="button" class="trace-chart" aria-pressed="false"
           title="Show or hide inline plot" aria-label="Plot ${name} inline">
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 2v12h12M4 10l3-4 3 2 4-6"/></svg></button>` : ""}${name}${inspectButton(sig.name)}</td>
-        <td class="te-val"${hasVal ? ` data-tip="Raw: ${vals[2 * i + 1]}"` : ""}>${hasVal ? formatSigValue(vals[2 * i]!, "") : "—"}</td>
+        <td class="te-val"${raw ? ` data-tip="Raw: ${raw}"` : ""}>${hasVal ? formatSigValue(vals[2 * i]!, "") : "—"}</td>
         <td class="te-min"${rawTip(mn)}>${fmt(mn)}</td>
         <td class="te-max"${rawTip(mx)}>${fmt(mx)}</td>
         <td class="te-unit">${escapeHtml(sig.unit || "—")}</td>`
-            + (hasEnums ? `<td class="te-enum">${hasVal ? escapeHtml(enumLabelForRaw(sig, vals[2 * i + 1]!) || "—") : "—"}</td>` : "")
+            + (hasEnums ? `<td class="te-enum">${raw ? escapeHtml(enumLabelForRaw(sig, raw) || "—") : "—"}</td>` : "")
             + '<td class="te-fill"></td>'
             + `</tr>`;
     }
@@ -9520,7 +9523,7 @@ function setupTrace() {
                 const { handle, msg, values, sig, dbcRevision } = signal;
                 const ranges = traceAppendExpanded.get(traceAppendVisible[signal.traceIndex]) ?? traceSignalRanges(handle, msg, dbcRevision);
                 inspector.open({
-                    message: msg, source: inspectorSource(handle, msg), frame: true,
+                    message: msg, handle, frame: true,
                     metadata: traceMetadata.get(msg),
                     read: i => ({ value: values[2 * i], raw: values[2 * i + 1], data: signal.data, min: ranges[i][0], max: ranges[i][1] }),
                 }, button, sig);
@@ -9666,7 +9669,7 @@ function refreshSidebarValues(keys: Iterable<string> = signalValueEls.keys()) {
         const v = signalLastValues.get(key);
         const mn = signalMinValues.get(key);
         if (v == null || mn === undefined) continue;
-        const text = sidebarValueText(key, v, signalLastRaw.get(key), signalUnits.get(key) ?? "");
+        const text = sidebarValueText(key, v, signalUnits.get(key) ?? "");
         const rangeText = `↓${formatSigValue(mn, "")} ↑${formatSigValue(signalMaxValues.get(key)!, "")}`;
         for (const { value, range } of rows) {
             value.textContent = text;
@@ -10115,7 +10118,7 @@ window.addEventListener("DOMContentLoaded", async () => {
     }, onTabMoved, message => log("error", message), (button, x, y, action) => {
         showContextMenu(x, y, [{ label: "Detach tab", action }], document, button);
     });
-    inspector = setupInspector(tabs);
+    inspector = setupInspector(tabs, inspectorSource);
     void listen<string>("detached-tab-closed", event => tabs.restore(event.payload));
 
     // DBC tree interactions (delegated drag / double-click)

@@ -41,25 +41,30 @@
   max-height: 42vh;
   overflow: auto;
   display: grid;
-  grid-template-columns: 6ch repeat(8, minmax(3ch, 1fr));
+  grid-template-columns: 6ch repeat(8, minmax(var(--bit-width, 3ch), 1fr));
   gap: 2px;
   color: var(--text-muted);
   font: 11px/23px monospace;
   text-align: center;
   margin: 5px 0 8px;
 }
-.di-grid > :nth-child(-n+9) {
+.di-grid > :nth-child(-n+9), .di-grid > :nth-child(9n+1) {
   position: sticky;
+  background: var(--bg2);
+  box-shadow: 2px 0 var(--bg2);
+}
+.di-grid > :nth-child(-n+9) {
   top: 0;
+  z-index: 1;
   display: grid;
   align-content: end;
   padding-block: 4px;
   line-height: 16px;
   font-weight: 600;
   color: var(--text);
-  background: var(--bg2);
-  box-shadow: 2px 0 var(--bg2);
 }
+.di-grid > :nth-child(9n+1) { left: 0; }
+.di-grid > :first-child { z-index: 2; }
 .di-grid button, .di-legend button {
   background: var(--bg3);
   background: color-mix(in srgb, var(--signal) 18%, var(--bg2));
@@ -72,6 +77,7 @@
   cursor: pointer;
 }
 .di-grid .overlap { border-bottom-style: dashed; }
+.di-grid button { white-space: nowrap; }
 .di-legend button { padding: 3px 6px; max-width: 100%; font-size: 11px; }
 .di-grid button[aria-pressed=true], .di-legend button[aria-pressed=true] {
   background: var(--accent-fill);

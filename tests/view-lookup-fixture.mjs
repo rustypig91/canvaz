@@ -2,7 +2,7 @@
 export function mockViewLookups(context) {
     context.traceMetadata ??= new WeakMap();
     context.signalLastPayload ??= new Map();
-    context.inspector ??= { close() {}, refresh() {}, checkSidebar() {} };
+    context.inspector ??= { close() {}, refresh() {}, updateChannel() {}, checkSidebar() {} };
     context.responses ??= { definitions: () => [], refresh() {}, bindFrame() {}, remap() {}, restore() {}, restoreArming() {}, frames() {},
         captureStarted() {}, captureStopped: stopped => stopped, captureFailed() {}, channelDisabled() {}, channelStarted() {}, responseFrameChanged() {},
         checkOutputDbc() {}, updateActivity() {}, disarmFrame: async () => {} };

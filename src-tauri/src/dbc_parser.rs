@@ -125,6 +125,9 @@ fn is_false(b: &bool) -> bool {
 pub struct SignalEnumValue {
     /// Raw signal value this description applies to.
     pub value: i64,
+    /// Preserve distinct VAL_ keys outside JavaScript's safe integer range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_value: Option<String>,
     pub description: String,
 }
 
@@ -435,6 +438,7 @@ impl ParsedDbc {
                                 .iter()
                                 .map(|d| SignalEnumValue {
                                     value: d.id,
+                                    exact_value: (d.id.unsigned_abs() >= 1 << 53).then(|| d.id.to_string()),
                                     description: d.description.clone(),
                                 })
                                 .collect()
@@ -988,6 +992,20 @@ BA_ "VFrameFormat" BO_ 2364531712 2;
         let values: HashMap<String, f64> = [("F64".to_string(), 0.123456789)].into();
         let buf = msg.encode_signals(&values);
         assert_eq!(msg.decode_data(&buf).signals[0].physical, 0.123456789);
+    }
+
+    #[test]
+    fn wide_enum_keys_reach_the_inspector_without_rounding() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wide.dbc");
+        std::fs::write(&path, "VERSION \"\"\nNS_ :\nBS_:\nBU_:\n\
+            BO_ 1 Counter: 8 Vector__XXX\n SG_ Count : 0|64@1+ (1,0) [0|0] \"\" Vector__XXX\n\
+            VAL_ 1 Count 0 \"Reset\" 9007199254740993 \"Limit\";\n").unwrap();
+        let db = ParsedDbc::new(path.to_str().unwrap()).unwrap();
+        let values = serde_json::to_value(&db.messages[&1].signals[0].enum_values).unwrap();
+        assert_eq!(values[0]["value"], 0);
+        assert!(values[0].get("exact_value").is_none());
+        assert_eq!(values[1]["exact_value"], "9007199254740993");
     }
 
     #[test]

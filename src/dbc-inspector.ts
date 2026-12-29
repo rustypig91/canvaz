@@ -8,9 +8,8 @@ const BYTES_PER_PAGE = 64;
 interface Inspection {
     message: DbcMessage;
     metadata?: DbcMetadata;
-    source: string;
     frame: boolean;
-    handle?: number;
+    handle: number;
     revision?: number;
     read: (index: number) => {
         value?: number | null;
@@ -33,7 +32,7 @@ function* signalBits(s: DbcSignal) {
 
 // Live samples carry a rounded integer for floats and use JS numbers for
 // integers. Read those bits directly when the transport can lose precision.
-function rawReading(s: DbcSignal, raw?: number | null, data?: number[]) {
+export function rawReading(s: DbcSignal, raw?: number | null, data?: number[]) {
     if (raw == null) return "—"; // Inactive multiplexer branch.
     if (!s.float_bits && s.length <= 53) return String(raw);
     if (!data) return "—";
@@ -49,6 +48,12 @@ function rawReading(s: DbcSignal, raw?: number | null, data?: number[]) {
     return String(s.float_bits === 32 ? view.getFloat32(0, true) : view.getFloat64(0, true));
 }
 
+// String(number) can shorten large integers, even when the decoded number
+// is exactly representable. Show those digits the same way as Trace.
+function physicalText(value: number) {
+    return Math.abs(value) > Number.MAX_SAFE_INTEGER ? value.toFixed(0) : String(value);
+}
+
 function payloadBits(signals: DbcSignal[], mux?: number) {
     const bits = new Map<number, number[]>();
     signals.forEach((s, index) => {
@@ -62,7 +67,7 @@ function payloadBits(signals: DbcSignal[], mux?: number) {
     return bits;
 }
 
-export function setupInspector(tabs: ReturnType<typeof setupTabs>) {
+export function setupInspector(tabs: ReturnType<typeof setupTabs>, source: (handle: number, msg: DbcMessage) => string) {
     const panel = document.getElementById("dbc-inspector")!;
     const find = <T extends HTMLElement = HTMLElement>(selector: string) => panel.querySelector<T>(selector)!;
     const selection = find<HTMLSelectElement>(".di-selection");
@@ -95,7 +100,7 @@ export function setupInspector(tabs: ReturnType<typeof setupTabs>) {
     let opener: HTMLElement | null = null;
     let current: Inspection | null = null;
     let switchName = "";
-    let enumRows = new Map<number, HTMLElement>();
+    const enumRows = new Map<string, HTMLElement>();
     let highlighted: HTMLElement | undefined;
 
     const { open: showTab, close } = tabs.registerClosable("dbc-inspector", "DBC Inspector", panel, restore => {
@@ -121,7 +126,8 @@ export function setupInspector(tabs: ReturnType<typeof setupTabs>) {
         if (!s) return;
         const { value, raw, data, min, max } = current.read(index);
         const unit = s.unit ? " " + s.unit : "";
-        const active = raw != null ? enumRows.get(raw) : undefined;
+        const reading = rawReading(s, raw, data);
+        const active = enumRows.get(reading);
         if (highlighted !== active) {
             highlighted?.classList.remove("current");
             active?.classList.add("current");
@@ -129,9 +135,9 @@ export function setupInspector(tabs: ReturnType<typeof setupTabs>) {
         }
         const readings = find(".di-capture").querySelectorAll("dd");
         const values = [
-            value == null ? "—" : String(value) + unit + (active ? " · " + active.textContent : ""),
-            rawReading(s, raw, data),
-            min == null || max == null ? "—" : min + " – " + max + unit,
+            value == null ? "—" : physicalText(value) + unit + (active ? " · " + active.textContent : ""),
+            reading,
+            min == null || max == null ? "—" : physicalText(min) + " – " + physicalText(max) + unit,
         ];
         readings.forEach((el, i) => { if (el.textContent !== values[i]) el.textContent = values[i]; });
     }
@@ -139,7 +145,12 @@ export function setupInspector(tabs: ReturnType<typeof setupTabs>) {
     const grid = find(".di-grid");
     function revealSelection() {
         const active = grid.querySelector<HTMLElement>('[aria-pressed="true"]');
-        if (active) grid.scrollTop = active.offsetTop - grid.clientHeight / 2;
+        if (!active) return;
+        grid.scrollTop = active.offsetTop - grid.clientHeight / 2;
+        const header = grid.firstElementChild!.clientWidth;
+        if (active.offsetLeft < grid.scrollLeft + header || active.offsetLeft + active.offsetWidth > grid.scrollLeft + grid.clientWidth) {
+            grid.scrollLeft = active.offsetLeft - (grid.clientWidth + header - active.offsetWidth) / 2;
+        }
     }
     // Docking or detaching can change row height and reset the scroll position.
     new ResizeObserver(() => {
@@ -190,7 +201,10 @@ export function setupInspector(tabs: ReturnType<typeof setupTabs>) {
         label("Byte ↓");
         for (let i = 7; i >= 0; i--) label("Bit " + i);
         const start = Number(page.value);
-        for (let byte = start; byte < Math.min(start + BYTES_PER_PAGE, dlc); byte++) {
+        const end = Math.min(start + BYTES_PER_PAGE, dlc);
+        // Longer transport messages have four- or five-digit bit positions.
+        grid.style.setProperty("--bit-width", Math.max(3, String(end * 8 - 1).length) + "ch");
+        for (let byte = start; byte < end; byte++) {
             label(String(byte));
             for (let bit = byte * 8 + 7; bit >= byte * 8; bit--) {
                 const owners = bits.get(bit);
@@ -205,6 +219,7 @@ export function setupInspector(tabs: ReturnType<typeof setupTabs>) {
         for (const i of visible) legend.append(signalButton([i]));
         // Scroll only the grid so the signal definition stays in view.
         grid.scrollTop = 0;
+        if (!visible.has(selected)) grid.scrollLeft = 0;
         revealSelection();
     }
 
@@ -220,7 +235,8 @@ export function setupInspector(tabs: ReturnType<typeof setupTabs>) {
         list.replaceChildren();
         const enums = find(".di-enums dl");
         enums.replaceChildren();
-        enumRows = new Map();
+        enumRows.clear();
+        highlighted = undefined;
         find(".di-capture").hidden = !s;
         if (s) {
             const unit = s.unit ? " " + s.unit : "";
@@ -237,7 +253,8 @@ export function setupInspector(tabs: ReturnType<typeof setupTabs>) {
             }
             if (jump) page.value = String(Math.floor(s.start_bit / (8 * BYTES_PER_PAGE)) * BYTES_PER_PAGE);
             for (const entry of s.enum_values ?? []) {
-                enumRows.set(entry.value, field(enums, String(entry.value), entry.description));
+                const key = entry.exact_value ?? String(entry.value);
+                enumRows.set(key, field(enums, key, entry.description));
             }
         } else {
             field(list, "Identifier", msg.is_extended ? "Extended (29-bit)" : "Standard (11-bit)");
@@ -287,7 +304,7 @@ export function setupInspector(tabs: ReturnType<typeof setupTabs>) {
         opener = trigger;
         const msg = info.message;
         const signals = msg.signals;
-        find(".di-source").textContent = info.source;
+        find(".di-source").textContent = source(info.handle, msg);
         find(".di-capture h3").textContent = info.frame ? "Selected frame" : "Latest sample";
         const readings = find(".di-capture dl");
         readings.replaceChildren();
@@ -313,9 +330,16 @@ export function setupInspector(tabs: ReturnType<typeof setupTabs>) {
         body.scrollTop = 0;
         selection.focus();
     }
+
+    // Editing the channel can keep the same DBC revision and selected sample.
+    function updateChannel(handle: number, name: string) {
+        if (overviewChannel?.handle === handle) find(".di-channel").textContent = name;
+        if (current?.handle === handle) find(".di-source").textContent = source(handle, current.message);
+    }
+
     function checkSidebar(handle: number | null, revision?: number) {
         const sidebar = overviewChannel ?? (current?.frame ? null : current);
         if (sidebar && (sidebar.handle !== handle || sidebar.revision !== revision)) close(false);
     }
-    return { open, overview, close, refresh, checkSidebar, get frame() { return current?.frame; } };
+    return { open, overview, close, refresh, updateChannel, checkSidebar, get frame() { return current?.frame; } };
 }
