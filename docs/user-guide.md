@@ -66,6 +66,31 @@ Use Left/Right or Home/End on the view tabs. Menu buttons open with Enter or
 Space. Up/Down navigate actions and Escape closes the menu. Each trace column
 has a focusable filter button. Escape returns focus from its filter popup.
 
+### Inspecting a DBC
+
+Select the **ⓘ** button beside a message or signal in **DBC Signals** to
+open the **DBC Inspector** tab. Each selection updates the same tab, even
+when you dock it beside another view or detach it into a window.
+You can browse definitions offline. During capture,
+**Latest sample** follows the sidebar, including **View paused**. To inspect
+one frame instead, expand it in **Trace** and select **ⓘ** beside a decoded
+signal. **Selected frame** keeps that reading even as more frames arrive.
+
+Use the selector at the top to switch between the message and its signals.
+**Observed range** shows the recorded minimum and maximum. **Declared range**
+comes from the DBC. The raw value table highlights the matching label.
+
+In **Payload layout**, each row is one byte, with bit 7 on the left. The
+numbers in the cells are absolute DBC bit positions. Select a colored bit
+or a signal in the legend to see its definition. A dot marks an unused bit.
+Click a bit with a dashed underline repeatedly to cycle through overlapping
+signals. For multiplexed messages, choose a switch value to inspect a group.
+Each page shows up to 64 bytes. Scroll within the grid to see more rows.
+For messages longer than 64 bytes, use the byte range selector to change pages.
+
+Click **×** on the tab, press Delete with the tab focused, or press Escape
+inside the inspector to close it. The inspector stays closed on startup.
+
 ## Hardware and connections
 
 ### Supported adapters and servers

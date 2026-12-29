@@ -36,6 +36,21 @@ try {
         const dbc = { revision: 1, nodes: ["ECU"], messages: {
             288: { id: 288, key: 288, name: "Status", transmitter: "ECU", dlc: 8, signals: [signal] },
         } };
+        const inspect = location.search === "?inspect";
+        if (inspect) {
+            Object.assign(signal, { message_id: 288, message_name: "Status", receivers: ["Dash"], comment: "Speed < limit",
+                enum_values: [{ value: 2, description: "Idle" }, { value: 5, description: "Fast" }] });
+            Object.assign(dbc.messages[288], { dlc: 64, frame_format: "fd" });
+            dbc.messages[289] = { id: 289, key: 289, name: "LongPayload", transmitter: "ECU", dlc: 67,
+                signals: [{ ...signal, message_id: 289, message_name: "LongPayload", name: "Tail", start_bit: 512, length: 8 }] };
+            dbc.messages[288].signals.push(
+                { ...signal, name: "Mode", start_bit: 16, length: 4, multiplexor: true },
+                { ...signal, name: "Temp", start_bit: 35, length: 8, little_endian: false, mux_value: 0 },
+                { ...signal, name: "Load", start_bit: 35, length: 8, little_endian: false, mux_value: 1 },
+                { ...signal, name: "Counter", start_bit: 504, length: 8 },
+                { ...signal, name: "Flag", start_bit: 504, length: 1 },
+            );
+        }
         let sequence = 0;
         let captureId = 0;
         let history = [];
@@ -68,6 +83,7 @@ try {
                 const id = forcedCanId ?? canId(sequence);
                 const value = forcedValue ?? sequence % 256;
                 return { sequence, channel_handle: 1, can_id: id, dbc_message_id: id === 288 ? id : null,
+                    dbc_revision: inspect ? 1 : undefined,
                     message_name: id === 288 ? "Status" : null, is_extended: false, format: "classical", dlc: 8,
                     timestamp_ms: start + sequence + timestampOffset, timestamp_sub_ms_us: subMsUs,
                     data: [value & 0xff, value >> 8, 2, 3, 4, 5, 6, 7],
@@ -237,6 +253,133 @@ try {
     await page.goto(`http://127.0.0.1:${server.address().port}/?virtual`);
     await checkRecentProjects(page);
     await page.evaluate(() => sessionStorage.clear());
+    await page.goto(`http://127.0.0.1:${server.address().port}/?inspect`);
+    await page.waitForSelector("#btn-app-run.running");
+    const inspector = page.locator("#dbc-inspector");
+    const inspectorTab = page.getByRole("tab", { name: "DBC Inspector" });
+    const closeInspector = page.getByRole("button", { name: "Close DBC Inspector" });
+    assert.equal(await inspectorTab.count(), 0);
+    const statusGroup = page.locator('.msg-group[data-message-id="288"]');
+    await page.getByRole("button", { name: "Inspect LongPayload" }).click();
+    assert.equal(await inspectorTab.getAttribute("aria-selected"), "true");
+    const bytePage = inspector.locator(".di-page");
+    assert.deepEqual(await bytePage.locator("option").allTextContents(), ["Bytes 0–63", "Bytes 64–66"]);
+    await inspector.locator(".di-selection").selectOption({ label: "Tail" });
+    assert.equal(await bytePage.inputValue(), "64");
+    assert.equal(await inspector.locator(".di-grid > *").count(), 4 * 9);
+    await bytePage.selectOption("0");
+    assert.equal(await inspector.locator(".di-grid button").count(), 0);
+    await page.locator("#view-trace").click();
+    await statusGroup.locator("summary .dbc-inspect").click();
+    assert.equal(await inspectorTab.count(), 1);
+    assert.equal(await inspectorTab.getAttribute("aria-selected"), "true");
+    assert.match(await inspector.innerText(), /CAN FD/);
+    assert.match(await inspector.innerText(), /Dash/);
+    assert.equal(await statusGroup.evaluate(el => el.open), false);
+    await inspector.locator(".di-grid button").getByText("35", { exact: true }).click();
+    const selectedBits = () => inspector.locator('.di-grid [aria-pressed=true]').allTextContents();
+    assert.deepEqual(await selectedBits(), ["35", "34", "33", "32", "47", "46", "45", "44"]);
+    await inspector.locator(".di-mux").selectOption("1");
+    assert.equal(await inspector.locator(".di-legend").getByText("Temp").count(), 0);
+    await inspector.locator(".di-legend").getByText("Load").click();
+    assert.match(await inspector.innerText(), /Mode = 1/);
+    await inspector.locator(".di-selection").selectOption({ label: "Counter" });
+    assert.equal(await bytePage.isVisible(), false);
+    assert.equal(await inspector.locator(".di-grid > *").count(), 65 * 9);
+    assert.deepEqual(await inspector.locator(".di-grid > :nth-child(-n+9)").allTextContents(),
+        ["Byte ↓", "Bit 7", "Bit 6", "Bit 5", "Bit 4", "Bit 3", "Bit 2", "Bit 1", "Bit 0"]);
+    assert.match(await inspector.locator(".di-grid .overlap").getAttribute("title"), /^Byte 63, bit 0 · DBC bit 504/);
+    assert.ok(await inspector.locator(".di-grid").evaluate(grid =>
+        grid.querySelector(".overlap").getBoundingClientRect().bottom <= grid.getBoundingClientRect().bottom));
+    assert.equal((await selectedBits()).length, 8);
+    await inspector.locator(".di-grid .overlap").click();
+    assert.deepEqual(await selectedBits(), ["504"]);
+    await inspector.locator(".di-grid .overlap").click();
+    assert.equal((await selectedBits()).length, 8);
+    async function checkResizeDrag(handle, x, y, endX, endY) {
+        // Chromium can leave the selection empty over blank space even when
+        // the webview would start a native selection drag.
+        await page.evaluate(() => {
+            getSelection().removeAllRanges();
+            window.resizeMouseDown = false;
+            const onMouseDown = () => { window.resizeMouseDown = true; };
+            document.addEventListener("mousedown", onMouseDown);
+            document.addEventListener("pointerup", () => document.removeEventListener("mousedown", onMouseDown), { once: true });
+        });
+        await page.mouse.move(x, y);
+        await page.mouse.down();
+        await page.mouse.move(endX, endY, { steps: 8 });
+        assert.equal(await page.evaluate(() => getSelection().isCollapsed), true, "resizing must not select text");
+        await page.mouse.up();
+        assert.equal(await page.evaluate(() => window.resizeMouseDown), false, "resize must suppress native mousedown");
+        assert.equal(await handle.evaluate(el => el.contains(document.activeElement)), true);
+    }
+    const workspace = await page.locator("#content").boundingBox();
+    await dragTab("DBC Inspector", workspace.x + workspace.width - 15, workspace.y + workspace.height / 2);
+    assert.ok(await page.locator("#tab-trace").isVisible());
+    await resizeTabGroups("vertical", page.locator("#tab-trace"), 60);
+    await page.waitForFunction(() => {
+        const grid = document.querySelector(".di-grid");
+        return grid.querySelector(".overlap").getBoundingClientRect().bottom <= grid.getBoundingClientRect().bottom;
+    }, null, { timeout: 2000 });
+    await page.setViewportSize({ width: 720, height: 600 });
+    assert.ok(await inspector.locator(".di-body").evaluate(el => el.scrollWidth <= el.clientWidth));
+    await page.setViewportSize({ width: 1200, height: 800 });
+    await inspector.locator(".di-selection").press("Escape");
+    assert.equal(await inspector.isVisible(), false);
+    assert.equal(await inspectorTab.count(), 0);
+    assert.equal(await page.locator(".tab-divider").count(), 0);
+    await statusGroup.locator("summary").click();
+    const inspectSpeed = page.locator("#dbc-tree").getByRole("button", { name: "Inspect Speed" });
+    await inspectSpeed.press("Enter");
+    assert.equal(await inspector.locator(".di-comment").textContent(), "Speed < limit");
+    assert.equal((await selectedBits()).length, 16);
+    await page.evaluate(() => window.addFrames(2));
+    const enumLabel = inspector.locator(".di-enums .current");
+    assert.equal(await enumLabel.textContent(), "Idle");
+    await page.locator("#btn-pause-view").click();
+    await page.evaluate(() => window.addFrames(2, { value: 5 }));
+    assert.equal(await enumLabel.textContent(), "Idle");
+    await page.locator("#btn-pause-view").click();
+    assert.equal(await enumLabel.textContent(), "Fast");
+    assert.ok(await page.locator('[data-signal="Speed"] .sig-name').evaluate(el => el.scrollWidth <= el.clientWidth));
+    assert.match(await inspector.innerText(), /2 – 5 km\/h/);
+    await closeInspector.click();
+    assert.equal(await inspectSpeed.evaluate(el => el === document.activeElement), true);
+    assert.equal(await page.locator("#view-trace").getAttribute("aria-selected"), "true");
+    await page.locator("#trace-tbody .dbc-match").click();
+    await page.locator("#trace-tbody").getByRole("button", { name: "Inspect Speed" }).click();
+    await page.evaluate(() => window.addFrames(2, { value: 2 }));
+    assert.equal(await enumLabel.textContent(), "Fast", "Trace keeps the selected frame");
+    await inspectSpeed.click();
+    assert.equal(await inspectorTab.count(), 1);
+    assert.equal(await enumLabel.textContent(), "Idle");
+    const inspectorPopup = page.waitForEvent("popup");
+    await dragTab("DBC Inspector", 1240, 180);
+    const inspectorWindow = await inspectorPopup;
+    await inspectorWindow.getByRole("main", { name: "DBC Inspector" }).waitFor();
+    await statusGroup.locator("summary .dbc-inspect").click();
+    assert.equal(await inspectorTab.count(), 0);
+    assert.equal(await inspectorWindow.locator(".di-selection").inputValue(), "-1");
+    await inspectorWindow.close();
+    await inspectorTab.waitFor();
+    await inspectorTab.press("Delete");
+    assert.equal(await inspectorTab.count(), 0);
+    await page.getByRole("button", { name: "View", exact: true }).click();
+    await page.getByRole("button", { name: "Reset Tab Layout", exact: true }).click();
+    assert.equal(await inspectorTab.count(), 0, "resetting the layout leaves closed tabs closed");
+    await inspectSpeed.click();
+    await page.locator("#btn-app-run").click();
+    await page.waitForSelector("#btn-app-run:not(.running)");
+    assert.equal(await enumLabel.textContent(), "Idle", "Stop keeps the latest sample");
+    await page.locator("#btn-app-run").click();
+    await page.waitForSelector("#btn-app-run.running");
+    assert.equal(await inspector.locator(".di-capture dd").first().textContent(), "—");
+    // Reload with the inspector still open and the saved session intact.
+    await page.reload();
+    await page.waitForSelector("#btn-app-run.running");
+    assert.equal(await inspectorTab.count(), 0, "the inspector is not restored on startup");
+    await page.evaluate(() => sessionStorage.clear());
     await page.goto(`http://127.0.0.1:${server.address().port}`);
     const frames = page.locator("#trace-tbody tr[data-sequence]");
     const viewport = page.locator("#trace-container");
@@ -342,6 +485,9 @@ try {
     await frame(10000).click();
     const details = page.locator('tr[data-sequence="10000"] + tr[data-expand]');
     assert.equal(Number(await details.locator(".te-val").textContent()), 16);
+    await details.locator(".dbc-inspect").click();
+    assert.equal(await inspector.locator(".di-capture dd").first().textContent(), "16 km/h");
+    await page.keyboard.press("Escape");
     const expandedHeight = await viewport.evaluate(el => el.scrollHeight);
     const detailsHeight = await details.evaluate(el => el.offsetHeight);
     assert.equal(expandedHeight, collapsedHeight + detailsHeight);
@@ -822,10 +968,7 @@ try {
         const bounds = await divider.boundingBox();
         const x = bounds.x + bounds.width / 2;
         const y = bounds.y + bounds.height / 2;
-        await page.mouse.move(x, y);
-        await page.mouse.down();
-        await page.mouse.move(x + (sideBySide ? offset : 0), y + (sideBySide ? 0 : offset), { steps: 8 });
-        await page.mouse.up();
+        await checkResizeDrag(divider, x, y, x + (sideBySide ? offset : 80), y + (sideBySide ? 100 : offset));
         assert.ok((await panel.boundingBox())[dimension] > before + offset - 12);
         const pointerSize = Number(await divider.getAttribute("aria-valuenow"));
         await divider.press(sideBySide ? "ArrowLeft" : "ArrowUp");

@@ -81,6 +81,8 @@ pub struct ParsedSignal {
     pub min: f64,
     pub max: f64,
     pub unit: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub receivers: Vec<String>,
     /// DBC `VAL_` value descriptions (enum entries). Empty when the signal has none.
     #[serde(default)]
     pub enum_values: Vec<SignalEnumValue>,
@@ -459,6 +461,7 @@ impl ParsedDbc {
                         min: numeric_to_f64(sig.min),
                         max: numeric_to_f64(sig.max),
                         unit: sig.unit.clone(),
+                        receivers: sig.receivers.iter().filter(|name| *name != "Vector__XXX").cloned().collect(),
                         enum_values,
                         multiplexor,
                         mux_value,
@@ -970,7 +973,7 @@ BA_ "VFrameFormat" BO_ 2364531712 2;
         // Temp signal: raw start 70 with (0.5, -40) → physical -5.
         // NoCycle has GenMsgCycleTime 0, which means "not cyclic" → None.
         let content = "VERSION \"\"\n\nNS_ :\n\nBS_:\n\nBU_:\n\nBO_ 512 Status: 8 Vector__XXX\n \
-             SG_ Temp : 0|8@1+ (0.5,-40) [-40|87.5] \"degC\" Vector__XXX\n \
+             SG_ Temp : 0|8@1+ (0.5,-40) [-40|87.5] \"degC\" Dash,Logger\n \
              SG_ Plain : 8|8@1+ (1,0) [0|255] \"\" Vector__XXX\n\n\
              BO_ 513 NoCycle: 8 Vector__XXX\n \
              SG_ X : 0|8@1+ (1,0) [0|255] \"\" Vector__XXX\n\n\
@@ -990,9 +993,11 @@ BA_ "VFrameFormat" BO_ 2364531712 2;
         assert_eq!(msg.cycle_time_ms, Some(250));
         assert_eq!(msg.comment.as_deref(), Some("Periodic status frame"));
         let temp = &msg.signals[0];
+        assert_eq!(temp.receivers, ["Dash", "Logger"]);
         assert_eq!(temp.start_value, Some(-5.0), "raw 70 × 0.5 − 40");
         assert_eq!(temp.comment.as_deref(), Some("Coolant temperature"));
         let plain = &msg.signals[1];
+        assert!(plain.receivers.is_empty());
         assert_eq!(plain.start_value, None, "no GenSigStartValue set");
         assert_eq!(plain.comment, None);
 

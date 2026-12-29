@@ -33,6 +33,21 @@
     border-bottom: 1px solid var(--border);
 }
 .workspace-tabs .tab-btn { touch-action: none; user-select: none; cursor: default; }
+.tab-item { display: flex; align-items: center; position: relative; max-width: 100%; }
+.tab-item .tab-btn { padding-right: 36px; align-self: stretch; }
+.tab-close {
+    position: absolute;
+    right: 6px;
+    width: 22px;
+    height: 22px;
+    border: 0;
+    border-radius: 4px;
+    color: var(--text-muted);
+    background: transparent;
+    font-size: 16px;
+    cursor: pointer;
+}
+.tab-close:hover, .tab-close:focus-visible { background: var(--bg3); color: var(--text-strong); }
 .workspace-tabs .tab-btn.tab-dragging {
     cursor: grabbing;
     color: var(--accent-text);

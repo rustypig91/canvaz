@@ -14,6 +14,7 @@ function harness(names, globals = {}) {
     if (names.includes("applyTraceEntries") && !names.includes("traceKey")) names.push("traceKey");
     if (names.some(name => ["applyTraceEntries", "updateTraceRowEl", "resumeFromPause"].includes(name))) names.push("updateTraceCount");
     if (names.includes("renderDbcTree")) names.push("fmtId");
+    if (names.includes("renderDbcTree") || names.includes("expandTraceRow")) names.push("inspectButton");
     if (names.includes("traceFormatLabel")) names.push("traceFormatKey", "traceFormatName");
     if (names.includes("updateTraceDataCell")) names.push("traceIsoTpPreview");
     if (names.includes("finishStoppingCapture") && !names.includes("plotWindowEnd")) names.push("plotWindowEnd");
@@ -964,7 +965,7 @@ test("both Trace plot actions pass the retained signal and DBC revision after a 
         dataset: { sig: original.name },
         closest: selector => selector === "tr[data-expand]" ? expansion : { parentElement: expansion },
     };
-    const target = { closest: () => signalRow };
+    const target = { closest: selector => selector === ".dbc-inspect" ? null : signalRow };
     const handlers = new Map();
     const plots = [];
     const ctx = harness(["setupTrace", "traceSignalForRow"], {
@@ -1165,6 +1166,7 @@ test("the paused DBC sidebar keeps its signal definitions and values across reco
     const channel = { dbc: oldDbc };
     const makeElement = () => ({
         dataset: {}, classList: { add() {} }, setAttribute() {}, addEventListener() {},
+        append(el) { this.appendChild(el); }, insertAdjacentHTML() {},
         appendChild(el) { (this.children ??= []).push(el); }, querySelector() { return {}; },
         set innerHTML(html) { this.html = html; this.children = []; }, get innerHTML() { return this.html; },
     });
@@ -1185,12 +1187,12 @@ test("the paused DBC sidebar keeps its signal definitions and values across reco
     channel.dbc = newDbc;
     ctx.signalLastValues.set("dbc:2::1::291::Current", 3);
     ctx.renderDbcTree("Status");
-    assert.match(tree.children[0].children[1].innerHTML, /12 V/);
+    assert.match(tree.children[0].children[1].children[0].innerHTML, /12 V/);
     assert.ok(ctx.signalValueEls.has("dbc:1::1::291::Voltage"));
 
     ctx.viewPaused = false;
     ctx.resumeFromPause();
-    assert.match(tree.children[0].children[1].innerHTML, /3 A/);
+    assert.match(tree.children[0].children[1].children[0].innerHTML, /3 A/);
     assert.ok(ctx.signalValueEls.has("dbc:2::1::291::Current"));
 });
 

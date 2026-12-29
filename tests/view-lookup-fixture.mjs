@@ -1,5 +1,6 @@
 // These tests run selected frontend functions in a VM with a single fake document.
 export function mockViewLookups(context) {
+    context.inspector ??= { close() {}, refresh() {}, checkSidebar() {} };
     context.responses ??= { definitions: () => [], refresh() {}, bindFrame() {}, remap() {}, restore() {}, restoreArming() {}, frames() {},
         captureStarted() {}, captureStopped: stopped => stopped, captureFailed() {}, channelDisabled() {}, channelStarted() {}, responseFrameChanged() {},
         checkOutputDbc() {}, updateActivity() {}, disarmFrame: async () => {} };

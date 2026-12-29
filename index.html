@@ -671,6 +671,34 @@
             </div>
           </section>
         </div>
+        <div id="dbc-inspector" class="tab-content">
+          <div class="di-body">
+            <div class="di-details">
+              <div class="di-source"></div>
+              <select class="control di-selection" aria-label="Message or signal"></select>
+              <p class="di-comment"></p>
+              <section class="di-capture">
+                <h3></h3>
+                <dl></dl>
+              </section>
+              <h3>DBC definition</h3>
+              <dl class="di-definition"></dl>
+            </div>
+            <section class="di-payload">
+              <h3>Payload layout</h3>
+              <div class="di-controls">
+                <select class="control di-mux" aria-label="Multiplexer group"></select>
+                <select class="control di-page" aria-label="Payload bytes"></select>
+              </div>
+              <div class="di-grid"></div>
+              <div class="di-legend"></div>
+            </section>
+            <section class="di-enums">
+              <h3>Raw values</h3>
+              <dl></dl>
+            </section>
+          </div>
+        </div>
       </main>
 
       <!-- Message log panel: floating overlay by default, docked right pane

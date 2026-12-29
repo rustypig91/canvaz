@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { setupInspector } from "./dbc-inspector";
 import { listen } from "@tauri-apps/api/event";
 import { open as dialogOpen, save as dialogSave } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -34,7 +35,8 @@ Chart.register(LineController, LineElement, PointElement, LinearScale, Legend, T
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
-interface DbcSignal {
+export interface DbcSignal {
+    receivers?: string[];
     name: string;
     message_id: number;
     message_name: string;
@@ -73,7 +75,7 @@ type TraceTransport = "j1939" | "isotp";
 const FD_LENGTHS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64];
 type DbcFrameFormat = FrameFormat | "j1939";
 
-interface DbcMessage {
+export interface DbcMessage {
     key?: number;
     id: number;
     name: string;
@@ -1544,6 +1546,16 @@ function isKeyPlotted(key: string): boolean {
     return false;
 }
 
+let inspector: ReturnType<typeof setupInspector>;
+
+function inspectButton(name: string) {
+    return `<button type="button" class="dbc-inspect" aria-label="Inspect ${escapeHtml(name)}" title="Inspect DBC definition"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.5"/><path d="M8 7v5M8 4v1.5"/></svg></button>`;
+}
+
+function inspectorSource(handle: number, msg: DbcMessage) {
+    return [channelName(handle), msg.name, fmtId(msg.id, !!msg.is_extended)].join(" · ");
+}
+
 function renderDbcTree(filter = "") {
     const tree = document.getElementById("dbc-tree")!;
     tree.innerHTML = "";
@@ -1556,6 +1568,7 @@ function renderDbcTree(filter = "") {
     const dbc = selectedChannel === null ? null : snapshot
         ? snapshot.dbcs.get(selectedChannel) ?? null
         : channels.get(selectedChannel)?.dbc ?? null;
+    inspector.checkSidebar(selectedChannel, dbc?.revision);
     if (!dbc) {
         tree.innerHTML = `<div style="padding:8px 12px;color:var(--text-muted);font-size:11px">${selectedChannel !== null ? "No DBC loaded for this channel" : "Select a channel"
             }</div>`;
@@ -1596,7 +1609,11 @@ function renderDbcTree(filter = "") {
         if (isKeyPlotted(plotKey(selectedChannel!, sig.message_id, sig.name))) row.classList.add("in-plot");
         row.setAttribute("draggable", "true");
         // Drag / double-click behaviour is delegated on #dbc-tree (setupDbcTree).
-        return row;
+        const wrapper = document.createElement("div");
+        wrapper.className = "dbc-signal";
+        wrapper.append(row);
+        wrapper.insertAdjacentHTML("beforeend", inspectButton(sig.name));
+        return wrapper;
     };
 
     const buildMsgDetails = (msg: DbcMessage, container: HTMLElement) => {
@@ -1617,6 +1634,7 @@ function renderDbcTree(filter = "") {
         const emptyHint = noSignals ? `<span class="msg-empty-hint">(no signals)</span>` : "";
         const cycleBadge = msg.cycle_time_ms ? `<span class="msg-cycle-badge">${msg.cycle_time_ms}ms</span>` : "";
         summary.innerHTML = `${escapeHtml(msg.name)}${emptyHint}<span class="msg-id-badge">${fmtId(msg.id, !!msg.is_extended)}</span>${cycleBadge}`;
+        summary.insertAdjacentHTML("beforeend", inspectButton(msg.name));
         if (msg.comment) summary.title = msg.comment;
         // Drag / double-click behaviour is delegated on #dbc-tree (setupDbcTree).
         summary.setAttribute("draggable", "true");
@@ -1773,7 +1791,30 @@ function msgFromSummary(summary: HTMLElement): { handle: number; msg: DbcMessage
 // listeners per signal row.
 function setupDbcTree() {
     const tree = document.getElementById("dbc-tree")!;
+    tree.addEventListener("click", e => {
+        const button = (e.target as HTMLElement).closest<HTMLElement>(".dbc-inspect");
+        const group = button?.closest<HTMLElement>(".msg-group");
+        if (!button || !group) return;
+        e.preventDefault();
+        const handle = Number(group.dataset.channel);
+        const dbc = viewPaused && sidebarSnapshot ? sidebarSnapshot.dbcs.get(handle) : channels.get(handle)?.dbc;
+        const message = dbc?.messages[Number(group.dataset.messageId)];
+        if (!dbc || !message) return;
+        const name = button.closest(".dbc-signal")?.querySelector<HTMLElement>(".signal-row")?.dataset.signal;
+        inspector.open({
+            message, source: inspectorSource(handle, message), frame: false, handle, revision: dbc.revision,
+            read(index) {
+                const key = plotKey(handle, message.key ?? message.id, message.signals[index].name, dbc.revision);
+                const snap = viewPaused ? sidebarSnapshot : null;
+                return {
+                    value: (snap?.values ?? signalLastValues).get(key), raw: (snap?.raw ?? signalLastRaw).get(key),
+                    min: (snap?.min ?? signalMinValues).get(key), max: (snap?.max ?? signalMaxValues).get(key),
+                };
+            },
+        }, button, message.signals.find(s => s.name === name));
+    });
     tree.addEventListener("keydown", (e) => {
+        if ((e.target as HTMLElement).closest(".dbc-inspect")) return;
         const target = (e.target as HTMLElement).closest<HTMLElement>("summary, .signal-row");
         if (!target || e.altKey || e.ctrlKey || e.metaKey) return;
         if (target.matches(".signal-row") && ["Enter", " "].includes(e.key)) {
@@ -1855,7 +1896,9 @@ function setupDbcTree() {
             }
         }
     };
-    tree.addEventListener("dblclick", e => activate(e.target as HTMLElement));
+    tree.addEventListener("dblclick", e => {
+        if (!(e.target as HTMLElement).closest(".dbc-inspect")) activate(e.target as HTMLElement);
+    });
 }
 
 // A lone signal, a whole message, or a signal dragged off another pane's
@@ -3151,6 +3194,7 @@ function setupViewInteractions(doc: Document) {
     const textFields = "textarea, input:not([type]), input:is([type=text], [type=search], [type=number], [type=password], [type=email], [type=tel], [type=url])";
     const tabStops = `${textFields}, .sim-group, #j1939-footer-action, .range-filter-menu select,
         .filter-menu :is(input, button), .data-filter-menu input[type=checkbox], .trace-disclosure, .trace-chart,
+        .dbc-inspect, #dbc-inspector select, .tab-close, .di-legend button,
         #btn-trace-cols, #tab-statistics button, .columns-menu :is(input, button), .trace-filter-button,
         #btn-enable-trace-filters, #btn-disable-trace-filters, #btn-clear-filters, .trace-filter-chip > button, #trace-empty-action,
         #show-frames, #show-responses, #add-response, #disarm-responses, #response-list button, .response-link, #response-stop`;
@@ -5641,13 +5685,12 @@ async function finishStartingCapture(reportMissing: boolean) {
     signalMinValues.clear();
     signalMaxValues.clear();
 
-    // Rebuild DBC tree to clear sidebar values
-    renderDbcTree((document.getElementById("signal-search") as HTMLInputElement).value);
-
     // Reset global pause state
     viewPaused = false;
     sidebarSnapshot = null;
     updatePauseViewBtn();
+    renderDbcTree((document.getElementById("signal-search") as HTMLInputElement).value);
+    inspector.refresh();
 
     // Clear all plot pane data, reset zoom and X-axis bounds. Cursors are
     // dropped too: their positions belong to the previous capture's timeline.
@@ -7242,7 +7285,7 @@ function applyTraceSort() {
 function moveTraceRows(rows: Iterable<HTMLTableRowElement>) {
     const tbody = viewElement("trace-tbody") as HTMLTableSectionElement;
     const active = tbody.ownerDocument.activeElement as HTMLElement | null;
-    const focused = active?.matches(".trace-disclosure, .trace-chart") && tbody.contains(active) ? active : null;
+    const focused = active?.matches(".trace-disclosure, .trace-chart, .dbc-inspect") && tbody.contains(active) ? active : null;
     // Capture parent → expansion pairs before moving anything; the sibling
     // relationships change as rows are re-appended.
     const expansions = new Map<HTMLTableRowElement, HTMLTableRowElement>();
@@ -7724,6 +7767,7 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
     // Frozen while the view is paused — the maps keep tracking underneath and
     // resumeFromPause() brings the rows back up to date.
     if (!viewPaused) {
+        if (inspector.frame === false && dirtySignals.size) inspector.refresh();
         for (const sigKey of dirtySignals) {
             const valEl = signalValueEls.get(sigKey);
             if (valEl) {
@@ -8246,6 +8290,7 @@ async function refreshAppendTrace() {
 }
 
 function clearTrace(keepCounts = false) {
+    if (inspector.frame) inspector.close(false);
     if (!keepCounts) {
         traceCounts.clear();
         statistics.resetTiming();
@@ -9161,7 +9206,7 @@ function expandTraceRow(tr: HTMLTableRowElement, savedRanges?: TraceSignalRange[
         html += `<tr data-sig="${name}">
         <td class="te-name">${traceMode === "overwrite" ? `<button type="button" class="trace-chart" aria-pressed="false"
           title="Show or hide inline plot" aria-label="Plot ${name} inline">
-          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 2v12h12M4 10l3-4 3 2 4-6"/></svg></button>` : ""}${name}</td>
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 2v12h12M4 10l3-4 3 2 4-6"/></svg></button>` : ""}${name}${inspectButton(sig.name)}</td>
         <td class="te-val"${hasVal ? ` data-tip="Raw: ${vals[2 * i + 1]}"` : ""}>${hasVal ? formatSigValue(vals[2 * i]!, "") : "—"}</td>
         <td class="te-min"${rawTip(mn)}>${fmt(mn)}</td>
         <td class="te-max"${rawTip(mx)}>${fmt(mx)}</td>
@@ -9196,7 +9241,8 @@ function traceSignalForRow(sigRow: HTMLTableRowElement) {
     const msg = decoded?.dbcMessage;
     const sig = msg?.signals.find(s => s.name === sigRow.dataset.sig);
     if (!frame || !decoded || !msg || !sig) return null;
-    return { handle: Number(frame.dataset.channelHandle), messageId: msg.key ?? msg.id, sig, dbcRevision: decoded.dbcRevision };
+    return { handle: Number(frame.dataset.channelHandle), messageId: msg.key ?? msg.id, msg, values: decoded.signals,
+        traceIndex: Number(frame.dataset.traceIndex), sig, dbcRevision: decoded.dbcRevision };
 }
 
 function setupAppendTraceViewport() {
@@ -9451,6 +9497,16 @@ function setupTrace() {
         const sigRow = target.closest<HTMLTableRowElement>(".trace-expand-table tbody tr");
         if (sigRow) {
             const signal = traceSignalForRow(sigRow);
+            const button = target.closest<HTMLElement>(".dbc-inspect");
+            if (button && signal) {
+                const { handle, msg, values, sig, dbcRevision } = signal;
+                const ranges = traceAppendExpanded.get(traceAppendVisible[signal.traceIndex]) ?? traceSignalRanges(handle, msg, dbcRevision);
+                inspector.open({
+                    message: msg, source: inspectorSource(handle, msg), frame: true,
+                    read: i => ({ value: values[2 * i], raw: values[2 * i + 1], min: ranges[i][0], max: ranges[i][1] }),
+                }, button, sig);
+                return;
+            }
             if (traceMode === "overwrite" && signal) toggleTracePlot(sigRow, signal.handle, signal.messageId, signal.sig, signal.dbcRevision);
             return;
         }
@@ -9605,6 +9661,7 @@ function resumeFromPause() {
     // Sidebar values/min/max were frozen during the pause; snap them to current.
     const pausedDbcs = sidebarSnapshot?.dbcs;
     sidebarSnapshot = null;
+    inspector.refresh();
     if (pausedDbcs && selectedChannel !== null && pausedDbcs.get(selectedChannel) !== channels.get(selectedChannel)?.dbc) {
         renderDbcTree((document.getElementById("signal-search") as HTMLInputElement).value);
     } else {
@@ -10037,6 +10094,7 @@ window.addEventListener("DOMContentLoaded", async () => {
     }, onTabMoved, message => log("error", message), (button, x, y, action) => {
         showContextMenu(x, y, [{ label: "Detach tab", action }], document, button);
     });
+    inspector = setupInspector(tabs);
     void listen<string>("detached-tab-closed", event => tabs.restore(event.payload));
 
     // DBC tree interactions (delegated drag / double-click)
