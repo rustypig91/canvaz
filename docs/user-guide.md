@@ -85,6 +85,9 @@ Use the selector at the top to switch between the message and its signals.
 **Observed range** shows the recorded minimum and maximum. **Declared range**
 comes from the DBC. The raw value table highlights the matching label.
 
+Under **DBC details**, use **Expand all** or **Collapse all** to open or close
+every section in the current database, message or signal view, including
+nested definitions.
 Expand **Attributes** to compare assigned values with defaults. Select an
 attribute to see its type, scope, range or enum choices, and source statements.
 **DBC source** shows the loaded file in the overview and relevant excerpts

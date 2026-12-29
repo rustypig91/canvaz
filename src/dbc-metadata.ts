@@ -50,12 +50,29 @@ function entries(parent: HTMLElement) {
     return list;
 }
 
+const pending = new WeakMap<HTMLDetailsElement, () => void>();
+
 function onExpand(section: HTMLDetailsElement, render: () => void) {
-    section.ontoggle = () => {
+    const populate = () => {
         if (!section.open) return;
+        pending.delete(section);
         section.ontoggle = null;
         render();
     };
+    pending.set(section, populate);
+    section.ontoggle = populate;
+}
+
+export function setAllExpanded(root: HTMLElement, open: boolean) {
+    // Populate lazy nodes before visiting the attribute sections they create.
+    for (const item of root.querySelectorAll<HTMLDetailsElement>(":scope > details")) {
+        if (open) {
+            item.open = true;
+            pending.get(item)?.();
+        }
+        setAllExpanded(item, open);
+        if (!open) item.open = false;
+    }
 }
 
 function lookup<T>(record: Record<string, T>, key: string): T | undefined {

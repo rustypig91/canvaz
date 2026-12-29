@@ -42,6 +42,7 @@ try {
             dbc.metadata = {
                 version: "2.0", comments: ["Bench <network>"], node_comments: { ECU: "Drive controller" },
                 definitions: [
+                    { scope: "BU_", name: "NodeRole", kind: "STRING", choices: [] },
                     { scope: "BO_", name: "MessageClass", kind: "ENUM", choices: ["Command", "Status"] },
                     { scope: "SG_", name: "Precision", kind: "INT", choices: [], range: ["0", "6"] },
                 ],
@@ -285,6 +286,24 @@ try {
     assert.match(await overview.innerText(), /bench\.dbc/);
     assert.match(await overview.innerText(), /Bench <network>/);
     assert.equal(await overview.getByText("Environment variables").count(), 0);
+    const expandAll = inspector.getByRole("button", { name: "Expand all", exact: true });
+    const collapseAll = inspector.getByRole("button", { name: "Collapse all", exact: true });
+    await overview.locator("dl + .di-section-bar + details").waitFor();
+    const definitions = overview.locator("details").filter({ has: page.getByText("Attribute definitions") }).first();
+    const definitionsHeader = definitions.locator(":scope > summary");
+    await definitionsHeader.click();
+    const initialHeight = await definitions.evaluate(el => el.offsetHeight);
+    await expandAll.press("Enter");
+    await collapseAll.waitFor();
+    assert.equal(await overview.locator("details:not([open])").count(), 0);
+    const node = overview.locator("details details").filter({ hasText: "Drive controller" });
+    await node.getByText("NodeRole").waitFor();
+    await overview.getByText("Idle").waitFor();
+    await collapseAll.click();
+    assert.equal(await overview.locator("details[open]").count(), 0);
+    await definitionsHeader.click();
+    assert.equal(await definitions.evaluate(el => el.offsetHeight), initialHeight);
+    await databaseButton.click();
     await overview.locator("summary").filter({ hasText: "Network nodes" }).click();
     await overview.locator("summary").filter({ hasText: "ECU" }).click();
     await overview.getByText("Drive controller").waitFor();
@@ -314,6 +333,7 @@ try {
     assert.equal(await inspectorTab.getAttribute("aria-selected"), "true");
     assert.match(await inspector.innerText(), /CAN FD/);
     const extra = inspector.locator(".di-extra");
+    await extra.locator(".di-section-bar + details").waitFor();
     await extra.locator("summary").filter({ hasText: "Attributes" }).click();
     await extra.locator("summary").filter({ hasText: "MessageClass" }).click();
     assert.match(await extra.innerText(), /Command/);
@@ -326,6 +346,11 @@ try {
         'BA_ "MessageClass" BO_ 288 1;',
     ]);
     assert.match(await inspector.innerText(), /Dash/);
+    await expandAll.click();
+    await collapseAll.waitFor();
+    assert.equal(await extra.locator("details:not([open])").count(), 0);
+    await extra.locator(":scope > .di-code > summary").click();
+    await expandAll.waitFor();
     assert.equal(await statusGroup.evaluate(el => el.open), false);
     await inspector.locator(".di-grid button").getByText("35", { exact: true }).click();
     const selectedBits = () => inspector.locator('.di-grid [aria-pressed=true]').allTextContents();

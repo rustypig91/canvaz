@@ -1,5 +1,5 @@
 import type { DbcMessage, DbcSignal, ParsedDbc } from "./main";
-import { databaseOverview, field, objectMetadata, type DbcMetadata } from "./dbc-metadata";
+import { databaseOverview, field, objectMetadata, setAllExpanded, type DbcMetadata } from "./dbc-metadata";
 import type { setupTabs } from "./tabs";
 import "./dbc-inspector.css";
 
@@ -46,6 +46,26 @@ export function setupInspector(tabs: ReturnType<typeof setupTabs>) {
     const database = find(".di-overview");
     const extra = find(".di-extra");
     const body = find(".di-body");
+    const sectionBar = find(".di-section-bar");
+    const toggleAll = find<HTMLButtonElement>(".di-toggle-all");
+    const sectionChanges = new MutationObserver(updateToggle);
+
+    function updateToggle() {
+        const root = database.hidden ? extra : database;
+        const label = root.querySelector("details:not([open])") ? "Expand all" : "Collapse all";
+        if (toggleAll.textContent !== label) toggleAll.textContent = label;
+    }
+
+    function bindToggle(root: HTMLElement) {
+        sectionChanges.disconnect();
+        const first = root.querySelector("details");
+        if (!first) return;
+        first.before(sectionBar);
+        toggleAll.onclick = () => setAllExpanded(root, !!root.querySelector("details:not([open])"));
+        sectionChanges.observe(root, { subtree: true, childList: true, attributeFilter: ["open"] });
+        updateToggle();
+    }
+
     let overviewChannel: { handle: number; revision: number } | null = null;
     let opener: HTMLElement | null = null;
     let current: Inspection | null = null;
@@ -54,6 +74,7 @@ export function setupInspector(tabs: ReturnType<typeof setupTabs>) {
     let highlighted: HTMLElement | undefined;
 
     const { open: showTab, close } = tabs.registerClosable("dbc-inspector", "DBC Inspector", panel, restore => {
+        sectionChanges.disconnect();
         current = null;
         overviewChannel = null;
         database.replaceChildren();
@@ -203,6 +224,7 @@ export function setupInspector(tabs: ReturnType<typeof setupTabs>) {
         if (receivers?.length) field(list, "Receivers", receivers.join(", "));
         find(".di-enums").hidden = !enumRows.size;
         objectMetadata(extra, current.metadata, msg, s?.name);
+        bindToggle(extra);
         refresh();
         layout();
     }
@@ -223,6 +245,7 @@ export function setupInspector(tabs: ReturnType<typeof setupTabs>) {
         body.hidden = true;
         database.hidden = false;
         databaseOverview(database, dbc, channel);
+        bindToggle(database);
         showTab();
         database.scrollTop = 0;
         database.focus();

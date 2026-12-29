@@ -22,7 +22,7 @@
 .di-source, .di-comment { color: var(--text-muted); line-height: 1.5; margin: 0 0 8px; }
 .di-comment { margin-top: 8px; white-space: pre-wrap; }
 .di-selection { width: 100%; font-weight: 600; }
-.di-body h3 {
+.di-body h3, .di-section-bar h3 {
   color: var(--text-muted);
   font-size: 10px;
   text-transform: uppercase;
@@ -113,8 +113,25 @@
   user-select: text;
 }
 .di-overview h2 { font-size: 16px; margin-bottom: 10px; }
+.di-body, .di-overview { scroll-padding-top: 36px; }
+.di-section-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--bg2);
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border);
+}
+.di-meta .di-section-bar h3 { margin: 0; }
+.di-toggle-all { min-width: 86px; white-space: nowrap; }
 #dbc-inspector .di-overview > dl { margin-bottom: 16px; }
 .di-meta details { border-bottom: 1px solid var(--border); }
+/* Keep nested content out of layout when a collapsed parent is reopened. */
+#dbc-inspector details:not([open]) > :not(summary) { display: none; }
 .di-meta details details { margin-left: 14px; }
 .di-meta details details:last-child { border-bottom: 0; }
 .di-meta details dl { padding: 0 8px 10px 16px; }
