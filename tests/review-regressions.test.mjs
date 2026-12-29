@@ -206,6 +206,29 @@ test("Open Recent keeps a project when its filesystem cannot be accessed", async
     assert.deepEqual(errors, [["error", "Load error: Error: Permission denied"]]);
 });
 
+test("Open Recent reports an apply failure after successfully reading the project", async () => {
+    const path = "/removable/project.canvaz";
+    const errors = [];
+    const commands = [];
+    let prompted = false;
+    const ctx = harness(["openProject"], {
+        preferences: { recentProjects: [path] }, projectDirty: false, projectRevision: 0,
+        restoringProject: false, autoSaveTimer: null, structuredClone, responses: { updateActivity() {} },
+        invoke: async command => {
+            commands.push(command);
+            return command === "file_exists" ? false : {};
+        },
+        applyProject: async () => { throw new Error("Backend reset failed"); },
+        showConfirm: async () => { prompted = true; return true; },
+        log: (level, message) => errors.push([level, message]),
+    });
+    await ctx.openProject(path);
+    assert.deepEqual(errors, [["error", "Load error: Error: Backend reset failed"]]);
+    assert.deepEqual(commands, ["load_project"]);
+    assert.equal(prompted, false);
+    assert.deepEqual(ctx.preferences.recentProjects, [path]);
+});
+
 test("a delayed bus sample cannot restore readings from a disabled or reopened channel", async () => {
     let poll;
     const pending = deferred();

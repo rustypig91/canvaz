@@ -2296,6 +2296,9 @@ async function checkRecentProjects(page) {
         const bounds = menu.getBoundingClientRect();
         return bounds.right <= innerWidth && bounds.bottom <= innerHeight && menu.scrollWidth === menu.clientWidth;
     }), true);
+    // Clicking the scrollable panel outside a button must keep the flyout open.
+    await page.locator("#recent-projects").click({ position: { x: 2, y: 2 } });
+    assert.equal(await opener.getAttribute("aria-expanded"), "true");
     await opener.press("ArrowRight");
     await page.keyboard.press("End");
     assert.equal(await page.locator('[data-action="clear-recent"]').evaluate(button => button.matches(":focus")), true);

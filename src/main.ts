@@ -5063,7 +5063,20 @@ async function openProject(recentPath?: string) {
         const confirmedRevision = projectRevision;
         const path = recentPath ?? await dialogOpen({ filters: [{ name: "Rusty's Canvaz Project", extensions: ["canvaz"] }], multiple: false });
         if (!path || Array.isArray(path)) return;
-        const project = await invoke<Project>("load_project", { path });
+        let project: Project;
+        try {
+            project = await invoke<Project>("load_project", { path });
+        } catch (e) {
+            if (!recentPath || await invoke<boolean>("file_exists", { path }).catch(() => true) !== false) throw e;
+            if (await showConfirm(
+                `Remove “${path}” from Open Recent?`,
+                "Remove from Open Recent",
+                { title: "Project file not found", cancelLabel: "Keep in list" },
+            )) {
+                setRecentProjects((preferences.recentProjects ?? []).filter(entry => entry !== path));
+            }
+            return;
+        }
         // Picking and loading a file can outlive edits to the current project.
         if (projectRevision !== confirmedRevision && projectDirty
             && !await showConfirm("Discard unsaved changes and open another project?", "Discard changes")) return;
@@ -5087,19 +5100,7 @@ async function openProject(recentPath?: string) {
         updateWindowTitle();
         rememberProject(path);
         log("info", `Loaded: ${path}`);
-    } catch (e) {
-        if (recentPath && await invoke<boolean>("file_exists", { path: recentPath }).catch(() => true) === false) {
-            if (await showConfirm(
-                `Remove “${recentPath}” from Open Recent?`,
-                "Remove from Open Recent",
-                { title: "Project file not found", cancelLabel: "Keep in list" },
-            )) {
-                setRecentProjects((preferences.recentProjects ?? []).filter(path => path !== recentPath));
-            }
-        } else {
-            log("error", `Load error: ${e}`);
-        }
-    }
+    } catch (e) { log("error", `Load error: ${e}`); }
 }
 
 async function applyProject(project: Project) {
