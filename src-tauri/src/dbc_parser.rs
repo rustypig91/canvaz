@@ -10,6 +10,8 @@ use sha2::{Digest, Sha256};
 
 use crate::can_communication::{CanFrame, FrameFormat, FD_LENGTHS};
 
+mod metadata;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParsedDbc {
     pub path: String,
@@ -31,6 +33,8 @@ pub struct ParsedDbc {
     /// field existed still deserialize.
     #[serde(default)]
     pub nodes: Vec<String>,
+    #[serde(default)]
+    pub metadata: metadata::Metadata,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -318,6 +322,7 @@ impl ParsedDbc {
             messages: HashMap::new(),
             pgn_index: HashMap::new(),
             nodes: Vec::new(),
+            metadata: metadata::Metadata::default(),
         };
         dbc.reload()?;
 
@@ -511,6 +516,7 @@ impl ParsedDbc {
         self.messages = messages;
         self.nodes = dbc.nodes.iter().map(|n| n.0.clone()).collect();
         self.source_digest = Sha256::digest(text.as_bytes()).into();
+        self.metadata = metadata::Metadata::new(dbc, text);
         self.revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
 
         Ok(())

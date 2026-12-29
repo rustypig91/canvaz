@@ -6,6 +6,8 @@ BS_:
 
 BU_: Controller Drive
 
+VAL_TABLE_ DriveEnable 0 "Disabled" 1 "Enabled";
+
 BO_ 256 DriveCommand: 8 Controller
  SG_ TargetRPM : 0|16@1+ (1,0) [0|6000] "rpm" Drive
  SG_ Enable : 16|1@1+ (1,0) [0|1] "" Drive
@@ -19,14 +21,28 @@ BO_ 512 DriveStatus: 16 Drive
  SG_ StatusCounter : 112|8@1+ (1,0) [0|255] "" Controller
  SG_ StatusChecksum : 120|8@1+ (1,0) [0|255] "" Controller
 
+CM_ "Virtual motor drive with Classical CAN commands and CAN FD feedback.";
+CM_ BU_ Drive "Motor controller and status transmitter.";
+CM_ SG_ 512 Temperature "Measured motor temperature.";
 CM_ BO_ 256 "Classical CAN command sent by the virtual controller.";
 CM_ BO_ 512 "Independent CAN FD waveform for testing reception beyond byte eight.";
+BA_DEF_ "BusName" STRING ;
+BA_DEF_ BU_ "NodeRole" STRING ;
+BA_DEF_ BO_ "MessageClass" ENUM "Command","Status";
+BA_DEF_ SG_ "DisplayPrecision" INT 0 6;
 BA_DEF_ BO_ "GenMsgCycleTime" INT 0 65535;
 BA_DEF_ BO_ "VFrameFormat" ENUM "StandardCAN","StandardCAN_FD";
+BA_DEF_DEF_ "DisplayPrecision" 1;
+BA_DEF_DEF_ "MessageClass" "Command";
 BA_DEF_DEF_ "GenMsgCycleTime" 0;
 BA_DEF_DEF_ "VFrameFormat" "StandardCAN";
+BA_ "BusName" "Virtual Drive";
+BA_ "NodeRole" BU_ Drive "Actuator";
+BA_ "MessageClass" BO_ 512 1;
+BA_ "DisplayPrecision" SG_ 512 Temperature 0;
 BA_ "GenMsgCycleTime" BO_ 256 100;
 BA_ "GenMsgCycleTime" BO_ 512 20;
 BA_ "VFrameFormat" BO_ 256 0;
 BA_ "VFrameFormat" BO_ 512 1;
 VAL_ 256 Enable 0 "Disabled" 1 "Enabled" ;
+SIG_GROUP_ 512 MotorReadings 1 : MotorRPM Torque Temperature ;

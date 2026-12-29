@@ -38,6 +38,26 @@ try {
         } };
         const inspect = location.search === "?inspect";
         if (inspect) {
+            dbc.path = "/mock/bench.dbc";
+            dbc.metadata = {
+                version: "2.0", comments: ["Bench <network>"], node_comments: { ECU: "Drive controller" },
+                definitions: [
+                    { scope: "BO_", name: "MessageClass", kind: "ENUM", choices: ["Command", "Status"] },
+                    { scope: "SG_", name: "Precision", kind: "INT", choices: [], range: ["0", "6"] },
+                ],
+                defaults: { MessageClass: "Command", Precision: "1" },
+                assignments: { "BO_ 288": { MessageClass: "1" }, "SG_ 288 Speed": { Precision: "0" } },
+                tables: [["States", [["2", "Idle"], ["5", "Fast"]]]],
+                groups: [[288, "Motion", ["Speed", "Mode"]]], variables: [],
+                source: 'VERSION "2.0"\r\nBO_ 288 Status: 64 ECU\r\n SG_ Speed : 0|16@1+ (1,0) [0|65535] "km/h" Dash\r\n'
+                    + 'CM_ SG_ 288 Speed "Speed < limit;\nBO_ 289 fake: 1 ECU";\n'
+                    + 'BA_DEF_ BO_ "MessageClass" ENUM "Command","Status";\nBA_DEF_DEF_ "MessageClass" "Command";\n'
+                    + 'BA_ "MessageClass" BO_ 288 1;\nBA_ "Precision" SG_ 288 Speed 0;\n'
+                    + 'BO_ 289 LongPayload: 67 ECU\n SG_ Speed : 0|8@1+ (1,0) [0|255] "" ECU\n'
+                    + '// metadata test padding\n'.repeat(3000) + 'CM_ "End of database";\n',
+            };
+            window.originalSource = dbc.metadata.source;
+            Object.defineProperty(navigator, "clipboard", { value: { writeText: async text => { window.copied = text; } } });
             Object.assign(signal, { message_id: 288, message_name: "Status", receivers: ["Dash"], comment: "Speed < limit",
                 enum_values: [{ value: 2, description: "Idle" }, { value: 5, description: "Fast" }] });
             Object.assign(dbc.messages[288], { dlc: 64, frame_format: "fd" });
@@ -259,6 +279,25 @@ try {
     const inspectorTab = page.getByRole("tab", { name: "DBC Inspector" });
     const closeInspector = page.getByRole("button", { name: "Close DBC Inspector" });
     assert.equal(await inspectorTab.count(), 0);
+    const databaseButton = page.getByRole("button", { name: "Inspect database" });
+    await databaseButton.click();
+    const overview = inspector.locator(".di-overview");
+    assert.match(await overview.innerText(), /bench\.dbc/);
+    assert.match(await overview.innerText(), /Bench <network>/);
+    assert.equal(await overview.getByText("Environment variables").count(), 0);
+    await overview.locator("summary").filter({ hasText: "Network nodes" }).click();
+    await overview.locator("summary").filter({ hasText: "ECU" }).click();
+    await overview.getByText("Drive controller").waitFor();
+    await overview.locator("summary").filter({ hasText: "Value tables" }).click();
+    await overview.locator("summary").filter({ hasText: "States" }).click();
+    await overview.getByText("Idle").waitFor();
+    await overview.locator(":scope > .di-code > summary").click();
+    await overview.getByRole("button", { name: "Copy source" }).click();
+    assert.ok(await page.evaluate(() => window.copied === window.originalSource));
+    await overview.locator("pre .di-keyword").first().waitFor();
+    await overview.locator("pre").evaluate(el => { el.scrollTop = el.scrollHeight; });
+    await overview.locator("pre .di-string").filter({ hasText: "End of database" }).waitFor();
+    assert.ok(await overview.locator("pre").evaluate(el => el.textContent === window.originalSource));
     const statusGroup = page.locator('.msg-group[data-message-id="288"]');
     await page.getByRole("button", { name: "Inspect LongPayload" }).click();
     assert.equal(await inspectorTab.getAttribute("aria-selected"), "true");
@@ -274,11 +313,25 @@ try {
     assert.equal(await inspectorTab.count(), 1);
     assert.equal(await inspectorTab.getAttribute("aria-selected"), "true");
     assert.match(await inspector.innerText(), /CAN FD/);
+    const extra = inspector.locator(".di-extra");
+    await extra.locator("summary").filter({ hasText: "Attributes" }).click();
+    await extra.locator("summary").filter({ hasText: "MessageClass" }).click();
+    assert.match(await extra.innerText(), /Command/);
+    assert.match(await extra.innerText(), /Status/);
+    await extra.locator("details details .di-code > summary").click();
+    await extra.locator("pre").waitFor();
+    assert.deepEqual((await extra.locator("pre").textContent()).split("\n"), [
+        'BA_DEF_ BO_ "MessageClass" ENUM "Command","Status";',
+        'BA_DEF_DEF_ "MessageClass" "Command";',
+        'BA_ "MessageClass" BO_ 288 1;',
+    ]);
     assert.match(await inspector.innerText(), /Dash/);
     assert.equal(await statusGroup.evaluate(el => el.open), false);
     await inspector.locator(".di-grid button").getByText("35", { exact: true }).click();
     const selectedBits = () => inspector.locator('.di-grid [aria-pressed=true]').allTextContents();
     assert.deepEqual(await selectedBits(), ["35", "34", "33", "32", "47", "46", "45", "44"]);
+    await extra.locator("summary").filter({ hasText: "Attributes" }).click();
+    assert.match(await extra.innerText(), /1 \(default\)/);
     await inspector.locator(".di-mux").selectOption("1");
     assert.equal(await inspector.locator(".di-legend").getByText("Temp").count(), 0);
     await inspector.locator(".di-legend").getByText("Load").click();
@@ -333,6 +386,14 @@ try {
     const inspectSpeed = page.locator("#dbc-tree").getByRole("button", { name: "Inspect Speed" });
     await inspectSpeed.press("Enter");
     assert.equal(await inspector.locator(".di-comment").textContent(), "Speed < limit");
+    await extra.locator("summary").filter({ hasText: "Attributes" }).click();
+    assert.equal(await extra.locator("summary span").last().textContent(), "0");
+    await extra.locator(":scope > .di-code > summary").click();
+    await extra.locator("pre").waitFor();
+    const speedSource = await extra.locator("pre").textContent();
+    assert.match(speedSource, /Speed < limit;\nBO_ 289 fake/);
+    assert.match(speedSource, /BA_ "Precision" SG_ 288 Speed 0;/);
+    assert.doesNotMatch(speedSource, /LongPayload|0\|8@/);
     assert.equal((await selectedBits()).length, 16);
     await page.evaluate(() => window.addFrames(2));
     const enumLabel = inspector.locator(".di-enums .current");
@@ -351,6 +412,9 @@ try {
     await page.locator("#trace-tbody").getByRole("button", { name: "Inspect Speed" }).click();
     await page.evaluate(() => window.addFrames(2, { value: 2 }));
     assert.equal(await enumLabel.textContent(), "Fast", "Trace keeps the selected frame");
+    await extra.locator(":scope > .di-code > summary").click();
+    await extra.locator("pre").waitFor();
+    assert.equal(await extra.locator("pre").textContent(), speedSource);
     await inspectSpeed.click();
     assert.equal(await inspectorTab.count(), 1);
     assert.equal(await enumLabel.textContent(), "Idle");

@@ -1,4 +1,5 @@
-import type { DbcMessage, DbcSignal } from "./main";
+import type { DbcMessage, DbcSignal, ParsedDbc } from "./main";
+import { databaseOverview, field, objectMetadata, type DbcMetadata } from "./dbc-metadata";
 import type { setupTabs } from "./tabs";
 import "./dbc-inspector.css";
 
@@ -6,6 +7,7 @@ const BYTES_PER_PAGE = 64;
 
 interface Inspection {
     message: DbcMessage;
+    metadata?: DbcMetadata;
     source: string;
     frame: boolean;
     handle?: number;
@@ -16,15 +18,6 @@ interface Inspection {
         min?: number;
         max?: number;
     };
-}
-
-function field(list: HTMLElement, label: string, value: string) {
-    const term = document.createElement("dt");
-    const detail = document.createElement("dd");
-    term.textContent = label;
-    detail.textContent = value;
-    list.append(term, detail);
-    return detail;
 }
 
 // Match the decoder's DBC bit numbering. Motorola starts at the MSB and
@@ -50,6 +43,10 @@ export function setupInspector(tabs: ReturnType<typeof setupTabs>) {
     const selection = find<HTMLSelectElement>(".di-selection");
     const mux = find<HTMLSelectElement>(".di-mux");
     const page = find<HTMLSelectElement>(".di-page");
+    const database = find(".di-overview");
+    const extra = find(".di-extra");
+    const body = find(".di-body");
+    let overviewChannel: { handle: number; revision: number } | null = null;
     let opener: HTMLElement | null = null;
     let current: Inspection | null = null;
     let switchName = "";
@@ -58,6 +55,9 @@ export function setupInspector(tabs: ReturnType<typeof setupTabs>) {
 
     const { open: showTab, close } = tabs.registerClosable("dbc-inspector", "DBC Inspector", panel, restore => {
         current = null;
+        overviewChannel = null;
+        database.replaceChildren();
+        extra.replaceChildren();
         if (restore) opener?.focus({ preventScroll: true });
         opener = null;
     });
@@ -202,6 +202,7 @@ export function setupInspector(tabs: ReturnType<typeof setupTabs>) {
         const receivers = s ? s.receivers : [...new Set(msg.signals.flatMap(sig => sig.receivers ?? []))];
         if (receivers?.length) field(list, "Receivers", receivers.join(", "));
         find(".di-enums").hidden = !enumRows.size;
+        objectMetadata(extra, current.metadata, msg, s?.name);
         refresh();
         layout();
     }
@@ -214,7 +215,24 @@ export function setupInspector(tabs: ReturnType<typeof setupTabs>) {
         else layout();
     };
 
+    function overview(dbc: ParsedDbc, handle: number, channel: string, trigger: HTMLElement) {
+        current = null;
+        overviewChannel = { handle, revision: dbc.revision };
+        opener = trigger;
+        extra.replaceChildren();
+        body.hidden = true;
+        database.hidden = false;
+        databaseOverview(database, dbc, channel);
+        showTab();
+        database.scrollTop = 0;
+        database.focus();
+    }
+
     function open(info: Inspection, trigger: HTMLElement, signal?: DbcSignal) {
+        overviewChannel = null;
+        database.replaceChildren();
+        database.hidden = true;
+        body.hidden = false;
         current = info;
         opener = trigger;
         const msg = info.message;
@@ -242,11 +260,12 @@ export function setupInspector(tabs: ReturnType<typeof setupTabs>) {
         page.hidden = msg.dlc <= BYTES_PER_PAGE;
         showTab();
         select(signal ? signals.indexOf(signal) : -1);
-        find(".di-body").scrollTop = 0;
+        body.scrollTop = 0;
         selection.focus();
     }
     function checkSidebar(handle: number | null, revision?: number) {
-        if (current && !current.frame && (current.handle !== handle || current.revision !== revision)) close(false);
+        const sidebar = overviewChannel ?? (current?.frame ? null : current);
+        if (sidebar && (sidebar.handle !== handle || sidebar.revision !== revision)) close(false);
     }
-    return { open, close, refresh, checkSidebar, get frame() { return current?.frame; } };
+    return { open, overview, close, refresh, checkSidebar, get frame() { return current?.frame; } };
 }

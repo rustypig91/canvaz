@@ -29,10 +29,10 @@
   letter-spacing: .08em;
   margin: 16px 0 6px;
 }
-.di-body dl { display: grid; grid-template-columns: minmax(0, 38%) 1fr; margin: 0; }
-.di-body dt, .di-body dd { padding: 4px 0; border-bottom: 1px solid var(--border); }
-.di-body dt { color: var(--text-muted); }
-.di-body dd { text-align: right; margin: 0; font-variant-numeric: tabular-nums; }
+#dbc-inspector dl { display: grid; grid-template-columns: minmax(0, 38%) 1fr; margin: 0; }
+#dbc-inspector dt, #dbc-inspector dd { padding: 4px 0; border-bottom: 1px solid var(--border); }
+#dbc-inspector dt { color: var(--text-muted); }
+#dbc-inspector dd { text-align: right; margin: 0; font-variant-numeric: tabular-nums; }
 .di-capture dd:first-of-type, .di-enums .current { color: var(--accent-text); font-weight: 600; }
 .di-controls, .di-legend { display: flex; flex-wrap: wrap; gap: 5px; }
 .di-controls select { max-width: 100%; }
@@ -102,3 +102,44 @@
 /* Keep the virtual Trace row's 14px line box unchanged at fractional zoom. */
 .trace-windowed .dbc-inspect { height: 14px; padding-block: 0; vertical-align: top; }
 .dbc-inspect:hover, .dbc-inspect:focus-visible { color: var(--accent-text); background: var(--focus-bg); }
+#btn-inspect-database[hidden] { display: none; }
+.sidebar-dbc .search-input { flex: 1 1 68px; min-width: 48px; }
+.di-extra { grid-column: 1 / -1; margin-top: 16px; }
+.di-overview {
+  padding: 16px clamp(12px, 3%, 32px);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  max-width: 980px;
+  user-select: text;
+}
+.di-overview h2 { font-size: 16px; margin-bottom: 10px; }
+#dbc-inspector .di-overview > dl { margin-bottom: 16px; }
+.di-meta details { border-bottom: 1px solid var(--border); }
+.di-meta details details { margin-left: 14px; }
+.di-meta details details:last-child { border-bottom: 0; }
+.di-meta details dl { padding: 0 8px 10px 16px; }
+.di-meta summary {
+  cursor: pointer;
+  padding: 8px 6px;
+  font-weight: 600;
+  user-select: none;
+}
+.di-meta summary::marker { color: var(--text-muted); }
+.di-meta summary:hover { background: var(--bg3); }
+.di-meta summary span { float: right; margin-left: 8px; max-width: 60%; text-align: right; color: var(--accent-text); }
+.di-meta summary::after { content: ""; display: block; clear: both; }
+.di-meta .di-muted { color: var(--text-muted); font-weight: 400; }
+.di-code button { margin: 0 0 6px 6px; }
+.di-code pre {
+  padding: 12px;
+  margin-bottom: 10px;
+  font: 12px/1.6 monospace;
+  max-height: 50vh;
+  overflow: auto;
+  background: var(--bg);
+  user-select: text;
+  white-space: pre;
+  tab-size: 4;
+}
+.di-keyword { color: var(--accent-text); }
+.di-string { color: var(--plot-series-2); }

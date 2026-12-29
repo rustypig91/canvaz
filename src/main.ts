@@ -93,7 +93,8 @@ export interface DbcMessage {
     comment?: string | null;
 }
 
-interface ParsedDbc {
+export interface ParsedDbc {
+    metadata?: import("./dbc-metadata").DbcMetadata;
     path: string;
     revision: number;
     // Keyed by CAN id (matches the Rust HashMap serialization).
@@ -1569,6 +1570,7 @@ function renderDbcTree(filter = "") {
         ? snapshot.dbcs.get(selectedChannel) ?? null
         : channels.get(selectedChannel)?.dbc ?? null;
     inspector.checkSidebar(selectedChannel, dbc?.revision);
+    document.getElementById("btn-inspect-database")!.hidden = !dbc;
     if (!dbc) {
         tree.innerHTML = `<div style="padding:8px 12px;color:var(--text-muted);font-size:11px">${selectedChannel !== null ? "No DBC loaded for this channel" : "Select a channel"
             }</div>`;
@@ -1791,6 +1793,13 @@ function msgFromSummary(summary: HTMLElement): { handle: number; msg: DbcMessage
 // listeners per signal row.
 function setupDbcTree() {
     const tree = document.getElementById("dbc-tree")!;
+    const database = document.getElementById("btn-inspect-database")!;
+    database.onclick = () => {
+        const handle = selectedChannel;
+        if (handle == null) return;
+        const dbc = viewPaused && sidebarSnapshot ? sidebarSnapshot.dbcs.get(handle) : channels.get(handle)?.dbc;
+        if (dbc) inspector.overview(dbc, handle, channelName(handle), database);
+    };
     tree.addEventListener("click", e => {
         const button = (e.target as HTMLElement).closest<HTMLElement>(".dbc-inspect");
         const group = button?.closest<HTMLElement>(".msg-group");
@@ -1802,7 +1811,7 @@ function setupDbcTree() {
         if (!dbc || !message) return;
         const name = button.closest(".dbc-signal")?.querySelector<HTMLElement>(".signal-row")?.dataset.signal;
         inspector.open({
-            message, source: inspectorSource(handle, message), frame: false, handle, revision: dbc.revision,
+            message, metadata: dbc.metadata, source: inspectorSource(handle, message), frame: false, handle, revision: dbc.revision,
             read(index) {
                 const key = plotKey(handle, message.key ?? message.id, message.signals[index].name, dbc.revision);
                 const snap = viewPaused ? sidebarSnapshot : null;
@@ -3194,7 +3203,7 @@ function setupViewInteractions(doc: Document) {
     const textFields = "textarea, input:not([type]), input:is([type=text], [type=search], [type=number], [type=password], [type=email], [type=tel], [type=url])";
     const tabStops = `${textFields}, .sim-group, #j1939-footer-action, .range-filter-menu select,
         .filter-menu :is(input, button), .data-filter-menu input[type=checkbox], .trace-disclosure, .trace-chart,
-        .dbc-inspect, #dbc-inspector select, .tab-close, .di-legend button,
+        .dbc-inspect, #dbc-inspector select, .tab-close, .di-legend button, .di-meta summary, .di-meta button,
         #btn-trace-cols, #tab-statistics button, .columns-menu :is(input, button), .trace-filter-button,
         #btn-enable-trace-filters, #btn-disable-trace-filters, #btn-clear-filters, .trace-filter-chip > button, #trace-empty-action,
         #show-frames, #show-responses, #add-response, #disarm-responses, #response-list button, .response-link, #response-stop`;
@@ -9501,8 +9510,12 @@ function setupTrace() {
             if (button && signal) {
                 const { handle, msg, values, sig, dbcRevision } = signal;
                 const ranges = traceAppendExpanded.get(traceAppendVisible[signal.traceIndex]) ?? traceSignalRanges(handle, msg, dbcRevision);
+                const channel = channels.get(handle);
+                const dbc = dbcRevision == null || channel?.dbc?.revision === dbcRevision
+                    ? channel?.dbc : channel?.captureDbcs?.get(dbcRevision);
                 inspector.open({
                     message: msg, source: inspectorSource(handle, msg), frame: true,
+                    metadata: dbc?.messages[msg.key ?? msg.id] === msg ? dbc.metadata : undefined,
                     read: i => ({ value: values[2 * i], raw: values[2 * i + 1], min: ranges[i][0], max: ranges[i][1] }),
                 }, button, sig);
                 return;
