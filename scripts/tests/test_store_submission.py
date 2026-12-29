@@ -65,6 +65,9 @@ class SubmissionArchiveTests(unittest.TestCase):
                 self.assertIn(name, names)
             self.assertIn(b'unsigned', archive.read('README.md'))
             self.assertIn(b'../APPLICATION.md#build-and-run', archive.read('docs/building.md'))
+            for guide in ('docs/building.md', 'docs/store-packaging.md'):
+                self.assertIn(b'(https://github.com/rustypig91/canvaz/blob/main/docs/windows-signing.md)',
+                              archive.read(guide), guide)
             self.assertNotIn('package/unrelated.exe', names)
             self.assertEqual(len(names), len(archive.namelist()))
 

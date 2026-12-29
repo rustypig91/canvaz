@@ -66,7 +66,7 @@ def create_archive(package_directory, screenshot, output, root=ROOT):
     try:
         with zipfile.ZipFile(temporary, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
             for name, file in sorted(files.items()):
-                if name == 'docs/building.md':
+                if name in ('docs/building.md', 'docs/store-packaging.md'):
                     # The submission README replaces the repository README. Keep
                     # release engineering references outside the submission ZIP.
                     repo = 'https://github.com/rustypig91/canvaz/blob/main'
