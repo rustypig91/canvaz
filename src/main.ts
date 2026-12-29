@@ -2094,15 +2094,19 @@ function recentProjectPaths(paths: unknown): string[] {
     return [...new Set(valid)].slice(0, 10);
 }
 
-function setRecentProjects(paths: string[]) {
-    preferences.recentProjects = recentProjectPaths(paths);
-    void savePreferences();
+async function setRecentProjects(paths: string[]) {
+    const recent = recentProjectPaths(paths);
+    preferences.recentProjects = recent;
     renderRecentProjects();
+    // A newer history change queues its own write and supersedes this one.
+    if (!await savePreferences() && preferences.recentProjects === recent) {
+        log("warn", "Could not save recent projects. The previous list may return after restart.");
+    }
 }
 
 function rememberProject(path: string) {
     const recent = preferences.recentProjects ?? [];
-    if (recent[0] !== path) setRecentProjects([path, ...recent]);
+    if (recent[0] !== path) void setRecentProjects([path, ...recent]);
 }
 
 function renderRecentProjects() {
@@ -5073,7 +5077,7 @@ async function openProject(recentPath?: string) {
                 "Remove from Open Recent",
                 { title: "Project file not found", cancelLabel: "Keep in list" },
             )) {
-                setRecentProjects((preferences.recentProjects ?? []).filter(entry => entry !== path));
+                void setRecentProjects((preferences.recentProjects ?? []).filter(entry => entry !== path));
             }
             return;
         }
@@ -6789,7 +6793,7 @@ function handleMenuAction(action: string) {
     switch (action) {
         case "new-project": void runProjectAction(newProject); break;
         case "open-project": void runProjectAction(openProject); break;
-        case "clear-recent": setRecentProjects([]); break;
+        case "clear-recent": void setRecentProjects([]); break;
         case "save-project": void runProjectAction(saveProject); break;
         case "save-as-project": void runProjectAction(saveProjectAs); break;
         case "reload": void runProjectAction(reloadInterface); break;

@@ -138,7 +138,10 @@ try {
                         if (content !== null) return content;
                         throw new Error("No saved data");
                     }
-                    case "write_text_file": sessionStorage.setItem(args.path, args.content); return null;
+                    case "write_text_file":
+                        if (window.readOnlyPreferences && args.path === "/mock/preferences.json") throw new Error("Permission denied");
+                        sessionStorage.setItem(args.path, args.content);
+                        return null;
                     case "save_project": sessionStorage.setItem(args.path, JSON.stringify(args.project)); return null;
                     case "load_project": return JSON.parse(sessionStorage.getItem(args.path)) ??
                         { channels: [{ name: "vcan0", backend: "socketcan", dbc_path: "mock.dbc" }],
@@ -2281,6 +2284,16 @@ async function checkRecentProjects(page) {
     assert.deepEqual(await history(), [first]);
     assert.equal(await current(), first);
     assert.equal(await page.locator("#log-entries .log-error").filter({ hasText: /Project not found|Load error/ }).count(), 0);
+    await page.evaluate(() => { window.readOnlyPreferences = true; });
+    await project.click();
+    await opener.hover();
+    await clearRecent.click();
+    assert.equal(await opener.isDisabled(), true);
+    assert.equal(await page.locator("#log-entries .log-warn").filter({ hasText: /could not save recent projects/i }).count(), 1,
+        "clearing history must warn if old paths can return on restart");
+    await page.reload();
+    await ready();
+    assert.deepEqual(await history(), [first]);
     await project.click();
     await opener.hover();
     await clearRecent.click();

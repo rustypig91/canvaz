@@ -28,7 +28,7 @@ function harness(names, globals = {}) {
         compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
     }).outputText;
     const context = vm.createContext({
-        statistics: { resetTiming() {} }, renderRecentProjects() {}, savePreferences() {},
+        statistics: { resetTiming() {} }, renderRecentProjects() {}, async savePreferences() { return true; },
         failedSessionSave: null,
         channelToggleTasks: new Map(), selectedGhost: null, resumeIsoTpChannel: async () => {},
         log() {}, clearTraceSourceFrames() {}, updateUdsCaptureState() {}, firstCaptureFrameSequence: 0, startupFirstFrameSequence: null, startupPreviousChannels: null,
