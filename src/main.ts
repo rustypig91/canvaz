@@ -6638,6 +6638,20 @@ function setupSidebarResize() {
 
 // ── Menu bar ──────────────────────────────────────────────────────────────────
 
+let projectActionPending = false;
+
+async function runProjectAction(action: () => Promise<void>) {
+    if (projectActionPending) return;
+    projectActionPending = true;
+    try {
+        await action();
+    } catch (e) {
+        log("error", `Project error: ${e}`);
+    } finally {
+        projectActionPending = false;
+    }
+}
+
 function setupMenuBar() {
     document.querySelectorAll<HTMLElement>(".menu-item").forEach(item => {
         const trigger = item.querySelector<HTMLButtonElement>(".menu-trigger")!;
@@ -6670,7 +6684,8 @@ function setupMenuBar() {
             if (e.key === "ArrowRight" && document.activeElement === opener) {
                 e.preventDefault();
                 openSubmenu(true);
-            } else if ((e.key === "ArrowLeft" || e.key === "Escape") && opener?.getAttribute("aria-expanded") === "true") {
+            } else if ((e.key === "ArrowLeft" || e.key === "Escape")
+                && opener?.getAttribute("aria-expanded") === "true" && submenu?.contains(document.activeElement)) {
                 e.preventDefault();
                 opener.focus();
                 opener.setAttribute("aria-expanded", "false");
@@ -6719,7 +6734,8 @@ function setupMenuBar() {
             }
             trigger.focus();
             closeAllMenus();
-            if (button.dataset.projectPath) void openProject(button.dataset.projectPath);
+            const path = button.dataset.projectPath;
+            if (path) void runProjectAction(() => openProject(path));
             else handleMenuAction(button.dataset.action ?? "");
         });
     });
@@ -6761,11 +6777,11 @@ function closeAllMenus() {
 function handleMenuAction(action: string) {
     if (document.querySelector<HTMLButtonElement>(`.menu-action[data-action="${action}"]`)?.disabled) return;
     switch (action) {
-        case "new-project": newProject(); break;
-        case "open-project": openProject(); break;
+        case "new-project": void runProjectAction(newProject); break;
+        case "open-project": void runProjectAction(openProject); break;
         case "clear-recent": setRecentProjects([]); break;
-        case "save-project": saveProject(); break;
-        case "save-as-project": saveProjectAs(); break;
+        case "save-project": void runProjectAction(saveProject); break;
+        case "save-as-project": void runProjectAction(saveProjectAs); break;
         case "reload": void reloadInterface(); break;
         case "export-csv": exportCsv(); break;
         case "export-trace-csv": exportTraceCsv(); break;

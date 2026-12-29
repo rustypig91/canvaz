@@ -90,6 +90,9 @@ try {
                     if (command === "load_project") {
                         const content = sessionStorage.getItem(args.path);
                         if (content === null) throw new Error("Missing project");
+                        if (window.delayProjectLoad === args.path) {
+                            await new Promise(resolve => { window.finishProjectLoad = resolve; });
+                        }
                         return JSON.parse(content);
                     }
                     if (command === "list_can_interfaces") return nodes;
@@ -2224,6 +2227,29 @@ async function checkRecentProjects(page) {
     await page.keyboard.press("Enter");
     assert.equal(await current(), first);
     assert.deepEqual(await history(), [first, second]);
+    await page.evaluate(path => { window.delayProjectLoad = path; }, second);
+    await project.click();
+    await opener.hover();
+    await entries.last().click();
+    await page.waitForFunction(() => typeof window.finishProjectLoad === "function");
+    const backendResets = await page.evaluate(() => window.backendResets);
+    await project.click();
+    await page.locator('[data-action="new-project"]').click();
+    assert.equal(await page.evaluate(() => window.backendResets), backendResets);
+    assert.equal(await current(), first);
+    await page.evaluate(() => {
+        window.delayProjectLoad = undefined;
+        window.finishProjectLoad();
+    });
+    await page.waitForFunction(path => sessionStorage.getItem("/mock/last-project.txt") === path, second);
+    await project.click();
+    await opener.hover();
+    await entries.last().click();
+    await page.waitForFunction(path => sessionStorage.getItem("/mock/last-project.txt") === path, first);
+    await project.click();
+    await opener.hover();
+    await page.keyboard.press("Escape");
+    assert.equal(await project.getAttribute("aria-expanded"), "false");
     await page.evaluate(path => sessionStorage.removeItem(path), second);
     await project.click();
     await opener.hover();
