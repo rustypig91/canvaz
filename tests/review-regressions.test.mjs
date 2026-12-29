@@ -10,7 +10,10 @@ function harness(names, globals = {}) {
     names = [...new Set([...names, "defaultSimFormat", "restoreSimMessageTransmission", "simFormatControls", "simFormatError", "canRegisterSim"])];
     if (names.includes("sendSimOnce")) names.push("simEntryStatus", "simMessageCommand");
     if (names.includes("createSimEntryEl")) names.push("simNameField", "simSendOnceControl", "bindSimSendOnce");
-    if (names.includes("onCanFrameBatch")) names.push("applyTraceEntries", "appendTraceEntries");
+    if (names.includes("onCanFrameBatch")) {
+        names.push("applyTraceEntries", "appendTraceEntries");
+        if (!globals.refreshSidebarValues) names.push("refreshSidebarValues");
+    }
     if (names.includes("applyTraceEntries") && !names.includes("traceKey")) names.push("traceKey");
     if (names.some(name => ["applyTraceEntries", "updateTraceRowEl", "resumeFromPause"].includes(name))) names.push("updateTraceCount");
     if (names.includes("renderDbcTree")) names.push("fmtId");
@@ -955,7 +958,7 @@ test("Trace expansion uses the definition that decoded the row's signals", () =>
     assert.doesNotMatch(decoded.expansion.cell.innerHTML, /ReplacementSignal/);
 });
 
-test("both Trace plot actions pass the retained signal and DBC revision after a reload", () => {
+test("Trace actions retain the signal, source and DBC revision after a reload", () => {
     const messageId = 0x80000123;
     const original = { name: "Status", unit: "V" };
     const current = { name: "Status", unit: "A" };
@@ -968,9 +971,14 @@ test("both Trace plot actions pass the retained signal and DBC revision after a 
     const target = { closest: selector => selector === ".dbc-inspect" ? null : signalRow };
     const handlers = new Map();
     const plots = [];
-    const ctx = harness(["setupTrace", "traceSignalForRow"], {
-        channels: new Map([[1, { dbc: { messages: { [messageId]: { signals: [current] } } } }]]),
-        traceRowDecoded: new WeakMap([[frame, { dbcMessage: { id: 0x123, key: messageId, signals: [original] }, dbcRevision: 1 }]]),
+    const metadata = { source: "original source" };
+    const dbc = { revision: 1, metadata, messages: { [messageId]: { id: 0x123, key: messageId, signals: [original] } } };
+    const channel = { dbc, captureDbcs: new Map([[1, dbc]]) };
+    const inspections = [];
+    const ctx = harness(["setupTrace", "traceSignalForRow", "dbcMessageFor"], {
+        channels: new Map([[1, channel]]), traceRowDecoded: new WeakMap(),
+        traceAppendExpanded: new Map(), traceAppendVisible: [], traceSignalRanges: () => [[2, 4]],
+        inspectorSource: () => "Status", inspector: { open: info => inspections.push(info) },
         document: { getElementById: id => ({
             addEventListener: (event, callback) => handlers.set(`${id}:${event}`, callback),
         }) },
@@ -979,10 +987,23 @@ test("both Trace plot actions pass the retained signal and DBC revision after a 
         addSignalToNewPlotFromTrace: (...args) => plots.push(args),
         showContextMenu: (_x, _y, items) => items[0].action(),
     });
+    const dbcMessage = ctx.dbcMessageFor(1, 0x123, true, messageId, 1);
+    ctx.traceRowDecoded.set(frame, { dbcMessage, dbcRevision: 1, signals: [4, 4] });
+    channel.dbc = { revision: 2, messages: { [messageId]: { signals: [current] } } };
     ctx.setupTrace();
     handlers.get("trace-tbody:click")({ target });
     handlers.get("trace-tbody:contextmenu")({ target, preventDefault() {} });
     assert.deepEqual(plots, [[signalRow, 1, messageId, original, 1], [1, original, 1]]);
+    // Re-parsing an unchanged DBC on channel edit returns a fresh JS object
+    // with the same revision. Removing a channel also leaves its Trace rows.
+    for (const editor of [channel.dbc, structuredClone(dbc), null]) {
+        if (editor) channel.dbc = editor;
+        else ctx.channels.delete(1);
+        handlers.get("trace-tbody:click")({ target: { closest: () => signalRow } });
+        const info = inspections.pop();
+        assert.equal(info.metadata?.source, metadata.source);
+        assert.equal(info.read(0).value, 4);
+    }
 });
 
 test("a second plot loads retained history while the first plot has only live samples", async () => {

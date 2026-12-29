@@ -15,6 +15,7 @@ interface Inspection {
     read: (index: number) => {
         value?: number | null;
         raw?: number | null;
+        data?: number[];
         min?: number;
         max?: number;
     };
@@ -22,16 +23,40 @@ interface Inspection {
 
 // Match the decoder's DBC bit numbering. Motorola starts at the MSB and
 // wraps from bit 0 to bit 7 of the next byte.
+function* signalBits(s: DbcSignal) {
+    let bit = s.start_bit;
+    for (let i = 0; i < s.length; i++) {
+        yield bit;
+        bit = s.little_endian ? bit + 1 : bit % 8 === 0 ? bit + 15 : bit - 1;
+    }
+}
+
+// Live samples carry a rounded integer for floats and use JS numbers for
+// integers. Read those bits directly when the transport can lose precision.
+function rawReading(s: DbcSignal, raw?: number | null, data?: number[]) {
+    if (raw == null) return "—"; // Inactive multiplexer branch.
+    if (!s.float_bits && s.length <= 53) return String(raw);
+    if (!data) return "—";
+    let bits = 0n;
+    let shift = s.little_endian ? 0 : s.length - 1;
+    for (const bit of signalBits(s)) {
+        if (data[bit >> 3] & (1 << (bit % 8))) bits |= 1n << BigInt(shift);
+        shift += s.little_endian ? 1 : -1;
+    }
+    if (!s.float_bits) return String(s.signed ? BigInt.asIntN(s.length, bits) : bits);
+    const view = new DataView(new ArrayBuffer(8));
+    view.setBigUint64(0, bits, true);
+    return String(s.float_bits === 32 ? view.getFloat32(0, true) : view.getFloat64(0, true));
+}
+
 function payloadBits(signals: DbcSignal[], mux?: number) {
     const bits = new Map<number, number[]>();
     signals.forEach((s, index) => {
         if (s.mux_value != null && s.mux_value !== mux) return;
-        let bit = s.start_bit;
-        for (let i = 0; i < s.length; i++) {
+        for (const bit of signalBits(s)) {
             const owners = bits.get(bit) ?? [];
             owners.push(index);
             bits.set(bit, owners);
-            bit = s.little_endian ? bit + 1 : bit % 8 === 0 ? bit + 15 : bit - 1;
         }
     });
     return bits;
@@ -94,7 +119,7 @@ export function setupInspector(tabs: ReturnType<typeof setupTabs>) {
         const index = Number(selection.value);
         const s = current.message.signals[index];
         if (!s) return;
-        const { value, raw, min, max } = current.read(index);
+        const { value, raw, data, min, max } = current.read(index);
         const unit = s.unit ? " " + s.unit : "";
         const active = raw != null ? enumRows.get(raw) : undefined;
         if (highlighted !== active) {
@@ -105,9 +130,7 @@ export function setupInspector(tabs: ReturnType<typeof setupTabs>) {
         const readings = find(".di-capture").querySelectorAll("dd");
         const values = [
             value == null ? "—" : String(value) + unit + (active ? " · " + active.textContent : ""),
-            // The decoder rounds float raw values to integers. Recover the
-            // unscaled value from the physical reading instead.
-            s.float_bits ? (value != null && s.factor ? String((value - s.offset) / s.factor) : "—") : String(raw ?? "—"),
+            rawReading(s, raw, data),
             min == null || max == null ? "—" : min + " – " + max + unit,
         ];
         readings.forEach((el, i) => { if (el.textContent !== values[i]) el.textContent = values[i]; });
@@ -119,7 +142,10 @@ export function setupInspector(tabs: ReturnType<typeof setupTabs>) {
         if (active) grid.scrollTop = active.offsetTop - grid.clientHeight / 2;
     }
     // Docking or detaching can change row height and reset the scroll position.
-    new ResizeObserver(revealSelection).observe(grid);
+    new ResizeObserver(() => {
+        grid.tabIndex = grid.scrollHeight > grid.clientHeight || grid.scrollWidth > grid.clientWidth ? 0 : -1;
+        revealSelection();
+    }).observe(grid);
 
     function layout() {
         if (!current) return;
@@ -149,9 +175,10 @@ export function setupInspector(tabs: ReturnType<typeof setupTabs>) {
             button.setAttribute("aria-label", button.title);
             button.setAttribute("aria-pressed", String(chosen === selected));
             button.style.setProperty("--signal", "var(--plot-series-" + (chosen % 8 + 1) + ")");
-            button.onclick = () => {
+            button.onclick = event => {
                 select(next, false);
-                selection.focus({ preventScroll: true });
+                // Keyboard activation should leave focus visible in a narrow split.
+                selection.focus({ preventScroll: event.detail !== 0 });
             };
             return button;
         }
@@ -217,7 +244,7 @@ export function setupInspector(tabs: ReturnType<typeof setupTabs>) {
             if (msg.frame_format) field(list, "Format", { classical: "Classical CAN", fd: "CAN FD", j1939: "J1939" }[msg.frame_format]);
             field(list, "Payload", msg.dlc + " bytes");
             if (msg.cycle_time_ms) field(list, "Cycle time", msg.cycle_time_ms + " ms");
-            field(list, "Transmitter", msg.transmitter || "—");
+            field(list, "Transmitter", [msg.transmitter, ...(msg.additional_transmitters ?? [])].filter(Boolean).join(", ") || "—");
             field(list, "Signals", String(msg.signals.length));
         }
         const receivers = s ? s.receivers : [...new Set(msg.signals.flatMap(sig => sig.receivers ?? []))];

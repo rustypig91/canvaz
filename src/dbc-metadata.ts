@@ -187,6 +187,7 @@ function sourceSection(parent: HTMLElement, read: () => string) {
     onExpand(details, () => {
         const source = read();
         const pre = document.createElement("pre");
+        pre.tabIndex = 0;
         const copy = document.createElement("button");
         copy.className = "btn btn-sm";
         copy.textContent = "Copy source";
@@ -294,7 +295,8 @@ export function databaseOverview(parent: HTMLElement, dbc: ParsedDbc, channel: s
                 const info = entries(item);
                 const comment = lookup(meta.node_comments, node);
                 if (comment) field(info, "Description", comment);
-                field(info, "Transmits", messages.filter(m => m.transmitter === node).map(m => m.name).join(", ") || "—");
+                const sent = messages.filter(m => m.transmitter === node || m.additional_transmitters?.includes(node));
+                field(info, "Transmits", sent.map(m => m.name).join(", ") || "—");
                 field(info, "Receives", messages.filter(m => m.signals.some(s => s.receivers?.includes(node))).map(m => m.name).join(", ") || "—");
                 attributes(item, meta, "BU_ " + node);
             });

@@ -86,6 +86,7 @@ export interface DbcMessage {
     is_extended?: boolean;
     signals: DbcSignal[];
     transmitter?: string | null;
+    additional_transmitters?: string[];
     // GenMsgCycleTime attribute; absent when the DBC declares none (or 0 = not
     // cyclic). Prefills the period of new sim entries.
     cycle_time_ms?: number | null;
@@ -776,7 +777,7 @@ function plotKey(channel: number, messageId: number, signalName: string, dbcRevi
 // plotKey strings for every signal of a message, built once per (channel,
 // message) and reused. Building them per signal per frame dominated GC churn at
 // high frame rates. Invalidated whenever a channel's DBC is (re)loaded.
-const sigKeyCache = new Map<number, WeakMap<DbcMessage, { plot: string; trace: string }[]>>();
+const sigKeyCache = new Map<number, WeakMap<DbcMessage, { plot: string; trace: string; needsPayload: boolean }[]>>();
 function sigKeysFor(handle: number, msg: DbcMessage, dbcRevision?: number) {
     let byMsg = sigKeyCache.get(handle);
     if (!byMsg) { byMsg = new WeakMap(); sigKeyCache.set(handle, byMsg); }
@@ -785,6 +786,7 @@ function sigKeysFor(handle: number, msg: DbcMessage, dbcRevision?: number) {
         keys = msg.signals.map(s => ({
             plot: plotKey(handle, msg.key ?? msg.id, s.name),
             trace: plotKey(handle, msg.key ?? msg.id, s.name, dbcRevision),
+            needsPayload: s.length > 53 || !!s.float_bits,
         }));
         byMsg.set(msg, keys);
     }
@@ -826,6 +828,10 @@ function j1939MatchKey(canId: number): number {
     return (j1939Pgn(canId) << 8) | (canId & 0xFF);
 }
 
+// Retained Trace rows can outlive a channel edit or removal. Keep the source
+// with the definition that decoded them without copying it into every frame.
+const traceMetadata = new WeakMap<DbcMessage, NonNullable<ParsedDbc["metadata"]>>();
+
 // DBC message for a frame: exact id match first, then (on J1939 channels) by
 // PGN + source address.
 function dbcMessageFor(handle: number, canId: number, isExtended: boolean, decodedId?: number | null, revision?: number): DbcMessage | null {
@@ -834,7 +840,9 @@ function dbcMessageFor(handle: number, canId: number, isExtended: boolean, decod
     if (decodedId !== undefined) {
         if (decodedId === null) return null;
         const dbc = revision === undefined || current?.revision === revision ? current : ch?.captureDbcs?.get(revision);
-        return dbc?.messages[decodedId] ?? null;
+        const msg = dbc?.messages[decodedId];
+        if (msg && dbc?.metadata && !traceMetadata.has(msg)) traceMetadata.set(msg, dbc.metadata);
+        return msg ?? null;
     }
     const dbc = current;
     if (!dbc) return null;
@@ -934,6 +942,7 @@ function snapshotPlotPanes() {
         dbcs: new Map([...channels].map(([handle, channel]) => [handle, channel.dbc])),
         values: new Map(signalLastValues),
         raw: new Map(signalLastRaw),
+        payloads: new Map(signalLastPayload),
         min: new Map(signalMinValues),
         max: new Map(signalMaxValues),
     };
@@ -1561,7 +1570,6 @@ function renderDbcTree(filter = "") {
     const tree = document.getElementById("dbc-tree")!;
     tree.innerHTML = "";
     signalValueEls.clear();
-    signalRangeEls.clear();
     signalEnums.clear();
     signalUnits.clear();
 
@@ -1605,8 +1613,9 @@ function renderDbcTree(filter = "") {
         <span class="sig-name">${escapeHtml(sig.name)}</span>
         <span class="sig-value${lastVal == null ? " sig-value--empty" : ""}">${escapeHtml(valText)}</span>
         <span class="sig-range${mn === undefined ? " sig-value--empty" : ""}">${rangeText}</span>`;
-        signalValueEls.set(key, row.querySelector<HTMLElement>(".sig-value")!);
-        signalRangeEls.set(key, row.querySelector<HTMLElement>(".sig-range")!);
+        const rows = signalValueEls.get(key) ?? [];
+        rows.push({ value: row.querySelector<HTMLElement>(".sig-value")!, range: row.querySelector<HTMLElement>(".sig-range")! });
+        signalValueEls.set(key, rows);
         if (sig.comment) row.title = sig.comment;
         if (isKeyPlotted(plotKey(selectedChannel!, sig.message_id, sig.name))) row.classList.add("in-plot");
         row.setAttribute("draggable", "true");
@@ -1661,9 +1670,11 @@ function renderDbcTree(filter = "") {
     // Group by ECU (transmitter). Messages without a named transmitter use "".
     const byEcu = new Map<string, DbcMessage[]>();
     for (const msg of sortedMessages) {
-        const ecu = msg.transmitter ?? "";
-        if (!byEcu.has(ecu)) byEcu.set(ecu, []);
-        byEcu.get(ecu)!.push(msg);
+        const senders = [msg.transmitter, ...(msg.additional_transmitters ?? [])].filter((name): name is string => !!name);
+        for (const ecu of senders.length ? senders : [""]) {
+            if (!byEcu.has(ecu)) byEcu.set(ecu, []);
+            byEcu.get(ecu)!.push(msg);
+        }
     }
     // Nodes declared in the DBC but never used as a transmitter still get a
     // (message-less) group, so the tree reflects the full BU_ node list.
@@ -1817,6 +1828,7 @@ function setupDbcTree() {
                 const snap = viewPaused ? sidebarSnapshot : null;
                 return {
                     value: (snap?.values ?? signalLastValues).get(key), raw: (snap?.raw ?? signalLastRaw).get(key),
+                    data: (snap?.payloads ?? signalLastPayload).get(key),
                     min: (snap?.min ?? signalMinValues).get(key), max: (snap?.max ?? signalMaxValues).get(key),
                 };
             },
@@ -2026,11 +2038,13 @@ function channelName(handle: number): string {
 }
 const signalLastValues = new Map<string, number>();
 const signalLastRaw = new Map<string, number>();
+// Only wide integers and floats need the original bytes for exact raw readout.
+const signalLastPayload = new Map<string, number[]>();
 const signalLastSequences = new Map<string, number>();
 const signalMinValues = new Map<string, number>();
 const signalMaxValues = new Map<string, number>();
-const signalValueEls = new Map<string, HTMLElement>();
-const signalRangeEls = new Map<string, HTMLElement>();
+// A shared message can have a visible signal row under each transmitting ECU.
+const signalValueEls = new Map<string, { value: HTMLElement; range: HTMLElement }[]>();
 // Enum (VAL_) tables for signals currently shown in the sidebar tree, keyed by
 // plotKey. Populated when the tree rows are built; used to append the named value.
 const signalEnums = new Map<string, SignalEnumValue[]>();
@@ -2043,6 +2057,7 @@ interface SidebarSnapshot {
     dbcs: Map<number, ParsedDbc | null>;
     values: Map<string, number>;
     raw: Map<string, number>;
+    payloads: Map<string, number[]>;
     min: Map<string, number>;
     max: Map<string, number>;
 }
@@ -3203,7 +3218,8 @@ function setupViewInteractions(doc: Document) {
     const textFields = "textarea, input:not([type]), input:is([type=text], [type=search], [type=number], [type=password], [type=email], [type=tel], [type=url])";
     const tabStops = `${textFields}, .sim-group, #j1939-footer-action, .range-filter-menu select,
         .filter-menu :is(input, button), .data-filter-menu input[type=checkbox], .trace-disclosure, .trace-chart,
-        .dbc-inspect, #dbc-inspector select, .tab-close, .di-legend button, .di-meta summary, .di-meta button,
+        .dbc-inspect, #view-dbc-inspector, #dbc-inspector select, .tab-close, .di-legend button,
+        .di-meta summary, .di-meta button, .di-code pre, .di-grid,
         #btn-trace-cols, #tab-statistics button, .columns-menu :is(input, button), .trace-filter-button,
         #btn-enable-trace-filters, #btn-disable-trace-filters, #btn-clear-filters, .trace-filter-chip > button, #trace-empty-action,
         #show-frames, #show-responses, #add-response, #disarm-responses, #response-list button, .response-link, #response-stop`;
@@ -3260,7 +3276,7 @@ function setupViewInteractions(doc: Document) {
         }
         if (!/^(Arrow(Up|Down|Left|Right)|Home|End|PageUp|PageDown)$/.test(event.key)) return;
         const target = event.target as HTMLElement | null;
-        if (target?.isContentEditable || target?.matches?.(
+        if (target?.closest?.("#dbc-inspector") || target?.isContentEditable || target?.matches?.(
             "input:not([type=button], [type=submit], [type=reset], [type=checkbox]), select, textarea",
         )) return;
         event.preventDefault();
@@ -5053,6 +5069,7 @@ async function newProject() {
         clearTrace();
         signalLastValues.clear();
         signalLastRaw.clear();
+        signalLastPayload.clear();
         signalLastSequences.clear();
         signalMinValues.clear();
         signalMaxValues.clear();
@@ -5170,6 +5187,7 @@ async function applyProject(project: Project) {
     clearTrace();
     signalLastValues.clear();
     signalLastRaw.clear();
+    signalLastPayload.clear();
     signalLastSequences.clear();
     signalMinValues.clear();
     signalMaxValues.clear();
@@ -5690,6 +5708,7 @@ async function finishStartingCapture(reportMissing: boolean) {
         .sort((a, b) => a.sequence - b.sequence);
     signalLastValues.clear();
     signalLastRaw.clear();
+    signalLastPayload.clear();
     signalLastSequences.clear();
     signalMinValues.clear();
     signalMaxValues.clear();
@@ -7732,6 +7751,7 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
                     signalLastSequences.set(traceSigKey, ev.sequence);
                     signalLastValues.set(traceSigKey, value);
                     signalLastRaw.set(traceSigKey, raw);
+                    if (keys[i].needsPayload) signalLastPayload.set(traceSigKey, ev.data);
                 }
                 updateSignalRange(traceSigKey, value);
                 dirtySignals.add(traceSigKey);
@@ -7775,20 +7795,9 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
     // Sidebar: one DOM write per signal per batch, from the latest values.
     // Frozen while the view is paused — the maps keep tracking underneath and
     // resumeFromPause() brings the rows back up to date.
-    if (!viewPaused) {
-        if (inspector.frame === false && dirtySignals.size) inspector.refresh();
-        for (const sigKey of dirtySignals) {
-            const valEl = signalValueEls.get(sigKey);
-            if (valEl) {
-                valEl.textContent = sidebarValueText(sigKey, signalLastValues.get(sigKey)!, signalLastRaw.get(sigKey), signalUnits.get(sigKey) ?? "");
-                valEl.classList.remove("sig-value--empty");
-            }
-            const rangeEl = signalRangeEls.get(sigKey);
-            if (rangeEl) {
-                rangeEl.textContent = `↓${formatSigValue(signalMinValues.get(sigKey)!, "")} ↑${formatSigValue(signalMaxValues.get(sigKey)!, "")}`;
-                rangeEl.classList.remove("sig-value--empty");
-            }
-        }
+    if (!viewPaused && dirtySignals.size) {
+        if (inspector.frame === false) inspector.refresh();
+        refreshSidebarValues(dirtySignals);
     }
 
     if (pendingTraceClear) {
@@ -9251,7 +9260,7 @@ function traceSignalForRow(sigRow: HTMLTableRowElement) {
     const sig = msg?.signals.find(s => s.name === sigRow.dataset.sig);
     if (!frame || !decoded || !msg || !sig) return null;
     return { handle: Number(frame.dataset.channelHandle), messageId: msg.key ?? msg.id, msg, values: decoded.signals,
-        traceIndex: Number(frame.dataset.traceIndex), sig, dbcRevision: decoded.dbcRevision };
+        data: decoded.data, traceIndex: Number(frame.dataset.traceIndex), sig, dbcRevision: decoded.dbcRevision };
 }
 
 function setupAppendTraceViewport() {
@@ -9510,13 +9519,10 @@ function setupTrace() {
             if (button && signal) {
                 const { handle, msg, values, sig, dbcRevision } = signal;
                 const ranges = traceAppendExpanded.get(traceAppendVisible[signal.traceIndex]) ?? traceSignalRanges(handle, msg, dbcRevision);
-                const channel = channels.get(handle);
-                const dbc = dbcRevision == null || channel?.dbc?.revision === dbcRevision
-                    ? channel?.dbc : channel?.captureDbcs?.get(dbcRevision);
                 inspector.open({
                     message: msg, source: inspectorSource(handle, msg), frame: true,
-                    metadata: dbc?.messages[msg.key ?? msg.id] === msg ? dbc.metadata : undefined,
-                    read: i => ({ value: values[2 * i], raw: values[2 * i + 1], min: ranges[i][0], max: ranges[i][1] }),
+                    metadata: traceMetadata.get(msg),
+                    read: i => ({ value: values[2 * i], raw: values[2 * i + 1], data: signal.data, min: ranges[i][0], max: ranges[i][1] }),
                 }, button, sig);
                 return;
             }
@@ -9652,20 +9658,22 @@ function setTraceMode(mode: TraceMode) {
     if (mode === "append") void refreshAppendTrace();
 }
 
-// Rewrite every rendered sidebar row from the latest value maps. Used on resume
-// so rows frozen during the pause catch up immediately.
-function refreshSidebarValues() {
-    for (const [key, valEl] of signalValueEls) {
+// Refresh changed signals during capture and every rendered signal on resume.
+function refreshSidebarValues(keys: Iterable<string> = signalValueEls.keys()) {
+    for (const key of keys) {
+        const rows = signalValueEls.get(key);
+        if (!rows) continue;
         const v = signalLastValues.get(key);
-        if (v == null) continue;
-        valEl.textContent = sidebarValueText(key, v, signalLastRaw.get(key), signalUnits.get(key) ?? "");
-        valEl.classList.remove("sig-value--empty");
-    }
-    for (const [key, rangeEl] of signalRangeEls) {
         const mn = signalMinValues.get(key);
-        if (mn === undefined) continue;
-        rangeEl.textContent = `↓${formatSigValue(mn, "")} ↑${formatSigValue(signalMaxValues.get(key)!, "")}`;
-        rangeEl.classList.remove("sig-value--empty");
+        if (v == null || mn === undefined) continue;
+        const text = sidebarValueText(key, v, signalLastRaw.get(key), signalUnits.get(key) ?? "");
+        const rangeText = `↓${formatSigValue(mn, "")} ↑${formatSigValue(signalMaxValues.get(key)!, "")}`;
+        for (const { value, range } of rows) {
+            value.textContent = text;
+            value.classList.remove("sig-value--empty");
+            range.textContent = rangeText;
+            range.classList.remove("sig-value--empty");
+        }
     }
 }
 

@@ -62,6 +62,9 @@ pub struct ParsedMessage {
     pub signals: Vec<ParsedSignal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transmitter: Option<String>,
+    /// Other senders declared by BO_TX_BU_, excluding the primary BO_ sender.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_transmitters: Vec<String>,
     /// `GenMsgCycleTime` attribute (`BA_`): the intended transmit period. A
     /// value of 0 in the DBC means "not cyclic" and is stored as `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -498,6 +501,7 @@ impl ParsedDbc {
                     is_extended,
                     signals,
                     transmitter,
+                    additional_transmitters: Vec::new(),
                     // Cycle time 0 means "not cyclic" per convention — treat as absent.
                     cycle_time_ms: msg_cycle_times
                         .get(&msg.id)
@@ -506,6 +510,20 @@ impl ParsedDbc {
                     comment: msg_comments.get(&msg.id).map(|c| c.to_string()),
                 },
             );
+        }
+
+        for senders in &dbc.message_transmitters {
+            let key = match senders.message_id {
+                MessageId::Standard(id) => u32::from(id),
+                MessageId::Extended(id) => message_key(id, true),
+            };
+            let Some(msg) = messages.get_mut(&key) else { continue };
+            for sender in &senders.transmitter {
+                let can_dbc::Transmitter::NodeName(node) = sender else { continue };
+                if msg.transmitter.as_ref() != Some(node) && !msg.additional_transmitters.contains(node) {
+                    msg.additional_transmitters.push(node.clone());
+                }
+            }
         }
 
         self.pgn_index.clear();
@@ -970,6 +988,18 @@ BA_ "VFrameFormat" BO_ 2364531712 2;
         let values: HashMap<String, f64> = [("F64".to_string(), 0.123456789)].into();
         let buf = msg.encode_signals(&values);
         assert_eq!(msg.decode_data(&buf).signals[0].physical, 0.123456789);
+    }
+
+    #[test]
+    fn additional_transmitters_keep_standard_and_extended_messages_separate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("senders.dbc");
+        std::fs::write(&path, "VERSION \"\"\nNS_ :\nBS_:\nBU_: Main Backup Other\n\
+            BO_ 1 Standard: 8 Main\nBO_ 2147483649 Extended: 8 Vector__XXX\n\
+            BO_TX_BU_ 1 : Main,Backup;\nBO_TX_BU_ 2147483649 : Other;\n").unwrap();
+        let db = ParsedDbc::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(db.messages[&1].additional_transmitters, ["Backup"]);
+        assert_eq!(db.messages[&message_key(1, true)].additional_transmitters, ["Other"]);
     }
 
     #[test]

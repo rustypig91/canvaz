@@ -61,7 +61,13 @@ try {
             Object.defineProperty(navigator, "clipboard", { value: { writeText: async text => { window.copied = text; } } });
             Object.assign(signal, { message_id: 288, message_name: "Status", receivers: ["Dash"], comment: "Speed < limit",
                 enum_values: [{ value: 2, description: "Idle" }, { value: 5, description: "Fast" }] });
-            Object.assign(dbc.messages[288], { dlc: 64, frame_format: "fd" });
+            Object.assign(dbc.messages[288], { dlc: 64, frame_format: "fd", additional_transmitters: ["Backup"] });
+            dbc.nodes.push("Backup");
+            dbc.messages[290] = { id: 290, key: 290, name: "Counters", transmitter: "ECU", dlc: 8, signals: [
+                { ...signal, name: "Count64", message_id: 290, length: 64 },
+                { ...signal, name: "Signed64", message_id: 290, length: 64, start_bit: 7, little_endian: false, signed: true },
+                { ...signal, name: "Float", message_id: 290, length: 32, float_bits: 32, offset: 10 },
+            ] };
             dbc.messages[289] = { id: 289, key: 289, name: "LongPayload", transmitter: "ECU", dlc: 67,
                 signals: [{ ...signal, message_id: 289, message_name: "LongPayload", name: "Tail", start_bit: 512, length: 8 }] };
             dbc.messages[288].signals.push(
@@ -95,6 +101,18 @@ try {
             return popup;
         };
         const start = Date.now() - 15000;
+        window.addCounter = low => {
+            // Like the live event, the raw i64 has been converted to a JS number.
+            const data = [low, 0, 0, 0, 0, 0, 0, 128];
+            const view = new DataView(Uint8Array.from(data).buffer);
+            const signed = Number(view.getBigInt64(0));
+            callbacks.get(listeners.get("can-frame-batch"))({ payload: [{
+                sequence: ++sequence, channel_handle: 1, can_id: 290, dbc_message_id: 290, dbc_revision: 1,
+                is_extended: false, format: "classical", dlc: 8, timestamp_ms: start + sequence, data,
+                signals: [Number(view.getBigUint64(0, true)), Number(view.getBigInt64(0, true)), signed, signed,
+                    view.getFloat32(0, true) + 10, 0],
+            }] });
+        };
         const historyFrame = frame => ({
             ...frame, signals: frame.signals.length ? [{ name: "Speed", value: frame.signals[0], raw: frame.signals[1] }] : [],
         });
@@ -298,6 +316,8 @@ try {
     assert.equal(await overview.locator("details:not([open])").count(), 0);
     const node = overview.locator("details details").filter({ hasText: "Drive controller" });
     await node.getByText("NodeRole").waitFor();
+    const backup = overview.locator("details details").filter({ has: page.getByText("Backup", { exact: true }) });
+    assert.match(await backup.innerText(), /Transmits\s+Status/);
     await overview.getByText("Idle").waitFor();
     await collapseAll.click();
     assert.equal(await overview.locator("details[open]").count(), 0);
@@ -314,10 +334,16 @@ try {
     await overview.getByRole("button", { name: "Copy source" }).click();
     assert.ok(await page.evaluate(() => window.copied === window.originalSource));
     await overview.locator("pre .di-keyword").first().waitFor();
+    await page.keyboard.press("Tab");
+    assert.ok(await overview.locator("pre").evaluate(el => el === document.activeElement));
+    await page.keyboard.press("PageDown");
+    await page.waitForFunction(() => document.querySelector(".di-overview pre").scrollTop > 0, null, { timeout: 2000 });
     await overview.locator("pre").evaluate(el => { el.scrollTop = el.scrollHeight; });
     await overview.locator("pre .di-string").filter({ hasText: "End of database" }).waitFor();
     assert.ok(await overview.locator("pre").evaluate(el => el.textContent === window.originalSource));
-    const statusGroup = page.locator('.msg-group[data-message-id="288"]');
+    const statusGroups = page.locator('.msg-group[data-message-id="288"]');
+    assert.equal(await statusGroups.count(), 2, "each transmitter lists the shared message");
+    const statusGroup = statusGroups.last();
     await page.getByRole("button", { name: "Inspect LongPayload" }).click();
     assert.equal(await inspectorTab.getAttribute("aria-selected"), "true");
     const bytePage = inspector.locator(".di-page");
@@ -332,6 +358,7 @@ try {
     assert.equal(await inspectorTab.count(), 1);
     assert.equal(await inspectorTab.getAttribute("aria-selected"), "true");
     assert.match(await inspector.innerText(), /CAN FD/);
+    assert.match(await inspector.innerText(), /ECU, Backup/);
     const extra = inspector.locator(".di-extra");
     await extra.locator(".di-section-bar + details").waitFor();
     await extra.locator("summary").filter({ hasText: "Attributes" }).click();
@@ -402,13 +429,16 @@ try {
     }, null, { timeout: 2000 });
     await page.setViewportSize({ width: 720, height: 600 });
     assert.ok(await inspector.locator(".di-body").evaluate(el => el.scrollWidth <= el.clientWidth));
+    await inspector.locator(".di-legend").getByText("Flag").press("Enter");
+    assert.ok(await inspector.locator(".di-selection").evaluate(el =>
+        document.activeElement === el && el.getBoundingClientRect().top >= el.closest(".di-body").getBoundingClientRect().top));
     await page.setViewportSize({ width: 1200, height: 800 });
     await inspector.locator(".di-selection").press("Escape");
     assert.equal(await inspector.isVisible(), false);
     assert.equal(await inspectorTab.count(), 0);
     assert.equal(await page.locator(".tab-divider").count(), 0);
     await statusGroup.locator("summary").click();
-    const inspectSpeed = page.locator("#dbc-tree").getByRole("button", { name: "Inspect Speed" });
+    const inspectSpeed = statusGroup.getByRole("button", { name: "Inspect Speed" });
     await inspectSpeed.press("Enter");
     assert.equal(await inspector.locator(".di-comment").textContent(), "Speed < limit");
     await extra.locator("summary").filter({ hasText: "Attributes" }).click();
@@ -420,7 +450,11 @@ try {
     assert.match(speedSource, /BA_ "Precision" SG_ 288 Speed 0;/);
     assert.doesNotMatch(speedSource, /LongPayload|0\|8@/);
     assert.equal((await selectedBits()).length, 16);
+    await statusGroups.first().locator("summary").click();
+    const speeds = page.locator('#dbc-tree [data-signal="Speed"] .sig-value');
+    await speeds.nth(1).waitFor();
     await page.evaluate(() => window.addFrames(2));
+    assert.deepEqual(await speeds.allTextContents(), Array(2).fill("2.000 km/h (Idle)"));
     const enumLabel = inspector.locator(".di-enums .current");
     assert.equal(await enumLabel.textContent(), "Idle");
     await page.locator("#btn-pause-view").click();
@@ -428,7 +462,8 @@ try {
     assert.equal(await enumLabel.textContent(), "Idle");
     await page.locator("#btn-pause-view").click();
     assert.equal(await enumLabel.textContent(), "Fast");
-    assert.ok(await page.locator('[data-signal="Speed"] .sig-name').evaluate(el => el.scrollWidth <= el.clientWidth));
+    assert.deepEqual(await speeds.allTextContents(), Array(2).fill("5.000 km/h (Fast)"));
+    assert.ok(await statusGroup.locator('[data-signal="Speed"] .sig-name').evaluate(el => el.scrollWidth <= el.clientWidth));
     assert.match(await inspector.innerText(), /2 – 5 km\/h/);
     await closeInspector.click();
     assert.equal(await inspectSpeed.evaluate(el => el === document.activeElement), true);
@@ -464,6 +499,24 @@ try {
     await page.locator("#btn-app-run").click();
     await page.waitForSelector("#btn-app-run.running");
     assert.equal(await inspector.locator(".di-capture dd").first().textContent(), "—");
+    await page.evaluate(() => window.addCounter(255));
+    await page.locator('.msg-group[data-message-id="290"] summary').click();
+    await page.getByRole("button", { name: "Inspect Count64" }).click();
+    const rawValue = inspector.locator(".di-capture dd").nth(1);
+    assert.equal(await rawValue.textContent(), "9223372036854776063");
+    await page.locator("#btn-pause-view").click();
+    await page.evaluate(() => window.addCounter(1));
+    await inspector.locator(".di-selection").selectOption({ label: "Signed64" });
+    assert.equal(await rawValue.textContent(), "-72057594037927808");
+    await page.locator("#btn-pause-view").click();
+    assert.equal(await rawValue.textContent(), "72057594037928064");
+    await inspector.locator(".di-selection").selectOption({ label: "Float" });
+    assert.equal(await rawValue.textContent(), "1.401298464324817e-45");
+    await closeInspector.click();
+    await page.locator('#trace-tbody tr[data-canid="290"]').click();
+    await page.locator("#trace-tbody").getByRole("button", { name: "Inspect Count64" }).click();
+    await page.evaluate(() => window.addCounter(2));
+    assert.equal(await rawValue.textContent(), "9223372036854775809");
     // Reload with the inspector still open and the saved session intact.
     await page.reload();
     await page.waitForSelector("#btn-app-run.running");
