@@ -6643,9 +6643,10 @@ let projectActionPending = false;
 
 async function runProjectAction(action: () => Promise<void>) {
     if (projectActionPending) return;
-    // A pending open or save can add a path back after the user clears history.
-    const clearRecent = document.querySelector<HTMLButtonElement>('[data-action="clear-recent"]')!;
-    clearRecent.disabled = true;
+    // Keep the menu in sync with the shortcut guard, including Reload and Clear Recent.
+    // The submenu itself stays browsable. Its availability depends on the updated history.
+    const actions = document.querySelectorAll<HTMLButtonElement>("#menu-project .menu-action:enabled:not(#open-recent)");
+    actions.forEach(button => { button.disabled = true; });
     projectActionPending = true;
     try {
         await action();
@@ -6653,7 +6654,7 @@ async function runProjectAction(action: () => Promise<void>) {
         log("error", `Project error: ${e}`);
     } finally {
         projectActionPending = false;
-        clearRecent.disabled = false;
+        actions.forEach(button => { button.disabled = false; });
     }
 }
 
@@ -6670,8 +6671,12 @@ function setupMenuBar() {
         let closeTimer: ReturnType<typeof setTimeout>;
         const openSubmenu = (focusFirst = false) => {
             clearTimeout(closeTimer);
-            if (opener && !opener.disabled) opener.setAttribute("aria-expanded", "true");
-            if (focusFirst) flyout?.querySelector<HTMLButtonElement>(".menu-action")?.focus();
+            if (!opener || opener.disabled || !flyout) return;
+            if (opener.getAttribute("aria-expanded") !== "true") {
+                opener.setAttribute("aria-expanded", "true");
+                flyout.scrollTop = 0;
+            }
+            if (focusFirst) flyout.querySelector<HTMLButtonElement>(".menu-action")?.focus();
         };
         submenu?.addEventListener("mouseenter", () => openSubmenu());
         submenu?.addEventListener("mouseleave", () => {
@@ -6787,7 +6792,7 @@ function handleMenuAction(action: string) {
         case "clear-recent": setRecentProjects([]); break;
         case "save-project": void runProjectAction(saveProject); break;
         case "save-as-project": void runProjectAction(saveProjectAs); break;
-        case "reload": void reloadInterface(); break;
+        case "reload": void runProjectAction(reloadInterface); break;
         case "export-csv": exportCsv(); break;
         case "export-trace-csv": exportTraceCsv(); break;
         case "log-to-disk": toggleRecording(); break;

@@ -5,7 +5,7 @@ import vm from "node:vm";
 import ts from "typescript";
 
 const source = ts.createSourceFile("main.ts", readFileSync(new URL("../src/main.ts", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
-const names = ["setInterfaceZoom", "changeInterfaceZoom", "showInterfaceZoomOverlay", "setupInterfaceZoomShortcuts", "loadPreferences", "savePreferences", "handleMenuAction", "reloadInterface", "flushPreferences"];
+const names = ["setInterfaceZoom", "changeInterfaceZoom", "showInterfaceZoomOverlay", "setupInterfaceZoomShortcuts", "loadPreferences", "savePreferences", "handleMenuAction", "runProjectAction", "reloadInterface", "flushPreferences"];
 const code = ts.transpileModule(source.statements.filter(n => ts.isFunctionDeclaration(n) && names.includes(n.name?.text)).map(n => n.getText(source)).join("\n"), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
 }).outputText;
@@ -28,7 +28,7 @@ function harness(saved = {}) {
     const context = vm.createContext({
         interfaceZoomPercent: 100, interfaceZoomQueue: Promise.resolve(), interfaceZoomOverlayTimers: new WeakMap(),
         preferences: {}, preferencesPath: null, preferencesWriteQueue: Promise.resolve(true),
-        flushSessionAutosave: async () => {},
+        projectActionPending: false, flushSessionAutosave: async () => {},
         tabs: { closeAll: async () => {}, setDetachedZoom: async () => {} },
         document: {
             body,
@@ -36,6 +36,7 @@ function harness(saved = {}) {
             addEventListener: events.addEventListener.bind(events),
             getElementById: id => id === "interface-zoom-overlay" ? overlay : status,
             querySelector: selector => buttons.get(selector.match(/data-action="([^"]+)"/)?.[1]),
+            querySelectorAll: () => [],
         },
         setTimeout: callback => { timers.set(++timerId, callback); return timerId; },
         clearTimeout: id => timers.delete(id),

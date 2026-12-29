@@ -2237,7 +2237,13 @@ async function checkRecentProjects(page) {
     await opener.hover();
     const clearRecent = page.locator('[data-action="clear-recent"]');
     assert.equal(await clearRecent.isDisabled(), true, "a pending open could repopulate cleared history");
-    await page.locator('[data-action="new-project"]').click();
+    const competingActions = page.locator("#menu-project .menu-action:not(#open-recent)");
+    assert.equal(await competingActions.evaluateAll(buttons => buttons.every(button => button.disabled)), true,
+        "project commands must not appear available during a pending load");
+    const original = await page.evaluate(path => sessionStorage.getItem(path), first);
+    await page.keyboard.press("Control+s");
+    await page.keyboard.press("Escape");
+    assert.equal(await page.evaluate(path => sessionStorage.getItem(path), first), original);
     assert.equal(await page.evaluate(() => window.backendResets), backendResets);
     assert.equal(await current(), first);
     await page.evaluate(() => {
@@ -2246,6 +2252,7 @@ async function checkRecentProjects(page) {
     });
     await page.waitForFunction(path => sessionStorage.getItem("/mock/last-project.txt") === path, second);
     assert.equal(await clearRecent.isEnabled(), true);
+    assert.equal(await competingActions.evaluateAll(buttons => buttons.every(button => !button.disabled)), true);
     await project.click();
     await opener.hover();
     await entries.last().click();
@@ -2308,6 +2315,10 @@ async function checkRecentProjects(page) {
     assert.equal(await page.locator('[data-action="clear-recent"]').evaluate(button => button.matches(":focus")), true);
     await page.keyboard.press("Escape");
     await page.keyboard.press("Escape");
+    await project.click();
+    await opener.hover();
+    assert.equal(await page.locator("#recent-projects").evaluate(menu => menu.scrollTop), 0,
+        "reopening the list should show the newest project");
     await page.setViewportSize(viewport);
     console.log("Recent projects, keyboard navigation, missing files and clearing history passed.");
 }
