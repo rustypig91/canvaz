@@ -17,8 +17,10 @@ EXE/MSI release assets for direct installation.
 - `packaging/windows/msix/store-identity.json` and `AppxManifest.xml.in`:
   package identity and manifest template for reference.
 - `APPLICATION.md`, `docs/`, `packaging/windows/README.md`, and `LICENSE`:
-  application overview, Store packaging/data behavior, privacy policy, artwork
+  application overview, user and build guides, Store packaging/data behavior, privacy policy, artwork
   dimensions, and license.
+- `examples/debug/`: virtual CAN and response rule projects with their DBC files
+  for use with a debug build.
 
 The Store workflow does not capture screenshots. Prepare Windows Store edition
 screenshots for the final listing. The Linux demo screenshot is a separate

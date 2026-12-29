@@ -57,10 +57,14 @@ class SubmissionArchiveTests(unittest.TestCase):
                 'packaging/windows/msix/store-identity.json',
                 'packaging/windows/msix/AppxManifest.xml.in',
                 'docs/store-packaging.md', 'docs/store-data.md',
+                'docs/user-guide.md', 'docs/building.md',
+                'examples/debug/virtual-can.canvaz', 'examples/debug/virtual-can.dbc',
+                'examples/debug/response-rules.canvaz', 'examples/debug/response-rules.dbc',
                 'docs/privacy-policy.md', 'docs/site/privacy/index.html',
             ):
                 self.assertIn(name, names)
             self.assertIn(b'unsigned', archive.read('README.md'))
+            self.assertIn(b'../APPLICATION.md#build-and-run', archive.read('docs/building.md'))
             self.assertNotIn('package/unrelated.exe', names)
             self.assertEqual(len(names), len(archive.namelist()))
 

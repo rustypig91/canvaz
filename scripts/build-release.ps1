@@ -25,7 +25,7 @@ function Invoke-Checked {
 if ($env:OS -ne 'Windows_NT') { throw 'Run this script on Windows.' }
 foreach ($tool in @('node', 'npm.cmd', 'cargo', 'rustc')) {
     if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
-        throw "Install $tool first. See the Windows build prerequisites in README.md."
+        throw "Install $tool first. See the Windows build prerequisites in docs/building.md."
     }
 }
 
