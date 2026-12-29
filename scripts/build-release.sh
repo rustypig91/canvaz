@@ -38,12 +38,12 @@ esac
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cd -- "$repo_root"
 for tool in node npm cargo rustc cc pkg-config; do
-    command -v "$tool" >/dev/null || fail "Missing prerequisite: $tool (see README.md)."
+    command -v "$tool" >/dev/null || fail "Missing prerequisite: $tool (see docs/building.md)."
 done
 rust_info=$(rustc -vV)
 [[ $rust_info == *'host: x86_64-unknown-linux-gnu'* ]] || fail 'Use the native x86_64-unknown-linux-gnu Rust toolchain.'
 pkg-config --exists webkit2gtk-4.1 gtk+-3.0 libudev ||
-    fail 'Install WebKitGTK 4.1, GTK 3, and libudev development packages (see README.md).'
+    fail 'Install WebKitGTK 4.1, GTK 3, and libudev development packages (see docs/building.md).'
 if [[ $bundle == all || $bundle == appimage ]]; then
     command -v patchelf >/dev/null || fail 'Install patchelf for AppImage packaging.'
 fi

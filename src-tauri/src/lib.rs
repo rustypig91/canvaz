@@ -686,8 +686,13 @@ fn write_binary_file(path: String, data: Vec<u8>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn file_exists(path: String) -> bool {
-    std::path::Path::new(&path).exists()
+fn file_exists(path: String) -> Result<bool, String> {
+    std::path::Path::new(&path).try_exists().map_err(|e| e.to_string())
+}
+
+#[test]
+fn file_exists_surfaces_filesystem_errors() {
+    assert!(file_exists("invalid\0path.canvaz".to_owned()).is_err());
 }
 
 // ── Project commands ──────────────────────────────────────────────────────────

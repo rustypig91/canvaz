@@ -1,48 +1,143 @@
 {
   "version": 3,
   "channels": [
-    { "name": "Virtual CAN 1A", "display_name": "Controller", "backend": "virtual", "mode": "fd", "data_bitrate": 2000000, "dbc_path": "response-rules.dbc" },
-    { "name": "Virtual CAN 1B", "display_name": "Drive", "backend": "virtual", "mode": "fd", "data_bitrate": 2000000, "dbc_path": "response-rules.dbc" }
+    {
+      "name": "Virtual CAN 1A",
+      "display_name": "Controller",
+      "backend": "virtual",
+      "dbc_path": "response-rules.dbc",
+      "bitrate": 500000,
+      "mode": "fd",
+      "data_bitrate": 2000000,
+      "enabled": true
+    },
+    {
+      "name": "Virtual CAN 1B",
+      "display_name": "Drive",
+      "backend": "virtual",
+      "dbc_path": "response-rules.dbc",
+      "bitrate": 500000,
+      "mode": "fd",
+      "data_bitrate": 2000000,
+      "enabled": true
+    }
   ],
   "plot_panes": [],
-  "simulate_raw_frames": [
-    { "entry_id": "request", "name": "Status request", "channel": "virtual:Virtual CAN 1A", "can_id": 256, "is_extended": false, "dlc": 2, "data": [1, 0], "period_ms": 100 },
-    { "entry_id": "near", "name": "Version request", "channel": "virtual:Virtual CAN 1A", "can_id": 256, "is_extended": false, "dlc": 2, "data": [2, 0], "period_ms": 100 },
-    { "entry_id": "status", "name": "Drive status", "channel": "virtual:Virtual CAN 1B", "can_id": 512, "is_extended": false, "dlc": 2, "data": [129, 0], "period_ms": 100 }
-  ],
   "simulate_messages": [
     {
       "entry_id": "temperature-request",
       "name": "Read motor temperature",
+      "format": "classical",
       "channel": "virtual:Virtual CAN 1A",
       "message_id": 768,
       "message_is_extended": false,
-      "format": "classical",
       "period_ms": 1000,
       "signals": [
-        { "name": "Sensor", "value": 1 }
+        {
+          "name": "Sensor",
+          "value": 1.0
+        }
       ]
     },
     {
       "entry_id": "motor-temperature",
       "name": "Motor temperature",
+      "format": "fd",
+      "brs": true,
       "channel": "virtual:Virtual CAN 1B",
       "message_id": 769,
       "message_is_extended": false,
-      "format": "fd",
-      "brs": true,
       "period_ms": 1000,
       "signals": [
-        { "name": "Temperature", "value": 65 }
+        {
+          "name": "Temperature",
+          "value": 65.0
+        }
       ]
+    }
+  ],
+  "simulate_raw_frames": [
+    {
+      "entry_id": "request",
+      "name": "Status request",
+      "format": "classical",
+      "channel": "virtual:Virtual CAN 1A",
+      "can_id": 256,
+      "is_extended": false,
+      "dlc": 2,
+      "data": [
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "period_ms": 100
+    },
+    {
+      "entry_id": "near",
+      "name": "Version request",
+      "format": "classical",
+      "channel": "virtual:Virtual CAN 1A",
+      "can_id": 256,
+      "is_extended": false,
+      "dlc": 2,
+      "data": [
+        2,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "period_ms": 100
+    },
+    {
+      "entry_id": "status",
+      "name": "Drive status",
+      "format": "classical",
+      "channel": "virtual:Virtual CAN 1B",
+      "can_id": 512,
+      "is_extended": false,
+      "dlc": 2,
+      "data": [
+        129,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "period_ms": 100
     }
   ],
   "response_rules": [
     {
-      "id": "reply", "name": "Reply with drive status", "channel": "virtual:Virtual CAN 1B",
-      "can_id": 256, "id_mask": 2047, "is_extended": false, "format": "classical",
-      "value": [1], "mask": [255], "entry_id": "status",
-      "delay_ms": 500, "cooldown_ms": 1000, "max_rate": 10, "max_pending": 8
+      "id": "reply",
+      "name": "Reply with drive status",
+      "channel": "virtual:Virtual CAN 1B",
+      "can_id": 256,
+      "id_mask": 2047,
+      "is_extended": false,
+      "format": "classical",
+      "value": [
+        1
+      ],
+      "mask": [
+        255
+      ],
+      "entry_id": "status",
+      "delay_ms": 500,
+      "cooldown_ms": 1000,
+      "max_rate": 10,
+      "max_pending": 8
     },
     {
       "id": "temperature-reply",
@@ -52,13 +147,72 @@
       "id_mask": 2047,
       "is_extended": false,
       "format": "classical",
-      "value": [1],
-      "mask": [255],
+      "value": [
+        1
+      ],
+      "mask": [
+        255
+      ],
       "entry_id": "motor-temperature",
       "delay_ms": 100,
       "cooldown_ms": 250,
       "max_rate": 4,
       "max_pending": 1
     }
-  ]
+  ],
+  "trace_filters": {
+    "channels": null,
+    "can_ids": null,
+    "msg_names": null,
+    "dir": null,
+    "formats": null,
+    "uds_types": null,
+    "uds_all_frames": false,
+    "pgns": null,
+    "prios": null,
+    "sas": null,
+    "das": null,
+    "broadcast": null,
+    "dlc_min": null,
+    "dlc_max": null,
+    "cycle_min": null,
+    "cycle_max": null,
+    "data": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ],
+    "data_format": "hex",
+    "overwrite": true,
+    "max_rows": 1000
+  },
+  "window_size_sec": 60,
+  "trace_columns": {
+    "order": [
+      "ts",
+      "dir",
+      "channel",
+      "canId",
+      "pgn",
+      "prio",
+      "sa",
+      "da",
+      "msg",
+      "format",
+      "dlc",
+      "data",
+      "cycle",
+      "udsType",
+      "count"
+    ],
+    "hidden": [
+      "count",
+      "udsType"
+    ]
+  }
 }

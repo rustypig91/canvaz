@@ -40,6 +40,12 @@ def create_archive(package_directory, screenshot, output, root=ROOT):
         'packaging/windows/msix/AppxManifest.xml.in',
         'docs/store-packaging.md',
         'docs/store-data.md',
+        'docs/user-guide.md',
+        'docs/building.md',
+        'examples/debug/virtual-can.canvaz',
+        'examples/debug/virtual-can.dbc',
+        'examples/debug/response-rules.canvaz',
+        'examples/debug/response-rules.dbc',
         'docs/privacy-policy.md',
         'docs/site/privacy/index.html',
     ):
@@ -60,7 +66,17 @@ def create_archive(package_directory, screenshot, output, root=ROOT):
     try:
         with zipfile.ZipFile(temporary, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
             for name, file in sorted(files.items()):
-                archive.write(file, name)
+                if name in ('docs/building.md', 'docs/store-packaging.md'):
+                    # The submission README replaces the repository README. Keep
+                    # release engineering references outside the submission ZIP.
+                    repo = 'https://github.com/rustypig91/canvaz/blob/main'
+                    guide = file.read_text(encoding='utf-8')
+                    guide = guide.replace('(../README.md#', '(../APPLICATION.md#')
+                    guide = guide.replace('(../.github/', f'({repo}/.github/')
+                    guide = guide.replace('(windows-signing.md)', f'({repo}/docs/windows-signing.md)')
+                    archive.writestr(name, guide)
+                else:
+                    archive.write(file, name)
         temporary.replace(output)
     finally:
         temporary.unlink(missing_ok=True)

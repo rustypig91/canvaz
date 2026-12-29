@@ -2088,6 +2088,52 @@ function persistLastProjectPath(path: string) {
             .catch(e => log("debug", `Failed to record last project path: ${e}`));
 }
 
+function recentProjectPaths(paths: unknown): string[] {
+    if (!Array.isArray(paths)) return [];
+    const valid = paths.filter((path): path is string => typeof path === "string" && path.trim().length > 0);
+    return [...new Set(valid)].slice(0, 10);
+}
+
+async function setRecentProjects(paths: string[]) {
+    const recent = recentProjectPaths(paths);
+    preferences.recentProjects = recent;
+    renderRecentProjects();
+    // A newer history change queues its own write and supersedes this one.
+    if (!await savePreferences() && preferences.recentProjects === recent) {
+        log("warn", "Could not save recent projects. The previous list may return after restart.");
+    }
+}
+
+function rememberProject(path: string) {
+    const recent = preferences.recentProjects ?? [];
+    if (recent[0] !== path) void setRecentProjects([path, ...recent]);
+}
+
+function renderRecentProjects() {
+    const list = document.getElementById("recent-project-list")!;
+    const recent = preferences.recentProjects ?? [];
+    (document.getElementById("open-recent") as HTMLButtonElement).disabled = recent.length === 0;
+    list.replaceChildren();
+    for (const path of recent) {
+        const button = document.createElement("button");
+        button.className = "menu-action";
+        button.dataset.projectPath = path;
+        button.title = path;
+        const name = document.createElement("span");
+        const directory = document.createElement("span");
+        directory.className = "recent-directory";
+        // Native dialogs return absolute paths. Backslashes can be part of a Unix filename.
+        const slash = path.lastIndexOf("/");
+        const separator = path.startsWith("/") ? slash : Math.max(slash, path.lastIndexOf("\\"));
+        name.textContent = path.slice(separator + 1);
+        const folder = document.createElement("bdi");
+        folder.textContent = path.slice(0, separator + 1);
+        directory.append(folder);
+        button.append(name, directory);
+        list.append(button);
+    }
+}
+
 // ── Channel dialog ────────────────────────────────────────────────────────────
 
 type DialogMode = "add" | "edit";
@@ -4612,7 +4658,7 @@ async function convertSimMessage(key: string, entry: SimMessageEntry, owner: Doc
     if (convertingSimMessages.has(entry) || simConversionError(entry)) return;
     if (!await showConfirm(
         "Convert this message to a raw frame? This is irreversible. The signal settings and generators will be replaced with fixed bytes.",
-        "Yes", "No", owner,
+        "Yes", { cancelLabel: "No", owner },
     )) return;
     if (simEntries.get(key) !== entry || convertingSimMessages.has(entry) || simConversionError(entry)) return;
 
@@ -4978,14 +5024,16 @@ async function newProject() {
 async function saveProject() {
     if (projectPath) {
         try {
+            const path = projectPath;
             const project = buildProject();
             const savedContent = JSON.stringify(project);
-            await invoke("save_project", { path: projectPath, project });
+            await invoke("save_project", { path, project });
             ++projectRevision;
             projectDirty = JSON.stringify(buildProject()) !== savedContent;
             if (!projectDirty) syncSavedSession(project);
             updateWindowTitle();
-            log("info", `Saved: ${projectPath}`);
+            rememberProject(path);
+            log("info", `Saved: ${path}`);
         } catch (e) { log("error", `Save error: ${e}`); }
     } else { await saveProjectAs(); }
 }
@@ -5008,17 +5056,31 @@ async function saveProjectAs() {
         if (!projectDirty) syncSavedSession(project);
         updateWindowTitle();
         persistLastProjectPath(path);
+        rememberProject(path);
         log("info", `Saved: ${path}`);
     } catch (e) { log("error", `Save error: ${e}`); }
 }
 
-async function openProject() {
+async function openProject(recentPath?: string) {
     try {
         if (projectDirty && !await showConfirm("Discard unsaved changes and open another project?", "Discard changes")) return;
         const confirmedRevision = projectRevision;
-        const path = await dialogOpen({ filters: [{ name: "Rusty's Canvaz Project", extensions: ["canvaz"] }], multiple: false });
+        const path = recentPath ?? await dialogOpen({ filters: [{ name: "Rusty's Canvaz Project", extensions: ["canvaz"] }], multiple: false });
         if (!path || Array.isArray(path)) return;
-        const project = await invoke<Project>("load_project", { path });
+        let project: Project;
+        try {
+            project = await invoke<Project>("load_project", { path });
+        } catch (e) {
+            if (!recentPath || await invoke<boolean>("file_exists", { path }).catch(() => true) !== false) throw e;
+            if (await showConfirm(
+                `Remove “${path}” from Open Recent?`,
+                "Remove from Open Recent",
+                { title: "Project file not found", cancelLabel: "Keep in list" },
+            )) {
+                void setRecentProjects((preferences.recentProjects ?? []).filter(entry => entry !== path));
+            }
+            return;
+        }
         // Picking and loading a file can outlive edits to the current project.
         if (projectRevision !== confirmedRevision && projectDirty
             && !await showConfirm("Discard unsaved changes and open another project?", "Discard changes")) return;
@@ -5040,6 +5102,7 @@ async function openProject() {
         projectDirty = false;
         responses.restoreArming();
         updateWindowTitle();
+        rememberProject(path);
         log("info", `Loaded: ${path}`);
     } catch (e) { log("error", `Load error: ${e}`); }
 }
@@ -5733,7 +5796,12 @@ async function finishStoppingCapture() {
     log("info", "Stopped");
 }
 
-function showConfirm(message: string, actionLabel: string, cancelLabel = "Cancel", owner = document): Promise<boolean> {
+function showConfirm(message: string, actionLabel: string, options: {
+    title?: string;
+    cancelLabel?: string;
+    owner?: Document;
+} = {}): Promise<boolean> {
+    const { title = "Confirm action", cancelLabel = "Cancel", owner = document } = options;
     return new Promise((resolve) => {
         const mainDialog = document.getElementById("dialog-confirm") as HTMLDialogElement;
         // Global shortcuts can request another confirmation while this one is open.
@@ -5744,6 +5812,7 @@ function showConfirm(message: string, actionLabel: string, cancelLabel = "Cancel
         }
         const detached = owner !== document;
         const dialog = detached ? owner.body.appendChild(mainDialog.cloneNode(true) as HTMLDialogElement) : mainDialog;
+        owner.getElementById("dialog-confirm-title")!.textContent = title;
         owner.getElementById("dialog-confirm-msg")!.textContent = message;
 
         const ok = owner.getElementById("btn-confirm-ok")!;
@@ -5964,6 +6033,7 @@ type Theme = "light" | "dark" | "system";
 
 interface Preferences {
     theme?: Theme;
+    recentProjects?: string[];
     highlightTraceChanges?: boolean;
     comfortableTraceRows?: boolean;
     traceCycleDecimals?: number;
@@ -6573,6 +6643,25 @@ function setupSidebarResize() {
 
 // ── Menu bar ──────────────────────────────────────────────────────────────────
 
+let projectActionPending = false;
+
+async function runProjectAction(action: () => Promise<void>) {
+    if (projectActionPending) return;
+    // Keep the menu in sync with the shortcut guard, including Reload and Clear Recent.
+    // The submenu itself stays browsable. Its availability depends on the updated history.
+    const actions = document.querySelectorAll<HTMLButtonElement>("#menu-project .menu-action:enabled:not(#open-recent)");
+    actions.forEach(button => { button.disabled = true; });
+    projectActionPending = true;
+    try {
+        await action();
+    } catch (e) {
+        log("error", `Project error: ${e}`);
+    } finally {
+        projectActionPending = false;
+        actions.forEach(button => { button.disabled = false; });
+    }
+}
+
 function setupMenuBar() {
     document.querySelectorAll<HTMLElement>(".menu-item").forEach(item => {
         const trigger = item.querySelector<HTMLButtonElement>(".menu-trigger")!;
@@ -6580,12 +6669,47 @@ function setupMenuBar() {
         const dropdown = item.querySelector<HTMLElement>(".menu-dropdown")!;
         dropdown.id = `${item.id}-actions`;
         trigger.setAttribute("aria-controls", dropdown.id);
+        const submenu = dropdown.querySelector<HTMLElement>(".menu-submenu");
+        const opener = submenu?.querySelector<HTMLButtonElement>(".menu-action");
+        const flyout = submenu?.querySelector<HTMLElement>(".menu-flyout");
+        let closeTimer: ReturnType<typeof setTimeout>;
+        const openSubmenu = (focusFirst = false) => {
+            clearTimeout(closeTimer);
+            if (!opener || opener.disabled || !flyout) return;
+            if (opener.getAttribute("aria-expanded") !== "true") {
+                opener.setAttribute("aria-expanded", "true");
+                flyout.scrollTop = 0;
+            }
+            if (focusFirst) flyout.querySelector<HTMLButtonElement>(".menu-action")?.focus();
+        };
+        submenu?.addEventListener("mouseenter", () => openSubmenu());
+        submenu?.addEventListener("mouseleave", () => {
+            // Allow diagonal pointer movement to entries below the first row.
+            closeTimer = setTimeout(() => {
+                if (!flyout?.contains(document.activeElement)) opener?.setAttribute("aria-expanded", "false");
+            }, 250);
+        });
+        submenu?.addEventListener("focusout", e => {
+            if (!(e.relatedTarget instanceof Node) || !submenu.contains(e.relatedTarget)) {
+                opener?.setAttribute("aria-expanded", "false");
+            }
+        });
         item.addEventListener("keydown", e => {
-            const actions = Array.from(item.querySelectorAll<HTMLButtonElement>(".menu-action:not(:disabled)"));
-            if (e.key === "Escape") { e.preventDefault(); closeAllMenus(); trigger.focus(); }
+            if (e.key === "ArrowRight" && document.activeElement === opener) {
+                e.preventDefault();
+                openSubmenu(true);
+            } else if ((e.key === "ArrowLeft" || e.key === "Escape")
+                && opener?.getAttribute("aria-expanded") === "true" && submenu?.contains(document.activeElement)) {
+                e.preventDefault();
+                opener.focus();
+                opener.setAttribute("aria-expanded", "false");
+            } else if (e.key === "Escape") { e.preventDefault(); closeAllMenus(); trigger.focus(); }
             else if (["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) {
                 e.preventDefault();
                 item.classList.add("open"); trigger.setAttribute("aria-expanded", "true");
+                const menu = flyout?.contains(document.activeElement) ? flyout : dropdown;
+                const actions = Array.from(menu.querySelectorAll<HTMLButtonElement>(".menu-action:not(:disabled)"))
+                    .filter(button => button.closest(".menu-dropdown, .menu-flyout") === menu);
                 const index = actions.indexOf(document.activeElement as HTMLButtonElement);
                 const next = e.key === "Home" ? 0 : e.key === "End" ? actions.length - 1
                     : index < 0 ? (e.key === "ArrowDown" ? 0 : actions.length - 1)
@@ -6597,7 +6721,7 @@ function setupMenuBar() {
             // activeElement can temporarily be body during a pointer focus change.
             // Use the destination so the dropdown stays open until the click lands.
             if (!(e.relatedTarget instanceof Node) || !item.contains(e.relatedTarget)) {
-                item.classList.remove("open"); trigger.setAttribute("aria-expanded", "false");
+                closeMenu(item);
             }
         });
         trigger.addEventListener("click", (e) => {
@@ -6614,17 +6738,22 @@ function setupMenuBar() {
                 trigger.setAttribute("aria-expanded", "true");
             }
         });
+        dropdown.addEventListener("click", e => {
+            e.stopPropagation();
+            const button = (e.target as Element).closest<HTMLButtonElement>(".menu-action");
+            if (!button || button.disabled) return;
+            if (button === opener) {
+                openSubmenu(e.detail === 0);
+                return;
+            }
+            trigger.focus();
+            closeAllMenus();
+            const path = button.dataset.projectPath;
+            if (path) void runProjectAction(() => openProject(path));
+            else handleMenuAction(button.dataset.action ?? "");
+        });
     });
     document.addEventListener("click", closeAllMenus);
-
-    // Prevent clicks inside dropdowns from closing them — lets Options controls work inline
-    document.querySelectorAll<HTMLElement>(".menu-dropdown").forEach(dd => {
-        dd.addEventListener("click", (e) => e.stopPropagation());
-    });
-
-    document.querySelectorAll<HTMLButtonElement>(".menu-action").forEach(btn => {
-        btn.addEventListener("click", () => { btn.closest(".menu-item")!.querySelector<HTMLElement>(".menu-trigger")!.focus(); closeAllMenus(); handleMenuAction(btn.dataset.action ?? ""); });
-    });
     document.getElementById("btn-about-close")!.addEventListener("click", () => {
         (document.getElementById("dialog-about") as HTMLDialogElement).close();
     });
@@ -6650,21 +6779,24 @@ function setupMenuBar() {
 
 }
 
+function closeMenu(item: Element) {
+    item.classList.remove("open");
+    item.querySelectorAll('[aria-expanded="true"]').forEach(button => button.setAttribute("aria-expanded", "false"));
+}
+
 function closeAllMenus() {
-    document.querySelectorAll(".menu-item.open").forEach(el => {
-        el.classList.remove("open");
-        el.querySelector(".menu-trigger")!.setAttribute("aria-expanded", "false");
-    });
+    document.querySelectorAll(".menu-item.open").forEach(closeMenu);
 }
 
 function handleMenuAction(action: string) {
     if (document.querySelector<HTMLButtonElement>(`.menu-action[data-action="${action}"]`)?.disabled) return;
     switch (action) {
-        case "new-project": newProject(); break;
-        case "open-project": openProject(); break;
-        case "save-project": saveProject(); break;
-        case "save-as-project": saveProjectAs(); break;
-        case "reload": void reloadInterface(); break;
+        case "new-project": void runProjectAction(newProject); break;
+        case "open-project": void runProjectAction(openProject); break;
+        case "clear-recent": void setRecentProjects([]); break;
+        case "save-project": void runProjectAction(saveProject); break;
+        case "save-as-project": void runProjectAction(saveProjectAs); break;
+        case "reload": void runProjectAction(reloadInterface); break;
         case "export-csv": exportCsv(); break;
         case "export-trace-csv": exportTraceCsv(); break;
         case "log-to-disk": toggleRecording(); break;
@@ -10108,7 +10240,7 @@ window.addEventListener("DOMContentLoaded", async () => {
         capture: () => appRunning && !stoppingCapture && !restoringProject ? traceCaptureId : null,
         canArm: () => !startingCapture && !stoppingCapture && !restoringProject && !demoMode,
         save: () => scheduleAutoSave("response rules"),
-        confirm: message => showConfirm(message, "Remove", "Cancel", viewDocument("simulate")),
+        confirm: message => showConfirm(message, "Remove", { owner: viewDocument("simulate") }),
         error: message => log("error", message),
     });
     setupIsoTp(
@@ -10169,6 +10301,12 @@ window.addEventListener("DOMContentLoaded", async () => {
         await invoke("demo_ready");
     }
     document.querySelectorAll<HTMLButtonElement>("#menu-project .menu-action:disabled").forEach(button => { button.disabled = false; });
+    // Seed existing installations once. An explicitly cleared list stays empty on restore.
+    if (preferences.recentProjects === undefined && projectPath) rememberProject(projectPath);
+    else {
+        preferences.recentProjects = recentProjectPaths(preferences.recentProjects);
+        renderRecentProjects();
+    }
 
     // Auto-start only when at least one channel has been configured.
     if (!demo && channels.size > 0) await startApp(false);
@@ -10181,7 +10319,7 @@ async function restoreLastSession() {
     lastProjectIndexPath = `${dir}/last-project.txt`;
 
     const lastPath = await invoke<string>("read_text_file", { path: lastProjectIndexPath }).catch(() => null);
-    const lastPathExists = lastPath ? await invoke<boolean>("file_exists", { path: lastPath }) : false;
+    const lastPathExists = lastPath ? await invoke<boolean>("file_exists", { path: lastPath }).catch(() => false) : false;
 
     let sessionProject: Project | null = null;
     try { sessionProject = await invoke<Project>("load_project", { path: sess }); } catch { }

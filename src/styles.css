@@ -293,21 +293,49 @@ body {
   color: var(--accent-text);
 }
 
-.menu-dropdown {
+.menu-dropdown, .menu-flyout {
   display: none;
   position: absolute;
-  top: 100%;
-  left: 0;
-  min-width: 210px;
   background: var(--menu-bg);
   border: 1px solid var(--border);
-  border-top: none;
-  border-radius: 0 0 var(--control-radius) var(--control-radius);
   box-shadow: 0 6px 20px var(--menu-shadow);
   z-index: 200;
   padding: 4px;
 }
+.menu-dropdown {
+  top: 100%;
+  left: 0;
+  min-width: 210px;
+  border-top: none;
+  border-radius: 0 0 var(--control-radius) var(--control-radius);
+}
 .menu-item.open .menu-dropdown { display: block; }
+
+.menu-submenu { position: relative; }
+.menu-submenu > [aria-expanded="true"] { background: var(--bg3); color: var(--text-strong); }
+.menu-submenu > [aria-expanded="true"] + .menu-flyout { display: block; }
+.menu-flyout {
+  top: -5px;
+  left: 100%;
+  width: min(420px, 100vw - 100% - 24px);
+  max-height: calc(100vh - var(--app-header-height) - 80px);
+  overflow-y: auto;
+  border-radius: var(--control-radius);
+}
+#recent-project-list .menu-action { gap: 12px; }
+#recent-project-list span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#recent-project-list span:first-child {
+  flex-shrink: 0;
+  max-width: 70%;
+}
+.recent-directory {
+  color: var(--text-muted);
+  font-size: 11px;
+  direction: rtl;
+}
 
 .menu-separator {
   height: 1px;
@@ -1905,7 +1933,7 @@ dialog { min-width: 380px; }
   .channel-dialog-grid { grid-template-columns: minmax(0, 1fr); }
 }
 #dialog-confirm { min-width: 320px; max-width: 420px; }
-#dialog-confirm p { margin: 0 0 20px; line-height: 1.5; }
+#dialog-confirm p { margin: 0 0 20px; line-height: 1.5; overflow-wrap: anywhere; }
 #btn-confirm-ok { font-weight: 600; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; }
 

@@ -4,10 +4,28 @@
 - Use LF line endings for all text files. Put line-ending normalization in a dedicated commit.
 - Before reporting completion, verify the Git diff for your changes. List any changed files omitted from the Codex activity badge, including files edited through shell commands.
 
+## Choosing checks
+
+- `npm test` runs the frontend unit tests. Browser tests use `dist/`, so run `npm run build` first. Playwright is a locked dev dependency.
+- Match the browser check to the change. Use `tests/trace.browser.mjs` for capture, project menus, detached tabs and the screenshot comparison. Use `tests/accessibility.browser.mjs` for keyboard navigation, focus, themes and zoom. Recording, UDS and J1939 each have a separate browser script. See [browser test commands](docs/building.md#browser-tests).
+- `cargo test --locked --manifest-path src-tauri/Cargo.toml` runs the Rust suite. Some tests need local sockets. The three optional [Linux SocketCAN tests](docs/building.md#virtual-can-tests-on-linux) need an isolated `vcan` interface.
+- Use the [virtual CAN project](docs/user-guide.md#virtual-can-in-debug-builds) for a hardware-free capture or the [response rules project](docs/user-guide.md#try-the-response-rules-on-virtual-can) for request and reply checks. Keep the matching DBC beside each project.
+- Keep the README focused on the app overview, build and test commands. Put feature walkthroughs in the [user guide](docs/user-guide.md) and platform-specific packaging steps in the [build guide](docs/building.md).
+
 ## Screenshot demo
 
 - The demo is used for advertising and release screenshots. It must look exactly like the real app in the same state. Use the same UI and status logic for both. Never add a “Demo” state, badge, watermark, or other visible demo-only treatment.
 - Keep simulated data and hardware isolation behind the scenes. When changing the UI, compare the screenshot scene with a running capture whose view is paused. Both should show “Capturing” and “View paused” with identical control styling.
+
+Build with `npm run build:demo` or run the VS Code `tauri:demo` task. The demo uses a temporary data directory, skips hardware discovery and session restore, and stays listen-only. Never package the demo executable.
+
+On Linux, capture the 1600×900 release image with `xvfb`, `xauth`, `xdotool` and `imagemagick` installed.
+
+```sh
+bash scripts/capture-screenshot.sh src-tauri/target/demo/canvaz /tmp/canvaz-screenshot.png
+```
+
+Check the 30-second Powertrain CAN trace, decoded enum labels and expanded RPM and throttle plots. For diagnostics changes, check the 20 UDS exchanges and four J1939 ECUs, including the stale DM1. Use **Show in Trace** to verify the source frames. **About → Check for Updates** previews an update and restarts the same demo build.
 
 ## Tooltips
 
