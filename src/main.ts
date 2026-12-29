@@ -6643,6 +6643,9 @@ let projectActionPending = false;
 
 async function runProjectAction(action: () => Promise<void>) {
     if (projectActionPending) return;
+    // A pending open or save can add a path back after the user clears history.
+    const clearRecent = document.querySelector<HTMLButtonElement>('[data-action="clear-recent"]')!;
+    clearRecent.disabled = true;
     projectActionPending = true;
     try {
         await action();
@@ -6650,6 +6653,7 @@ async function runProjectAction(action: () => Promise<void>) {
         log("error", `Project error: ${e}`);
     } finally {
         projectActionPending = false;
+        clearRecent.disabled = false;
     }
 }
 

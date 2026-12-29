@@ -2234,6 +2234,9 @@ async function checkRecentProjects(page) {
     await page.waitForFunction(() => typeof window.finishProjectLoad === "function");
     const backendResets = await page.evaluate(() => window.backendResets);
     await project.click();
+    await opener.hover();
+    const clearRecent = page.locator('[data-action="clear-recent"]');
+    assert.equal(await clearRecent.isDisabled(), true, "a pending open could repopulate cleared history");
     await page.locator('[data-action="new-project"]').click();
     assert.equal(await page.evaluate(() => window.backendResets), backendResets);
     assert.equal(await current(), first);
@@ -2242,6 +2245,7 @@ async function checkRecentProjects(page) {
         window.finishProjectLoad();
     });
     await page.waitForFunction(path => sessionStorage.getItem("/mock/last-project.txt") === path, second);
+    assert.equal(await clearRecent.isEnabled(), true);
     await project.click();
     await opener.hover();
     await entries.last().click();
@@ -2272,7 +2276,7 @@ async function checkRecentProjects(page) {
     assert.equal(await page.locator("#log-entries .log-error").filter({ hasText: /Project not found|Load error/ }).count(), 0);
     await project.click();
     await opener.hover();
-    await page.locator('[data-action="clear-recent"]').click();
+    await clearRecent.click();
     await page.reload();
     await ready();
     assert.equal(await opener.isDisabled(), true);
