@@ -523,8 +523,12 @@ try {
     const reopenedPopup = page.waitForEvent("popup");
     await dragTab("DBC Inspector", 1240, 180);
     const reopenedWindow = await reopenedPopup;
-    const inspectorClosed = reopenedWindow.waitForEvent("close");
-    await reopenedWindow.locator(".di-selection").press("Escape");
+    await reopenedWindow.locator(".di-selection").focus();
+    const inspectorClosed = reopenedWindow.waitForEvent("close", { timeout: 5000 });
+    // Escape closes the popup on keydown, before Playwright can send keyup.
+    await reopenedWindow.keyboard.down("Escape").catch(error => {
+        if (!error.message.includes("Target page, context or browser has been closed")) throw error;
+    });
     await inspectorClosed;
     assert.equal(await statusGroup.locator("summary .dbc-inspect").evaluate(el => el === document.activeElement), true,
         "closing the detached inspector returns focus to its opener");
