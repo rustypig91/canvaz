@@ -480,7 +480,9 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
         }
 
         function close(restoreFocus = true) {
-            const popup = opening.get(id) ?? detached.get(id)?.popup;
+            const detachedTab = detached.get(id);
+            const selected = detachedTab !== undefined || button.classList.contains("active");
+            const popup = opening.get(id) ?? detachedTab?.popup;
             if (popup) {
                 opening.delete(id);
                 restore(id, true);
@@ -488,7 +490,6 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
             }
             const group = groupFor(tab);
             if (!group) return;
-            const selected = button.classList.contains("active");
             removeFromGroup(group, tab);
             panel.remove();
             panel.classList.remove("active");

@@ -59,6 +59,18 @@ try {
             };
             window.originalSource = dbc.metadata.source;
             Object.defineProperty(navigator, "clipboard", { value: { writeText: async text => { window.copied = text; } } });
+            window.sourceObservers = new WeakMap();
+            const NativeObserver = window.IntersectionObserver;
+            window.IntersectionObserver = class extends NativeObserver {
+                constructor(callback, options) {
+                    super(callback, options);
+                    if (options?.root?.matches(".di-code pre")) window.sourceObservers.set(options.root, this);
+                }
+                disconnect() {
+                    this.disconnected = true;
+                    super.disconnect();
+                }
+            };
             Object.assign(signal, { message_id: 288, message_name: "Status", receivers: ["Dash"], comment: "Speed < limit",
                 enum_values: [{ value: 2, description: "Idle" }, { value: 5, description: "Fast" }] });
             Object.assign(dbc.messages[288], { dlc: 64, frame_format: "fd", additional_transmitters: ["Backup"] });
@@ -329,7 +341,11 @@ try {
     assert.equal(await overview.locator("details[open]").count(), 0);
     await definitionsHeader.click();
     assert.equal(await definitions.evaluate(el => el.offsetHeight), initialHeight);
+    const oldSourceObserver = await overview.locator(":scope > .di-code pre").evaluateHandle(el => window.sourceObservers.get(el));
     await databaseButton.click();
+    assert.equal(await oldSourceObserver.evaluate(observer => observer.disconnected), true,
+        "reopening the overview releases the old source highlighter");
+    await oldSourceObserver.dispose();
     await overview.locator("summary").filter({ hasText: "Network nodes" }).click();
     await overview.locator("summary").filter({ hasText: "ECU" }).click();
     await overview.getByText("Drive controller").waitFor();
@@ -504,6 +520,15 @@ try {
     assert.equal(await inspectorWindow.locator(".di-selection").inputValue(), "-1");
     await inspectorWindow.close();
     await inspectorTab.waitFor();
+    const reopenedPopup = page.waitForEvent("popup");
+    await dragTab("DBC Inspector", 1240, 180);
+    const reopenedWindow = await reopenedPopup;
+    const inspectorClosed = reopenedWindow.waitForEvent("close");
+    await reopenedWindow.locator(".di-selection").press("Escape");
+    await inspectorClosed;
+    assert.equal(await statusGroup.locator("summary .dbc-inspect").evaluate(el => el === document.activeElement), true,
+        "closing the detached inspector returns focus to its opener");
+    await statusGroup.locator("summary .dbc-inspect").click();
     await inspectorTab.press("Delete");
     assert.equal(await inspectorTab.count(), 0);
     await page.getByRole("button", { name: "View", exact: true }).click();

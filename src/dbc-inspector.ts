@@ -1,5 +1,5 @@
 import type { DbcMessage, DbcSignal, ParsedDbc } from "./main";
-import { databaseOverview, field, objectMetadata, setAllExpanded, type DbcMetadata } from "./dbc-metadata";
+import { clearMetadata, databaseOverview, field, objectMetadata, setAllExpanded, type DbcMetadata } from "./dbc-metadata";
 import type { setupTabs } from "./tabs";
 import "./dbc-inspector.css";
 
@@ -107,8 +107,8 @@ export function setupInspector(tabs: ReturnType<typeof setupTabs>, source: (hand
         sectionChanges.disconnect();
         current = null;
         overviewChannel = null;
-        database.replaceChildren();
-        extra.replaceChildren();
+        clearMetadata(database);
+        clearMetadata(extra);
         if (restore) opener?.focus({ preventScroll: true });
         opener = null;
     });
@@ -285,7 +285,7 @@ export function setupInspector(tabs: ReturnType<typeof setupTabs>, source: (hand
         current = null;
         overviewChannel = { handle, revision: dbc.revision };
         opener = trigger;
-        extra.replaceChildren();
+        clearMetadata(extra);
         body.hidden = true;
         database.hidden = false;
         databaseOverview(database, dbc, channel);
@@ -297,7 +297,7 @@ export function setupInspector(tabs: ReturnType<typeof setupTabs>, source: (hand
 
     function open(info: Inspection, trigger: HTMLElement, signal?: DbcSignal) {
         overviewChannel = null;
-        database.replaceChildren();
+        clearMetadata(database);
         database.hidden = true;
         body.hidden = false;
         current = info;

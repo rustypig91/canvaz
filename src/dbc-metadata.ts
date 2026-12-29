@@ -135,6 +135,15 @@ function sourceIndex(meta: DbcMetadata) {
 }
 
 const sourceTokens = /"(?:\\"|[^"])*"|\/\/[^\r\n]*|\b(?:VERSION|[A-Z][A-Z_0-9]*_)\b/g;
+const sourceObservers = new WeakMap<HTMLElement, IntersectionObserver>();
+
+export function clearMetadata(parent: HTMLElement) {
+    for (const pre of parent.querySelectorAll("pre")) {
+        sourceObservers.get(pre)?.disconnect();
+        sourceObservers.delete(pre);
+    }
+    parent.replaceChildren();
+}
 
 function highlight(block: HTMLElement) {
     const text = block.textContent ?? "";
@@ -167,6 +176,7 @@ function renderSource(pre: HTMLElement, source: string) {
             highlight(record.target as HTMLElement);
         }
     }, { root: pre, rootMargin: "400px" });
+    sourceObservers.set(pre, observer);
     let start = 0;
     function append(end: number) {
         const block = document.createElement("span");
@@ -250,7 +260,7 @@ function attributes(parent: HTMLElement, meta: DbcMetadata, target: string, defi
 }
 
 export function objectMetadata(parent: HTMLElement, meta: DbcMetadata | undefined, msg: DbcMessage, signal?: string) {
-    parent.replaceChildren();
+    clearMetadata(parent);
     if (!meta) return;
     const id = rawId(msg);
     const target = signal ? "SG_ " + id + " " + signal : "BO_ " + id;
@@ -270,7 +280,7 @@ export function objectMetadata(parent: HTMLElement, meta: DbcMetadata | undefine
 }
 
 export function databaseOverview(parent: HTMLElement, dbc: ParsedDbc, channel: string) {
-    parent.replaceChildren();
+    clearMetadata(parent);
     const meta = dbc.metadata;
     const heading = document.createElement("h2");
     heading.textContent = dbc.path?.split(/[\\/]/).pop() || "Database";
