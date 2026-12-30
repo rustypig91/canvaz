@@ -36,6 +36,65 @@ try {
         const dbc = { revision: 1, nodes: ["ECU"], messages: {
             288: { id: 288, key: 288, name: "Status", transmitter: "ECU", dlc: 8, signals: [signal] },
         } };
+        const inspect = location.search === "?inspect";
+        if (inspect) {
+            dbc.path = "/mock/bench.dbc";
+            dbc.metadata = {
+                version: "2.0", comments: ["Bench <network>"], node_comments: { ECU: "Drive controller" },
+                definitions: [
+                    { scope: "BU_", name: "NodeRole", kind: "STRING", choices: [] },
+                    { scope: "BO_", name: "MessageClass", kind: "ENUM", choices: ["Command", "Status"] },
+                    { scope: "SG_", name: "Precision", kind: "INT", choices: [], range: ["0", "6"] },
+                ],
+                defaults: { MessageClass: "Command", Precision: "1" },
+                assignments: { "BO_ 288": { MessageClass: "1" }, "SG_ 288 Speed": { Precision: "0" } },
+                tables: [["States", [["2", "Idle"], ["5", "Fast"]]]],
+                groups: [[288, "Motion", ["Speed", "Mode"]]], variables: [],
+                source: 'VERSION "2.0"\r\nBO_ 288 Status: 64 ECU\r\n SG_ Speed : 0|16@1+ (1,0) [0|65535] "km/h" Dash\r\n'
+                    + 'CM_ SG_ 288 Speed "Speed < limit;\nBO_ 289 fake: 1 ECU";\n'
+                    + 'BA_DEF_ BO_ "MessageClass" ENUM "Command","Status";\nBA_DEF_DEF_ "MessageClass" "Command";\n'
+                    + 'BA_ "MessageClass" BO_ 288 1;\nBA_ "Precision" SG_ 288 Speed 0;\n'
+                    + 'BO_ 289 LongPayload: 67 ECU\n SG_ Speed : 0|8@1+ (1,0) [0|255] "" ECU\n'
+                    + '// metadata test padding\n'.repeat(3000) + 'CM_ "End of database";\n',
+            };
+            window.originalSource = dbc.metadata.source;
+            Object.defineProperty(navigator, "clipboard", { value: { writeText: async text => { window.copied = text; } } });
+            window.sourceObservers = new WeakMap();
+            const NativeObserver = window.IntersectionObserver;
+            window.IntersectionObserver = class extends NativeObserver {
+                constructor(callback, options) {
+                    super(callback, options);
+                    if (options?.root?.matches(".di-code pre")) window.sourceObservers.set(options.root, this);
+                }
+                disconnect() {
+                    this.disconnected = true;
+                    super.disconnect();
+                }
+            };
+            Object.assign(signal, { message_id: 288, message_name: "Status", receivers: ["Dash"], comment: "Speed < limit",
+                enum_values: [{ value: 2, description: "Idle" }, { value: 5, description: "Fast" }] });
+            Object.assign(dbc.messages[288], { dlc: 64, frame_format: "fd", additional_transmitters: ["Backup"] });
+            dbc.nodes.push("Backup");
+            dbc.messages[290] = { id: 290, key: 290, name: "Counters", transmitter: "ECU", dlc: 8, signals: [
+                { ...signal, name: "Count64", message_id: 290, length: 64 },
+                { ...signal, name: "Signed64", message_id: 290, length: 64, start_bit: 7, little_endian: false, signed: true,
+                    enum_values: ["72057594037928064", "72057594037928065"].map((exact_value, i) =>
+                        ({ value: Number(exact_value), exact_value, description: i ? "Next" : "Match" })) },
+                { ...signal, name: "Float", message_id: 290, length: 32, float_bits: 32, offset: 10,
+                    enum_values: [{ value: 0, description: "Zero" }] },
+            ] };
+            dbc.messages[291] = { id: 291, key: 291, name: "Transport", transmitter: "ECU", dlc: 1680,
+                signals: [{ ...signal, message_id: 291, name: "LastBit", start_bit: 13432, length: 1 }] };
+            dbc.messages[289] = { id: 289, key: 289, name: "LongPayload", transmitter: "ECU", dlc: 67,
+                signals: [{ ...signal, message_id: 289, message_name: "LongPayload", name: "Tail", start_bit: 512, length: 8 }] };
+            dbc.messages[288].signals.push(
+                { ...signal, name: "Mode", start_bit: 16, length: 4, multiplexor: true },
+                { ...signal, name: "Temp", start_bit: 35, length: 8, little_endian: false, mux_value: 0 },
+                { ...signal, name: "Load", start_bit: 35, length: 8, little_endian: false, mux_value: 1 },
+                { ...signal, name: "Counter", start_bit: 504, length: 8 },
+                { ...signal, name: "Flag", start_bit: 504, length: 1 },
+            );
+        }
         let sequence = 0;
         let captureId = 0;
         let history = [];
@@ -59,6 +118,18 @@ try {
             return popup;
         };
         const start = Date.now() - 15000;
+        window.addCounter = low => {
+            // Like the live event, the raw i64 has been converted to a JS number.
+            const data = [low, 0, 0, 0, 0, 0, 0, 128];
+            const view = new DataView(Uint8Array.from(data).buffer);
+            const signed = Number(view.getBigInt64(0));
+            callbacks.get(listeners.get("can-frame-batch"))({ payload: [{
+                sequence: ++sequence, channel_handle: 1, can_id: 290, dbc_message_id: 290, dbc_revision: 1,
+                is_extended: false, format: "classical", dlc: 8, timestamp_ms: start + sequence, data,
+                signals: [Number(view.getBigUint64(0, true)), Number(view.getBigInt64(0, true)), signed, signed,
+                    view.getFloat32(0, true) + 10, 0],
+            }] });
+        };
         const historyFrame = frame => ({
             ...frame, signals: frame.signals.length ? [{ name: "Speed", value: frame.signals[0], raw: frame.signals[1] }] : [],
         });
@@ -68,6 +139,7 @@ try {
                 const id = forcedCanId ?? canId(sequence);
                 const value = forcedValue ?? sequence % 256;
                 return { sequence, channel_handle: 1, can_id: id, dbc_message_id: id === 288 ? id : null,
+                    dbc_revision: inspect ? 1 : undefined,
                     message_name: id === 288 ? "Status" : null, is_extended: false, format: "classical", dlc: 8,
                     timestamp_ms: start + sequence + timestampOffset, timestamp_sub_ms_us: subMsUs,
                     data: [value & 0xff, value >> 8, 2, 3, 4, 5, 6, 7],
@@ -115,6 +187,7 @@ try {
                     }
                 }
                 switch (command) {
+                    case "list_can_interfaces": return [{ backend: "socketcan", name: "vcan0", capabilities: { fd: true, external_timing: true } }];
                     case "plugin:event|listen": listeners.set(args.event, args.handler); return args.handler;
                     case "plugin:window|get_all_windows": return ["main", ...[...detachedWindows.keys()].filter(label => !detachedWindows.get(label).closed)];
                     case "plugin:window|destroy": detachedWindows.get(args.label)?.close(); return null;
@@ -237,6 +310,287 @@ try {
     await page.goto(`http://127.0.0.1:${server.address().port}/?virtual`);
     await checkRecentProjects(page);
     await page.evaluate(() => sessionStorage.clear());
+    await page.goto(`http://127.0.0.1:${server.address().port}/?inspect`);
+    await page.waitForSelector("#btn-app-run.running");
+    const inspector = page.locator("#dbc-inspector");
+    const inspectorTab = page.getByRole("tab", { name: "DBC Inspector" });
+    const closeInspector = page.getByRole("button", { name: "Close DBC Inspector" });
+    assert.equal(await inspectorTab.count(), 0);
+    const databaseButton = page.getByRole("button", { name: "Inspect database" });
+    await databaseButton.click();
+    const overview = inspector.locator(".di-overview");
+    assert.match(await overview.innerText(), /bench\.dbc/);
+    assert.match(await overview.innerText(), /Bench <network>/);
+    assert.equal(await overview.getByText("Environment variables").count(), 0);
+    const expandAll = inspector.getByRole("button", { name: "Expand all", exact: true });
+    const collapseAll = inspector.getByRole("button", { name: "Collapse all", exact: true });
+    await overview.locator("dl + .di-section-bar + details").waitFor();
+    const definitions = overview.locator("details").filter({ has: page.getByText("Attribute definitions") }).first();
+    const definitionsHeader = definitions.locator(":scope > summary");
+    await definitionsHeader.click();
+    const initialHeight = await definitions.evaluate(el => el.offsetHeight);
+    await expandAll.press("Enter");
+    await collapseAll.waitFor();
+    assert.equal(await overview.locator("details:not([open])").count(), 0);
+    const node = overview.locator("details details").filter({ hasText: "Drive controller" });
+    await node.getByText("NodeRole").waitFor();
+    const backup = overview.locator("details details").filter({ has: page.getByText("Backup", { exact: true }) });
+    assert.match(await backup.innerText(), /Transmits\s+Status/);
+    await overview.getByText("Idle").waitFor();
+    await collapseAll.click();
+    assert.equal(await overview.locator("details[open]").count(), 0);
+    await definitionsHeader.click();
+    assert.equal(await definitions.evaluate(el => el.offsetHeight), initialHeight);
+    const oldSourceObserver = await overview.locator(":scope > .di-code pre").evaluateHandle(el => window.sourceObservers.get(el));
+    await databaseButton.click();
+    assert.equal(await oldSourceObserver.evaluate(observer => observer.disconnected), true,
+        "reopening the overview releases the old source highlighter");
+    await oldSourceObserver.dispose();
+    await overview.locator("summary").filter({ hasText: "Network nodes" }).click();
+    await overview.locator("summary").filter({ hasText: "ECU" }).click();
+    await overview.getByText("Drive controller").waitFor();
+    await overview.locator("summary").filter({ hasText: "Value tables" }).click();
+    await overview.locator("summary").filter({ hasText: "States" }).click();
+    await overview.getByText("Idle").waitFor();
+    await overview.locator(":scope > .di-code > summary").click();
+    await overview.getByRole("button", { name: "Copy source" }).click();
+    assert.ok(await page.evaluate(() => window.copied === window.originalSource));
+    await overview.locator("pre .di-keyword").first().waitFor();
+    await page.keyboard.press("Tab");
+    assert.ok(await overview.locator("pre").evaluate(el => el === document.activeElement));
+    await page.keyboard.press("PageDown");
+    await page.waitForFunction(() => document.querySelector(".di-overview pre").scrollTop > 0, null, { timeout: 2000 });
+    await overview.locator("pre").evaluate(el => { el.scrollTop = el.scrollHeight; });
+    await overview.locator("pre .di-string").filter({ hasText: "End of database" }).waitFor();
+    assert.ok(await overview.locator("pre").evaluate(el => el.textContent === window.originalSource));
+    const statusGroups = page.locator('.msg-group[data-message-id="288"]');
+    assert.equal(await statusGroups.count(), 2, "each transmitter lists the shared message");
+    const statusGroup = statusGroups.last();
+    await page.getByRole("button", { name: "Inspect LongPayload" }).click();
+    assert.equal(await inspectorTab.getAttribute("aria-selected"), "true");
+    const bytePage = inspector.locator(".di-page");
+    assert.deepEqual(await bytePage.locator("option").allTextContents(), ["Bytes 0–63", "Bytes 64–66"]);
+    await inspector.locator(".di-selection").selectOption({ label: "Tail" });
+    assert.equal(await bytePage.inputValue(), "64");
+    assert.equal(await inspector.locator(".di-grid > *").count(), 4 * 9);
+    await bytePage.selectOption("0");
+    assert.equal(await inspector.locator(".di-grid button").count(), 0);
+    await page.locator("#view-trace").click();
+    await statusGroup.locator("summary .dbc-inspect").click();
+    assert.equal(await inspectorTab.count(), 1);
+    assert.equal(await inspectorTab.getAttribute("aria-selected"), "true");
+    assert.match(await inspector.innerText(), /CAN FD/);
+    assert.match(await inspector.innerText(), /ECU, Backup/);
+    const extra = inspector.locator(".di-extra");
+    await extra.locator(".di-section-bar + details").waitFor();
+    await extra.locator("summary").filter({ hasText: "Attributes" }).click();
+    await extra.locator("summary").filter({ hasText: "MessageClass" }).click();
+    assert.match(await extra.innerText(), /Command/);
+    assert.match(await extra.innerText(), /Status/);
+    await extra.locator("details details .di-code > summary").click();
+    await extra.locator("pre").waitFor();
+    assert.deepEqual((await extra.locator("pre").textContent()).split("\n"), [
+        'BA_DEF_ BO_ "MessageClass" ENUM "Command","Status";',
+        'BA_DEF_DEF_ "MessageClass" "Command";',
+        'BA_ "MessageClass" BO_ 288 1;',
+    ]);
+    assert.match(await inspector.innerText(), /Dash/);
+    await expandAll.click();
+    await collapseAll.waitFor();
+    assert.equal(await extra.locator("details:not([open])").count(), 0);
+    await extra.locator(":scope > .di-code > summary").click();
+    await expandAll.waitFor();
+    assert.equal(await statusGroup.evaluate(el => el.open), false);
+    await inspector.locator(".di-grid button").getByText("35", { exact: true }).click();
+    const selectedBits = () => inspector.locator('.di-grid [aria-pressed=true]').allTextContents();
+    assert.deepEqual(await selectedBits(), ["35", "34", "33", "32", "47", "46", "45", "44"]);
+    await extra.locator("summary").filter({ hasText: "Attributes" }).click();
+    assert.match(await extra.innerText(), /1 \(default\)/);
+    await inspector.locator(".di-mux").selectOption("1");
+    assert.equal(await inspector.locator(".di-legend").getByText("Temp").count(), 0);
+    await inspector.locator(".di-legend").getByText("Load").click();
+    assert.match(await inspector.innerText(), /Mode = 1/);
+    await inspector.locator(".di-selection").selectOption({ label: "Counter" });
+    assert.equal(await bytePage.isVisible(), false);
+    assert.equal(await inspector.locator(".di-grid > *").count(), 65 * 9);
+    assert.deepEqual(await inspector.locator(".di-grid > :nth-child(-n+9)").allTextContents(),
+        ["Byte ↓", "Bit 7", "Bit 6", "Bit 5", "Bit 4", "Bit 3", "Bit 2", "Bit 1", "Bit 0"]);
+    assert.match(await inspector.locator(".di-grid .overlap").getAttribute("title"), /^Byte 63, bit 0 · DBC bit 504/);
+    assert.ok(await inspector.locator(".di-grid").evaluate(grid =>
+        grid.querySelector(".overlap").getBoundingClientRect().bottom <= grid.getBoundingClientRect().bottom));
+    assert.equal((await selectedBits()).length, 8);
+    await inspector.locator(".di-grid .overlap").click();
+    assert.deepEqual(await selectedBits(), ["504"]);
+    await inspector.locator(".di-grid .overlap").click();
+    assert.equal((await selectedBits()).length, 8);
+    async function checkResizeDrag(handle, x, y, endX, endY) {
+        // Chromium can leave the selection empty over blank space even when
+        // the webview would start a native selection drag.
+        await page.evaluate(() => {
+            getSelection().removeAllRanges();
+            window.resizeMouseDown = false;
+            const onMouseDown = () => { window.resizeMouseDown = true; };
+            document.addEventListener("mousedown", onMouseDown);
+            document.addEventListener("pointerup", () => document.removeEventListener("mousedown", onMouseDown), { once: true });
+        });
+        await page.mouse.move(x, y);
+        await page.mouse.down();
+        await page.mouse.move(endX, endY, { steps: 8 });
+        assert.equal(await page.evaluate(() => getSelection().isCollapsed), true, "resizing must not select text");
+        await page.mouse.up();
+        assert.equal(await page.evaluate(() => window.resizeMouseDown), false, "resize must suppress native mousedown");
+        assert.equal(await handle.evaluate(el => el.contains(document.activeElement)), true);
+    }
+    const workspace = await page.locator("#content").boundingBox();
+    await dragTab("DBC Inspector", workspace.x + workspace.width - 15, workspace.y + workspace.height / 2);
+    assert.ok(await page.locator("#tab-trace").isVisible());
+    await resizeTabGroups("vertical", page.locator("#tab-trace"), 60);
+    await page.waitForFunction(() => {
+        const grid = document.querySelector(".di-grid");
+        return grid.querySelector(".overlap").getBoundingClientRect().bottom <= grid.getBoundingClientRect().bottom;
+    }, null, { timeout: 2000 });
+    await page.setViewportSize({ width: 720, height: 600 });
+    assert.ok(await inspector.locator(".di-body").evaluate(el => el.scrollWidth <= el.clientWidth));
+    await inspector.locator(".di-legend").getByText("Flag").press("Enter");
+    assert.ok(await inspector.locator(".di-selection").evaluate(el =>
+        document.activeElement === el && el.getBoundingClientRect().top >= el.closest(".di-body").getBoundingClientRect().top));
+    await page.getByRole("button", { name: "Inspect Transport" }).click();
+    await inspector.locator(".di-selection").selectOption({ label: "LastBit" });
+    const lastBit = inspector.locator(".di-grid button[aria-pressed=true]");
+    assert.equal(await lastBit.textContent(), "13432");
+    assert.ok(await lastBit.evaluate(cell => cell.offsetHeight <= parseFloat(getComputedStyle(cell).lineHeight) + 2),
+        "a bit position must stay on a single line");
+    assert.ok(await lastBit.evaluate(cell => cell.getBoundingClientRect().right <= cell.parentElement.getBoundingClientRect().right + 1),
+        "selecting a signal reveals its bit even in a horizontally scrolling grid");
+    assert.ok(await inspector.locator(".di-grid").evaluate(grid =>
+        grid.children[grid.childElementCount - 9].getBoundingClientRect().left >= grid.getBoundingClientRect().left),
+        "the row's byte number stays visible when scrolled right");
+    await page.setViewportSize({ width: 1200, height: 800 });
+    await inspector.locator(".di-selection").press("Escape");
+    assert.equal(await inspector.isVisible(), false);
+    assert.equal(await inspectorTab.count(), 0);
+    assert.equal(await page.locator(".tab-divider").count(), 0);
+    await statusGroup.locator("summary").click();
+    const inspectSpeed = statusGroup.getByRole("button", { name: "Inspect Speed" });
+    await inspectSpeed.press("Enter");
+    assert.equal(await inspector.locator(".di-comment").textContent(), "Speed < limit");
+    await extra.locator("summary").filter({ hasText: "Attributes" }).click();
+    assert.equal(await extra.locator("summary span").last().textContent(), "0");
+    await extra.locator(":scope > .di-code > summary").click();
+    await extra.locator("pre").waitFor();
+    const speedSource = await extra.locator("pre").textContent();
+    assert.match(speedSource, /Speed < limit;\nBO_ 289 fake/);
+    assert.match(speedSource, /BA_ "Precision" SG_ 288 Speed 0;/);
+    assert.doesNotMatch(speedSource, /LongPayload|0\|8@/);
+    assert.equal((await selectedBits()).length, 16);
+    await statusGroups.first().locator("summary").click();
+    const speeds = page.locator('#dbc-tree [data-signal="Speed"] .sig-value');
+    await speeds.nth(1).waitFor();
+    await page.evaluate(() => window.addFrames(2));
+    assert.deepEqual(await speeds.allTextContents(), Array(2).fill("2.000 km/h (Idle)"));
+    const enumLabel = inspector.locator(".di-enums .current");
+    assert.equal(await enumLabel.textContent(), "Idle");
+    await page.locator("#btn-pause-view").click();
+    await page.evaluate(() => window.addFrames(2, { value: 5 }));
+    assert.equal(await enumLabel.textContent(), "Idle");
+    await page.locator("#btn-pause-view").click();
+    assert.equal(await enumLabel.textContent(), "Fast");
+    assert.deepEqual(await speeds.allTextContents(), Array(2).fill("5.000 km/h (Fast)"));
+    assert.ok(await statusGroup.locator('[data-signal="Speed"] .sig-name').evaluate(el => el.scrollWidth <= el.clientWidth));
+    assert.match(await inspector.innerText(), /2 – 5 km\/h/);
+    await closeInspector.click();
+    assert.equal(await inspectSpeed.evaluate(el => el === document.activeElement), true);
+    assert.equal(await page.locator("#view-trace").getAttribute("aria-selected"), "true");
+    await page.locator("#trace-tbody .dbc-match").click();
+    await page.locator("#trace-tbody").getByRole("button", { name: "Inspect Speed" }).click();
+    await page.evaluate(() => window.addFrames(2, { value: 2 }));
+    assert.equal(await enumLabel.textContent(), "Fast", "Trace keeps the selected frame");
+    await extra.locator(":scope > .di-code > summary").click();
+    await extra.locator("pre").waitFor();
+    assert.equal(await extra.locator("pre").textContent(), speedSource);
+    await inspectSpeed.click();
+    assert.equal(await inspectorTab.count(), 1);
+    assert.equal(await enumLabel.textContent(), "Idle");
+    const inspectorPopup = page.waitForEvent("popup");
+    await dragTab("DBC Inspector", 1240, 180);
+    const inspectorWindow = await inspectorPopup;
+    await inspectorWindow.getByRole("main", { name: "DBC Inspector" }).waitFor();
+    await statusGroup.locator("summary .dbc-inspect").click();
+    assert.equal(await inspectorTab.count(), 0);
+    assert.equal(await inspectorWindow.locator(".di-selection").inputValue(), "-1");
+    await inspectorWindow.close();
+    await inspectorTab.waitFor();
+    const reopenedPopup = page.waitForEvent("popup");
+    await dragTab("DBC Inspector", 1240, 180);
+    const reopenedWindow = await reopenedPopup;
+    await reopenedWindow.locator(".di-selection").focus();
+    const inspectorClosed = reopenedWindow.waitForEvent("close", { timeout: 5000 });
+    // Escape closes the popup on keydown, before Playwright can send keyup.
+    await reopenedWindow.keyboard.down("Escape").catch(error => {
+        if (!error.message.includes("Target page, context or browser has been closed")) throw error;
+    });
+    await inspectorClosed;
+    assert.equal(await statusGroup.locator("summary .dbc-inspect").evaluate(el => el === document.activeElement), true,
+        "closing the detached inspector returns focus to its opener");
+    await statusGroup.locator("summary .dbc-inspect").click();
+    await inspectorTab.press("Delete");
+    assert.equal(await inspectorTab.count(), 0);
+    await page.getByRole("button", { name: "View", exact: true }).click();
+    await page.getByRole("button", { name: "Reset Tab Layout", exact: true }).click();
+    assert.equal(await inspectorTab.count(), 0, "resetting the layout leaves closed tabs closed");
+    await inspectSpeed.click();
+    await page.locator("#btn-app-run").click();
+    await page.waitForSelector("#btn-app-run:not(.running)");
+    assert.equal(await enumLabel.textContent(), "Idle", "Stop keeps the latest sample");
+    async function renameChannel(name) {
+        await page.locator(".btn-edit-ch").click();
+        await page.locator("#input-channel-name").fill(name);
+        await page.locator("#btn-channel-apply").click();
+        await page.locator("#dialog-channel").waitFor({ state: "hidden" });
+    }
+    await renameChannel("Bench");
+    assert.match(await inspector.locator(".di-source").textContent(), /^Bench · Status/);
+    assert.equal(await enumLabel.textContent(), "Idle");
+    await databaseButton.click();
+    await renameChannel("Drive");
+    assert.equal(await overview.locator("dd").first().textContent(), "Drive");
+    await statusGroup.locator("summary").click();
+    await inspectSpeed.click();
+    await page.locator("#btn-app-run").click();
+    await page.waitForSelector("#btn-app-run.running");
+    assert.equal(await inspector.locator(".di-capture dd").first().textContent(), "—");
+    await page.evaluate(() => window.addCounter(255));
+    await page.locator('.msg-group[data-message-id="290"] summary').click();
+    await page.getByRole("button", { name: "Inspect Count64" }).click();
+    const rawValue = inspector.locator(".di-capture dd").nth(1);
+    assert.equal(await rawValue.textContent(), "9223372036854776063");
+    await page.locator("#btn-pause-view").click();
+    await page.evaluate(() => window.addCounter(1));
+    await inspector.locator(".di-selection").selectOption({ label: "Signed64" });
+    assert.equal(await rawValue.textContent(), "-72057594037927808");
+    await page.locator("#btn-pause-view").click();
+    assert.equal(await rawValue.textContent(), "72057594037928064");
+    assert.match(await inspector.locator(".di-capture dd").first().textContent(), /^72057594037928064 /);
+    assert.deepEqual(await inspector.locator(".di-enums dt").allTextContents(), ["72057594037928064", "72057594037928065"]);
+    assert.equal(await enumLabel.textContent(), "Match");
+    await inspector.locator(".di-selection").selectOption({ label: "Float" });
+    assert.equal(await rawValue.textContent(), "1.401298464324817e-45");
+    assert.equal(await enumLabel.count(), 0, "a nonzero float must not match the rounded integer zero");
+    assert.doesNotMatch(await page.locator('#dbc-tree [data-signal="Float"] .sig-value').textContent(), /Zero/);
+    await closeInspector.click();
+    await page.locator('#trace-tbody tr[data-canid="290"]').click();
+    const floatRow = page.locator('#trace-tbody [data-sig="Float"]');
+    assert.equal(await floatRow.locator(".te-enum").textContent(), "—");
+    assert.equal(await floatRow.locator(".te-val").getAttribute("data-tip"), "Raw: 1.401298464324817e-45");
+    await page.locator("#trace-tbody").getByRole("button", { name: "Inspect Count64" }).click();
+    await page.evaluate(() => window.addCounter(2));
+    assert.equal(await rawValue.textContent(), "9223372036854775809");
+    assert.equal(await floatRow.locator(".te-val").getAttribute("data-tip"), "Raw: 2.802596928649634e-45");
+    // Reload with the inspector still open and the saved session intact.
+    await page.reload();
+    await page.waitForSelector("#btn-app-run.running");
+    assert.equal(await inspectorTab.count(), 0, "the inspector is not restored on startup");
+    await page.evaluate(() => sessionStorage.clear());
     await page.goto(`http://127.0.0.1:${server.address().port}`);
     const frames = page.locator("#trace-tbody tr[data-sequence]");
     const viewport = page.locator("#trace-container");
@@ -342,6 +696,9 @@ try {
     await frame(10000).click();
     const details = page.locator('tr[data-sequence="10000"] + tr[data-expand]');
     assert.equal(Number(await details.locator(".te-val").textContent()), 16);
+    await details.locator(".dbc-inspect").click();
+    assert.equal(await inspector.locator(".di-capture dd").first().textContent(), "16 km/h");
+    await page.keyboard.press("Escape");
     const expandedHeight = await viewport.evaluate(el => el.scrollHeight);
     const detailsHeight = await details.evaluate(el => el.offsetHeight);
     assert.equal(expandedHeight, collapsedHeight + detailsHeight);
@@ -822,10 +1179,7 @@ try {
         const bounds = await divider.boundingBox();
         const x = bounds.x + bounds.width / 2;
         const y = bounds.y + bounds.height / 2;
-        await page.mouse.move(x, y);
-        await page.mouse.down();
-        await page.mouse.move(x + (sideBySide ? offset : 0), y + (sideBySide ? 0 : offset), { steps: 8 });
-        await page.mouse.up();
+        await checkResizeDrag(divider, x, y, x + (sideBySide ? offset : 80), y + (sideBySide ? 100 : offset));
         assert.ok((await panel.boundingBox())[dimension] > before + offset - 12);
         const pointerSize = Number(await divider.getAttribute("aria-valuenow"));
         await divider.press(sideBySide ? "ArrowLeft" : "ArrowUp");

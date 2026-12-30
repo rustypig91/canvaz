@@ -6,14 +6,29 @@ BS_:
 
 BU_: Controller Drive
 
+VAL_TABLE_ SensorType 1 "Motor" 2 "Inverter";
+
 BO_ 768 TemperatureRequest: 1 Controller
  SG_ Sensor : 0|8@1+ (1,0) [1|2] "" Drive
 
 BO_ 769 MotorTemperature: 2 Drive
  SG_ Temperature : 0|16@1- (0.1,0) [-50|200] "degC" Controller
 
+CM_ "Request a temperature reading from the drive.";
+CM_ BU_ Controller "Selects the sensor to query.";
+CM_ SG_ 769 Temperature "Measured motor temperature.";
+BA_DEF_ "BusName" STRING ;
+BA_DEF_ BU_ "NodeRole" STRING ;
+BA_DEF_ BO_ "MessageClass" ENUM "Command","Status";
+BA_DEF_ SG_ "DisplayPrecision" INT 0 6;
 BA_DEF_ BO_ "VFrameFormat" ENUM "StandardCAN","StandardCAN_FD";
+BA_DEF_DEF_ "DisplayPrecision" 1;
+BA_DEF_DEF_ "MessageClass" "Command";
 BA_DEF_DEF_ "VFrameFormat" "StandardCAN";
+BA_ "BusName" "Temperature Diagnostics";
+BA_ "NodeRole" BU_ Controller "Requester";
+BA_ "MessageClass" BO_ 769 1;
+BA_ "DisplayPrecision" SG_ 768 Sensor 0;
 BA_ "VFrameFormat" BO_ 768 0;
 BA_ "VFrameFormat" BO_ 769 1;
 VAL_ 768 Sensor 1 "Motor" 2 "Inverter" ;

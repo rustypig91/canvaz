@@ -1,8 +1,8 @@
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import "./tabs.css";
 
-type Tab = { id: string; button: HTMLButtonElement; panel: HTMLElement };
-type Group = { element: HTMLElement; bar: HTMLElement };
+type Tab = { id: string; button: HTMLButtonElement; item: HTMLElement; panel: HTMLElement };
+type Group = { element: HTMLElement; bar: HTMLElement; previous?: HTMLButtonElement };
 type Detached = { popup: Window; slot: Comment };
 type Edge = "left" | "right" | "top" | "bottom";
 type Drop = { group: Group; edge?: Edge; before?: Element };
@@ -73,7 +73,7 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
         const id = button.dataset.tab!;
         const panel = document.getElementById(`tab-${id}`)!;
         home.element.append(panel);
-        tabsById.set(id, { id, button, panel });
+        tabsById.set(id, { id, button, item: button, panel });
     }
 
     const groupFor = (tab: Tab) => groups.get(tab.button.closest<HTMLElement>(".tab-group")!);
@@ -82,6 +82,7 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
     function select(group: Group, selected?: Tab) {
         for (const button of groupButtons(group)) {
             const active = selected?.button === button;
+            if (!active && button.classList.contains("active")) group.previous = button;
             button.classList.toggle("active", active);
             button.setAttribute("aria-selected", String(active));
             button.tabIndex = active ? 0 : -1;
@@ -125,6 +126,8 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
             if (event.button !== 0 || !event.isPrimary) return;
             const available = horizontal ? split.clientWidth - divider.offsetWidth : split.clientHeight - divider.offsetHeight;
             if (available <= 0) return;
+            event.preventDefault(); // Keep the resize drag from starting a text selection.
+            divider.focus({ preventScroll: true });
             drag = { pointerId: event.pointerId, coordinate: coordinate(event), percent, available };
             divider.setPointerCapture(event.pointerId);
         });
@@ -151,9 +154,12 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
     function removeFromGroup(group: Group, tab: Tab) {
         const buttons = groupButtons(group);
         const index = buttons.indexOf(tab.button);
-        const replacement = buttons[index + 1] ?? buttons[index - 1];
+        // Moving or closing a temporary tab should reveal the view it replaced.
+        const previous = tab.item !== tab.button && group.previous && buttons.includes(group.previous)
+            && group.previous !== tab.button ? group.previous : undefined;
+        const replacement = previous ?? buttons[index + 1] ?? buttons[index - 1];
         if (tab.button.classList.contains("active")) select(group, replacement && tabsById.get(replacement.dataset.tab!));
-        tab.button.remove();
+        tab.item.remove();
         if (group.bar.childElementCount === 0 && groups.size > 1) {
             const split = group.element.parentElement!;
             const groupIsFirst = split.firstElementChild === group.element;
@@ -172,7 +178,7 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
         const source = groupFor(tab)!;
         if (drop.group === source && !drop.edge) {
             const before = drop.before ?? null;
-            if (before !== tab.button && before !== tab.button.nextElementSibling) source.bar.insertBefore(tab.button, before);
+            if (before !== tab.item && before !== tab.item.nextElementSibling) source.bar.insertBefore(tab.item, before);
             activate(tab);
             return;
         }
@@ -185,7 +191,7 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
             splitGroup(drop.group, destination, drop.edge);
         }
         removeFromGroup(source, tab);
-        destination.bar.insertBefore(tab.button, drop.before ?? null);
+        destination.bar.insertBefore(tab.item, drop.before ?? null);
         destination.element.append(tab.panel);
         activate(tab);
     }
@@ -204,7 +210,7 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
         }));
         // Keep the tab's place among the buttons and other detached tabs.
         const slot = document.createComment(`Detached ${tab.id} tab`);
-        tab.button.before(slot);
+        tab.item.before(slot);
         removeFromGroup(group, tab);
         tab.panel.classList.add("active");
         tab.panel.setAttribute("role", "main");
@@ -221,7 +227,7 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
         tab.panel.focus({ preventScroll: true });
     }
 
-    function restore(id: string) {
+    function restore(id: string, closing = false) {
         const entry = detached.get(id);
         const tab = tabsById.get(id);
         if (!entry || !tab) return;
@@ -232,9 +238,10 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
         tab.panel.setAttribute("aria-labelledby", tab.button.id);
         tab.panel.removeAttribute("aria-label");
         tab.panel.removeAttribute("tabindex");
-        entry.slot.replaceWith(tab.button);
+        entry.slot.replaceWith(tab.item);
         groupFor(tab)!.element.append(tab.panel);
         onMove(id, previousDocument);
+        if (closing) return;
         activate(tab);
         if (!resetting && document.activeElement === document.body) {
             tab.button.focus({ preventScroll: true });
@@ -332,7 +339,7 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
         const group = groups.get(element?.closest<HTMLElement>(".tab-group")!);
         if (!group) return;
         if (group.bar.contains(element)) {
-            const target = element?.closest<HTMLButtonElement>(".tab-btn");
+            const target = element?.closest<HTMLElement>(".workspace-tabs > .tab-btn, .tab-item");
             const rect = target?.getBoundingClientRect();
             const before = target && rect && event.clientX > rect.left + rect.width / 2 ? target.nextElementSibling : target;
             return { group, before: before ?? undefined };
@@ -361,7 +368,7 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
         marker.classList.toggle("split-preview", Boolean(edge));
     }
 
-    for (const tab of tabsById.values()) {
+    function bindTab(tab: Tab) {
         const { button, panel } = tab;
         // Several panels can be visible at once. Sidebar actions follow the
         // panel the user last worked in, even if they did not click its tab.
@@ -434,6 +441,76 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
         });
     }
 
+    for (const tab of tabsById.values()) bindTab(tab);
+
+    // Optional views keep their panel and listeners between uses, but have no
+    // place in the workspace until explicitly opened.
+    function registerClosable(id: string, title: string, panel: HTMLElement, onClose: (restoreFocus: boolean) => void) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "tab-btn";
+        button.id = "view-" + id;
+        button.dataset.tab = id;
+        button.textContent = title;
+        button.setAttribute("role", "tab");
+        button.setAttribute("aria-controls", panel.id);
+        panel.setAttribute("role", "tabpanel");
+        panel.setAttribute("aria-labelledby", button.id);
+        panel.remove();
+        const dismiss = document.createElement("button");
+        dismiss.type = "button";
+        dismiss.className = "tab-close";
+        dismiss.title = "Close " + title;
+        dismiss.setAttribute("aria-label", dismiss.title);
+        dismiss.textContent = "×";
+        const item = document.createElement("span");
+        item.className = "tab-item";
+        item.append(button, dismiss);
+        const tab = { id, button, item, panel };
+        tabsById.set(id, tab);
+        bindTab(tab);
+
+        function open() {
+            if (!groupFor(tab) && !detached.has(id)) {
+                const group = groupFor(tabsById.get(activeTab)!) ?? groups.values().next().value!;
+                group.bar.append(item);
+                group.element.append(panel);
+            }
+            activate(tab);
+        }
+
+        function close(restoreFocus = true) {
+            const detachedTab = detached.get(id);
+            const selected = detachedTab !== undefined || button.classList.contains("active");
+            const popup = opening.get(id) ?? detachedTab?.popup;
+            if (popup) {
+                opening.delete(id);
+                restore(id, true);
+                void closeWindow(id, popup);
+            }
+            const group = groupFor(tab);
+            if (!group) return;
+            removeFromGroup(group, tab);
+            panel.remove();
+            panel.classList.remove("active");
+            button.classList.remove("active");
+            const next = group.bar.querySelector<HTMLButtonElement>(".tab-btn.active")
+                ?? workspace.querySelector<HTMLButtonElement>(".tab-btn.active");
+            if (activeTab === id) activeTab = next?.dataset.tab ?? defaultTab;
+            onChange();
+            if (restoreFocus) next?.focus({ preventScroll: true });
+            onClose(restoreFocus && selected);
+        }
+        dismiss.onclick = () => close();
+        button.addEventListener("keydown", event => {
+            if (event.key === "Delete") {
+                event.preventDefault();
+                close();
+            }
+        });
+        return { open, close };
+    }
+
     async function closeAll() {
         const pending = Array.from(opening);
         opening.clear();
@@ -464,9 +541,10 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
             await closeAll();
             if (detached.size) return;
             // Move the existing views in their startup order to preserve their state.
-            for (const { button, panel } of tabsById.values()) {
-                home.bar.append(button);
-                home.element.append(panel);
+            for (const tab of tabsById.values()) {
+                if (!groupFor(tab)) continue;
+                home.bar.append(tab.item);
+                home.element.append(tab.panel);
             }
             workspace.replaceChildren(home.element);
             groups.clear();
@@ -478,6 +556,7 @@ export function setupTabs(onChange: () => void, onMove: (id: string, previousDoc
     }
 
     return {
+        registerClosable,
         restore,
         closeAll,
         setDetachedZoom,

@@ -10,6 +10,8 @@ use sha2::{Digest, Sha256};
 
 use crate::can_communication::{CanFrame, FrameFormat, FD_LENGTHS};
 
+mod metadata;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParsedDbc {
     pub path: String,
@@ -31,6 +33,8 @@ pub struct ParsedDbc {
     /// field existed still deserialize.
     #[serde(default)]
     pub nodes: Vec<String>,
+    #[serde(default)]
+    pub metadata: metadata::Metadata,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +62,9 @@ pub struct ParsedMessage {
     pub signals: Vec<ParsedSignal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transmitter: Option<String>,
+    /// Other senders declared by BO_TX_BU_, excluding the primary BO_ sender.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_transmitters: Vec<String>,
     /// `GenMsgCycleTime` attribute (`BA_`): the intended transmit period. A
     /// value of 0 in the DBC means "not cyclic" and is stored as `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -81,6 +88,8 @@ pub struct ParsedSignal {
     pub min: f64,
     pub max: f64,
     pub unit: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub receivers: Vec<String>,
     /// DBC `VAL_` value descriptions (enum entries). Empty when the signal has none.
     #[serde(default)]
     pub enum_values: Vec<SignalEnumValue>,
@@ -116,6 +125,9 @@ fn is_false(b: &bool) -> bool {
 pub struct SignalEnumValue {
     /// Raw signal value this description applies to.
     pub value: i64,
+    /// Preserve distinct VAL_ keys outside JavaScript's safe integer range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_value: Option<String>,
     pub description: String,
 }
 
@@ -316,6 +328,7 @@ impl ParsedDbc {
             messages: HashMap::new(),
             pgn_index: HashMap::new(),
             nodes: Vec::new(),
+            metadata: metadata::Metadata::default(),
         };
         dbc.reload()?;
 
@@ -425,6 +438,7 @@ impl ParsedDbc {
                                 .iter()
                                 .map(|d| SignalEnumValue {
                                     value: d.id,
+                                    exact_value: (d.id.unsigned_abs() >= 1 << 53).then(|| d.id.to_string()),
                                     description: d.description.clone(),
                                 })
                                 .collect()
@@ -459,6 +473,7 @@ impl ParsedDbc {
                         min: numeric_to_f64(sig.min),
                         max: numeric_to_f64(sig.max),
                         unit: sig.unit.clone(),
+                        receivers: sig.receivers.iter().filter(|name| *name != "Vector__XXX").cloned().collect(),
                         enum_values,
                         multiplexor,
                         mux_value,
@@ -490,6 +505,7 @@ impl ParsedDbc {
                     is_extended,
                     signals,
                     transmitter,
+                    additional_transmitters: Vec::new(),
                     // Cycle time 0 means "not cyclic" per convention — treat as absent.
                     cycle_time_ms: msg_cycle_times
                         .get(&msg.id)
@@ -500,6 +516,20 @@ impl ParsedDbc {
             );
         }
 
+        for senders in &dbc.message_transmitters {
+            let key = match senders.message_id {
+                MessageId::Standard(id) => u32::from(id),
+                MessageId::Extended(id) => message_key(id, true),
+            };
+            let Some(msg) = messages.get_mut(&key) else { continue };
+            for sender in &senders.transmitter {
+                let can_dbc::Transmitter::NodeName(node) = sender else { continue };
+                if msg.transmitter.as_ref() != Some(node) && !msg.additional_transmitters.contains(node) {
+                    msg.additional_transmitters.push(node.clone());
+                }
+            }
+        }
+
         self.pgn_index.clear();
         for msg in messages.values().filter(|m| m.is_extended && m.wire_format() != Some(FrameFormat::Fd)) {
             let j = crate::j1939::decode_id(msg.id);
@@ -508,6 +538,7 @@ impl ParsedDbc {
         self.messages = messages;
         self.nodes = dbc.nodes.iter().map(|n| n.0.clone()).collect();
         self.source_digest = Sha256::digest(text.as_bytes()).into();
+        self.metadata = metadata::Metadata::new(dbc, text);
         self.revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
 
         Ok(())
@@ -964,13 +995,39 @@ BA_ "VFrameFormat" BO_ 2364531712 2;
     }
 
     #[test]
+    fn wide_enum_keys_reach_the_inspector_without_rounding() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wide.dbc");
+        std::fs::write(&path, "VERSION \"\"\nNS_ :\nBS_:\nBU_:\n\
+            BO_ 1 Counter: 8 Vector__XXX\n SG_ Count : 0|64@1+ (1,0) [0|0] \"\" Vector__XXX\n\
+            VAL_ 1 Count 0 \"Reset\" 9007199254740993 \"Limit\";\n").unwrap();
+        let db = ParsedDbc::new(path.to_str().unwrap()).unwrap();
+        let values = serde_json::to_value(&db.messages[&1].signals[0].enum_values).unwrap();
+        assert_eq!(values[0]["value"], 0);
+        assert!(values[0].get("exact_value").is_none());
+        assert_eq!(values[1]["exact_value"], "9007199254740993");
+    }
+
+    #[test]
+    fn additional_transmitters_keep_standard_and_extended_messages_separate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("senders.dbc");
+        std::fs::write(&path, "VERSION \"\"\nNS_ :\nBS_:\nBU_: Main Backup Other\n\
+            BO_ 1 Standard: 8 Main\nBO_ 2147483649 Extended: 8 Vector__XXX\n\
+            BO_TX_BU_ 1 : Main,Backup;\nBO_TX_BU_ 2147483649 : Other;\n").unwrap();
+        let db = ParsedDbc::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(db.messages[&1].additional_transmitters, ["Backup"]);
+        assert_eq!(db.messages[&message_key(1, true)].additional_transmitters, ["Other"]);
+    }
+
+    #[test]
     fn attributes_and_comments_are_parsed() {
         let directory = tempfile::tempdir().expect("create fixture directory");
         let path = directory.path().join("attrs.dbc");
         // Temp signal: raw start 70 with (0.5, -40) → physical -5.
         // NoCycle has GenMsgCycleTime 0, which means "not cyclic" → None.
         let content = "VERSION \"\"\n\nNS_ :\n\nBS_:\n\nBU_:\n\nBO_ 512 Status: 8 Vector__XXX\n \
-             SG_ Temp : 0|8@1+ (0.5,-40) [-40|87.5] \"degC\" Vector__XXX\n \
+             SG_ Temp : 0|8@1+ (0.5,-40) [-40|87.5] \"degC\" Dash,Logger\n \
              SG_ Plain : 8|8@1+ (1,0) [0|255] \"\" Vector__XXX\n\n\
              BO_ 513 NoCycle: 8 Vector__XXX\n \
              SG_ X : 0|8@1+ (1,0) [0|255] \"\" Vector__XXX\n\n\
@@ -990,9 +1047,11 @@ BA_ "VFrameFormat" BO_ 2364531712 2;
         assert_eq!(msg.cycle_time_ms, Some(250));
         assert_eq!(msg.comment.as_deref(), Some("Periodic status frame"));
         let temp = &msg.signals[0];
+        assert_eq!(temp.receivers, ["Dash", "Logger"]);
         assert_eq!(temp.start_value, Some(-5.0), "raw 70 × 0.5 − 40");
         assert_eq!(temp.comment.as_deref(), Some("Coolant temperature"));
         let plain = &msg.signals[1];
+        assert!(plain.receivers.is_empty());
         assert_eq!(plain.start_value, None, "no GenSigStartValue set");
         assert_eq!(plain.comment, None);
 

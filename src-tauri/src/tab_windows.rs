@@ -57,6 +57,7 @@ pub fn create_main_window(app: &App) -> tauri::Result<WebviewWindow> {
                 "diagnostics" => "Diagnostics",
                 "plot" => "Plot",
                 "simulate" => "Transmit",
+                "dbc-inspector" => "DBC Inspector",
                 _ => return NewWindowResponse::Deny,
             };
             // A related webview gives the popup access to the already-running tab's

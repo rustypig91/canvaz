@@ -66,6 +66,54 @@ Use Left/Right or Home/End on the view tabs. Menu buttons open with Enter or
 Space. Up/Down navigate actions and Escape closes the menu. Each trace column
 has a focusable filter button. Escape returns focus from its filter popup.
 
+### Inspecting a DBC
+
+Select **ⓘ** beside the **DBC Signals** heading for an overview of the loaded
+database. Expand **Network nodes** to see which messages each ECU sends and
+receives. The overview also lists attribute definitions, named value tables,
+signal groups and environment variables when present.
+
+Select the **ⓘ** button beside a message or signal in **DBC Signals** to
+open the **DBC Inspector** tab. Each selection updates the same tab, even
+when you dock it beside another view or detach it into a window.
+You can browse definitions offline. During capture,
+**Latest sample** follows the sidebar, including **View paused**. To inspect
+one frame instead, expand it in **Trace** and select **ⓘ** beside a decoded
+signal. **Selected frame** keeps that reading even as more frames arrive.
+
+Use the selector at the top to switch between the message and its signals.
+**Observed range** shows the recorded minimum and maximum. **Declared range**
+comes from the DBC. The raw value table highlights the matching label.
+
+Under **DBC details**, use **Expand all** or **Collapse all** to open or close
+every section in the current database, message or signal view, including
+nested definitions.
+Expand **Attributes** to compare assigned values with defaults. Select an
+attribute to see its type, scope, range or enum choices, and source statements.
+**DBC source** shows the loaded file in the overview and relevant excerpts
+when inspecting a message, signal or attribute. Use **Copy source** to copy
+the displayed definition or file. The inspector uses the version loaded for
+the selected frame, even if the file on disk has since changed.
+
+To try this, open [virtual-can.dbc](../examples/debug/virtual-can.dbc) and
+inspect **DriveStatus**. Its **GenMsgCycleTime** is 20 ms. **MotorRPM**
+inherits the **DisplayPrecision** default of 1, while **Temperature**
+explicitly sets it to 0. This example attribute describes a display preference
+and does not change how Canvaz formats captured values. In
+[example.dbc](../example.dbc), look for the **EngineModes** value table,
+the **EngineReadings** group and the **DisplayBrightness** environment variable.
+
+In **Payload layout**, each row is one byte, with bit 7 on the left. The
+numbers in the cells are absolute DBC bit positions. Select a colored bit
+or a signal in the legend to see its definition. A dot marks an unused bit.
+Click a bit with a dashed underline repeatedly to cycle through overlapping
+signals. For multiplexed messages, choose a switch value to inspect a group.
+Each page shows up to 64 bytes. Scroll within the grid to see more rows.
+For messages longer than 64 bytes, use the byte range selector to change pages.
+
+Click **×** on the tab, press Delete with the tab focused, or press Escape
+inside the inspector to close it. The inspector stays closed on startup.
+
 ## Hardware and connections
 
 ### Supported adapters and servers

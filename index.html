@@ -164,7 +164,7 @@
         <!-- DBC signal browser -->
         <section class="sidebar-section sidebar-dbc">
           <div class="section-header toolbar">
-            <span>DBC Signals</span>
+            <span>DBC Signals<button type="button" class="dbc-inspect" id="btn-inspect-database" title="Inspect database" aria-label="Inspect database" hidden><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.5"/><path d="M8 7v5M8 4v1.5"/></svg></button></span>
             <div class="toolbar-group">
               <button id="btn-expand-all" class="btn btn-sm btn-icon" title="Expand all" aria-label="Expand all">+</button>
               <button id="btn-collapse-all" class="btn btn-sm btn-icon" title="Collapse all" aria-label="Collapse all">−</button>
@@ -670,6 +670,41 @@
               </div>
             </div>
           </section>
+        </div>
+        <div id="dbc-inspector" class="tab-content">
+          <div class="di-overview di-meta" tabindex="-1" hidden></div>
+          <div class="di-body">
+            <div class="di-details">
+              <div class="di-source"></div>
+              <select class="control di-selection" aria-label="Message or signal"></select>
+              <p class="di-comment"></p>
+              <section class="di-capture">
+                <h3></h3>
+                <dl></dl>
+              </section>
+              <h3>DBC definition</h3>
+              <dl class="di-definition"></dl>
+            </div>
+            <section class="di-payload">
+              <h3>Payload layout</h3>
+              <div class="di-controls">
+                <select class="control di-mux" aria-label="Multiplexer group"></select>
+                <select class="control di-page" aria-label="Payload bytes"></select>
+              </div>
+              <div class="di-grid"></div>
+              <div class="di-legend"></div>
+            </section>
+            <section class="di-enums">
+              <h3>Raw values</h3>
+              <dl></dl>
+            </section>
+            <div class="di-extra di-meta">
+              <div class="di-section-bar">
+                <h3>DBC details</h3>
+                <button class="btn btn-sm di-toggle-all" type="button">Expand all</button>
+              </div>
+            </div>
+          </div>
         </div>
       </main>
 

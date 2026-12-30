@@ -35,6 +35,8 @@ BS_:
 
 BU_: ENGINE_ECU BODY_ECU DASH
 
+VAL_TABLE_ EngineModes 0 "Off" 1 "Cranking" 2 "Running" 3 "Stalled" 4 "Fault";
+
 
 BO_ 256 EngineStatus: 8 ENGINE_ECU
  SG_ EngineRPM : 0|16@1+ (0.25,0) [0|16383.75] "rpm" DASH
@@ -57,12 +59,26 @@ BO_ 768 DashRequest: 4 DASH
 
 
 
+EV_ DisplayBrightness : 0 [0|100] "%" 75 1 DUMMY_NODE_VECTOR3 DASH;
+
+CM_ "Engine and body signals for the instrument cluster.";
+CM_ BU_ DASH "Instrument cluster and driver controls.";
 CM_ BO_ 256 "Live engine operating status broadcast by the engine ECU.";
 CM_ SG_ 256 GearState "Currently engaged transmission gear.";
 CM_ SG_ 256 EngineState "High level engine run state.";
 CM_ SG_ 512 IgnitionState "Ignition key / start button position.";
 CM_ SG_ 768 RequestedGear "Gear the driver has requested via the shifter.";
 
+BA_DEF_ "BusName" STRING ;
+BA_DEF_ BU_ "NodeRole" STRING ;
+BA_DEF_ BO_ "MessageClass" ENUM "Command","Status";
+BA_DEF_ SG_ "DisplayPrecision" INT 0 6;
+BA_DEF_DEF_ "DisplayPrecision" 1;
+BA_DEF_DEF_ "MessageClass" "Command";
+BA_ "BusName" "Powertrain";
+BA_ "NodeRole" BU_ DASH "Display";
+BA_ "MessageClass" BO_ 256 1;
+BA_ "DisplayPrecision" SG_ 256 GearState 0;
 VAL_ 256 GearState 0 "Park" 1 "Reverse" 2 "Neutral" 3 "First" 4 "Second" 5 "Third" 6 "Fourth" ;
 VAL_ 256 EngineState 0 "Off" 1 "Cranking" 2 "Running" 3 "Stalled" 4 "Fault" ;
 VAL_ 512 IgnitionState 0 "Off" 1 "Accessory" 2 "On" 3 "Start" ;
@@ -71,3 +87,4 @@ VAL_ 512 HeadlightMode 0 "Off" 1 "Parking" 2 "LowBeam" 3 "HighBeam" 4 "Automatic
 VAL_ 768 RequestedGear 0 "Park" 1 "Reverse" 2 "Neutral" 3 "Drive" 4 "Sport" 5 "Low" 6 "Manual" 7 "Invalid" ;
 VAL_ 768 TurnSignal 0 "None" 1 "Left" 2 "Right" 3 "Hazard" ;
 VAL_ 768 WiperSpeed 0 "Off" 1 "Intermittent" 2 "Low" 3 "High" 4 "Mist" ;
+SIG_GROUP_ 256 EngineReadings 1 : EngineRPM CoolantTemp ThrottlePercent ;
