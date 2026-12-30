@@ -21,6 +21,7 @@ function harness(names, globals = {}) {
     if (names.includes("traceFormatLabel")) names.push("traceFormatKey", "traceFormatName");
     if (names.includes("updateTraceDataCell")) names.push("traceIsoTpPreview");
     if (names.includes("finishStoppingCapture") && !names.includes("plotWindowEnd")) names.push("plotWindowEnd");
+    if (names.includes("snapshotPlotPanes") || names.includes("toggleTracePlot")) names.push("plotWindowRange");
     if (names.some(name => ["openProject", "saveProject", "saveProjectAs"].includes(name))) {
         names.push("rememberProject", "setRecentProjects", "recentProjectPaths");
     }
@@ -1018,7 +1019,7 @@ test("a second plot loads retained history while the first plot has only live sa
             assert.equal(command, "get_signal_history");
             return history.promise;
         },
-        pickPlotColor: () => "red", syncDatasets() {}, updatePaneTitle() {}, updateSignalHighlights() {}, scheduleAutoSave() {},
+        pickPlotColor: () => "red", syncDatasets() {}, updateSignalHighlights() {}, scheduleAutoSave() {},
     });
 
     const firstLoad = ctx.addSignalToPane(first, 1, signal);
@@ -1037,6 +1038,174 @@ test("a second plot loads retained history while the first plot has only live sa
         assert.deepEqual(Array.from(series.data, point => [point.sequence, point.x]), [[2, 0.02], [1, 0.02079]]);
         assert.equal(series.lastValue, 10);
     }
+});
+
+test("delayed history redraws the pane that now owns a moved signal", async () => {
+    const signal = { name: "Speed", message_id: 123, unit: "km/h" };
+    const source = { id: "source", series: new Map() };
+    const target = { id: "target", series: new Map() };
+    const history = deferred();
+    const rendered = new Map();
+    const ctx = harness(["addSignalToPane", "loadPlotSeriesHistory", "mergePlotHistory", "plotKey", "moveSigBetweenPanes"], {
+        plotPanes: [source, target], invoke: () => history.promise,
+        pickPlotColor: () => 0, updateSignalHighlights() {}, scheduleAutoSave() {},
+        syncDatasets: pane => rendered.set(pane.id, [...pane.series.values()][0].data),
+        closePlotPane: () => ctx.plotPanes.shift(),
+    });
+
+    const loading = ctx.addSignalToPane(source, 1, signal, 1);
+    ctx.moveSigBetweenPanes(source, target, "1::123::Speed");
+    assert.deepEqual(Array.from(rendered.get("target")), []);
+    history.resolve([{ sequence: 10, timestamp_ms: 10000, value: 42 }]);
+    await loading;
+    assert.deepEqual(Array.from(rendered.get("target"), point => point.y), [42]);
+});
+
+test("plot measurements skip the interpolated line anchor at the window edge", () => {
+    const series = { data: [{ sequence: 1, x: 0, y: 0 }, { sequence: 2, x: 20, y: 100 }] };
+    const pane = { series: new Map([["Speed", series]]), chart: { scales: { x: { min: 10, max: 40 } } } };
+    const ctx = harness(["pruneOldData", "seriesValueAt", "seriesViewData", "nearestSampleIdx", "snapToNearestSample"], {
+        appRunning: true, demoMode: false, Date: { now: () => 40000 }, windowSizeSec: 30,
+        plotPanes: [pane], markPaneDirty() {},
+    });
+    ctx.pruneOldData();
+    assert.equal(series.data[0].y, 50, "the rendered line still reaches the left edge");
+    assert.equal(ctx.seriesValueAt(series, 11), 100);
+    assert.equal(ctx.snapToNearestSample(pane, 11), 20);
+});
+
+test("cursor snapping finds the nearest visible sample on either side of a zoom boundary", () => {
+    const series = { data: [9, 14, 16, 21].map(x => ({ x, y: x })) };
+    const pane = { series: new Map([["Speed", series]]), chart: { scales: { x: { min: 10, max: 20 } } } };
+    const ctx = harness(["snapToNearestSample", "seriesViewData", "nearestSampleIdx"]);
+    assert.equal(ctx.snapToNearestSample(pane, 10), 14);
+    assert.equal(ctx.snapToNearestSample(pane, 20), 16);
+    pane.chart.scales.x = { min: 10, max: 12 };
+    assert.equal(ctx.snapToNearestSample(pane, 11), null);
+});
+
+test("a live cursor that ages out stops reporting the next retained sample as its measurement", () => {
+    const series = { signalName: "Speed", unit: "km/h", colorIndex: 0,
+        data: [{ sequence: 1, x: 8, y: 8 }, { sequence: 2, x: 22, y: 22 }] };
+    const x = { min: 0, max: 30 };
+    const pane = { series: new Map([["Speed", series]]), chart: { scales: { x } },
+        cursors: { a: 8, b: 22 }, el: { querySelector: () => ({}) } };
+    const ctx = harness(["pruneOldData", "seriesValueAt", "seriesViewData", "nearestSampleIdx",
+        "updateCursorReadout", "fmtCursorDt", "formatSigValue"], {
+        appRunning: true, demoMode: false, Date: { now: () => 40000 }, windowSizeSec: 30,
+        plotPanes: [pane], markPaneDirty() {}, preZoomX: null, PLOT_COLOR_PROPERTIES: ["--blue"], escapeHtml: String,
+    });
+    ctx.updateCursorReadout(pane);
+    assert.match(pane.readoutHtml, /Δ \+14\.00 km\/h/);
+    ctx.preZoomX = { ...x };
+    x.min = 10;
+    ctx.updateCursorReadout(pane);
+    assert.match(pane.readoutHtml, /Δ \+14\.00 km\/h/, "zooming preserves measurements outside the viewport");
+    ctx.preZoomX = null;
+    x.max = 40;
+    ctx.pruneOldData();
+    ctx.updateCursorReadout(pane);
+    assert.match(pane.readoutHtml, /A<\/b> —/);
+    assert.match(pane.readoutHtml, /B<\/b> 22\.00/);
+    assert.match(pane.readoutHtml, /Δ —/);
+});
+
+test("a signal added while paused measures only frozen samples until resume", async () => {
+    const pane = { series: new Map() };
+    const signal = { name: "Speed", message_id: 123, unit: "km/h" };
+    const ctx = harness(["addSignalToPane", "loadPlotSeriesHistory", "mergePlotHistory", "plotKey",
+        "seriesValueAt", "seriesViewData", "nearestSampleIdx"], {
+        plotPanes: [pane], viewPaused: true, tracePlotPause: { lastSequence: 10, range: { min: 0, max: 30 } },
+        invoke: async () => [
+            { sequence: 10, timestamp_ms: 10000, value: 42 },
+            { sequence: 11, timestamp_ms: 20000, value: 99 },
+        ],
+        pickPlotColor: () => 0, syncDatasets() {}, updateSignalHighlights() {}, scheduleAutoSave() {},
+    });
+    await ctx.addSignalToPane(pane, 1, signal, 1);
+    const [series] = pane.series.values();
+    assert.equal(ctx.seriesValueAt(series, 20), 42);
+    ctx.viewPaused = false;
+    assert.equal(ctx.seriesValueAt(series, 20), 99);
+});
+
+test("a paused plot keeps samples across delayed history and backend eviction", async () => {
+    const pane = () => ({
+        series: new Map(),
+        chart: { data: { datasets: [] }, options: { scales: { x: {} } }, update() {} },
+    });
+    const first = pane(), second = pane();
+    const signal = { name: "Speed", message_id: 123, unit: "km/h" };
+    const history = deferred();
+    const ctx = harness(["addSignalToPane", "loadPlotSeriesHistory", "mergePlotHistory", "plotKey", "snapshotPlotPanes"], {
+        plotPanes: [first, second], plotTabActive: true, plotWindowEnd: () => 30, windowSizeSec: 30,
+        lastTraceSequence: 10, sidebarSnapshot: null, channels: new Map(), signalLastValues: new Map(),
+        signalLastRaw: new Map(), signalMinValues: new Map(), signalMaxValues: new Map(),
+        invoke: () => history.promise,
+        pickPlotColor: () => 0, syncDatasets() {}, updateSignalHighlights() {}, scheduleAutoSave() {},
+    });
+    const loading = ctx.addSignalToPane(first, 1, signal, 1);
+    ctx.viewPaused = true;
+    ctx.snapshotPlotPanes();
+    const later = { sequence: 11, timestamp_ms: 20000, value: 99 };
+    history.resolve([{ sequence: 10, timestamp_ms: 10000, value: 42 }, later]);
+    await loading;
+    const [original] = first.series.values();
+    assert.deepEqual(Array.from(original.frozen.data, p => p.y), [42], "pause during history load");
+
+    ctx.invoke = async () => [later];
+    await ctx.addSignalToPane(second, 1, signal, 1);
+    const [copy] = second.series.values();
+    assert.deepEqual(Array.from(copy.frozen.data, p => p.y), [42], "the other plot still has the frozen sample");
+    assert.deepEqual(Array.from(copy.data, p => p.y), [99], "resume uses the current history");
+
+    const differentRevision = pane();
+    ctx.plotPanes.push(differentRevision);
+    await ctx.addSignalToPane(differentRevision, 1, signal, 2);
+    const [changed] = differentRevision.series.values();
+    assert.equal(changed.frozen.data.length, 0, "never copy a different DBC revision");
+});
+
+test("Add to Plot can recover the frozen inline Trace samples after backend eviction", async () => {
+    const pane = { series: new Map() };
+    const signal = { name: "Speed", message_id: 123, unit: "km/h" };
+    const inline = (revision, value) => ({
+        sigKey: `dbc:${revision}::1::123::Speed`,
+        chart: { data: { datasets: [{ data: [{ sequence: 10, x: 10, y: value }] }] } },
+        data: [{ sequence: 11, x: 45, y: 99 }],
+    });
+    const ctx = harness(["addSignalToPane", "loadPlotSeriesHistory", "mergePlotHistory", "plotKey"], {
+        plotPanes: [pane], viewPaused: true, tracePlotPause: { lastSequence: 10, range: { min: 0, max: 30 } },
+        tracePlots: new Map([[1, inline(1, 7)], [2, inline(2, 42)]]),
+        invoke: async () => [{ sequence: 11, timestamp_ms: 45000, value: 99 }],
+        pickPlotColor: () => 0, syncDatasets() {}, updateSignalHighlights() {}, scheduleAutoSave() {},
+    });
+    await ctx.addSignalToPane(pane, 1, signal, 2);
+    const [copy] = pane.series.values();
+    assert.deepEqual(Array.from(copy.frozen.data, p => p.y), [42]);
+    assert.deepEqual(Array.from(copy.data, p => p.y), [99]);
+});
+
+test("delayed history fills the frozen plot after the live DBC changes", async () => {
+    const history = deferred();
+    const series = {
+        channel: 1, signalName: "Speed", messageId: 123, dbcRevision: 1,
+        data: [], frozen: { data: [], unit: "km/h", dbcRevision: 1 },
+    };
+    const ctx = harness(["loadPlotSeriesHistory", "mergePlotHistory"], {
+        tracePlotPause: { lastSequence: 10, range: { min: 0, max: 30 } },
+        invoke: () => history.promise,
+    });
+    const loading = ctx.loadPlotSeriesHistory(series);
+    series.dbcRevision = 2;
+    series.data.push({ sequence: 12, x: 25, y: 120 });
+    history.resolve([
+        { sequence: 10, timestamp_ms: 10000, value: 42 },
+        { sequence: 11, timestamp_ms: 20000, value: 99 },
+    ]);
+    await loading;
+    assert.deepEqual(Array.from(series.frozen.data, p => p.y), [42]);
+    assert.deepEqual(series.data.map(p => p.y), [120]);
 });
 
 test("retained Trace plots use only history and live samples from their DBC revision", async () => {
@@ -1070,7 +1239,7 @@ test("retained Trace plots use only history and live samples from their DBC revi
             assert.equal(args.dbcRevision, 1);
             return pendingHistory.promise;
         },
-        pickPlotColor: () => "red", markPaneDirty() {}, syncDatasets() {}, updatePaneTitle() {},
+        pickPlotColor: () => "red", markPaneDirty() {}, syncDatasets() {},
         updateSignalHighlights() {}, scheduleAutoSave() {}, updateTraceEmptyState() {},
     });
     const frame = (sequence, revision, value) => ({
@@ -1135,16 +1304,16 @@ test("retained Trace plots use only history and live samples from their DBC revi
     channel.dbc = changedDbc;
     ctx.viewPaused = true;
     const frozen = sidebarSeries.data.slice();
-    sidebarSeries.frozenData = frozen;
-    sidebarSeries.frozenUnit = sidebarSeries.unit;
+    sidebarSeries.frozen = { data: frozen, unit: sidebarSeries.unit, dbcRevision: sidebarSeries.dbcRevision };
     ctx.rebindChannelPlots(1, changedDbc, false);
     ctx.onCanFrameBatch([frame(6, 3, 900)]);
     assert.equal(plotted.dbcRevision, 1);
     assert.equal(sidebarSeries.unit, "mA");
     assert.deepEqual(Array.from(sidebarSeries.data, point => point.y), [900]);
-    assert.equal(sidebarSeries.frozenData, frozen);
+    assert.equal(sidebarSeries.frozen.data, frozen);
     assert.deepEqual(Array.from(frozen, point => point.y), [500, 850, 750, 800]);
-    assert.equal(sidebarSeries.frozenUnit, "A");
+    assert.equal(sidebarSeries.frozen.unit, "A");
+    assert.equal(sidebarSeries.frozen.dbcRevision, 2);
 
     ctx.viewPaused = false;
     ctx.rebindChannelPlots(1, newDbc, true);
@@ -1163,7 +1332,7 @@ test("moving a plot signal preserves the source when the target has another DBC 
     const closed = [];
     const ctx = harness(["moveSigBetweenPanes"], {
         closePlotPane: id => { closed.push(id); },
-        syncDatasets() {}, updatePaneTitle() {}, updateSignalHighlights() {}, scheduleAutoSave() {},
+        syncDatasets() {}, updateSignalHighlights() {}, scheduleAutoSave() {},
     });
 
     ctx.moveSigBetweenPanes(source, target, key);
@@ -1194,7 +1363,7 @@ test("the paused DBC sidebar keeps its signal definitions and values across reco
     const tree = makeElement();
     const ctx = harness(["snapshotPlotPanes", "renderDbcTree", "resumeFromPause", "plotKey", "plotWindowEnd"], {
         channels: new Map([[1, channel]]), selectedChannel: 1, sidebarSnapshot: null, viewPaused: true, appStartTime: 0,
-        appRunning: true,
+        appRunning: true, windowSizeSec: 60,
         document: { createElement: makeElement, getElementById: id => id === "dbc-tree" ? tree : { value: "Status" } },
         signalLastValues: new Map([["dbc:1::1::291::Voltage", 12]]), signalLastRaw: new Map(),
         signalMinValues: new Map(), signalMaxValues: new Map(), signalValueEls: new Map(), signalRangeEls: new Map(),
@@ -1805,7 +1974,7 @@ test("the first Socketcand connection after a restart rebinds Trace plots even a
         sigKeyCache: new Map(), pgnMapCache: new Map(), plotPanes: [{ series: new Map([["Value", series]]) }],
         ghostChannels: [], pendingPaneSignals: [], pendingSimMessages: [], simEntries: new Map(),
         startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(),
-        renderChannelList() {}, syncDatasets() {}, updatePaneTitle() {},
+        renderChannelList() {}, syncDatasets() {},
         invoke: async command => {
             if (command === "reload_backends") {
                 return { first_frame_sequence: 10, remapped: [{ old_handle: 1, new_handle: 1, backend: "socketcand", available: true }] };
@@ -1998,36 +2167,115 @@ test("an inline plot opened after Stop shows samples in the stopped capture's wi
     assert.equal(pointBackgroundColor, "red");
 });
 
-test("an inline plot opened during a pause uses the frozen window and sample boundary", async () => {
-    let now = 120_100;
+test("pausing synchronizes the visible Plot and inline charts still loading history", async () => {
+    let now = 50_100;
+    const history = deferred();
+    const paneX = { min: 0, max: 60 };
+    const pane = { series: new Map(), chart: { options: { scales: { x: paneX } }, update() {} } };
     const makeElement = () => ({ dataset: {}, appendChild() {} });
     const signalRow = { cells: [], classList: { add() {} }, after() {}, querySelector: () => null };
     const ctx = harness(["snapshotPlotPanes", "toggleTracePlot", "plotWindowEnd", "mergePlotHistory", "plotScaleStyle", "plotDatasetColors"], {
-        appRunning: true, appStartTime: 100, windowSizeSec: 60, viewPaused: true, lastTraceSequence: 10,
+        appRunning: true, appStartTime: 100, windowSizeSec: 60, lastTraceSequence: 10,
+        plotTabActive: true, plotPanes: [pane],
         Date: { now: () => now }, traceMode: "overwrite", sidebarSnapshot: null,
         channels: new Map(), signalLastValues: new Map(), signalLastRaw: new Map(),
         signalMinValues: new Map(), signalMaxValues: new Map(),
         plotColors: { series: ["red"], border: "gray", grid: "gray", ticks: "black" },
         document: { createElement: makeElement }, plotKey: () => "sample",
         Chart: class { constructor(_canvas, config) { Object.assign(this, config); } update() {} },
-        invoke: async () => [
-            { sequence: 10, timestamp_ms: 100_100, value: 42 },
-            // A later frame may have an earlier timestamp than the pause.
-            { sequence: 11, timestamp_ms: 110_100, value: 72 },
-        ],
+        invoke: () => history.promise,
         rebuildTracePlotKeys() {}, startTracePlotLoop() {},
     });
+    const loading = ctx.toggleTracePlot(signalRow, 1, 0x123, { name: "Status" }, 2);
+    now = 120_100;
+    ctx.viewPaused = true;
     ctx.snapshotPlotPanes();
     now = 180_100;
     ctx.lastTraceSequence = 11;
+    ctx.windowSizeSec = 30;
 
-    await ctx.toggleTracePlot(signalRow, 1, 0x123, { name: "Status" }, 2);
+    const openedWhilePaused = ctx.toggleTracePlot(signalRow, 1, 0x123, { name: "Status" }, 2);
+    history.resolve([
+        { sequence: 10, timestamp_ms: 80_100, value: 42 },
+        // A later frame may have an earlier timestamp than the pause.
+        { sequence: 11, timestamp_ms: 110_100, value: 72 },
+    ]);
+    await Promise.all([loading, openedWhilePaused]);
+    for (const plot of ctx.tracePlots.values()) {
+        const { min, max } = plot.chart.options.scales.x;
+        assert.deepEqual([min, max], [60, 120]);
+        assert.deepEqual(paneX, { min, max });
+        assert.deepEqual(Array.from(plot.chart.data.datasets[0].data, point => point.sequence), [10]);
+        assert.deepEqual(Array.from(plot.data, point => point.sequence), [10, 11]);
+    }
+});
 
-    const [plot] = ctx.tracePlots.values();
-    const { min, max } = plot.chart.options.scales.x;
-    assert.deepEqual([min, max], [60, 120]);
-    assert.deepEqual(Array.from(plot.chart.data.datasets[0].data, point => point.sequence), [10]);
-    assert.deepEqual(Array.from(plot.data, point => point.sequence), [10, 11]);
+test("inline Trace plots prune live samples while paused and keep the frozen samples", () => {
+    const frozen = [{ x: 10, y: 1 }];
+    const inline = {
+        data: [...frozen, { x: 80, y: 2 }, { x: 120, y: 3 }],
+        chart: { data: { datasets: [{ data: frozen }] } },
+    };
+    const ctx = harness(["pruneOldData"], {
+        appRunning: true, demoMode: false, viewPaused: true, windowSizeSec: 30,
+        Date: { now: () => 120_000 },
+        tracePlots: new Map([[{}, inline]]),
+    });
+
+    ctx.pruneOldData();
+    assert.deepEqual(inline.data.map(point => point.x), [120]);
+    assert.deepEqual(inline.chart.data.datasets[0].data.map(point => point.x), [10]);
+});
+
+test("a forced redraw while paused does not rely on the live scroll loop", () => {
+    let redraw;
+    let updates = 0;
+    const pane = { chart: { update() { updates++; } } };
+    const ctx = harness(["markPaneDirty"], {
+        appRunning: true, plotTabActive: true, viewPaused: true, scrollRafId: 1,
+        dirtyPanes: new Set(), plotRedrawRaf: null, applyYRange() {},
+        document: { defaultView: { requestAnimationFrame(callback) { redraw = callback; return 2; } } },
+    });
+    ctx.markPaneDirty(pane, true);
+    assert.equal(typeof redraw, "function");
+    redraw();
+    assert.equal(updates, 1);
+});
+
+test("tooltip timestamps stay aligned after resuming with new DBC units", () => {
+    const speed = { signalName: "Speed", unit: "m/s", data: [], frozen: { unit: "m", data: [] } };
+    const count = { signalName: "Count", unit: "", data: [], frozen: { unit: "", data: [] } };
+    const datasets = [];
+    const pane = { series: new Map([["Speed", speed], ["Count", count]]), chart: { data: { datasets } } };
+    const ctx = harness(["syncDatasets", "seriesViewData"], {
+        viewPaused: true, plotDatasetColors: () => ({}), renderPaneLegend() {}, updateCursorReadout() {}, markPaneDirty() {},
+    });
+    ctx.syncDatasets(pane);
+    const timestampColumns = () => datasets.map(ds => ds.tooltip.callbacks.label.call({ title: [] }, {
+        label: "42", formattedValue: "1",
+    }).indexOf("(42 s)"));
+    assert.equal(new Set(timestampColumns()).size, 1);
+    ctx.viewPaused = false;
+    speed.frozen = count.frozen = null;
+    assert.equal(new Set(timestampColumns()).size, 1);
+});
+
+test("tooltip timestamps keep their width after a long, precise reading", () => {
+    const datasets = [];
+    const pane = {
+        series: new Map([["Speed", { signalName: "Speed", unit: "km/h", data: [] }]]),
+        chart: { data: { datasets } },
+    };
+    const ctx = harness(["syncDatasets", "seriesViewData", "reservePlotTooltipWidths"], {
+        plotDatasetColors: () => ({}), renderPaneLegend() {}, updateCursorReadout() {}, markPaneDirty() {},
+    });
+    ctx.syncDatasets(pane);
+    const label = timestamp => {
+        const item = { label: timestamp, formattedValue: "1" };
+        ctx.reservePlotTooltipWidths(pane, [item]);
+        return datasets[0].tooltip.callbacks.label.call({ title: [] }, item);
+    };
+    assert.equal(label("10,000.123456").length, label("10,001").length);
 });
 
 test("a failed local reopen keeps delayed frames from the previous connection", async () => {

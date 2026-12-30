@@ -30,7 +30,6 @@
   --plot-border: #2a2b30;
   --plot-tooltip-bg: rgba(0, 0, 0, 0.8);
   --plot-tooltip-text: #fff;
-  --cursor-readout-bg: rgba(23, 24, 28, 0.88);
   --cursor-a: #facc15;
   --cursor-b: #38bdf8;
   --cursor-label: #18181b;
@@ -89,7 +88,6 @@
   --plot-border: #aebaca;
   --plot-tooltip-bg: rgba(255, 255, 255, 0.96);
   --plot-tooltip-text: #182336;
-  --cursor-readout-bg: rgba(245, 247, 250, 0.94);
   --cursor-a: #885500;
   --cursor-b: #075985;
   --cursor-label: #fff;
@@ -1063,17 +1061,43 @@ body.resizing {
   background: rgba(59,130,246,0.04);
 }
 
-.pane-header { flex-wrap: wrap; gap: 6px; }
-.pane-title {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text-strong);
-  flex: 1 1 80px;
+.plot-divider {
+  position: absolute;
+  inset: -4px 0 auto;
+  height: 8px;
+  z-index: 6;
+  cursor: row-resize;
+  touch-action: none;
+  user-select: none;
 }
+.plot-pane:first-child .plot-divider { display: none; }
+.plot-divider::after {
+  content: "";
+  display: block;
+  margin: 2px auto;
+  width: 42px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--text-muted);
+}
+.plot-divider:is(:hover, :focus-visible, :active)::after { background: var(--accent); }
+.pane-header { flex-wrap: wrap; gap: 6px; }
+.plot-help {
+  flex-shrink: 0;
+  white-space: pre-line;
+  padding: 6px 12px;
+  font-size: 12px;
+  line-height: 1.5;
+  background: var(--bg2);
+  border-bottom: 1px solid var(--border);
+}
+body.plot-panning, body.plot-panning * { cursor: grabbing !important; user-select: none; }
 
 .pane-canvas-wrap {
   flex: 1;
   min-height: 100px;
+  /* Keep the canvas's previous dimensions out of the pane's min-content size. */
+  contain: size;
   position: relative;
   padding: 6px;
 }
@@ -1084,13 +1108,15 @@ body.resizing {
    signal there; click a chip to remove it from this plot. */
 .pane-legend {
   display: flex;
+  flex: 1 1 110px;
+  min-width: 0;
   flex-wrap: wrap;
   gap: 4px 12px;
-  padding: 6px 10px 0;
-  flex-shrink: 0;
 }
+.pane-legend:empty::before { content: attr(data-placeholder); font-size: 12px; color: var(--text-muted); }
 .legend-item {
   display: flex;
+  min-width: 0;
   align-items: center;
   gap: 6px;
   cursor: grab;
@@ -1108,7 +1134,8 @@ body.resizing {
   flex-shrink: 0;
 }
 .legend-label {
-  font-size: 11px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
   color: var(--text-strong);
 }
 
@@ -1116,32 +1143,28 @@ body.resizing {
 .ylock-inputs { display: inline-flex; gap: 4px; align-items: center; }
 .ylock-inputs input { width: 64px; padding-inline: 5px; }
 
-/* Measurement-cursor readout: per-series values at cursors A/B and their Δ,
-   overlaid on the pane. pointer-events none so it never blocks chart input. */
+/* Keep the measurements off the canvas so neither cursor is obscured. */
 .cursor-readout {
-  position: absolute;
-  top: 10px;
-  right: 14px;
-  z-index: 5;
-  pointer-events: none;
-  background: var(--cursor-readout-bg);
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  padding: 6px 8px;
+  display: flex;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 4px 16px;
+  padding: 4px 12px;
+  background: var(--bg2);
+  border-bottom: 1px solid var(--border);
   font-size: 11px;
+  font-variant-numeric: tabular-nums;
   color: var(--text);
 }
-.cursor-readout .cr-head { font-weight: 600; margin-bottom: 3px; }
-.cursor-readout table { border-collapse: collapse; }
-.cursor-readout th { font-weight: 600; }
-.cursor-readout th, .cursor-readout td { padding: 1px 5px; text-align: right; white-space: nowrap; }
-.cursor-readout td:first-child { text-align: left; }
+.cr-head { font-weight: 600; }
+.cr-signal { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 8px; overflow-wrap: anywhere; }
 .cr-dot {
   display: inline-block;
   width: 8px;
   height: 8px;
   border-radius: 2px;
-  margin-right: 5px;
+  flex-shrink: 0;
   vertical-align: middle;
 }
 

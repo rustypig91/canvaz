@@ -205,7 +205,16 @@ try {
     assert.equal(await page.locator("#window-resize-handles").isVisible(), false, "decorated windows use their native resize borders");
     const zoomOverlay = page.locator("#interface-zoom-overlay");
     await page.locator("#view-plot").click();
-    await page.locator(".plot-pane canvas").first().hover();
+    const plotCanvas = page.locator(".plot-pane canvas").first();
+    await plotCanvas.hover();
+    await plotCanvas.click({ button: "middle" });
+    assert.equal(await page.locator(".btn-reset-zoom").isVisible(), false, "a middle click alone does not pan");
+    const plotHelp = page.getByRole("button", { name: "Plot controls" });
+    assert.match(await plotHelp.getAttribute("title"), /Shift/);
+    await plotHelp.click();
+    await page.locator(".plot-help").waitFor();
+    await plotHelp.click();
+    await plotCanvas.hover();
     await page.keyboard.down("Control");
     await page.mouse.wheel(0, -120);
     await page.waitForFunction(() => window.zoomFactors.at(-1) === 1.1);
@@ -221,6 +230,26 @@ try {
     assert.equal(await zoomOverlay.textContent(), "100%");
     await page.mouse.wheel(0, -120);
     await page.locator(".btn-ylock.active").waitFor();
+    const ySpan = () => page.locator(".ylock-inputs").evaluate(el =>
+        el.querySelector(".ylock-max").valueAsNumber - el.querySelector(".ylock-min").valueAsNumber);
+    const notchSpan = await ySpan();
+    await plotCanvas.dblclick();
+    assert.equal(await page.locator(".btn-ylock.active").count(), 0, "double-tap restores auto-scale");
+    await plotCanvas.dispatchEvent("wheel", { deltaX: 20, deltaY: 0 });
+    assert.equal(await page.locator(".btn-ylock.active").count(), 0, "horizontal scrolling leaves the Y axis alone");
+    await plotCanvas.evaluate(canvas => {
+        const { x, y } = canvas.getBoundingClientRect();
+        const scroll = deltaY => canvas.dispatchEvent(new WheelEvent("wheel", { deltaY, clientX: x + 70, clientY: y + 60 }));
+        for (let i = 0; i < 12; i++) scroll(-10);
+    });
+    assert.ok(Math.abs((await ySpan()) - notchSpan) < 0.00001, "small trackpad deltas accumulate like one wheel notch");
+    await page.locator(".ylock-min").fill("-20");
+    await page.locator(".ylock-max").fill("80");
+    await page.locator(".ylock-max").blur();
+    await plotCanvas.dispatchEvent("wheel", { deltaMode: 1, deltaY: -3 });
+    assert.ok(Math.abs((await ySpan()) - 85) < 0.00001);
+    await plotCanvas.dblclick();
+    assert.equal(await ySpan(), 100, "reset preserves manually entered Y limits");
     await page.locator(".btn-ylock.active").click();
     await zoomOverlay.waitFor({ state: "hidden" });
     await page.locator("#view-trace").click();
@@ -422,13 +451,109 @@ try {
     await focused("#view-diagnostics");
     assert.equal(await page.locator("#view-diagnostics").getAttribute("aria-selected"), "true");
     await page.keyboard.press("ArrowRight");
+    const plotArea = page.locator("#plot-panes-container");
+    const firstPlot = plotArea.locator(".plot-pane").first();
+    const cursorButton = firstPlot.locator(".btn-cursors");
+    await cursorButton.click();
     await focusControl(".signal-row");
     await page.keyboard.press("Enter");
     await page.waitForSelector(".signal-row.in-plot");
     assert.equal(await page.locator("#view-plot").getAttribute("aria-selected"), "true");
     await focused(".signal-row");
+    assert.match(await firstPlot.locator(".cursor-readout").innerText(), /Speed/, "adding a signal refreshes the active readout");
+    assert.equal(await firstPlot.locator(".pane-header .legend-item").innerText(), "Speed");
+    await cursorButton.click();
+    const chart = await firstPlot.locator("canvas").boundingBox();
+    const chartY = chart.y + chart.height / 2;
+    await page.mouse.move(chart.x + chart.width * 0.2, chartY);
+    await page.mouse.down();
+    await page.mouse.move(chart.x + chart.width * 0.7, chartY, { steps: 5 });
+    await page.mouse.up();
+    await firstPlot.locator(".btn-reset-zoom").waitFor();
     await page.locator(".signal-row").dragTo(page.locator("#drop-zone-new"));
-    assert.equal(await page.locator(".plot-pane").count(), 2);
+    const secondPlot = plotArea.locator(".plot-pane").nth(1);
+    assert.equal(await secondPlot.locator(".btn-reset-zoom").isVisible(), true);
+    // With no samples, the initial cursor separation is 40% of the visible time range.
+    await secondPlot.locator(".btn-cursors").click();
+    const zoomedDelta = await secondPlot.locator(".cr-head").innerText();
+    assert.match(zoomedDelta, /Δt 1[12]\.\d+ s/, "the new plot inherits the zoomed window");
+    assert.equal(await firstPlot.locator(".cr-head").innerText(), zoomedDelta);
+    await secondPlot.locator(".btn-reset-zoom").click();
+    assert.equal(await plotArea.locator(".btn-reset-zoom:visible").count(), 0);
+    await cursorButton.click();
+    await cursorButton.click();
+    assert.match(await secondPlot.locator(".cr-head").innerText(), /Δt 24\.000 s/, "reset restores the full minute");
+    // Locate the painted handle on a chart, including where to grab it.
+    const cursorPosition = async (index, maxX, color = [250, 204, 21]) => (await page.waitForFunction(({ index, maxX, color }) => {
+        const canvas = document.querySelectorAll(".plot-pane canvas")[index];
+        const bounds = canvas.getBoundingClientRect();
+        if (Math.abs(canvas.height - bounds.height) > 1) return;
+        const { data } = canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height);
+        const matches = offset => data[offset] === color[0] && data[offset + 1] === color[1]
+            && data[offset + 2] === color[2] && data[offset + 3] === 255;
+        for (let i = 0; i < data.length; i += 4) {
+            const column = (i / 4) % canvas.width;
+            if (column + 11 >= canvas.width) continue;
+            if (!matches(i) || !matches(i + 11 * 4)) continue;
+            const x = bounds.left + column + 6;
+            if (maxX === undefined || x < maxX) return {
+                x, y: bounds.top + bounds.height / 2, handleY: bounds.top + Math.floor(i / 4 / canvas.width) + 4,
+            };
+        }
+    }, { index, maxX, color })).jsonValue();
+    const cursor = await cursorPosition(1);
+    const upperCursor = await cursorPosition(0);
+    await page.keyboard.down("Shift");
+    await page.mouse.move(cursor.x, cursor.y);
+    await page.mouse.down();
+    await page.mouse.move(cursor.x + 60, cursor.y, { steps: 4 });
+    await page.mouse.up();
+    await page.keyboard.up("Shift");
+    assert.ok(Math.abs((await cursorPosition(1)).x - cursor.x - 60) <= 1, "Shift pans even on top of a cursor");
+    assert.ok(Math.abs((await cursorPosition(0)).x - upperCursor.x - 60) <= 1, "both time axes pan together");
+    assert.match(await secondPlot.locator(".cr-head").innerText(), /Δt 24\.000 s/);
+    await plotCanvas.dblclick();
+    assert.equal((await cursorPosition(1)).x, cursor.x, "reset restores both axes");
+    await page.mouse.move(cursor.x, cursor.y);
+    await page.mouse.down();
+    await page.mouse.move(cursor.x + 90, cursor.y, { steps: 4 });
+    await page.mouse.up();
+    await page.waitForFunction(() => Array.from(document.querySelectorAll(".cr-head"))
+        .every(head => !head.textContent.includes("24.000 s")));
+    assert.equal(await firstPlot.locator(".cr-head").innerText(), await secondPlot.locator(".cr-head").innerText());
+    assert.equal(await plotArea.locator(".btn-reset-zoom:visible").count(), 0, "dragging a cursor does not zoom");
+    await cursorButton.click();
+    assert.equal(await plotArea.locator(".cursor-readout:visible").count(), 0);
+    async function checkPlotLayout(count) {
+        const heights = await plotArea.locator(".plot-pane").evaluateAll(panes => panes.map(pane => pane.clientHeight));
+        assert.equal(heights.length, count);
+        assert.ok(await plotArea.evaluate(area => area.scrollHeight === area.clientHeight),
+            `${count} plots and the drop zone fit without scrolling`);
+        assert.ok(Math.max(...heights) - Math.min(...heights) <= 1, "plots share the available height evenly");
+        return heights[0];
+    }
+    const heightWithTwo = await checkPlotLayout(2);
+    await page.locator(".signal-row").dragTo(page.locator("#drop-zone-new"));
+    const heightWithThree = await checkPlotLayout(3);
+    assert.ok(heightWithThree < heightWithTwo, "adding a third plot shrinks existing plots");
+    const divider = plotArea.getByRole("separator").first();
+    const grip = await divider.boundingBox();
+    await page.mouse.move(grip.x + grip.width / 2, grip.y + grip.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(grip.x + grip.width / 2, grip.y + grip.height / 2 + 32, { steps: 4 });
+    await page.mouse.up();
+    const heights = () => plotArea.locator(".plot-pane").evaluateAll(panes => panes.map(pane => pane.clientHeight));
+    const resized = await heights();
+    assert.ok(resized[0] > heightWithThree + 25 && resized[1] < heightWithThree - 25);
+    assert.ok(Math.abs(resized[2] - heightWithThree) <= 1, "only neighboring plots resize");
+    await divider.dblclick();
+    await checkPlotLayout(3);
+    await divider.press("ArrowUp");
+    assert.ok((await heights())[0] < heightWithThree);
+    await divider.press("Enter");
+    await checkPlotLayout(3);
+    await plotArea.locator(".btn-close-pane").last().click();
+    assert.equal(await checkPlotLayout(2), heightWithTwo, "closing a plot gives its space back to the remaining plots");
     // Wrapped toolbars and legends must leave room for every chart. These
     // viewports correspond to 100%, 150% and 200% zoom in a 900 x 600 window.
     for (const [width, height] of [[900, 600], [600, 400], [450, 300]]) {
@@ -668,11 +793,84 @@ try {
     }
     await waitForCanvasColor(inlinePlot, [59, 130, 246]);
     await page.locator("#view-plot").click();
+    // Let the rolling window advance between pressing and releasing the drag.
+    const captureStart = await page.evaluate(() => window.captureStart);
+    await page.clock.setFixedTime(captureStart + 29_000);
+    await cursorButton.click();
+    const beforeZoom = await cursorPosition(0);
+    const liveBounds = await plotCanvas.boundingBox();
+    const liveY = beforeZoom.y;
+    await page.mouse.move(liveBounds.x + liveBounds.width * 0.4, liveY);
+    await page.mouse.down();
+    await page.clock.setFixedTime(captureStart + 34_000);
+    const beforeRelease = await cursorPosition(0, beforeZoom.x - 20);
+    await page.mouse.move(liveBounds.x + liveBounds.width * 0.6, liveY, { steps: 4 });
+    await page.mouse.up();
+    await firstPlot.locator(".btn-reset-zoom").click();
+    assert.ok(Math.abs((await cursorPosition(0)).x - beforeRelease.x) <= 1,
+        "reset restores the live range at the time the drag completed");
+    await cursorButton.click();
     await page.locator("#btn-pause-view").click();
+    for (const button of ["right", "middle", "left"]) {
+        if (button === "left") await page.keyboard.down("Shift");
+        await plotCanvas.hover();
+        await page.mouse.down({ button });
+        assert.equal(await page.locator("#pause-status").isVisible(), false, "pressing alone leaves capture live");
+        const box = await plotCanvas.boundingBox();
+        const x = box.x + box.width / 2, y = box.y + box.height / 2;
+        await page.mouse.move(x + 2, y);
+        assert.equal(await page.locator("#pause-status").isVisible(), false, "ignore slight pointer jitter");
+        await page.mouse.move(x + 60, y + (button === "right" ? 20 : 0));
+        assert.equal(await plotCanvas.evaluate(c => getComputedStyle(c).cursor), "grabbing");
+        await page.mouse.up({ button });
+        if (button === "left") await page.keyboard.up("Shift");
+        assert.equal(await page.locator("#pause-status").isVisible(), true);
+        assert.equal(await firstPlot.locator(".btn-reset-zoom").isVisible(), true);
+        assert.equal(await firstPlot.locator(".btn-ylock.active").count(), button === "right" ? 1 : 0);
+        await plotCanvas.dblclick();
+        assert.equal(await firstPlot.locator(".btn-reset-zoom").isVisible(), false);
+        assert.equal(await firstPlot.locator(".btn-ylock.active").count(), 0);
+        if (button !== "left") await page.locator("#btn-pause-view").click();
+    }
     await page.locator(".plot-pane:has(.legend-item) .btn-show-points").click();
     await page.locator(".plot-pane:has(.legend-item) .btn-cursors").click();
     await waitForCanvasColor(mainPlot, [59, 130, 246]);
     await waitForCanvasColor(mainPlot, [250, 204, 21]);
+    // Zoom between the two paused samples. Both cursor lines move offscreen,
+    // but their readings still belong to the frozen capture.
+    const pausedBounds = await plotCanvas.boundingBox();
+    const pausedY = pausedBounds.y + pausedBounds.height / 2;
+    await page.mouse.move(pausedBounds.x + pausedBounds.width * 0.4, pausedY);
+    await page.mouse.down();
+    await page.mouse.move(pausedBounds.x + pausedBounds.width * 0.6, pausedY, { steps: 4 });
+    await page.mouse.up();
+    await firstPlot.locator(".btn-reset-zoom").waitFor();
+    assert.match(await firstPlot.locator(".cursor-readout").innerText(), /\+14\.00 km\/h/);
+    await firstPlot.locator(".btn-reset-zoom").click();
+    const a = await cursorPosition(0);
+    const b = await cursorPosition(0, undefined, [56, 189, 248]);
+    await page.mouse.move(b.x, b.handleY);
+    await page.mouse.down();
+    await page.mouse.move(a.x, b.handleY, { steps: 4 });
+    await page.mouse.up();
+    await page.waitForFunction(() => document.querySelector(".cr-head").textContent === "Δt 0.0 ms");
+    await page.mouse.move(a.x, b.handleY);
+    await page.mouse.down();
+    await page.mouse.move(b.x, b.handleY, { steps: 4 });
+    await page.mouse.up();
+    await page.waitForFunction(() => document.querySelector(".cr-head").textContent.includes("14.000 s"));
+    assert.match(await firstPlot.locator(".cursor-readout").innerText(), /\+14\.00 km\/h/,
+        "the B handle can be dragged away from A after both snap to the same sample");
+    await page.locator("#view-trace").click();
+    await page.locator('.trace-expand-table [data-sig="Speed"]').click({ button: "right" });
+    await page.getByText("Add to Plot", { exact: true }).click();
+    await page.locator("#view-plot").click();
+    await secondPlot.locator(".legend-item").waitFor();
+    assert.equal(await secondPlot.locator(".btn-cursors").getAttribute("aria-pressed"), "true");
+    assert.match(await secondPlot.locator(".cursor-readout").innerText(), /\+14\.00 km\/h/);
+    assert.equal(await firstPlot.locator(".cursor-readout").innerText(), await secondPlot.locator(".cursor-readout").innerText(),
+        "a plot added from Trace inherits both measurements and loads the paused samples");
+    await secondPlot.locator(".btn-close-pane").click();
     await viewMenu.focus();
     await page.keyboard.press("End");
     await page.keyboard.press("ArrowUp");

@@ -23,6 +23,13 @@ try {
         const callbacks = new Map(), listeners = new Map();
         const demo = new URLSearchParams(location.search).has("demo");
         const virtual = new URLSearchParams(location.search).has("virtual");
+        if (demo) {
+            const fillText = CanvasRenderingContext2D.prototype.fillText;
+            CanvasRenderingContext2D.prototype.fillText = function (text, ...args) {
+                if (this.canvas.matches(".te-plot canvas")) (this.canvas.drawnLabels ??= []).push(text);
+                return fillText.call(this, text, ...args);
+            };
+        }
         const nodes = ["Virtual CAN 1A", "Virtual CAN 1B"].map(name => ({
             name, backend: "virtual", capabilities: { fd: true, external_timing: false },
         }));
@@ -88,8 +95,8 @@ try {
             dbc.messages[289] = { id: 289, key: 289, name: "LongPayload", transmitter: "ECU", dlc: 67,
                 signals: [{ ...signal, message_id: 289, message_name: "LongPayload", name: "Tail", start_bit: 512, length: 8 }] };
             dbc.messages[288].signals.push(
-                { ...signal, name: "Mode", start_bit: 16, length: 4, multiplexor: true },
-                { ...signal, name: "Temp", start_bit: 35, length: 8, little_endian: false, mux_value: 0 },
+                { ...signal, name: "Mode", unit: "", start_bit: 16, length: 4, multiplexor: true },
+                { ...signal, name: "Temp", unit: "°C", start_bit: 35, length: 8, little_endian: false, mux_value: 0 },
                 { ...signal, name: "Load", start_bit: 35, length: 8, little_endian: false, mux_value: 1 },
                 { ...signal, name: "Counter", start_bit: 504, length: 8 },
                 { ...signal, name: "Flag", start_bit: 504, length: 1 },
@@ -117,7 +124,7 @@ try {
             }
             return popup;
         };
-        const start = Date.now() - 15000;
+        const start = demo ? 1_700_000_000_000 : Date.now() - 15000;
         window.addCounter = low => {
             // Like the live event, the raw i64 has been converted to a JS number.
             const data = [low, 0, 0, 0, 0, 0, 0, 128];
@@ -133,7 +140,7 @@ try {
         const historyFrame = frame => ({
             ...frame, signals: frame.signals.length ? [{ name: "Speed", value: frame.signals[0], raw: frame.signals[1] }] : [],
         });
-        window.addFrames = (count, { id: forcedCanId, value: forcedValue, direction = "rx", timestampOffset = 0, subMsUs, cycleMs = 2 } = {}) => {
+        window.addFrames = (count, { id: forcedCanId, value: forcedValue, direction = "rx", timestampOffset = 0, subMsUs, cycleMs = 2, signals } = {}) => {
             const batch = Array.from({ length: count }, () => {
                 sequence++;
                 const id = forcedCanId ?? canId(sequence);
@@ -143,7 +150,7 @@ try {
                     message_name: id === 288 ? "Status" : null, is_extended: false, format: "classical", dlc: 8,
                     timestamp_ms: start + sequence + timestampOffset, timestamp_sub_ms_us: subMsUs,
                     data: [value & 0xff, value >> 8, 2, 3, 4, 5, 6, 7],
-                    cycle_time_ms: cycleMs, direction, signals: id === 288 ? [value, value] : [] };
+                    cycle_time_ms: cycleMs, direction, signals: signals ?? (id === 288 ? [value, value] : []) };
             });
             history = history.concat(batch).slice(-10000);
             callbacks.get(listeners.get("can-frame-batch"))?.({ event: "can-frame-batch", payload: batch });
@@ -590,6 +597,59 @@ try {
     await page.reload();
     await page.waitForSelector("#btn-app-run.running");
     assert.equal(await inspectorTab.count(), 0, "the inspector is not restored on startup");
+
+    // Speed and unitless Mode update five times as often as Temp. Load has no samples.
+    await page.locator("#select-window").selectOption("30");
+    await page.locator("#view-plot").click();
+    await statusGroup.locator("summary").dblclick();
+    await page.locator(".legend-label", { hasText: "Temp" }).waitFor();
+    await page.evaluate(() => {
+        for (let second = 0; second <= 15; second++) {
+            const speed = second < 4 ? 8 : second < 8 ? 1000 : 60.375 + second;
+            const temp = second === 10 ? -123456789012 : second % 5 === 0 ? 20 + second : null;
+            const mode = temp === null ? 1 : 0;
+            window.addFrames(1, { id: 288, timestampOffset: second * 1000, subMsUs: 123, signals: [speed, speed, mode, mode, temp, temp] });
+        }
+    });
+    await page.locator("#btn-pause-view").click();
+    const hoverCanvas = page.locator(".plot-pane canvas").first();
+    await hoverCanvas.evaluate(canvas => {
+        const ctx = canvas.getContext("2d");
+        const draw = ctx.fillText.bind(ctx);
+        const clear = ctx.clearRect.bind(ctx);
+        let frame = 0;
+        ctx.clearRect = (...args) => {
+            frame++;
+            clear(...args);
+        };
+        window.tooltipLines = [];
+        ctx.fillText = (text, x, y, ...args) => {
+            if (/^(Speed|Temp|Mode|Load):/.test(text)) {
+                window.tooltipLines.push({ frame, text: text.replace(/ +/g, " "), width: ctx.measureText(text).width, y });
+            }
+            draw(text, x, y, ...args);
+        };
+    });
+    const hoverBounds = await hoverCanvas.boundingBox();
+    const readings = [];
+    for (const [fraction, expectedTemp] of [[0.39, "-123,456,789,012"], [0.15, "20"], [0.21, "25"]]) {
+        const tempLabel = `Temp: ${expectedTemp} °C`;
+        await page.evaluate(() => { window.tooltipLines = []; });
+        await page.mouse.move(hoverBounds.x + hoverBounds.width * fraction, hoverBounds.y + hoverBounds.height / 2);
+        const rows = await (await page.waitForFunction(label => {
+            const reading = window.tooltipLines.find(row => row.text.startsWith(label));
+            if (reading) return window.tooltipLines.filter(row => row.frame === reading.frame);
+        }, tempLabel)).jsonValue();
+        const lines = rows.map(row => row.text);
+        readings.push(rows.find(row => row.text.startsWith("Speed:")));
+        assert.match(readings.at(-1).text, /^Speed: [\d,.]+ km\/h \(.+123 s\)$/, "sample times retain microseconds");
+        const temp = rows.find(row => row.text.startsWith(tempLabel));
+        assert.equal(temp.width, readings.at(-1).width, "the first wide reading aligns every row in the same redraw");
+        assert.match(lines.find(line => line.startsWith("Mode:")), /^Mode: [01] \(.+ s\)$/);
+        assert.ok(!lines.some(line => line.startsWith("Load:")), "empty signals are skipped");
+    }
+    assert.equal(new Set(readings.map(row => row.width)).size, 1, "changing digits and timestamps keep the same width");
+    assert.equal(new Set(readings.map(row => row.y)).size, 1, "the tooltip stays at the pointer height as samples change");
     await page.evaluate(() => sessionStorage.clear());
     await page.goto(`http://127.0.0.1:${server.address().port}`);
     const frames = page.locator("#trace-tbody tr[data-sequence]");
@@ -1293,6 +1353,14 @@ try {
     await plot.keyboard.press("Escape");
     await plot.mouse.up();
     assert.equal(await resetPlotZoom.isVisible(), false, "Escape cancels drag-to-zoom in the detached Plot");
+
+    await plot.mouse.move(zoomStart, zoomY);
+    await plot.mouse.down({ button: "right" });
+    await plot.mouse.move(zoomEnd, zoomY, { steps: 4 });
+    await plot.mouse.up({ button: "right" });
+    assert.equal(await resetPlotZoom.isVisible(), true, "right-drag pans the detached plot");
+    await canvas.dblclick();
+    assert.equal(await resetPlotZoom.isVisible(), false, "double-click resets the detached plot");
 
     await plot.mouse.move(zoomStart, zoomY);
     await plot.mouse.down();
@@ -2161,6 +2229,12 @@ try {
     assert.equal(await page.locator("#pause-status").isVisible(), true);
     await page.mouse.move(0, 0);
     assert.deepEqual(await controlStyles(), liveControlStyles);
+    const rpmToggle = page.locator('[data-sig="EngineRPM"] .trace-chart');
+    await rpmToggle.click();
+    await rpmToggle.click();
+    const reopenedRpmPlot = page.locator('[data-sig="EngineRPM"] + tr .te-plot canvas');
+    assert.ok(await reopenedRpmPlot.evaluate(canvas => canvas.drawnLabels?.includes("30s")),
+        "reopening a demo trace plot keeps the same 30-second pause window");
 
     await page.evaluate(() => sessionStorage.clear());
     await page.goto(`http://127.0.0.1:${server.address().port}/?virtual`);
