@@ -2142,14 +2142,15 @@ test("an inline plot opened after Stop shows samples in the stopped capture's wi
     assert.equal(pointBackgroundColor, "red");
 });
 
-test("pausing from Trace freezes hidden and newly opened plots at the same time", async () => {
+test("pausing from Trace freezes hidden plots and inline plots still loading history", async () => {
     let now = 120_100;
+    const history = deferred();
     const hiddenX = { min: 0, max: 60 };
     const hiddenPane = { series: new Map(), chart: { options: { scales: { x: hiddenX } }, update() {} } };
     const makeElement = () => ({ dataset: {}, appendChild() {} });
     const signalRow = { cells: [], classList: { add() {} }, after() {}, querySelector: () => null };
     const ctx = harness(["snapshotPlotPanes", "toggleTracePlot", "plotWindowEnd", "mergePlotHistory", "plotScaleStyle", "plotDatasetColors"], {
-        appRunning: true, appStartTime: 100, windowSizeSec: 60, viewPaused: true, lastTraceSequence: 10,
+        appRunning: true, appStartTime: 100, windowSizeSec: 60, lastTraceSequence: 10,
         plotTabActive: false, plotPanes: [hiddenPane],
         Date: { now: () => now }, traceMode: "overwrite", sidebarSnapshot: null,
         channels: new Map(), signalLastValues: new Map(), signalLastRaw: new Map(),
@@ -2157,25 +2158,29 @@ test("pausing from Trace freezes hidden and newly opened plots at the same time"
         plotColors: { series: ["red"], border: "gray", grid: "gray", ticks: "black" },
         document: { createElement: makeElement }, plotKey: () => "sample",
         Chart: class { constructor(_canvas, config) { Object.assign(this, config); } update() {} },
-        invoke: async () => [
-            { sequence: 10, timestamp_ms: 100_100, value: 42 },
-            // A later frame may have an earlier timestamp than the pause.
-            { sequence: 11, timestamp_ms: 110_100, value: 72 },
-        ],
+        invoke: () => history.promise,
         rebuildTracePlotKeys() {}, startTracePlotLoop() {},
     });
+    const loading = ctx.toggleTracePlot(signalRow, 1, 0x123, { name: "Status" }, 2);
+    ctx.viewPaused = true;
     ctx.snapshotPlotPanes();
     now = 180_100;
     ctx.lastTraceSequence = 11;
 
-    await ctx.toggleTracePlot(signalRow, 1, 0x123, { name: "Status" }, 2);
-
-    const [plot] = ctx.tracePlots.values();
-    const { min, max } = plot.chart.options.scales.x;
-    assert.deepEqual([min, max], [60, 120]);
-    assert.deepEqual(hiddenX, { min, max });
-    assert.deepEqual(Array.from(plot.chart.data.datasets[0].data, point => point.sequence), [10]);
-    assert.deepEqual(Array.from(plot.data, point => point.sequence), [10, 11]);
+    const openedWhilePaused = ctx.toggleTracePlot(signalRow, 1, 0x123, { name: "Status" }, 2);
+    history.resolve([
+        { sequence: 10, timestamp_ms: 100_100, value: 42 },
+        // A later frame may have an earlier timestamp than the pause.
+        { sequence: 11, timestamp_ms: 110_100, value: 72 },
+    ]);
+    await Promise.all([loading, openedWhilePaused]);
+    for (const plot of ctx.tracePlots.values()) {
+        const { min, max } = plot.chart.options.scales.x;
+        assert.deepEqual([min, max], [60, 120]);
+        assert.deepEqual(hiddenX, { min, max });
+        assert.deepEqual(Array.from(plot.chart.data.datasets[0].data, point => point.sequence), [10]);
+        assert.deepEqual(Array.from(plot.data, point => point.sequence), [10, 11]);
+    }
 });
 
 test("a failed local reopen keeps delayed frames from the previous connection", async () => {

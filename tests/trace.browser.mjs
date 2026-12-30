@@ -599,7 +599,7 @@ try {
     await page.evaluate(() => {
         for (let second = 0; second <= 15; second++) {
             const speed = second < 4 ? 8 : second < 8 ? 1000 : 60.375 + second;
-            const temp = second % 5 === 0 ? 20 + second : null;
+            const temp = second === 10 ? -123456789012 : second % 5 === 0 ? 20 + second : null;
             const mode = temp === null ? 1 : 0;
             window.addFrames(1, { id: 288, timestampOffset: second * 1000, subMsUs: 123, signals: [speed, speed, mode, mode, temp, temp] });
         }
@@ -609,25 +609,35 @@ try {
     await hoverCanvas.evaluate(canvas => {
         const ctx = canvas.getContext("2d");
         const draw = ctx.fillText.bind(ctx);
+        const clear = ctx.clearRect.bind(ctx);
+        let frame = 0;
+        ctx.clearRect = (...args) => {
+            frame++;
+            clear(...args);
+        };
         window.tooltipLines = [];
         ctx.fillText = (text, x, y, ...args) => {
             if (/^(Speed|Temp|Mode|Load):/.test(text)) {
-                window.tooltipLines.push({ text: text.replace(/ +/g, " "), width: ctx.measureText(text).width, y });
+                window.tooltipLines.push({ frame, text: text.replace(/ +/g, " "), width: ctx.measureText(text).width, y });
             }
             draw(text, x, y, ...args);
         };
     });
     const hoverBounds = await hoverCanvas.boundingBox();
     const readings = [];
-    for (const [fraction, expectedTemp] of [[0.39, 30], [0.09, 20], [0.21, 25]]) {
+    for (const [fraction, expectedTemp] of [[0.39, "-123,456,789,012"], [0.15, "20"], [0.21, "25"]]) {
+        const tempLabel = `Temp: ${expectedTemp} °C`;
         await page.evaluate(() => { window.tooltipLines = []; });
         await page.mouse.move(hoverBounds.x + hoverBounds.width * fraction, hoverBounds.y + hoverBounds.height / 2);
-        await page.waitForFunction(() => window.tooltipLines.length > 0);
-        const rows = await page.evaluate(() => window.tooltipLines);
+        const rows = await (await page.waitForFunction(label => {
+            const reading = window.tooltipLines.find(row => row.text.startsWith(label));
+            if (reading) return window.tooltipLines.filter(row => row.frame === reading.frame);
+        }, tempLabel)).jsonValue();
         const lines = rows.map(row => row.text);
         readings.push(rows.find(row => row.text.startsWith("Speed:")));
         assert.match(readings.at(-1).text, /^Speed: [\d,.]+ km\/h \(.+123 s\)$/, "sample times retain microseconds");
-        assert.ok(lines.some(line => line.startsWith(`Temp: ${expectedTemp} °C`)), `nearest slow sample missing from ${lines}`);
+        const temp = rows.find(row => row.text.startsWith(tempLabel));
+        assert.equal(temp.width, readings.at(-1).width, "the first wide reading aligns every row in the same redraw");
         assert.match(lines.find(line => line.startsWith("Mode:")), /^Mode: [01] \(.+ s\)$/);
         assert.ok(!lines.some(line => line.startsWith("Load:")), "empty signals are skipped");
     }

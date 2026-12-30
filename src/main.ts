@@ -1327,6 +1327,12 @@ function createPlotPane(): PlotPane {
                         title(items) {
                             if (items.length > 1) return "";
                         },
+                        beforeBody(items) {
+                            // Size the value column before any row is rendered.
+                            for (const item of items) {
+                                pane.tooltipValueWidth = Math.max(pane.tooltipValueWidth ?? 10, item.formattedValue.length);
+                            }
+                        },
                     },
                 },
                 zoom: {
@@ -1635,9 +1641,8 @@ function syncDatasets(pane: PlotPane) {
                     const unit = (s.frozen?.unit ?? s.unit)?.trim() ?? "";
                     // Reserve space for -1,234.567 and keep any extra digits
                     // needed by a wider reading for the rest of this capture.
-                    pane.tooltipValueWidth = Math.max(pane.tooltipValueWidth ?? 10, item.formattedValue.length);
                     const name = `${s.signalName}:`.padEnd(nameWidth + 1);
-                    const value = item.formattedValue.padStart(pane.tooltipValueWidth);
+                    const value = item.formattedValue.padStart(pane.tooltipValueWidth ?? 10);
                     const time = this.title.length ? "" : ` (${item.label} s)`.padStart(17);
                     return `${name} ${value} ${unit.padEnd(unitWidth)}${time}`.trimEnd();
                 },
@@ -9307,13 +9312,16 @@ async function toggleTracePlot(sigRow: HTMLTableRowElement, handle: number, msgI
         const history = await invoke<SignalSample[]>(
             "get_signal_history", { handle, messageId: msgId, signalName: sig.name, sinceMs: 0, dbcRevision },
         );
-        if (tracePlots.get(plotTr) !== tp) return; // closed while awaiting
+        if (tracePlots.get(plotTr) !== tp || captureStart !== appStartTime || firstSequence !== firstCaptureFrameSequence) return;
         mergePlotHistory(tp, history, captureStart, firstSequence);
         const dataset = tp.chart.data.datasets[0];
         if (viewPaused) {
-            // A newer pause already froze the chart while history was loading.
-            if (!openingPause || openingPause !== tracePlotPause) return;
-            dataset.data = tp.data.filter(point => point.sequence <= openingPause.lastSequence);
+            if (!tracePlotPause) return;
+            // A pause during the request may already have frozen live samples.
+            // Backfill only the history that belongs to that snapshot.
+            const frozen = { data: dataset.data as PlotPoint[] };
+            mergePlotHistory(frozen, history, captureStart, firstSequence, tracePlotPause.lastSequence);
+            dataset.data = frozen.data;
         } else {
             dataset.data = tp.data;
         }
