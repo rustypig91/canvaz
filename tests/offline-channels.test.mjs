@@ -20,6 +20,7 @@ function harness(names, globals) {
     }).outputText;
     const context = vm.createContext({ restoringProject: false, selectedGhost: null, channelToggleTasks: new Map(), pendingPaneSignals: [], pendingSimMessages: [], startingCapture: null, startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(), startupFirstFrameSequence: null, startupPreviousChannels: null, firstCaptureFrameSequence: 0, traceCaptureId: 0, stoppingCapture: null, traceMode: "overwrite", clearTraceSourceFrames() {}, updateQuickSend() {}, ...globals });
     mockViewLookups(context);
+    context.dirtyPanes = new Set();
     context.getUdsSettings = () => undefined;
     context.traceFilterUdsTypes = null;
     context.traceFilterCanIdMask = null;
@@ -364,14 +365,14 @@ test("history completion skips closed charts and continues restoring the remaini
     const rendered = [];
     const ctx = harness(["restoreProjectEntries", "addSignalToPane", "mergePlotHistory", "loadPlotSeriesHistory", "closePlotPane"], {
         channels: new Map([[7, { dbc: { messages: { 123: { signals: [signal] } } } }]]),
-        plotPanes: [first, second], pendingPaneSignals: [[saved], [saved]],
+        plotPanes: [first, second], pendingPaneSignals: [[saved], [saved]], viewPaused: false,
         idToHandle: () => 7, plotKey: () => "rpm", pickPlotColor: () => "red", appStartTime: 0,
         invoke: async () => history,
         syncDatasets: target => {
             assert.equal(target.destroyed, false, "Must not update a destroyed chart");
             rendered.push(target.id);
         },
-        updatePaneTitle() {}, updateSignalHighlights() {}, scheduleAutoSave() {},
+        updateSignalHighlights() {}, scheduleAutoSave() {},
     });
     const restoring = ctx.restoreProjectEntries();
     ctx.closePlotPane("first");

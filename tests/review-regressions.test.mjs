@@ -1018,7 +1018,7 @@ test("a second plot loads retained history while the first plot has only live sa
             assert.equal(command, "get_signal_history");
             return history.promise;
         },
-        pickPlotColor: () => "red", syncDatasets() {}, updatePaneTitle() {}, updateSignalHighlights() {}, scheduleAutoSave() {},
+        pickPlotColor: () => "red", syncDatasets() {}, updateSignalHighlights() {}, scheduleAutoSave() {},
     });
 
     const firstLoad = ctx.addSignalToPane(first, 1, signal);
@@ -1037,6 +1037,25 @@ test("a second plot loads retained history while the first plot has only live sa
         assert.deepEqual(Array.from(series.data, point => [point.sequence, point.x]), [[2, 0.02], [1, 0.02079]]);
         assert.equal(series.lastValue, 10);
     }
+});
+
+test("a signal added while paused measures only frozen samples until resume", async () => {
+    const pane = { series: new Map() };
+    const signal = { name: "Speed", message_id: 123, unit: "km/h" };
+    const ctx = harness(["addSignalToPane", "loadPlotSeriesHistory", "mergePlotHistory", "plotKey",
+        "seriesValueAt", "seriesViewData", "nearestSampleIdx"], {
+        plotPanes: [pane], viewPaused: true, tracePlotPause: { lastSequence: 10, windowEnd: 30 },
+        invoke: async () => [
+            { sequence: 10, timestamp_ms: 10000, value: 42 },
+            { sequence: 11, timestamp_ms: 20000, value: 99 },
+        ],
+        pickPlotColor: () => 0, syncDatasets() {}, updateSignalHighlights() {}, scheduleAutoSave() {},
+    });
+    await ctx.addSignalToPane(pane, 1, signal, 1);
+    const [series] = pane.series.values();
+    assert.equal(ctx.seriesValueAt(series, 20), 42);
+    ctx.viewPaused = false;
+    assert.equal(ctx.seriesValueAt(series, 20), 99);
 });
 
 test("retained Trace plots use only history and live samples from their DBC revision", async () => {
@@ -1070,7 +1089,7 @@ test("retained Trace plots use only history and live samples from their DBC revi
             assert.equal(args.dbcRevision, 1);
             return pendingHistory.promise;
         },
-        pickPlotColor: () => "red", markPaneDirty() {}, syncDatasets() {}, updatePaneTitle() {},
+        pickPlotColor: () => "red", markPaneDirty() {}, syncDatasets() {},
         updateSignalHighlights() {}, scheduleAutoSave() {}, updateTraceEmptyState() {},
     });
     const frame = (sequence, revision, value) => ({
@@ -1163,7 +1182,7 @@ test("moving a plot signal preserves the source when the target has another DBC 
     const closed = [];
     const ctx = harness(["moveSigBetweenPanes"], {
         closePlotPane: id => { closed.push(id); },
-        syncDatasets() {}, updatePaneTitle() {}, updateSignalHighlights() {}, scheduleAutoSave() {},
+        syncDatasets() {}, updateSignalHighlights() {}, scheduleAutoSave() {},
     });
 
     ctx.moveSigBetweenPanes(source, target, key);
@@ -1805,7 +1824,7 @@ test("the first Socketcand connection after a restart rebinds Trace plots even a
         sigKeyCache: new Map(), pgnMapCache: new Map(), plotPanes: [{ series: new Map([["Value", series]]) }],
         ghostChannels: [], pendingPaneSignals: [], pendingSimMessages: [], simEntries: new Map(),
         startupFrames: [], startupEarlierFrames: new Map(), startupSignalFrames: new Map(),
-        renderChannelList() {}, syncDatasets() {}, updatePaneTitle() {},
+        renderChannelList() {}, syncDatasets() {},
         invoke: async command => {
             if (command === "reload_backends") {
                 return { first_frame_sequence: 10, remapped: [{ old_handle: 1, new_handle: 1, backend: "socketcand", available: true }] };

@@ -16,6 +16,7 @@ import { ResponseRules, type ResponseRule, type ResponseFrame } from "./response
 import { busStateLabels, setupStatistics, unknownLoad, type BusStats } from "./statistics";
 import type { TimingGroup } from "./trace-timing";
 import { reserveReadingWidth } from "./reading-width";
+import { setupPlotDivider } from "./plot-layout";
 import { applyIsoTpSettings, disarmIsoTpSchedules, getIsoTpPeriodicSummaries, getIsoTpQuickSend, getIsoTpSettings, pauseIsoTpChannel, resumeIsoTpChannel, remapIsoTpChannel, setupIsoTp, type IsoTpQuickSendEntry, type IsoTpSettings } from "./isotp";
 import { applyDetachedTheme, setupTabs, viewDocument, viewElement, viewElements, viewQuery } from "./tabs";
 import {
@@ -28,6 +29,10 @@ import {
     Title,
     Tooltip,
     Filler,
+    Interaction,
+    type ChartDataset,
+    type InteractionItem,
+    type InteractionModeFunction,
 } from "chart.js";
 import ZoomPlugin from "chartjs-plugin-zoom";
 
@@ -372,11 +377,12 @@ interface PlotPane {
     zoomed: boolean;
     // Manual Y-axis lock; null = auto-scale. Persisted in the project.
     yLock: { min: number; max: number } | null;
-    // Measurement cursor positions in data-x (elapsed seconds), snapped to
-    // samples. Both null = cursors off. Not persisted (positions are only
-    // meaningful within the capture they were placed in).
-    cursorA: number | null;
-    cursorB: number | null;
+    // Double-click undoes gestures without discarding a manually pinned range.
+    yBeforeGesture?: PlotPane["yLock"];
+    // All panes share one pair of timestamps for the current capture.
+    cursors: { a: number; b: number } | null;
+    readoutHtml: string;
+    tooltipValueWidth?: number;
 }
 
 const plotPanes: PlotPane[] = [];
@@ -479,9 +485,9 @@ function onTabMoved(id: string, previousDocument: Document) {
     ctxMenu?.remove();
     ctxMenu = null;
     hideTooltip();
-    midPan = null;
     if (id === "plot") {
         // A release in the new window must not complete a drag started in the old one.
+        finishPlotPan?.();
         cancelPlotZoomDrag();
         if (scrollRafId !== null) previousWindow?.cancelAnimationFrame(scrollRafId);
         if (plotRedrawRaf !== null) previousWindow?.cancelAnimationFrame(plotRedrawRaf);
@@ -543,14 +549,8 @@ interface GhostChannel { config: ChannelConfig; error: string; }
 let ghostChannels: GhostChannel[] = [];
 let selectedGhost: GhostChannel | null = null;
 
-// Middle-mouse pan state. X panning applies to every pane (they share the time
-// axis); Y panning applies only to the pane the drag started on, and commits a
-// Y-axis lock on release once the drag moved vertically.
-let midPan: {
-    startX: number; startMin: number; startMax: number; chartWidth: number;
-    pane: PlotPane; startY: number; startYMin: number; startYMax: number; chartHeight: number;
-    movedY: boolean;
-} | null = null;
+let finishPlotPan: (() => void) | null = null;
+const PLOT_DRAG_THRESHOLD = 3;
 
 // X window shared by all panes just before zooming/panning began, so "reset
 // zoom" can restore every pane to it. The zoom plugin only remembers the pane
@@ -560,9 +560,9 @@ let preZoomX: { min: number; max: number } | null = null;
 
 
 // ── Measurement cursors ───────────────────────────────────────────────────────
-// Two vertical cursors (A amber, B blue) per pane, placed on the data's time
+// Two vertical cursors (A amber, B blue) shared across panes, placed on the time
 // axis so they stay glued to their samples while the view scrolls or zooms.
-// Values and Δs are shown in a readout overlay; lines are drawn by a chart
+// Values and Δs are shown above the canvas. Lines are drawn by a chart
 // plugin so they survive every Chart.js redraw.
 
 const CURSOR_GRAB_PX = 6;
@@ -583,14 +583,46 @@ function nearestSampleIdx(arr: { x: number; y: number }[], x: number): number {
     return lo;
 }
 
+declare module "chart.js" {
+    interface InteractionModeMap {
+        plotTime: InteractionModeFunction;
+    }
+    interface TooltipPositionerMap {
+        plotPointer: TooltipPositionerMap["average"];
+    }
+}
+
+// Keep the tooltip at the pointer while live samples move underneath it.
+Tooltip.positioners.plotPointer = (items, position) => items.length ? position : false;
+
+// Each CAN signal has its own sample clock. Search the displayed datasets
+// independently so hover markers and tooltip rows also agree while paused.
+Interaction.modes.plotTime = (chart, event) => {
+    if (event.x === null) return [];
+    const axis = chart.scales.x;
+    const time = axis.getValueForPixel(event.x);
+    if (time === undefined) return [];
+    const items: InteractionItem[] = [];
+    for (const meta of chart.getSortedVisibleDatasetMetas()) {
+        const samples = chart.data.datasets[meta.index].data as PlotPoint[];
+        if (!samples.length || samples[0].x > axis.max || samples[samples.length - 1].x < axis.min) continue;
+        const index = nearestSampleIdx(samples, time);
+        const element = meta.data[index] as PointElement;
+        if (element && !element.skip) items.push({ element, datasetIndex: meta.index, index });
+    }
+    return items;
+};
+
 // Nearest sample x across all series of the pane; null when the pane is empty.
 function snapToNearestSample(pane: PlotPane, x: number): number | null {
+    const { min, max } = pane.chart.scales.x;
     let best: number | null = null;
     let bestDist = Infinity;
     for (const s of pane.series.values()) {
         const arr = seriesViewData(s);
         if (!arr.length) continue;
         const sx = arr[nearestSampleIdx(arr, x)].x;
+        if (sx < min || sx > max) continue;
         const d = Math.abs(sx - x);
         if (d < bestDist) { bestDist = d; best = sx; }
     }
@@ -610,14 +642,14 @@ const cursorPlugin = {
     id: "canvazCursors",
     afterDatasetsDraw(chart: Chart) {
         const pane = plotPanes.find(p => p.chart === chart);
-        if (!pane || (pane.cursorA === null && pane.cursorB === null)) return;
+        if (!pane?.cursors) return;
+        updateCursorReadout(pane);
         const area = chart.chartArea;
         const xs = (chart.scales as any)["x"];
         if (!area || !xs) return;
         const ctx = chart.ctx;
         ctx.save();
-        for (const [label, x, color] of [["A", pane.cursorA, plotColors.cursorA], ["B", pane.cursorB, plotColors.cursorB]] as const) {
-            if (x === null) continue;
+        for (const [label, x, color] of [["A", pane.cursors.a, plotColors.cursorA], ["B", pane.cursors.b, plotColors.cursorB]] as const) {
             const px = xs.getPixelForValue(x);
             if (px < area.left || px > area.right) continue;
             ctx.strokeStyle = color;
@@ -641,26 +673,30 @@ const cursorPlugin = {
 };
 Chart.register(cursorPlugin as any);
 
-function setPaneCursors(pane: PlotPane, enabled: boolean) {
+function setPaneCursors(pane: PlotPane, cursors: PlotPane["cursors"]) {
+    pane.cursors = cursors;
     const btn = pane.el.querySelector<HTMLButtonElement>(".btn-cursors")!;
     const readout = pane.el.querySelector<HTMLElement>(".cursor-readout")!;
-    if (!enabled) {
-        pane.cursorA = pane.cursorB = null;
-        btn.classList.remove("active");
-        readout.style.display = "none";
-        markPaneDirty(pane, true);
-        return;
-    }
-    // Start at 30% / 70% of the visible window, snapped to real samples.
-    const xs = (pane.chart.scales as any)["x"];
-    const a = xs.min + (xs.max - xs.min) * 0.3;
-    const b = xs.min + (xs.max - xs.min) * 0.7;
-    pane.cursorA = snapToNearestSample(pane, a) ?? a;
-    pane.cursorB = snapToNearestSample(pane, b) ?? b;
-    btn.classList.add("active");
-    readout.style.display = "";
+    btn.classList.toggle("active", !!cursors);
+    btn.setAttribute("aria-pressed", String(!!cursors));
+    readout.style.display = cursors ? "" : "none";
+    pane.chart.canvas.style.cursor = "";
     updateCursorReadout(pane);
     markPaneDirty(pane, true);
+}
+
+function togglePlotCursors(pane: PlotPane) {
+    let cursors = null;
+    if (!pane.cursors) {
+        const { min, max } = pane.chart.scales.x;
+        const a = min + (max - min) * 0.3;
+        const b = min + (max - min) * 0.7;
+        const snappedA = snapToNearestSample(pane, a) ?? a;
+        const snappedB = snapToNearestSample(pane, b) ?? b;
+        // Keep both handles reachable when there is only one nearby sample.
+        cursors = snappedA === snappedB ? { a, b } : { a: snappedA, b: snappedB };
+    }
+    for (const other of plotPanes) setPaneCursors(other, cursors);
 }
 
 function fmtCursorDt(dt: number): string {
@@ -668,13 +704,11 @@ function fmtCursorDt(dt: number): string {
 }
 
 function updateCursorReadout(pane: PlotPane) {
-    const readout = pane.el.querySelector<HTMLElement>(".cursor-readout")!;
-    const { cursorA: a, cursorB: b } = pane;
-    if (a === null || b === null) return;
+    if (!pane.cursors) return;
+    const { a, b } = pane.cursors;
     const dt = Math.abs(b - a);
     const freq = dt > 0 ? ` · ${(1 / dt).toFixed(1 / dt >= 100 ? 0 : 2)} Hz` : "";
-    let html = `<div class="cr-head">Δt ${fmtCursorDt(dt)}${freq}</div>`;
-    html += '<table><tr><th></th><th style="color:var(--cursor-a)">A</th><th style="color:var(--cursor-b)">B</th><th>Δ</th></tr>';
+    let html = `<span class="cr-head">Δt ${fmtCursorDt(dt)}${freq}</span>`;
     for (const s of pane.series.values()) {
         const va = seriesValueAt(s, a);
         const vb = seriesValueAt(s, b);
@@ -682,14 +716,24 @@ function updateCursorReadout(pane: PlotPane) {
         const dv = va !== null && vb !== null
             ? `${vb - va >= 0 ? "+" : ""}${formatSigValue(vb - va, s.frozenUnit ?? s.unit)}`
             : "—";
-        html += `<tr><td><span class="cr-dot" style="background:var(${PLOT_COLOR_PROPERTIES[s.colorIndex]})"></span>${s.signalName}</td><td>${f(va)}</td><td>${f(vb)}</td><td>${dv}</td></tr>`;
+        html += `<span class="cr-signal"><span class="cr-dot" style="background:var(${PLOT_COLOR_PROPERTIES[s.colorIndex]})"></span>${escapeHtml(s.signalName)}
+            <span><b style="color:var(--cursor-a)">A</b> ${f(va)}</span>
+            <span><b style="color:var(--cursor-b)">B</b> ${f(vb)}</span>
+            <span>Δ ${escapeHtml(dv)}</span></span>`;
     }
-    readout.innerHTML = html + "</table>";
+    if (html === pane.readoutHtml) return;
+    pane.readoutHtml = html;
+    pane.el.querySelector<HTMLElement>(".cursor-readout")!.innerHTML = html;
 }
 
 // ── Y-axis lock ───────────────────────────────────────────────────────────────
 
-function setYLock(pane: PlotPane, lock: { min: number; max: number } | null, save = true) {
+function setYLock(pane: PlotPane, lock: PlotPane["yLock"], source: "manual" | "pan" | "wheel" | "restore" = "manual") {
+    if (source === "pan" || source === "wheel") {
+        if (pane.yBeforeGesture === undefined) pane.yBeforeGesture = pane.yLock;
+    } else {
+        delete pane.yBeforeGesture;
+    }
     pane.yLock = lock;
     const yScale = (pane.chart.options.scales as any)["y"];
     const btn = pane.el.querySelector<HTMLButtonElement>(".btn-ylock")!;
@@ -712,7 +756,7 @@ function setYLock(pane: PlotPane, lock: { min: number; max: number } | null, sav
         wrap.style.display = "none";
     }
     markPaneDirty(pane, true);
-    if (save) scheduleAutoSave("plot y-lock changed");
+    if (source === "manual" || source === "pan") scheduleAutoSave("plot y-lock changed");
 }
 
 // ── PNG export ────────────────────────────────────────────────────────────────
@@ -872,12 +916,6 @@ function formatSigValue(value: number, unit: string): string {
 
 // ── Pane lifecycle ────────────────────────────────────────────────────────────
 
-function updatePaneTitle(pane: PlotPane) {
-    const names = [...pane.series.values()].map(s => s.signalName);
-    const title = pane.el.querySelector<HTMLElement>(".pane-title")!;
-    title.textContent = names.length ? names.join(", ") : `Plot ${pane.id.replace("pane-", "")}`;
-}
-
 function clearPaneZoom(pane: PlotPane) {
     preZoomX = null;
     if (!pane.zoomed) return;
@@ -954,7 +992,6 @@ function removeSigFromPane(pane: PlotPane, key: string) {
     if (pane.series.size === 0) { closePlotPane(pane.id); return; }
     pane.hoveredDatasetIndex = null;
     syncDatasets(pane);
-    updatePaneTitle(pane);
     updateSignalHighlights();
     scheduleAutoSave("plot signal removed");
 }
@@ -986,26 +1023,110 @@ function moveSigBetweenPanes(source: PlotPane, target: PlotPane, key: string) {
     source.hoveredDatasetIndex = null;
     target.hoveredDatasetIndex = null;
     if (source.series.size === 0) closePlotPane(source.id);
-    else { syncDatasets(source); updatePaneTitle(source); }
+    else syncDatasets(source);
     syncDatasets(target);
-    updatePaneTitle(target);
     updateSignalHighlights();
     scheduleAutoSave("plot signal moved");
 }
 
+// Capture the range when movement crosses the threshold. A press alone must
+// leave the live view running, even if the user holds the button for a while.
+function startPlotPan(pane: PlotPane, down: MouseEvent) {
+    down.preventDefault();
+    down.stopImmediatePropagation();
+    finishPlotPan?.();
+    const doc = pane.el.ownerDocument;
+    const owner = doc.defaultView!;
+    const mask = down.button === 0 ? 1 : down.button === 1 ? 4 : 2;
+    let start: { x: number; y: number; xPerPixel: number; yPerPixel: number; yMax: number; xMax: number } | undefined;
+    let movedY = false;
+
+    function move(event: MouseEvent) {
+        if (!(event.buttons & mask) || !plotPanes.includes(pane)) return finish();
+        const dx = event.clientX - down.clientX;
+        const dy = event.clientY - down.clientY;
+        if (!start) {
+            if (Math.max(Math.abs(dx), Math.abs(dy)) <= PLOT_DRAG_THRESHOLD) return;
+            const { x, y } = pane.chart.scales;
+            const { width, height } = pane.chart.chartArea;
+            if (width <= 0 || height <= 0) return;
+            start = {
+                x: x.min, xMax: x.max, xPerPixel: (x.max - x.min) / width,
+                y: y.min, yMax: y.max, yPerPixel: (y.max - y.min) / height,
+            };
+            doc.body.classList.add("plot-panning");
+            preZoomX ??= { min: x.min, max: x.max };
+            if (appRunning && !viewPaused) {
+                viewPaused = true;
+                updatePauseViewBtn();
+                snapshotPlotPanes();
+            }
+            for (const other of plotPanes) {
+                other.zoomed = true;
+                other.el.querySelector<HTMLButtonElement>(".btn-reset-zoom")!.style.display = "";
+            }
+        }
+        // A little vertical jitter during a horizontal drag shouldn't lock Y.
+        if (Math.abs(dy) > PLOT_DRAG_THRESHOLD) movedY = true;
+        if (movedY) {
+            const y = pane.chart.options.scales!.y!;
+            y.min = start.y + dy * start.yPerPixel;
+            y.max = start.yMax + dy * start.yPerPixel;
+            delete y.suggestedMin;
+            delete y.suggestedMax;
+        }
+        for (const other of plotPanes) {
+            const x = other.chart.options.scales!.x!;
+            x.min = start.x - dx * start.xPerPixel;
+            x.max = start.xMax - dx * start.xPerPixel;
+            other.chart.update("none");
+        }
+    }
+
+    function finish(event?: MouseEvent) {
+        if (event && event.button !== down.button) return;
+        owner.removeEventListener("mousemove", move);
+        owner.removeEventListener("mouseup", finish);
+        owner.removeEventListener("blur", blur);
+        doc.body.classList.remove("plot-panning");
+        finishPlotPan = null;
+        if (movedY && plotPanes.includes(pane)) {
+            const { min, max } = pane.chart.scales.y;
+            setYLock(pane, { min, max }, "pan");
+        }
+    }
+    const blur = () => finish();
+    finishPlotPan = finish;
+    owner.addEventListener("mousemove", move);
+    owner.addEventListener("mouseup", finish);
+    owner.addEventListener("blur", blur);
+}
+
+const PLOT_HELP = [
+    "Drag to zoom in on time. Drag A or B to move a measurement cursor.",
+    "Pan with Shift + drag, right-drag or middle-drag.",
+    "Scroll with two fingers or the mouse wheel to zoom the Y axis.",
+    "Double-click or double-tap to reset time and undo Y zoom or pan on this plot.",
+].join("\n");
+
 function createPlotPane(): PlotPane {
     const id = `pane-${++paneCounter}`;
+    const first = plotPanes[0];
+    const zoomed = first?.zoomed ?? false;
 
     // Allocate pane object first so legend callbacks can close over it
-    const pane: PlotPane = { id, el: null!, chart: null!, series: new Map(), interpolation: 'none', showPoints: false, hoveredDatasetIndex: null, zoomed: false, yLock: null, cursorA: null, cursorB: null };
+    const pane: PlotPane = { id, el: null!, chart: null!, series: new Map(), interpolation: 'none', showPoints: false, hoveredDatasetIndex: null, zoomed, yLock: null, cursors: null, readoutHtml: "" };
 
     const el = document.createElement("div");
     el.className = "plot-pane";
     el.id = id;
     el.dataset.paneId = id;
     el.innerHTML = `
+    <div class="plot-divider" role="separator" aria-label="Resize plots" aria-orientation="horizontal"
+      aria-valuenow="50" tabindex="0" title="Drag or use ↑ and ↓ to resize plots. Double-click or press Enter for equal heights."></div>
     <div class="pane-header toolbar">
-      <span class="pane-title">Plot ${paneCounter}</span>
+      <div class="pane-legend" data-placeholder="Plot ${paneCounter}"></div>
+      <button class="btn btn-icon btn-plot-help" aria-label="Plot controls" aria-expanded="false" aria-controls="${id}-help">?</button>
       <button class="btn btn-icon btn-reset-zoom" title="Reset zoom" style="display:none" aria-label="Reset zoom">⟲</button>
       <button class="btn btn-icon btn-show-points" title="Show data points: off" aria-label="Show data points" aria-pressed="false">•</button>
       <select class="control sel-interp" aria-label="Interpolation" title="Interpolation">
@@ -1013,7 +1134,7 @@ function createPlotPane(): PlotPane {
         <option value="linear">Linear</option>
         <option value="smooth">Smooth</option>
       </select>
-      <button class="btn btn-icon btn-cursors" title="Measurement cursors" aria-label="Measurement cursors">⌖</button>
+      <button class="btn btn-icon btn-cursors" title="Show or hide measurement cursors on all plots" aria-label="Measurement cursors" aria-pressed="false">⌖</button>
       <button class="btn btn-icon btn-ylock" title="Lock Y axis to current range" aria-label="Lock Y axis to current range">Y</button>
       <span class="ylock-inputs" style="display:none">
         <input type="number" step="any" class="control ylock-min" title="Y axis minimum">
@@ -1022,13 +1143,18 @@ function createPlotPane(): PlotPane {
       <button class="btn btn-icon btn-export-png" title="Save pane as PNG" aria-label="Save pane as PNG">⤓</button>
       <button class="btn btn-icon btn-danger btn-close-pane" title="Close plot" aria-label="Close plot">×</button>
     </div>
-    <div class="pane-legend"></div>
-    <div class="pane-canvas-wrap">
-      <canvas></canvas>
-      <div class="cursor-readout" style="display:none"></div>
-    </div>
+    <div class="plot-help" id="${id}-help" hidden></div>
+    <div class="cursor-readout" style="display:none"></div>
+    <div class="pane-canvas-wrap"><canvas></canvas></div>
   `;
     el.querySelector(".btn-close-pane")!.addEventListener("click", () => closePlotPane(id));
+    const helpButton = el.querySelector<HTMLButtonElement>(".btn-plot-help")!;
+    const help = el.querySelector<HTMLElement>(".plot-help")!;
+    helpButton.title = help.textContent = PLOT_HELP;
+    helpButton.addEventListener("click", () => {
+        help.hidden = !help.hidden;
+        helpButton.setAttribute("aria-expanded", String(!help.hidden));
+    });
     el.querySelector<HTMLButtonElement>(".btn-show-points")!.addEventListener("click", (e) => {
         pane.showPoints = !pane.showPoints;
         const btn = e.currentTarget as HTMLButtonElement;
@@ -1044,10 +1170,11 @@ function createPlotPane(): PlotPane {
         scheduleAutoSave("plot interpolation changed");
     });
     const resetZoomBtn = el.querySelector<HTMLButtonElement>(".btn-reset-zoom")!;
+    if (zoomed) resetZoomBtn.style.display = "";
     resetZoomBtn.addEventListener("click", () => resetAllZoom());
 
     el.querySelector<HTMLButtonElement>(".btn-cursors")!.addEventListener("click", () => {
-        setPaneCursors(pane, pane.cursorA === null && pane.cursorB === null);
+        togglePlotCursors(pane);
     });
 
     el.querySelector<HTMLButtonElement>(".btn-ylock")!.addEventListener("click", () => {
@@ -1067,23 +1194,29 @@ function createPlotPane(): PlotPane {
     el.querySelector<HTMLButtonElement>(".btn-export-png")!.addEventListener("click", () => { exportPanePng(pane); });
 
     const canvas = el.querySelector<HTMLCanvasElement>("canvas")!;
+    canvas.addEventListener("contextmenu", event => event.preventDefault());
+    canvas.addEventListener("dblclick", event => {
+        if (event.button !== 0 || event.shiftKey) return;
+        if (pane.zoomed) resetAllZoom();
+        if (pane.yBeforeGesture !== undefined) setYLock(pane, pane.yBeforeGesture);
+    });
 
     // Which cursor line (if any) is within grabbing distance of a canvas x.
     const cursorHit = (offsetX: number): "a" | "b" | null => {
         const xs = (pane.chart?.scales as any)?.["x"];
-        if (!xs) return null;
+        if (!xs || !pane.cursors) return null;
         const hits: Array<["a" | "b", number]> = [];
-        if (pane.cursorA !== null) hits.push(["a", Math.abs(xs.getPixelForValue(pane.cursorA) - offsetX)]);
-        if (pane.cursorB !== null) hits.push(["b", Math.abs(xs.getPixelForValue(pane.cursorB) - offsetX)]);
+        hits.push(["a", Math.abs(xs.getPixelForValue(pane.cursors.a) - offsetX)]);
+        hits.push(["b", Math.abs(xs.getPixelForValue(pane.cursors.b) - offsetX)]);
         hits.sort((p, q) => p[1] - q[1]);
         return hits.length && hits[0][1] <= CURSOR_GRAB_PX ? hits[0][0] : null;
     };
 
-    // Cursor dragging. Registered BEFORE the chart is created: at-target
-    // listeners fire in registration order, so stopImmediatePropagation()
-    // here keeps the zoom plugin's own mousedown from starting a drag-zoom
-    // when the user grabs a cursor line.
+    // Handle panning and cursor dragging before Chart.js sees a drag-to-zoom.
     canvas.addEventListener("mousedown", (e) => {
+        if (e.button === 1 || e.button === 2 || (e.button === 0 && e.shiftKey)) {
+            return startPlotPan(pane, e);
+        }
         if (e.button !== 0) return;
         const which = cursorHit(e.offsetX);
         if (!which) return;
@@ -1091,24 +1224,26 @@ function createPlotPane(): PlotPane {
         e.stopImmediatePropagation();
         const owner = canvas.ownerDocument.defaultView!;
         const move = (ev: MouseEvent) => {
+            if (!pane.cursors || !plotPanes.includes(pane)) return up();
             const rect = canvas.getBoundingClientRect();
             const xs = (pane.chart.scales as any)["x"];
             const raw = xs.getValueForPixel(ev.clientX - rect.left);
             const clamped = Math.min(xs.max, Math.max(xs.min, raw));
             const snapped = snapToNearestSample(pane, clamped) ?? clamped;
-            if (which === "a") pane.cursorA = snapped; else pane.cursorB = snapped;
-            updateCursorReadout(pane);
-            markPaneDirty(pane, true);
+            pane.cursors[which] = snapped;
+            for (const other of plotPanes) markPaneDirty(other, true);
         };
         const up = () => {
             owner.removeEventListener("mousemove", move);
             owner.removeEventListener("mouseup", up);
+            owner.removeEventListener("blur", up);
         };
         owner.addEventListener("mousemove", move);
         owner.addEventListener("mouseup", up);
+        owner.addEventListener("blur", up);
     });
     canvas.addEventListener("mousemove", (e) => {
-        if (pane.cursorA === null && pane.cursorB === null) return;
+        if (!pane.cursors) return;
         canvas.style.cursor = cursorHit(e.offsetX) ? "ew-resize" : "";
     });
 
@@ -1119,54 +1254,30 @@ function createPlotPane(): PlotPane {
     // per gesture instead of one per notch.
     let wheelSaveTimer: ReturnType<typeof setTimeout> | null = null;
     canvas.addEventListener("wheel", (e) => {
+        if (!e.deltaY || e.ctrlKey || e.metaKey) return;
         e.preventDefault(); // keep the page/pane list from scrolling
-        const ys = (pane.chart.scales as any)["y"];
-        const factor = e.deltaY < 0 ? 0.85 : 1 / 0.85;
-        const anchor = ys.getValueForPixel(e.offsetY);
-        const newMin = anchor - (anchor - ys.min) * factor;
-        const newMax = anchor + (ys.max - anchor) * factor;
+        // Scale by distance so small trackpad events compose like a wheel
+        // notch. Use the pending lock even before the next chart redraw.
+        const units = e.deltaMode === WheelEvent.DOM_DELTA_LINE ? 3 : e.deltaMode === WheelEvent.DOM_DELTA_PAGE ? 1 : 120;
+        const factor = 0.85 ** Math.max(-1, Math.min(1, -e.deltaY / units));
+        const { min, max } = pane.yLock ?? pane.chart.scales.y;
+        const area = pane.chart.chartArea;
+        const anchor = min + (max - min) * (area.bottom - e.offsetY) / area.height;
+        const newMin = anchor - (anchor - min) * factor;
+        const newMax = anchor + (max - anchor) * factor;
         if (!isFinite(newMin) || !isFinite(newMax) || !(newMax > newMin)) return;
-        setYLock(pane, { min: newMin, max: newMax }, false);
+        setYLock(pane, { min: newMin, max: newMax }, "wheel");
         if (wheelSaveTimer) clearTimeout(wheelSaveTimer);
         wheelSaveTimer = setTimeout(() => scheduleAutoSave("plot y-zoom"), 400);
     }, { passive: false });
 
-    canvas.addEventListener("mousedown", (e) => {
-        if (e.button !== 1) return;
-        e.preventDefault(); // suppress autoscroll cursor
-        const xScale = (pane.chart.scales as any)["x"];
-        const yScale = (pane.chart.scales as any)["y"];
-        const area = pane.chart.chartArea;
-        if (!area) return;
-        midPan = {
-            startX: e.clientX,
-            startMin: xScale.min,
-            startMax: xScale.max,
-            chartWidth: area.right - area.left,
-            pane,
-            startY: e.clientY,
-            startYMin: yScale.min,
-            startYMax: yScale.max,
-            chartHeight: area.bottom - area.top,
-            movedY: false,
-        };
-        if (preZoomX === null) preZoomX = { min: xScale.min, max: xScale.max };
-        // Freeze the view (only meaningful while capture is live and unpaused).
-        if (appRunning && !viewPaused) {
-            viewPaused = true;
-            updatePauseViewBtn();
-            snapshotPlotPanes();
-        }
-        for (const p of plotPanes) {
-            p.zoomed = true;
-            p.el.querySelector<HTMLButtonElement>(".btn-reset-zoom")!.style.display = "";
-        }
-    });
-
-    const now = plotWindowEnd();
+    const now = viewPaused && tracePlotPause ? tracePlotPause.windowEnd : plotWindowEnd();
+    const sharedX = zoomed || viewPaused ? first?.chart.scales.x : undefined;
+    let dragStartRange: typeof preZoomX = null;
     const xStyle = plotScaleStyle();
     const container = viewElement("plot-panes-container")!;
     container.insertBefore(el, viewElement("drop-zone-new"));
+    setupPlotDivider(el);
     const chart = new Chart(canvas, {
         type: "line",
         data: { datasets: [] },
@@ -1174,35 +1285,44 @@ function createPlotPane(): PlotPane {
             animation: false,
             responsive: true,
             maintainAspectRatio: false,
-            interaction: { mode: "index", intersect: false },
+            interaction: { mode: "plotTime", intersect: false },
             parsing: false,
             plugins: {
                 // Legend is rendered as HTML (see renderPaneLegend) instead of on the
                 // canvas so entries are real, draggable DOM nodes.
                 legend: { display: false },
                 tooltip: {
+                    position: "plotPointer",
+                    bodyFont: { family: "monospace" },
                     backgroundColor: () => plotColors.tooltipBackground,
                     titleColor: () => plotColors.tooltipText,
                     bodyColor: () => plotColors.tooltipText,
                     borderColor: () => plotColors.border,
                     borderWidth: 1,
+                    callbacks: {
+                        // Don't switch layouts as different sample clocks coincide.
+                        title(items) {
+                            if (items.length > 1) return "";
+                        },
+                    },
                 },
                 zoom: {
                     zoom: {
                         drag: {
                             enabled: true,
+                            threshold: PLOT_DRAG_THRESHOLD,
                             backgroundColor: "rgba(59,130,246,0.10)",
                             borderColor: "rgba(59,130,246,0.5)",
                             borderWidth: 1,
                         },
                         mode: "x" as const,
                         onZoomStart: () => {
-                            if (preZoomX === null) {
-                                const xs = (pane.chart.scales as any)["x"];
-                                preZoomX = { min: xs.min, max: xs.max };
-                            }
+                            const { min, max } = pane.chart.scales.x;
+                            dragStartRange = { min, max };
                         },
                         onZoomComplete: () => {
+                            // A cancelled drag must not leave a stale reset range.
+                            preZoomX ??= dragStartRange;
                             pane.zoomed = true;
                             resetZoomBtn.style.display = "";
                             // Freeze the view (only meaningful while capture is live).
@@ -1231,8 +1351,8 @@ function createPlotPane(): PlotPane {
                 x: {
                     ...xStyle,
                     type: "linear" as const,
-                    min: Math.max(0, now - windowSizeSec),
-                    max: Math.max(windowSizeSec, now),
+                    min: sharedX?.min ?? Math.max(0, now - windowSizeSec),
+                    max: sharedX?.max ?? Math.max(windowSizeSec, now),
                     afterBuildTicks: (axis: any) => {
                         const range = axis.max - axis.min;
                         const rawStep = range / 6;
@@ -1281,6 +1401,7 @@ function createPlotPane(): PlotPane {
     pane.chart = chart;
 
     plotPanes.push(pane);
+    if (first?.cursors) setPaneCursors(pane, first.cursors);
     setupPaneDrop(el, pane);
     return pane;
 }
@@ -1289,6 +1410,8 @@ function closePlotPane(id: string) {
     const idx = plotPanes.findIndex(p => p.id === id);
     if (idx === -1) return;
     const [pane] = plotPanes.splice(idx, 1);
+    if (!plotPanes.length) preZoomX = null;
+    dirtyPanes.delete(pane);
     pendingPaneSignals.splice(idx, 1);
     pane.chart.destroy();
     pane.el.remove();
@@ -1374,8 +1497,13 @@ async function addSignalToPane(pane: PlotPane, handle: number, sig: DbcSignal, d
     // History loading yields to the UI; the pane may have been closed or
     // replaced by another project before the request completes.
     if (!plotPanes.includes(pane)) return;
+    if (viewPaused && tracePlotPause && !series.frozenData) {
+        // History includes samples that arrived after the visible capture froze.
+        const { lastSequence } = tracePlotPause;
+        series.frozenData = series.data.filter(point => point.sequence <= lastSequence);
+        series.frozenUnit = series.unit;
+    }
     syncDatasets(pane);
-    updatePaneTitle(pane);
     updateSignalHighlights();
     scheduleAutoSave("signal added to plot");
 }
@@ -1420,10 +1548,7 @@ function rebindChannelPlots(handle: number, dbc: ParsedDbc, freshCapture: boolea
             // A paused plot keeps its previous samples and units until resume.
             changed = true;
         }
-        if (changed) {
-            syncDatasets(pane);
-            updatePaneTitle(pane);
-        }
+        if (changed) syncDatasets(pane);
     }
 }
 
@@ -1443,6 +1568,8 @@ function syncDatasets(pane: PlotPane) {
     const tension = pane.interpolation === 'smooth' ? 0.4 : 0;
     const stepped: 'before' | false = pane.interpolation === 'none' ? 'before' : false;
     const seriesEntries = [...pane.series.entries()];
+    const nameWidth = Math.max(0, ...seriesEntries.map(([, s]) => s.signalName.length));
+    const unitWidth = Math.max(0, ...seriesEntries.map(([, s]) => (s.frozenUnit ?? s.unit)?.trim().length ?? 0));
 
     // Grow / shrink the datasets array to match the series count, mutating
     // existing objects in-place so Chart.js keeps its internal meta state
@@ -1456,9 +1583,23 @@ function syncDatasets(pane: PlotPane) {
         const s = seriesEntries[i][1];
         const hovered = pane.hoveredDatasetIndex === i;
         const showDot = pane.showPoints || hovered;
-        const ds = pane.chart.data.datasets[i] as any;
+        const ds = pane.chart.data.datasets[i] as ChartDataset<"line">;
         ds.label = s.signalName;
         ds.data = viewPaused && s.frozenData ? s.frozenData : s.data;
+        ds.tooltip = {
+            callbacks: {
+                label(item) {
+                    const unit = (s.frozenUnit ?? s.unit)?.trim() ?? "";
+                    // Reserve space for -1,234.567 and keep any extra digits
+                    // needed by a wider reading for the rest of this capture.
+                    pane.tooltipValueWidth = Math.max(pane.tooltipValueWidth ?? 10, item.formattedValue.length);
+                    const name = `${s.signalName}:`.padEnd(nameWidth + 1);
+                    const value = item.formattedValue.padStart(pane.tooltipValueWidth);
+                    const time = this.title.length ? "" : ` (${item.label} s)`.padStart(12);
+                    return `${name} ${value} ${unit.padEnd(unitWidth)}${time}`.trimEnd();
+                },
+            },
+        };
         Object.assign(ds, plotDatasetColors(s.colorIndex));
         ds.backgroundColor = "transparent";
         ds.borderWidth = hovered ? 2.5 : 1.5;
@@ -1468,6 +1609,7 @@ function syncDatasets(pane: PlotPane) {
         ds.stepped = stepped;
     }
     renderPaneLegend(pane, seriesEntries);
+    updateCursorReadout(pane);
     // Route through the RAF loop so there is never more than one update()
     // per frame, even when syncDatasets is called synchronously (e.g. hover).
     // force=true: user-driven changes (interpolation, show-points, hover) must
@@ -3222,7 +3364,8 @@ function setupViewInteractions(doc: Document) {
         .filter-menu :is(input, button), .data-filter-menu input[type=checkbox], .trace-disclosure, .trace-chart,
         .dbc-inspect, #view-dbc-inspector, #dbc-inspector select, .tab-close, .di-legend button,
         .di-meta summary, .di-meta button, .di-code pre, .di-grid,
-        #btn-trace-cols, #tab-statistics button, .columns-menu :is(input, button), .trace-filter-button,
+        #btn-trace-cols, #tab-statistics button, .plot-divider, .pane-header :is(button, select),
+        .columns-menu :is(input, button), .trace-filter-button,
         #btn-enable-trace-filters, #btn-disable-trace-filters, #btn-clear-filters, .trace-filter-chip > button, #trace-empty-action,
         #show-frames, #show-responses, #add-response, #disarm-responses, #response-list button, .response-link, #response-stop`;
     const nonTextStops = `:is(a[href], area[href], button, select, summary, input, iframe, audio[controls], video[controls], [contenteditable]:not([contenteditable=false]), [tabindex]):not(:is(${tabStops}))`;
@@ -3284,45 +3427,6 @@ function setupViewInteractions(doc: Document) {
         event.preventDefault();
     });
     if (!(import.meta as any).env?.DEV) doc.addEventListener("contextmenu", (e) => e.preventDefault());
-
-    doc.addEventListener("mousemove", (e) => {
-        if (!midPan) return;
-        if (!(e.buttons & 4)) { midPan = null; return; }
-        if (plotPanes.length === 0 || midPan.chartWidth <= 0) return;
-        const range = midPan.startMax - midPan.startMin;
-        const dataDelta = ((e.clientX - midPan.startX) / midPan.chartWidth) * range;
-        const newMin = midPan.startMin - dataDelta;
-        const newMax = midPan.startMax - dataDelta;
-        // Vertical component pans the origin pane's Y axis (canvas y grows
-        // downward: dragging down reveals higher values). A few px of hysteresis
-        // so a plain horizontal pan doesn't pin the Y range as a side effect.
-        if (!midPan.movedY && Math.abs(e.clientY - midPan.startY) > 3) midPan.movedY = true;
-        if (midPan.movedY && midPan.chartHeight > 0) {
-            const yRange = midPan.startYMax - midPan.startYMin;
-            const dataDeltaY = ((e.clientY - midPan.startY) / midPan.chartHeight) * yRange;
-            const ys = (midPan.pane.chart.options.scales as any)["y"];
-            ys.min = midPan.startYMin + dataDeltaY;
-            ys.max = midPan.startYMax + dataDeltaY;
-            delete ys.suggestedMin;
-            delete ys.suggestedMax;
-        }
-        for (const p of plotPanes) {
-            const xs = (p.chart.options.scales as any)["x"];
-            xs.min = newMin;
-            xs.max = newMax;
-            p.chart.update("none");
-        }
-    });
-    doc.addEventListener("mouseup", (e) => {
-        if (e.button !== 1) return;
-        // A drag with a vertical component leaves the pane on a manual Y range —
-        // commit it as a Y-axis lock so it persists and the lock UI reflects it.
-        if (midPan?.movedY) {
-            const ys = (midPan.pane.chart.scales as any)["y"];
-            setYLock(midPan.pane, { min: ys.min, max: ys.max });
-        }
-        midPan = null;
-    });
 
     doc.addEventListener("mouseover", (e) => {
         const target = (e.target as HTMLElement).closest<HTMLElement>("[data-tip]");
@@ -5246,7 +5350,7 @@ async function applyProject(project: Project) {
             btn.setAttribute("aria-pressed", "true");
         }
         if (paneConfig.y_min != null && paneConfig.y_max != null) {
-            setYLock(pane, { min: paneConfig.y_min, max: paneConfig.y_max }, false);
+            setYLock(pane, { min: paneConfig.y_min, max: paneConfig.y_max }, "restore");
         }
         pendingPaneSignals.push(paneConfig.signals);
     }
@@ -5730,7 +5834,8 @@ async function finishStartingCapture(reportMissing: boolean) {
             series.frozenData = null;
             delete series.frozenUnit;
         }
-        setPaneCursors(pane, false);
+        delete pane.tooltipValueWidth;
+        setPaneCursors(pane, null);
         clearPaneZoom(pane);
         const xScale = (pane.chart.options.scales as any)["x"];
         xScale.min = 0;

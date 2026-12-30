@@ -88,8 +88,8 @@ try {
             dbc.messages[289] = { id: 289, key: 289, name: "LongPayload", transmitter: "ECU", dlc: 67,
                 signals: [{ ...signal, message_id: 289, message_name: "LongPayload", name: "Tail", start_bit: 512, length: 8 }] };
             dbc.messages[288].signals.push(
-                { ...signal, name: "Mode", start_bit: 16, length: 4, multiplexor: true },
-                { ...signal, name: "Temp", start_bit: 35, length: 8, little_endian: false, mux_value: 0 },
+                { ...signal, name: "Mode", unit: "", start_bit: 16, length: 4, multiplexor: true },
+                { ...signal, name: "Temp", unit: "°C", start_bit: 35, length: 8, little_endian: false, mux_value: 0 },
                 { ...signal, name: "Load", start_bit: 35, length: 8, little_endian: false, mux_value: 1 },
                 { ...signal, name: "Counter", start_bit: 504, length: 8 },
                 { ...signal, name: "Flag", start_bit: 504, length: 1 },
@@ -133,7 +133,7 @@ try {
         const historyFrame = frame => ({
             ...frame, signals: frame.signals.length ? [{ name: "Speed", value: frame.signals[0], raw: frame.signals[1] }] : [],
         });
-        window.addFrames = (count, { id: forcedCanId, value: forcedValue, direction = "rx", timestampOffset = 0, subMsUs, cycleMs = 2 } = {}) => {
+        window.addFrames = (count, { id: forcedCanId, value: forcedValue, direction = "rx", timestampOffset = 0, subMsUs, cycleMs = 2, signals } = {}) => {
             const batch = Array.from({ length: count }, () => {
                 sequence++;
                 const id = forcedCanId ?? canId(sequence);
@@ -143,7 +143,7 @@ try {
                     message_name: id === 288 ? "Status" : null, is_extended: false, format: "classical", dlc: 8,
                     timestamp_ms: start + sequence + timestampOffset, timestamp_sub_ms_us: subMsUs,
                     data: [value & 0xff, value >> 8, 2, 3, 4, 5, 6, 7],
-                    cycle_time_ms: cycleMs, direction, signals: id === 288 ? [value, value] : [] };
+                    cycle_time_ms: cycleMs, direction, signals: signals ?? (id === 288 ? [value, value] : []) };
             });
             history = history.concat(batch).slice(-10000);
             callbacks.get(listeners.get("can-frame-batch"))?.({ event: "can-frame-batch", payload: batch });
@@ -590,6 +590,49 @@ try {
     await page.reload();
     await page.waitForSelector("#btn-app-run.running");
     assert.equal(await inspectorTab.count(), 0, "the inspector is not restored on startup");
+
+    // Speed and unitless Mode update five times as often as Temp. Load has no samples.
+    await page.locator("#select-window").selectOption("30");
+    await page.locator("#view-plot").click();
+    await statusGroup.locator("summary").dblclick();
+    await page.locator(".legend-label", { hasText: "Temp" }).waitFor();
+    await page.evaluate(() => {
+        for (let second = 0; second <= 15; second++) {
+            const speed = second < 4 ? 8 : second < 8 ? 1000 : 60.375 + second;
+            const temp = second % 5 === 0 ? 20 + second : null;
+            const mode = temp === null ? 1 : 0;
+            window.addFrames(1, { id: 288, timestampOffset: second * 1000, signals: [speed, speed, mode, mode, temp, temp] });
+        }
+    });
+    await page.locator("#btn-pause-view").click();
+    const hoverCanvas = page.locator(".plot-pane canvas").first();
+    await hoverCanvas.evaluate(canvas => {
+        const ctx = canvas.getContext("2d");
+        const draw = ctx.fillText.bind(ctx);
+        window.tooltipLines = [];
+        ctx.fillText = (text, x, y, ...args) => {
+            if (/^(Speed|Temp|Mode|Load):/.test(text)) {
+                window.tooltipLines.push({ text: text.replace(/ +/g, " "), width: ctx.measureText(text).width, y });
+            }
+            draw(text, x, y, ...args);
+        };
+    });
+    const hoverBounds = await hoverCanvas.boundingBox();
+    const readings = [];
+    for (const [fraction, expectedTemp] of [[0.39, 30], [0.09, 20], [0.21, 25]]) {
+        await page.evaluate(() => { window.tooltipLines = []; });
+        await page.mouse.move(hoverBounds.x + hoverBounds.width * fraction, hoverBounds.y + hoverBounds.height / 2);
+        await page.waitForFunction(() => window.tooltipLines.length > 0);
+        const rows = await page.evaluate(() => window.tooltipLines);
+        const lines = rows.map(row => row.text);
+        readings.push(rows.find(row => row.text.startsWith("Speed:")));
+        assert.match(readings.at(-1).text, /^Speed: [\d,.]+ km\/h \(.+ s\)$/);
+        assert.ok(lines.some(line => line.startsWith(`Temp: ${expectedTemp} °C`)), `nearest slow sample missing from ${lines}`);
+        assert.match(lines.find(line => line.startsWith("Mode:")), /^Mode: [01] \(.+ s\)$/);
+        assert.ok(!lines.some(line => line.startsWith("Load:")), "empty signals are skipped");
+    }
+    assert.equal(new Set(readings.map(row => row.width)).size, 1, "changing digits and timestamps keep the same width");
+    assert.equal(new Set(readings.map(row => row.y)).size, 1, "the tooltip stays at the pointer height as samples change");
     await page.evaluate(() => sessionStorage.clear());
     await page.goto(`http://127.0.0.1:${server.address().port}`);
     const frames = page.locator("#trace-tbody tr[data-sequence]");
@@ -1293,6 +1336,14 @@ try {
     await plot.keyboard.press("Escape");
     await plot.mouse.up();
     assert.equal(await resetPlotZoom.isVisible(), false, "Escape cancels drag-to-zoom in the detached Plot");
+
+    await plot.mouse.move(zoomStart, zoomY);
+    await plot.mouse.down({ button: "right" });
+    await plot.mouse.move(zoomEnd, zoomY, { steps: 4 });
+    await plot.mouse.up({ button: "right" });
+    assert.equal(await resetPlotZoom.isVisible(), true, "right-drag pans the detached plot");
+    await canvas.dblclick();
+    assert.equal(await resetPlotZoom.isVisible(), false, "double-click resets the detached plot");
 
     await plot.mouse.move(zoomStart, zoomY);
     await plot.mouse.down();

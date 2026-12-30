@@ -3,6 +3,7 @@
 - [Projects and controls](#projects-and-controls)
 - [Hardware and connections](#hardware-and-connections)
 - [Trace and recording](#trace-and-recording)
+- [Plot](#plot)
 - [Statistics](#statistics)
 - [Transmit](#transmit)
 - [Diagnostics](#diagnostics)
@@ -311,6 +312,50 @@ Trace shows timestamps as `HH:MM:SS.ffffff` and rounds cycle times to whole
 milliseconds by default. In the **Cycle (ms)** filter menu, choose **Display
 precision** to show up to three decimal places. Canvaz remembers this choice.
 Filtering and sorting always use the full microsecond precision.
+
+## Plot
+
+Drag a signal or message from **DBC Signals** onto a plot to add it there,
+or drop it below the plots to create a new one. In **Trace**, right-click
+an expanded signal and choose **Add to Plot** to open it in a new pane.
+Drag a signal label in the plot header to move it between plots. Click the
+label to remove the signal.
+
+Hover over a chart to see each signal's nearest sample in time. The tooltip
+stays beside the pointer and shows the unit from the DBC when one is defined.
+When comparing several signals, each row shows its own sample time.
+
+Plots share the available height. Drag a divider to give one plot more room,
+or focus it with Tab and press Up or Down. Double-click any divider or press
+Enter on it to restore equal heights. The layout scrolls when the charts
+reach their minimum height. Reopening the project restores equal heights.
+
+Hover over **?** in a plot header for a reminder of the controls, or click it
+to keep the instructions visible.
+
+| Action | Mouse or trackpad |
+|---|---|
+| Zoom in on time | Drag across a chart with the primary button. |
+| Pan | Hold **Shift** and drag, or drag with the right or middle button. |
+| Zoom the Y axis | Scroll with two fingers or the mouse wheel over the value you want to keep in place. |
+| Reset | Double-click or double-tap the chart to reset time and undo Y-axis gestures on that plot. |
+
+Horizontal panning and time zoom affect all plots, including ones you add
+later. Starting a pan or time zoom pauses the view while capture continues.
+**Reset zoom** restores the previous time window. Use **Resume view** to
+return to live data.
+
+Vertical panning and scrolling lock the Y axis of the selected plot.
+Double-clicking restores the Y range you had before those gestures, including
+any manually entered limits. Select the active **Y** button to return to
+automatic scaling.
+
+Select **Measurement cursors** (⌖) on any plot to show A and B on every
+plot. Drag either line on the chart whose samples you want to snap to.
+Each plot shows the time difference, its reciprocal in Hz, and the nearest
+sample values for each signal at those two times. **Δ** is B minus A.
+Select the control again to hide both cursors. Starting a new capture
+clears the cursors.
 
 ## Statistics
 
