@@ -601,7 +601,7 @@ try {
             const speed = second < 4 ? 8 : second < 8 ? 1000 : 60.375 + second;
             const temp = second % 5 === 0 ? 20 + second : null;
             const mode = temp === null ? 1 : 0;
-            window.addFrames(1, { id: 288, timestampOffset: second * 1000, signals: [speed, speed, mode, mode, temp, temp] });
+            window.addFrames(1, { id: 288, timestampOffset: second * 1000, subMsUs: 123, signals: [speed, speed, mode, mode, temp, temp] });
         }
     });
     await page.locator("#btn-pause-view").click();
@@ -626,7 +626,7 @@ try {
         const rows = await page.evaluate(() => window.tooltipLines);
         const lines = rows.map(row => row.text);
         readings.push(rows.find(row => row.text.startsWith("Speed:")));
-        assert.match(readings.at(-1).text, /^Speed: [\d,.]+ km\/h \(.+ s\)$/);
+        assert.match(readings.at(-1).text, /^Speed: [\d,.]+ km\/h \(.+123 s\)$/, "sample times retain microseconds");
         assert.ok(lines.some(line => line.startsWith(`Temp: ${expectedTemp} °C`)), `nearest slow sample missing from ${lines}`);
         assert.match(lines.find(line => line.startsWith("Mode:")), /^Mode: [01] \(.+ s\)$/);
         assert.ok(!lines.some(line => line.startsWith("Load:")), "empty signals are skipped");

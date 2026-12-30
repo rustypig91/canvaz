@@ -1039,6 +1039,19 @@ test("a second plot loads retained history while the first plot has only live sa
     }
 });
 
+test("plot measurements skip the interpolated line anchor at the window edge", () => {
+    const series = { data: [{ sequence: 1, x: 0, y: 0 }, { sequence: 2, x: 20, y: 100 }] };
+    const pane = { series: new Map([["Speed", series]]), chart: { scales: { x: { min: 10, max: 40 } } } };
+    const ctx = harness(["pruneOldData", "seriesValueAt", "seriesViewData", "nearestSampleIdx", "snapToNearestSample"], {
+        appRunning: true, demoMode: false, Date: { now: () => 40000 }, windowSizeSec: 30,
+        plotPanes: [pane], markPaneDirty() {},
+    });
+    ctx.pruneOldData();
+    assert.equal(series.data[0].y, 50, "the rendered line still reaches the left edge");
+    assert.equal(ctx.seriesValueAt(series, 11), 100);
+    assert.equal(ctx.snapToNearestSample(pane, 11), 20);
+});
+
 test("a signal added while paused measures only frozen samples until resume", async () => {
     const pane = { series: new Map() };
     const signal = { name: "Speed", message_id: 123, unit: "km/h" };
@@ -1056,6 +1069,40 @@ test("a signal added while paused measures only frozen samples until resume", as
     assert.equal(ctx.seriesValueAt(series, 20), 42);
     ctx.viewPaused = false;
     assert.equal(ctx.seriesValueAt(series, 20), 99);
+});
+
+test("a paused plot keeps samples across delayed history and backend eviction", async () => {
+    const pane = () => ({ series: new Map(), chart: { data: { datasets: [] }, update() {} } });
+    const first = pane(), second = pane();
+    const signal = { name: "Speed", message_id: 123, unit: "km/h" };
+    const history = deferred();
+    const ctx = harness(["addSignalToPane", "loadPlotSeriesHistory", "mergePlotHistory", "plotKey", "snapshotPlotPanes"], {
+        plotPanes: [first, second], plotTabActive: true, plotWindowEnd: () => 30, windowSizeSec: 30,
+        lastTraceSequence: 10, sidebarSnapshot: null, channels: new Map(), signalLastValues: new Map(),
+        signalLastRaw: new Map(), signalMinValues: new Map(), signalMaxValues: new Map(),
+        invoke: () => history.promise,
+        pickPlotColor: () => 0, syncDatasets() {}, updateSignalHighlights() {}, scheduleAutoSave() {},
+    });
+    const loading = ctx.addSignalToPane(first, 1, signal, 1);
+    ctx.viewPaused = true;
+    ctx.snapshotPlotPanes();
+    const later = { sequence: 11, timestamp_ms: 20000, value: 99 };
+    history.resolve([{ sequence: 10, timestamp_ms: 10000, value: 42 }, later]);
+    await loading;
+    const [original] = first.series.values();
+    assert.deepEqual(Array.from(original.frozen.data, p => p.y), [42], "pause during history load");
+
+    ctx.invoke = async () => [later];
+    await ctx.addSignalToPane(second, 1, signal, 1);
+    const [copy] = second.series.values();
+    assert.deepEqual(Array.from(copy.frozen.data, p => p.y), [42], "the other plot still has the frozen sample");
+    assert.deepEqual(Array.from(copy.data, p => p.y), [99], "resume uses the current history");
+
+    const differentRevision = pane();
+    ctx.plotPanes.push(differentRevision);
+    await ctx.addSignalToPane(differentRevision, 1, signal, 2);
+    const [changed] = differentRevision.series.values();
+    assert.equal(changed.frozen.data.length, 0, "never copy a different DBC revision");
 });
 
 test("retained Trace plots use only history and live samples from their DBC revision", async () => {
@@ -1154,16 +1201,16 @@ test("retained Trace plots use only history and live samples from their DBC revi
     channel.dbc = changedDbc;
     ctx.viewPaused = true;
     const frozen = sidebarSeries.data.slice();
-    sidebarSeries.frozenData = frozen;
-    sidebarSeries.frozenUnit = sidebarSeries.unit;
+    sidebarSeries.frozen = { data: frozen, unit: sidebarSeries.unit, dbcRevision: sidebarSeries.dbcRevision };
     ctx.rebindChannelPlots(1, changedDbc, false);
     ctx.onCanFrameBatch([frame(6, 3, 900)]);
     assert.equal(plotted.dbcRevision, 1);
     assert.equal(sidebarSeries.unit, "mA");
     assert.deepEqual(Array.from(sidebarSeries.data, point => point.y), [900]);
-    assert.equal(sidebarSeries.frozenData, frozen);
+    assert.equal(sidebarSeries.frozen.data, frozen);
     assert.deepEqual(Array.from(frozen, point => point.y), [500, 850, 750, 800]);
-    assert.equal(sidebarSeries.frozenUnit, "A");
+    assert.equal(sidebarSeries.frozen.unit, "A");
+    assert.equal(sidebarSeries.frozen.dbcRevision, 2);
 
     ctx.viewPaused = false;
     ctx.rebindChannelPlots(1, newDbc, true);
@@ -2017,12 +2064,15 @@ test("an inline plot opened after Stop shows samples in the stopped capture's wi
     assert.equal(pointBackgroundColor, "red");
 });
 
-test("an inline plot opened during a pause uses the frozen window and sample boundary", async () => {
+test("pausing from Trace freezes hidden and newly opened plots at the same time", async () => {
     let now = 120_100;
+    const hiddenX = { min: 0, max: 60 };
+    const hiddenPane = { series: new Map(), chart: { options: { scales: { x: hiddenX } }, update() {} } };
     const makeElement = () => ({ dataset: {}, appendChild() {} });
     const signalRow = { cells: [], classList: { add() {} }, after() {}, querySelector: () => null };
     const ctx = harness(["snapshotPlotPanes", "toggleTracePlot", "plotWindowEnd", "mergePlotHistory", "plotScaleStyle", "plotDatasetColors"], {
         appRunning: true, appStartTime: 100, windowSizeSec: 60, viewPaused: true, lastTraceSequence: 10,
+        plotTabActive: false, plotPanes: [hiddenPane],
         Date: { now: () => now }, traceMode: "overwrite", sidebarSnapshot: null,
         channels: new Map(), signalLastValues: new Map(), signalLastRaw: new Map(),
         signalMinValues: new Map(), signalMaxValues: new Map(),
@@ -2045,6 +2095,7 @@ test("an inline plot opened during a pause uses the frozen window and sample bou
     const [plot] = ctx.tracePlots.values();
     const { min, max } = plot.chart.options.scales.x;
     assert.deepEqual([min, max], [60, 120]);
+    assert.deepEqual(hiddenX, { min, max });
     assert.deepEqual(Array.from(plot.chart.data.datasets[0].data, point => point.sequence), [10]);
     assert.deepEqual(Array.from(plot.data, point => point.sequence), [10, 11]);
 });

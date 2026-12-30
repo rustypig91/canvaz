@@ -344,6 +344,7 @@ interface PlotPoint {
     sequence: number;
     x: number;
     y: number;
+    interpolated?: true;
 }
 
 interface PlotSamples {
@@ -362,8 +363,7 @@ interface PlotSeries extends PlotSamples {
     lastValue: number | null;
     // Copy of `data` taken at pause time and shown while paused; null = not frozen.
     // A copy (not an index) so the live array keeps being pruned during long pauses.
-    frozenData: { x: number; y: number }[] | null;
-    frozenUnit?: string;
+    frozen: (PlotSamples & { unit: string; dbcRevision?: number }) | null;
 }
 
 interface PlotPane {
@@ -402,7 +402,7 @@ function applyYRange(pane: PlotPane) {
     if (pane.yLock) return; // manual range pinned via options.scales.y.min/max
     let yMin = Infinity, yMax = -Infinity;
     for (const s of pane.series.values()) {
-        const arr = s.frozenData ?? s.data;
+        const arr = seriesViewData(s);
         if (arr.length === 0) continue;
         const y = arr[0].y;
         if (y < yMin) yMin = y;
@@ -568,18 +568,23 @@ let preZoomX: { min: number; max: number } | null = null;
 const CURSOR_GRAB_PX = 6;
 
 // The array a series currently renders from (frozen copy while paused).
-function seriesViewData(s: PlotSeries): { x: number; y: number }[] {
-    return viewPaused && s.frozenData ? s.frozenData : s.data;
+function seriesViewData(s: PlotSeries): PlotPoint[] {
+    return viewPaused && s.frozen ? s.frozen.data : s.data;
 }
 
 // Index of the sample nearest to x (arrays are sorted by x).
-function nearestSampleIdx(arr: { x: number; y: number }[], x: number): number {
-    let lo = 0, hi = arr.length - 1;
+function nearestSampleIdx(arr: PlotPoint[], x: number): number {
+    let lo = 0, hi = arr.length;
     while (lo < hi) {
         const mid = (lo + hi) >> 1;
         if (arr[mid].x < x) lo = mid + 1; else hi = mid;
     }
-    if (lo > 0 && Math.abs(arr[lo - 1].x - x) < Math.abs(arr[lo].x - x)) return lo - 1;
+    // The line anchor from pruning isn't a measurement. Late frames can
+    // arrive on either side of it, so skip it in both search directions.
+    let before = lo - 1;
+    while (arr[before]?.interpolated) before--;
+    while (arr[lo]?.interpolated) lo++;
+    if (lo === arr.length || (before >= 0 && x - arr[before].x < arr[lo].x - x)) return before;
     return lo;
 }
 
@@ -621,7 +626,9 @@ function snapToNearestSample(pane: PlotPane, x: number): number | null {
     for (const s of pane.series.values()) {
         const arr = seriesViewData(s);
         if (!arr.length) continue;
-        const sx = arr[nearestSampleIdx(arr, x)].x;
+        const index = nearestSampleIdx(arr, x);
+        if (index < 0) continue;
+        const sx = arr[index].x;
         if (sx < min || sx > max) continue;
         const d = Math.abs(sx - x);
         if (d < bestDist) { bestDist = d; best = sx; }
@@ -632,8 +639,7 @@ function snapToNearestSample(pane: PlotPane, x: number): number | null {
 // Series value at data-x: the sample nearest to x, or null when empty.
 function seriesValueAt(s: PlotSeries, x: number): number | null {
     const arr = seriesViewData(s);
-    if (!arr.length) return null;
-    return arr[nearestSampleIdx(arr, x)].y;
+    return arr[nearestSampleIdx(arr, x)]?.y ?? null;
 }
 
 // Draws the cursor lines. Registered globally; charts that aren't plot panes
@@ -714,7 +720,7 @@ function updateCursorReadout(pane: PlotPane) {
         const vb = seriesValueAt(s, b);
         const f = (v: number | null) => v === null ? "—" : formatSigValue(v, "");
         const dv = va !== null && vb !== null
-            ? `${vb - va >= 0 ? "+" : ""}${formatSigValue(vb - va, s.frozenUnit ?? s.unit)}`
+            ? `${vb - va >= 0 ? "+" : ""}${formatSigValue(vb - va, s.frozen?.unit ?? s.unit)}`
             : "—";
         html += `<span class="cr-signal"><span class="cr-dot" style="background:var(${PLOT_COLOR_PROPERTIES[s.colorIndex]})"></span>${escapeHtml(s.signalName)}
             <span><b style="color:var(--cursor-a)">A</b> ${f(va)}</span>
@@ -948,17 +954,23 @@ function resetAllZoom() {
 function snapshotPlotPanes() {
     tracePlotPause = { windowEnd: plotWindowEnd(), lastSequence: lastTraceSequence };
     for (const pane of plotPanes) {
+        // The scroll loop stops when Plot is hidden. Catch up before another
+        // pane can inherit this range from the paused chart.
+        if (!plotTabActive && !pane.zoomed) {
+            const x = pane.chart.options.scales!.x!;
+            x.min = Math.max(0, tracePlotPause.windowEnd - windowSizeSec);
+            x.max = Math.max(windowSizeSec, tracePlotPause.windowEnd);
+        }
         const seriesArray = [...pane.series.values()];
         for (let i = 0; i < seriesArray.length; i++) {
             const s = seriesArray[i];
-            s.frozenData = s.data.slice();
-            s.frozenUnit = s.unit;
+            s.frozen = { data: s.data.slice(), unit: s.unit, dbcRevision: s.dbcRevision };
             // Point the chart at the frozen copy immediately. Later update()
             // calls during the pause (second zoom, mirrored ranges, mid-pan)
             // would otherwise re-read the live array, which pruning keeps
             // draining — the zoomed-in region empties and its points vanish.
             const ds = pane.chart.data.datasets[i] as any;
-            if (ds) ds.data = s.frozenData;
+            if (ds) ds.data = s.frozen.data;
         }
         // Update NOW so Chart.js rebinds its array-mutation listeners to the
         // frozen copy. Otherwise it keeps listening to the live array and
@@ -1371,6 +1383,8 @@ function createPlotPane(): PlotPane {
                     },
                     ticks: {
                         ...xStyle.ticks,
+                        // Chart.js also uses this format for sample times in tooltips.
+                        format: { maximumFractionDigits: 6 },
                         maxTicksLimit: 8,
                         maxRotation: 0,
                         callback: function (v, index, ticks) {
@@ -1443,11 +1457,11 @@ function appendPlotPoint(samples: PlotSamples, sequence: number, x: number, y: n
     return true;
 }
 
-function mergePlotHistory(samples: PlotSamples, history: SignalSample[], captureStart: number, firstSequence: number) {
+function mergePlotHistory(samples: PlotSamples, history: SignalSample[], captureStart: number, firstSequence: number, lastSequence = Infinity) {
     const liveSequences = new Set(samples.data.map(point => point.sequence));
     const points = samples.data.slice();
     for (const sample of history) {
-        if (sample.sequence < firstSequence || liveSequences.has(sample.sequence)) continue;
+        if (sample.sequence < firstSequence || sample.sequence > lastSequence || liveSequences.has(sample.sequence)) continue;
         points.push({
             sequence: sample.sequence,
             x: ((sample.timestamp_ms - captureStart) * 1000 + (sample.timestamp_sub_ms_us ?? 0)) / 1_000_000,
@@ -1466,6 +1480,11 @@ async function loadPlotSeriesHistory(series: PlotSeries) {
         const history = await invoke<SignalSample[]>("get_signal_history", { handle, messageId, signalName, sinceMs: 0, dbcRevision });
         if (captureStart === appStartTime && firstSequence === firstCaptureFrameSequence && series.dbcRevision === dbcRevision) {
             mergePlotHistory(series, history, captureStart, firstSequence);
+            // A pause can happen before or during this request. Backfill the
+            // snapshot independently so later samples stay live-only.
+            if (series.frozen && tracePlotPause && series.frozen.dbcRevision === dbcRevision) {
+                mergePlotHistory(series.frozen, history, captureStart, firstSequence, tracePlotPause.lastSequence);
+            }
             series.lastValue = series.data[series.data.length - 1]?.y ?? null;
         }
     } catch { /* History is best-effort. The series still receives live samples. */ }
@@ -1484,8 +1503,15 @@ async function addSignalToPane(pane: PlotPane, handle: number, sig: DbcSignal, d
     if (pane.series.has(key)) return;
     const series: PlotSeries = {
         signalName: sig.name, messageName: sig.message_name, messageId: sig.message_id, unit: sig.unit,
-        dbcRevision, followsChannelDbc, colorIndex: pickPlotColor(pane), channel: handle, data: [], lastValue: null, frozenData: null,
+        dbcRevision, followsChannelDbc, colorIndex: pickPlotColor(pane), channel: handle, data: [], lastValue: null, frozen: null,
     };
+    if (viewPaused && tracePlotPause) {
+        // The backend can evict the paused window while another pane still
+        // displays it. Only reuse samples decoded with the same definition.
+        const existing = plotPanes.map(p => p.series.get(key)?.frozen)
+            .find(snapshot => snapshot && snapshot.dbcRevision === dbcRevision);
+        series.frozen = { data: existing?.data.slice() ?? [], unit: sig.unit, dbcRevision };
+    }
     // Register the series NOW so live signal-value events are captured immediately
     // while we await the history fetch below.
     pane.series.set(key, series);
@@ -1497,12 +1523,6 @@ async function addSignalToPane(pane: PlotPane, handle: number, sig: DbcSignal, d
     // History loading yields to the UI; the pane may have been closed or
     // replaced by another project before the request completes.
     if (!plotPanes.includes(pane)) return;
-    if (viewPaused && tracePlotPause && !series.frozenData) {
-        // History includes samples that arrived after the visible capture froze.
-        const { lastSequence } = tracePlotPause;
-        series.frozenData = series.data.filter(point => point.sequence <= lastSequence);
-        series.frozenUnit = series.unit;
-    }
     syncDatasets(pane);
     updateSignalHighlights();
     scheduleAutoSave("signal added to plot");
@@ -1569,7 +1589,7 @@ function syncDatasets(pane: PlotPane) {
     const stepped: 'before' | false = pane.interpolation === 'none' ? 'before' : false;
     const seriesEntries = [...pane.series.entries()];
     const nameWidth = Math.max(0, ...seriesEntries.map(([, s]) => s.signalName.length));
-    const unitWidth = Math.max(0, ...seriesEntries.map(([, s]) => (s.frozenUnit ?? s.unit)?.trim().length ?? 0));
+    const unitWidth = Math.max(0, ...seriesEntries.map(([, s]) => (s.frozen?.unit ?? s.unit)?.trim().length ?? 0));
 
     // Grow / shrink the datasets array to match the series count, mutating
     // existing objects in-place so Chart.js keeps its internal meta state
@@ -1585,17 +1605,17 @@ function syncDatasets(pane: PlotPane) {
         const showDot = pane.showPoints || hovered;
         const ds = pane.chart.data.datasets[i] as ChartDataset<"line">;
         ds.label = s.signalName;
-        ds.data = viewPaused && s.frozenData ? s.frozenData : s.data;
+        ds.data = seriesViewData(s);
         ds.tooltip = {
             callbacks: {
                 label(item) {
-                    const unit = (s.frozenUnit ?? s.unit)?.trim() ?? "";
+                    const unit = (s.frozen?.unit ?? s.unit)?.trim() ?? "";
                     // Reserve space for -1,234.567 and keep any extra digits
                     // needed by a wider reading for the rest of this capture.
                     pane.tooltipValueWidth = Math.max(pane.tooltipValueWidth ?? 10, item.formattedValue.length);
                     const name = `${s.signalName}:`.padEnd(nameWidth + 1);
                     const value = item.formattedValue.padStart(pane.tooltipValueWidth);
-                    const time = this.title.length ? "" : ` (${item.label} s)`.padStart(12);
+                    const time = this.title.length ? "" : ` (${item.label} s)`.padStart(17);
                     return `${name} ${value} ${unit.padEnd(unitWidth)}${time}`.trimEnd();
                 },
             },
@@ -5831,8 +5851,7 @@ async function finishStartingCapture(reportMissing: boolean) {
         for (const series of pane.series.values()) {
             series.data.length = 0;
             series.lastValue = null;
-            series.frozenData = null;
-            delete series.frozenUnit;
+            series.frozen = null;
         }
         delete pane.tooltipValueWidth;
         setPaneCursors(pane, null);
@@ -6700,7 +6719,7 @@ function pruneOldData() {
                 const p1 = s.data[i];
                 if (p1 !== undefined && p0.x !== p1.x) {
                     const ratio = (cutoffX - p0.x) / (p1.x - p0.x);
-                    s.data[i - 1] = { sequence: p0.sequence, x: cutoffX, y: p0.y + ratio * (p1.y - p0.y) };
+                    s.data[i - 1] = { sequence: p0.sequence, x: cutoffX, y: p0.y + ratio * (p1.y - p0.y), interpolated: true };
                 }
                 if (i > 1) s.data.splice(0, i - 1);
             }
@@ -9833,8 +9852,7 @@ function resumeFromPause() {
     for (const pane of plotPanes) {
         const seriesArray = [...pane.series.values()];
         for (let i = 0; i < seriesArray.length; i++) {
-            seriesArray[i].frozenData = null;
-            delete seriesArray[i].frozenUnit;
+            seriesArray[i].frozen = null;
             const ds = pane.chart.data.datasets[i] as any;
             if (ds) ds.data = seriesArray[i].data;
         }
