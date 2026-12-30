@@ -442,7 +442,7 @@ let plotRedrawRaf: number | null = null;
 function markPaneDirty(pane: PlotPane, force = false) {
     if (!force && viewPaused) return; // data ingestion is suppressed while paused; force=true for user-driven changes
     if (!plotTabActive) return; // don't render when plot tab is not visible
-    if (appRunning && scrollRafId !== null) return; // scroll loop redraws while capturing
+    if (appRunning && !viewPaused && scrollRafId !== null) return; // scroll loop redraws while live
     // Fallback: one-shot update used when the scroll loop is not running
     // (app stopped, or interactive edits while paused).
     dirtyPanes.add(pane);
@@ -960,14 +960,17 @@ function resetAllZoom() {
 }
 
 function snapshotPlotPanes() {
-    tracePlotPause = { windowEnd: plotWindowEnd(), lastSequence: lastTraceSequence };
+    const windowEnd = plotWindowEnd();
+    tracePlotPause = { windowEnd, lastSequence: lastTraceSequence };
+    const min = Math.max(0, windowEnd - windowSizeSec);
+    const max = Math.max(windowSizeSec, windowEnd);
     for (const pane of plotPanes) {
         // The scroll loop stops when Plot is hidden. Catch up before another
         // pane can inherit this range from the paused chart.
         if (!plotTabActive && !pane.zoomed) {
             const x = pane.chart.options.scales!.x!;
-            x.min = Math.max(0, tracePlotPause.windowEnd - windowSizeSec);
-            x.max = Math.max(windowSizeSec, tracePlotPause.windowEnd);
+            x.min = min;
+            x.max = max;
         }
         const seriesArray = [...pane.series.values()];
         for (let i = 0; i < seriesArray.length; i++) {
@@ -994,6 +997,11 @@ function snapshotPlotPanes() {
         // Leave the chart attached to its current data so theme and resize
         // redraws cannot pick up samples received during the pause.
         if (plot.chart.data.datasets[0].data === plot.data) plot.data = plot.data.slice();
+        // The inline plot may still have the range from before Trace was hidden.
+        const x = plot.chart.options.scales!.x!;
+        x.min = min;
+        x.max = max;
+        plot.chart.update("none");
     }
     // Freeze the sidebar value maps too, so signal rows built during the pause
     // match the frozen view instead of showing live values.
@@ -1618,7 +1626,9 @@ function syncDatasets(pane: PlotPane) {
     const stepped: 'before' | false = pane.interpolation === 'none' ? 'before' : false;
     const seriesEntries = [...pane.series.entries()];
     const nameWidth = Math.max(0, ...seriesEntries.map(([, s]) => s.signalName.length));
-    const unitWidth = Math.max(0, ...seriesEntries.map(([, s]) => (s.frozen?.unit ?? s.unit)?.trim().length ?? 0));
+    // Resuming can switch from the frozen DBC units to those of a new revision.
+    const unitWidth = seriesEntries.reduce((width, [, s]) =>
+        Math.max(width, s.unit?.trim().length ?? 0, s.frozen?.unit?.trim().length ?? 0), 0);
 
     // Grow / shrink the datasets array to match the series count, mutating
     // existing objects in-place so Chart.js keeps its internal meta state

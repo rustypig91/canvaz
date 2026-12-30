@@ -1338,7 +1338,7 @@ test("the paused DBC sidebar keeps its signal definitions and values across reco
     const tree = makeElement();
     const ctx = harness(["snapshotPlotPanes", "renderDbcTree", "resumeFromPause", "plotKey", "plotWindowEnd"], {
         channels: new Map([[1, channel]]), selectedChannel: 1, sidebarSnapshot: null, viewPaused: true, appStartTime: 0,
-        appRunning: true,
+        appRunning: true, windowSizeSec: 60,
         document: { createElement: makeElement, getElementById: id => id === "dbc-tree" ? tree : { value: "Status" } },
         signalLastValues: new Map([["dbc:1::1::291::Voltage", 12]]), signalLastRaw: new Map(),
         signalMinValues: new Map(), signalMaxValues: new Map(), signalValueEls: new Map(), signalRangeEls: new Map(),
@@ -2142,8 +2142,8 @@ test("an inline plot opened after Stop shows samples in the stopped capture's wi
     assert.equal(pointBackgroundColor, "red");
 });
 
-test("pausing from Trace freezes hidden plots and inline plots still loading history", async () => {
-    let now = 120_100;
+test("pausing freezes hidden plots and inline plots still loading history at the same time", async () => {
+    let now = 50_100;
     const history = deferred();
     const hiddenX = { min: 0, max: 60 };
     const hiddenPane = { series: new Map(), chart: { options: { scales: { x: hiddenX } }, update() {} } };
@@ -2162,6 +2162,7 @@ test("pausing from Trace freezes hidden plots and inline plots still loading his
         rebuildTracePlotKeys() {}, startTracePlotLoop() {},
     });
     const loading = ctx.toggleTracePlot(signalRow, 1, 0x123, { name: "Status" }, 2);
+    now = 120_100;
     ctx.viewPaused = true;
     ctx.snapshotPlotPanes();
     now = 180_100;
@@ -2181,6 +2182,39 @@ test("pausing from Trace freezes hidden plots and inline plots still loading his
         assert.deepEqual(Array.from(plot.chart.data.datasets[0].data, point => point.sequence), [10]);
         assert.deepEqual(Array.from(plot.data, point => point.sequence), [10, 11]);
     }
+});
+
+test("a forced redraw while paused does not rely on the live scroll loop", () => {
+    let redraw;
+    let updates = 0;
+    const pane = { chart: { update() { updates++; } } };
+    const ctx = harness(["markPaneDirty"], {
+        appRunning: true, plotTabActive: true, viewPaused: true, scrollRafId: 1,
+        dirtyPanes: new Set(), plotRedrawRaf: null, applyYRange() {},
+        document: { defaultView: { requestAnimationFrame(callback) { redraw = callback; return 2; } } },
+    });
+    ctx.markPaneDirty(pane, true);
+    assert.equal(typeof redraw, "function");
+    redraw();
+    assert.equal(updates, 1);
+});
+
+test("tooltip timestamps stay aligned after resuming with new DBC units", () => {
+    const speed = { signalName: "Speed", unit: "m/s", data: [], frozen: { unit: "m", data: [] } };
+    const count = { signalName: "Count", unit: "", data: [], frozen: { unit: "", data: [] } };
+    const datasets = [];
+    const pane = { series: new Map([["Speed", speed], ["Count", count]]), chart: { data: { datasets } } };
+    const ctx = harness(["syncDatasets", "seriesViewData"], {
+        viewPaused: true, plotDatasetColors: () => ({}), renderPaneLegend() {}, updateCursorReadout() {}, markPaneDirty() {},
+    });
+    ctx.syncDatasets(pane);
+    const timestampColumns = () => datasets.map(ds => ds.tooltip.callbacks.label.call({ title: [] }, {
+        label: "42", formattedValue: "1",
+    }).indexOf("(42 s)"));
+    assert.equal(new Set(timestampColumns()).size, 1);
+    ctx.viewPaused = false;
+    speed.frozen = count.frozen = null;
+    assert.equal(new Set(timestampColumns()).size, 1);
 });
 
 test("a failed local reopen keeps delayed frames from the previous connection", async () => {
