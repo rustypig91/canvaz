@@ -976,9 +976,8 @@ function snapshotPlotPanes(range = plotWindowRange()) {
     tracePlotPause = { range, lastSequence: lastTraceSequence };
     const { min, max } = range;
     for (const pane of plotPanes) {
-        // The scroll loop stops when Plot is hidden. Catch up before another
-        // pane can inherit this range from the paused chart.
-        if (!plotTabActive && !pane.zoomed) {
+        // Freeze both views at the same time, even between scroll frames.
+        if (!pane.zoomed) {
             const x = pane.chart.options.scales!.x!;
             x.min = min;
             x.max = max;
@@ -1098,7 +1097,7 @@ function startPlotPan(pane: PlotPane, down: MouseEvent) {
             if (appRunning && !viewPaused) {
                 viewPaused = true;
                 updatePauseViewBtn();
-                snapshotPlotPanes();
+                snapshotPlotPanes(preZoomX);
             }
             for (const other of plotPanes) {
                 other.zoomed = true;
@@ -1378,7 +1377,7 @@ function createPlotPane(): PlotPane {
                             if (appRunning && !viewPaused) {
                                 viewPaused = true;
                                 updatePauseViewBtn();
-                                snapshotPlotPanes();
+                                snapshotPlotPanes(preZoomX ?? undefined);
                             }
                             // Mirror the same x range to every other pane.
                             const zoomedX = (pane.chart.scales as any)["x"];
@@ -6774,6 +6773,11 @@ function pruneOldData() {
         }
         markPaneDirty(pane);
     }
+    for (const plot of tracePlots.values()) {
+        let expired = 0;
+        while (expired < plot.data.length && plot.data[expired].x < cutoffX) expired++;
+        if (expired) plot.data.splice(0, expired);
+    }
 }
 
 // Sync the toolbar controls to the current windowSizeSec.
@@ -9227,9 +9231,6 @@ function tracePlotTick() {
             continue;
         }
         if (viewPaused || !traceTabActive || (!appRunning && !tp.dirty)) continue;
-        if (appRunning) {
-            while (tp.data.length > 0 && tp.data[0].x < cutoffX) tp.data.shift();
-        }
         const xs = (tp.chart.options.scales as any)["x"];
         xs.min = Math.max(0, cutoffX);
         xs.max = Math.max(windowSizeSec, now);

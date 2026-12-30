@@ -1130,7 +1130,10 @@ test("a signal added while paused measures only frozen samples until resume", as
 });
 
 test("a paused plot keeps samples across delayed history and backend eviction", async () => {
-    const pane = () => ({ series: new Map(), chart: { data: { datasets: [] }, update() {} } });
+    const pane = () => ({
+        series: new Map(),
+        chart: { data: { datasets: [] }, options: { scales: { x: {} } }, update() {} },
+    });
     const first = pane(), second = pane();
     const signal = { name: "Speed", message_id: 123, unit: "km/h" };
     const history = deferred();
@@ -2164,16 +2167,16 @@ test("an inline plot opened after Stop shows samples in the stopped capture's wi
     assert.equal(pointBackgroundColor, "red");
 });
 
-test("pausing freezes hidden plots and inline plots still loading history at the same time", async () => {
+test("pausing synchronizes the visible Plot and inline charts still loading history", async () => {
     let now = 50_100;
     const history = deferred();
-    const hiddenX = { min: 0, max: 60 };
-    const hiddenPane = { series: new Map(), chart: { options: { scales: { x: hiddenX } }, update() {} } };
+    const paneX = { min: 0, max: 60 };
+    const pane = { series: new Map(), chart: { options: { scales: { x: paneX } }, update() {} } };
     const makeElement = () => ({ dataset: {}, appendChild() {} });
     const signalRow = { cells: [], classList: { add() {} }, after() {}, querySelector: () => null };
     const ctx = harness(["snapshotPlotPanes", "toggleTracePlot", "plotWindowEnd", "mergePlotHistory", "plotScaleStyle", "plotDatasetColors"], {
         appRunning: true, appStartTime: 100, windowSizeSec: 60, lastTraceSequence: 10,
-        plotTabActive: false, plotPanes: [hiddenPane],
+        plotTabActive: true, plotPanes: [pane],
         Date: { now: () => now }, traceMode: "overwrite", sidebarSnapshot: null,
         channels: new Map(), signalLastValues: new Map(), signalLastRaw: new Map(),
         signalMinValues: new Map(), signalMaxValues: new Map(),
@@ -2201,10 +2204,27 @@ test("pausing freezes hidden plots and inline plots still loading history at the
     for (const plot of ctx.tracePlots.values()) {
         const { min, max } = plot.chart.options.scales.x;
         assert.deepEqual([min, max], [60, 120]);
-        assert.deepEqual(hiddenX, { min, max });
+        assert.deepEqual(paneX, { min, max });
         assert.deepEqual(Array.from(plot.chart.data.datasets[0].data, point => point.sequence), [10]);
         assert.deepEqual(Array.from(plot.data, point => point.sequence), [10, 11]);
     }
+});
+
+test("inline Trace plots prune live samples while paused and keep the frozen samples", () => {
+    const frozen = [{ x: 10, y: 1 }];
+    const inline = {
+        data: [...frozen, { x: 80, y: 2 }, { x: 120, y: 3 }],
+        chart: { data: { datasets: [{ data: frozen }] } },
+    };
+    const ctx = harness(["pruneOldData"], {
+        appRunning: true, demoMode: false, viewPaused: true, windowSizeSec: 30,
+        Date: { now: () => 120_000 },
+        tracePlots: new Map([[{}, inline]]),
+    });
+
+    ctx.pruneOldData();
+    assert.deepEqual(inline.data.map(point => point.x), [120]);
+    assert.deepEqual(inline.chart.data.datasets[0].data.map(point => point.x), [10]);
 });
 
 test("a forced redraw while paused does not rely on the live scroll loop", () => {
