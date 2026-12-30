@@ -1,9 +1,60 @@
 use super::ParsedSignal;
-use can_dbc::ExtendedMultiplex;
+use can_dbc::{Dbc, ExtendedMultiplex};
+use can_dbc_pest::{DbcParser, Parser, Rule};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 type Ranges = Vec<[u64; 2]>;
+
+/// can-dbc narrows unmarked IDs to u16, masks extended IDs and turns a
+/// bare `m` into a plain signal. Check the original tokens before resolving
+/// dependencies so a malformed definition cannot select the wrong branch.
+pub(super) fn validate_source(text: &str, dbc: &Dbc) -> Result<(), String> {
+    // Only revisit the grammar for potentially lossy tokens. The grammar
+    // distinguishes declarations from quoted comments and the NS_ list.
+    let invalid_id = |id: u32| !matches!(id, 0..=0x7ff | 0x8000_0000..=0x9fff_ffff);
+    let suspect_id = |tail: &str| {
+        let digits = tail.trim_start().split(|c: char| !c.is_ascii_digit()).next()?;
+        digits.parse::<u32>().ok()
+    };
+    let check_ids = !dbc.extended_multiplex.is_empty()
+        && ["SG_MUL_VAL_", "BO_"].iter().any(|key| {
+            text.split(key).skip(1).filter_map(suspect_id).any(invalid_id)
+        });
+    if !check_ids && !text.split_ascii_whitespace().any(|s| s == "m" || s.starts_with("m:")) {
+        return Ok(());
+    }
+
+    let mapped: HashSet<_> = dbc.extended_multiplex.iter()
+        .map(|m| (m.message_id.raw(), m.signal_name.as_str()))
+        .collect();
+    let file = DbcParser::parse(Rule::file, text).map_err(|e| format!("Failed to parse DBC: {e}"))?;
+    for item in file.flatten().filter(|p| matches!(p.as_rule(), Rule::message | Rule::sg_mul_val)) {
+        let message = item.as_rule() == Rule::message;
+        let mut tokens = item.into_inner().flatten();
+        let id = tokens.find(|p| p.as_rule() == Rule::message_id)
+            .and_then(|p| p.as_str().parse::<u32>().ok())
+            .ok_or("Invalid multiplexing message ID")?;
+        let name = tokens.next().ok_or("Missing DBC message or signal name")?.as_str();
+        if message && name == "VECTOR__INDEPENDENT_SIG_MSG" {
+            continue;
+        }
+        if check_ids && invalid_id(id) {
+            return Err(format!("{name}: invalid DBC message ID {id}, use bit 31 for extended IDs"));
+        }
+        let mut signal = "";
+        for token in tokens {
+            match token.as_rule() {
+                Rule::signal_name => signal = token.as_str(),
+                Rule::multiplexer_indicator if token.as_str() == "m" && !mapped.contains(&(id, signal)) => {
+                    return Err(format!("{name}.{signal}: missing switch value after m, specify mN or SG_MUL_VAL_"));
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
 
 /// All conditions must match. Within one switch any inclusive raw range matches.
 #[derive(Debug, Clone, Serialize, Deserialize)]

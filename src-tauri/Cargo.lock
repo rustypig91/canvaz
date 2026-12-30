@@ -411,6 +411,7 @@ name = "canvaz"
 version = "1.9.0"
 dependencies = [
  "can-dbc",
+ "can-dbc-pest",
  "libloading 0.8.9",
  "log",
  "nix",

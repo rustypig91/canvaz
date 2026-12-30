@@ -340,6 +340,7 @@ impl ParsedDbc {
         static NEXT_REVISION: AtomicU32 = AtomicU32::new(1);
         let text = std::fs::read_to_string(self.path.as_str()).map_err(|e| format!("Failed to read DBC file: {e}"))?;
         let dbc = Dbc::try_from(text.as_str()).map_err(|e| format!("Failed to parse DBC: {e}"))?;
+        multiplex::validate_source(&text, &dbc)?;
 
         // Attribute/comment lookups prebuilt once: the crate only offers linear
         // scans, which would make populating every signal O(n²) on large DBCs.
@@ -1121,6 +1122,31 @@ SG_MUL_VAL_ 2147484160 Value Other 1-1;
             assert_eq!(standard.decode_data(&[byte, 12]).signals[1].active, simple);
             assert_eq!(extended.decode_data(&[byte, 12]).signals[0].active, both);
         }
+    }
+
+    #[test]
+    fn extended_mux_rejects_lossy_message_ids_and_missing_values() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("bank.dbc");
+        let fixture = include_str!("../../examples/debug/virtual-can.dbc");
+        for (from, to, expected) in [
+            // 66304 aliases 768 when narrowed to u16.
+            ("SG_MUL_VAL_ 768 Reading", "SG_MUL_VAL_ 66304 Reading", "66304"),
+            ("BO_ 768 Bank", "BO_ 66304 Bank", "66304"),
+            ("Enable :", "Enable m :", "Enable"),
+        ] {
+            std::fs::write(&path, fixture.replace(from, to)).unwrap();
+            let result = ParsedDbc::new(path.to_str().unwrap());
+            assert!(result.is_err(), "accepted {to}");
+            assert!(result.unwrap_err().contains(expected));
+        }
+        let explicit = fixture.replace("Reading m2", "Reading m")
+            .replace("Reading and Check", "SG_MUL_VAL_ 66304 is a comment. Reading and Check");
+        std::fs::write(&path, explicit).unwrap();
+        let dbc = ParsedDbc::new(path.to_str().unwrap()).unwrap();
+        let msg = &dbc.messages[&768];
+        assert!(msg.decode_data(&[1, 2, 42, 0]).signals[0].active);
+        assert!(!msg.decode_data(&[4, 2, 42, 0]).signals[0].active);
     }
 
     #[test]

@@ -1087,6 +1087,20 @@ test("Plot preserves inactive mux gaps across history, live data, cursors and pr
     assert.deepEqual(pane.chart.options.scales.y, {});
 });
 
+test("Plot measurements prefer an active mux sample over gaps at the same timestamp", () => {
+    const series = { data: [] };
+    const pane = { series: new Map([["Reading", series]]), chart: { scales: { x: { min: 0, max: 30 } } } };
+    const ctx = harness(["appendPlotPoint", "seriesValueAt", "seriesViewData", "nearestSampleIdx", "snapToNearestSample"]);
+    for (const [sequence, time, value] of [[1, 5, null], [2, 10, null], [3, 10, 0], [4, 10, null], [5, 15, null]]) {
+        ctx.appendPlotPoint(series, sequence, time, value);
+    }
+    for (const x of [9.99, 10, 10.01]) {
+        assert.equal(ctx.seriesValueAt(series, x), 0);
+        assert.equal(ctx.snapToNearestSample(pane, x), 10);
+    }
+    assert.equal(ctx.seriesValueAt(series, 15), null);
+});
+
 test("plot measurements skip the interpolated line anchor at the window edge", () => {
     const series = { data: [{ sequence: 1, x: 0, y: 0 }, { sequence: 2, x: 20, y: 100 }] };
     const pane = { series: new Map([["Speed", series]]), chart: { scales: { x: { min: 10, max: 40 } } } };

@@ -594,9 +594,18 @@ function nearestSampleIdx(arr: PlotPoint[], x: number, min = -Infinity, max = In
     while (arr[before]?.interpolated) before--;
     while (arr[lo]?.interpolated) lo++;
     if (before >= 0 && arr[before].x < min) before = -1;
-    if (lo === arr.length || arr[lo].x > max) return before;
-    if (before >= 0 && x - arr[before].x < arr[lo].x - x) return before;
-    return lo;
+    const useBefore = lo === arr.length || arr[lo].x > max ||
+        (before >= 0 && x - arr[before].x < arr[lo].x - x);
+    const index = useBefore ? before : lo;
+    // Several frames can share a timestamp. A gap in one branch must not
+    // mask a real sample at that same time, or bridge to a different time.
+    if (arr[index]?.y === null) {
+        const step = useBefore ? -1 : 1;
+        for (let i = index + step; arr[i]?.x === arr[index].x; i += step) {
+            if (!arr[i].interpolated && arr[i].y !== null) return i;
+        }
+    }
+    return index;
 }
 
 declare module "chart.js" {
