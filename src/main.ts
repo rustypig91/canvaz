@@ -566,6 +566,7 @@ let preZoomX: { min: number; max: number } | null = null;
 // plugin so they survive every Chart.js redraw.
 
 const CURSOR_GRAB_PX = 6;
+const CURSOR_HANDLE_HEIGHT = 13;
 
 // The array a series currently renders from (frozen copy while paused).
 function seriesViewData(s: PlotSeries): PlotPoint[] {
@@ -670,12 +671,13 @@ const cursorPlugin = {
             ctx.stroke();
             ctx.setLineDash([]);
             ctx.fillStyle = color;
-            ctx.fillRect(px - 7, area.top, 14, 13);
+            const handleTop = label === "A" ? area.top : area.bottom - CURSOR_HANDLE_HEIGHT;
+            ctx.fillRect(px - 7, handleTop, 14, CURSOR_HANDLE_HEIGHT);
             ctx.fillStyle = plotColors.cursorLabel;
             ctx.font = "bold 9px sans-serif";
             ctx.textAlign = "center";
             ctx.textBaseline = "middle";
-            ctx.fillText(label, px, area.top + 7);
+            ctx.fillText(label, px, handleTop + CURSOR_HANDLE_HEIGHT / 2);
         }
         ctx.restore();
     },
@@ -1219,15 +1221,19 @@ function createPlotPane(): PlotPane {
         if (pane.yBeforeGesture !== undefined) setYLock(pane, pane.yBeforeGesture);
     });
 
-    // Which cursor line (if any) is within grabbing distance of a canvas x.
-    const cursorHit = (offsetX: number): "a" | "b" | null => {
-        const xs = (pane.chart?.scales as any)?.["x"];
+    const cursorHit = ({ offsetX, offsetY }: MouseEvent): "a" | "b" | null => {
+        const xs = pane.chart?.scales.x;
         if (!xs || !pane.cursors) return null;
-        const hits: Array<["a" | "b", number]> = [];
-        hits.push(["a", Math.abs(xs.getPixelForValue(pane.cursors.a) - offsetX)]);
-        hits.push(["b", Math.abs(xs.getPixelForValue(pane.cursors.b) - offsetX)]);
-        hits.sort((p, q) => p[1] - q[1]);
-        return hits.length && hits[0][1] <= CURSOR_GRAB_PX ? hits[0][0] : null;
+        const { left, right, top, bottom } = pane.chart.chartArea;
+        if (offsetY < top || offsetY > bottom) return null;
+        const a = xs.getPixelForValue(pane.cursors.a);
+        const b = xs.getPixelForValue(pane.cursors.b);
+        const da = a >= left && a <= right ? Math.abs(a - offsetX) : Infinity;
+        const db = b >= left && b <= right ? Math.abs(b - offsetX) : Infinity;
+        if (da <= CURSOR_GRAB_PX && offsetY <= top + CURSOR_HANDLE_HEIGHT) return "a";
+        if (db <= CURSOR_GRAB_PX && offsetY >= bottom - CURSOR_HANDLE_HEIGHT) return "b";
+        if (Math.min(da, db) > CURSOR_GRAB_PX) return null;
+        return da <= db ? "a" : "b";
     };
 
     // Handle panning and cursor dragging before Chart.js sees a drag-to-zoom.
@@ -1236,7 +1242,7 @@ function createPlotPane(): PlotPane {
             return startPlotPan(pane, e);
         }
         if (e.button !== 0) return;
-        const which = cursorHit(e.offsetX);
+        const which = cursorHit(e);
         if (!which) return;
         e.preventDefault();
         e.stopImmediatePropagation();
@@ -1262,7 +1268,7 @@ function createPlotPane(): PlotPane {
     });
     canvas.addEventListener("mousemove", (e) => {
         if (!pane.cursors) return;
-        canvas.style.cursor = cursorHit(e.offsetX) ? "ew-resize" : "";
+        canvas.style.cursor = cursorHit(e) ? "ew-resize" : "";
     });
 
     // Wheel zooms the Y axis around the value under the pointer. The result is
@@ -1291,7 +1297,6 @@ function createPlotPane(): PlotPane {
 
     const now = viewPaused && tracePlotPause ? tracePlotPause.windowEnd : plotWindowEnd();
     const sharedX = zoomed || viewPaused ? first?.chart.scales.x : undefined;
-    let dragStartRange: typeof preZoomX = null;
     const xStyle = plotScaleStyle();
     const container = viewElement("plot-panes-container")!;
     container.insertBefore(el, viewElement("drop-zone-new"));
@@ -1334,13 +1339,13 @@ function createPlotPane(): PlotPane {
                             borderWidth: 1,
                         },
                         mode: "x" as const,
-                        onZoomStart: () => {
-                            const { min, max } = pane.chart.scales.x;
-                            dragStartRange = { min, max };
-                        },
                         onZoomComplete: () => {
-                            // A cancelled drag must not leave a stale reset range.
-                            preZoomX ??= dragStartRange;
+                            // The live window can move while the button is held.
+                            // The plugin records the range just before it applies the zoom.
+                            if (!preZoomX) {
+                                const { min, max } = pane.chart.getInitialScaleBounds().x;
+                                if (min !== undefined && max !== undefined) preZoomX = { min, max };
+                            }
                             // Chart.js already drew the selected range before this callback.
                             // Recheck the cursors against the full window now that it's saved.
                             updateCursorReadout(pane);
@@ -1487,14 +1492,15 @@ async function loadPlotSeriesHistory(series: PlotSeries) {
     const { channel: handle, messageId, signalName, dbcRevision } = series;
     try {
         const history = await invoke<SignalSample[]>("get_signal_history", { handle, messageId, signalName, sinceMs: 0, dbcRevision });
-        if (captureStart === appStartTime && firstSequence === firstCaptureFrameSequence && series.dbcRevision === dbcRevision) {
+        if (captureStart !== appStartTime || firstSequence !== firstCaptureFrameSequence) return;
+        if (series.dbcRevision === dbcRevision) {
             mergePlotHistory(series, history, captureStart, firstSequence);
-            // A pause can happen before or during this request. Backfill the
-            // snapshot independently so later samples stay live-only.
-            if (series.frozen && tracePlotPause && series.frozen.dbcRevision === dbcRevision) {
-                mergePlotHistory(series.frozen, history, captureStart, firstSequence, tracePlotPause.lastSequence);
-            }
             series.lastValue = series.data[series.data.length - 1]?.y ?? null;
+        }
+        // The live DBC can change during a pause. The snapshot still uses
+        // its original definition and stops at the paused sequence.
+        if (series.frozen && tracePlotPause && series.frozen.dbcRevision === dbcRevision) {
+            mergePlotHistory(series.frozen, history, captureStart, firstSequence, tracePlotPause.lastSequence);
         }
     } catch { /* History is best-effort. The series still receives live samples. */ }
 }

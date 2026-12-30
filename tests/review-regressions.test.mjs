@@ -1161,6 +1161,28 @@ test("Add to Plot can recover the frozen inline Trace samples after backend evic
     assert.deepEqual(Array.from(copy.data, p => p.y), [99]);
 });
 
+test("delayed history fills the frozen plot after the live DBC changes", async () => {
+    const history = deferred();
+    const series = {
+        channel: 1, signalName: "Speed", messageId: 123, dbcRevision: 1,
+        data: [], frozen: { data: [], unit: "km/h", dbcRevision: 1 },
+    };
+    const ctx = harness(["loadPlotSeriesHistory", "mergePlotHistory"], {
+        tracePlotPause: { lastSequence: 10, windowEnd: 30 },
+        invoke: () => history.promise,
+    });
+    const loading = ctx.loadPlotSeriesHistory(series);
+    series.dbcRevision = 2;
+    series.data.push({ sequence: 12, x: 25, y: 120 });
+    history.resolve([
+        { sequence: 10, timestamp_ms: 10000, value: 42 },
+        { sequence: 11, timestamp_ms: 20000, value: 99 },
+    ]);
+    await loading;
+    assert.deepEqual(Array.from(series.frozen.data, p => p.y), [42]);
+    assert.deepEqual(series.data.map(p => p.y), [120]);
+});
+
 test("retained Trace plots use only history and live samples from their DBC revision", async () => {
     const messageId = 0x123;
     const oldSignal = { name: "Value", message_id: messageId, message_name: "Status", unit: "V" };

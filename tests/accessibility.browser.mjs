@@ -483,18 +483,24 @@ try {
     await cursorButton.click();
     await cursorButton.click();
     assert.match(await secondPlot.locator(".cr-head").innerText(), /Δt 24\.000 s/, "reset restores the full minute");
-    // Locate the painted amber A handle on each chart.
-    const cursorPosition = async index => (await page.waitForFunction(index => {
+    // Locate the painted handle on a chart, including where to grab it.
+    const cursorPosition = async (index, maxX, color = [250, 204, 21]) => (await page.waitForFunction(({ index, maxX, color }) => {
         const canvas = document.querySelectorAll(".plot-pane canvas")[index];
         const bounds = canvas.getBoundingClientRect();
         if (Math.abs(canvas.height - bounds.height) > 1) return;
         const { data } = canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height);
+        const matches = offset => data[offset] === color[0] && data[offset + 1] === color[1]
+            && data[offset + 2] === color[2] && data[offset + 3] === 255;
         for (let i = 0; i < data.length; i += 4) {
-            if (data[i] === 250 && data[i + 1] === 204 && data[i + 2] === 21 && data[i + 3] === 255) {
-                return { x: bounds.left + (i / 4) % canvas.width + 6, y: bounds.top + bounds.height / 2 };
-            }
+            const column = (i / 4) % canvas.width;
+            if (column + 11 >= canvas.width) continue;
+            if (!matches(i) || !matches(i + 11 * 4)) continue;
+            const x = bounds.left + column + 6;
+            if (maxX === undefined || x < maxX) return {
+                x, y: bounds.top + bounds.height / 2, handleY: bounds.top + Math.floor(i / 4 / canvas.width) + 4,
+            };
         }
-    }, index)).jsonValue();
+    }, { index, maxX, color })).jsonValue();
     const cursor = await cursorPosition(1);
     const upperCursor = await cursorPosition(0);
     await page.keyboard.down("Shift");
@@ -787,6 +793,24 @@ try {
     }
     await waitForCanvasColor(inlinePlot, [59, 130, 246]);
     await page.locator("#view-plot").click();
+    // Let the rolling window advance between pressing and releasing the drag.
+    const captureStart = await page.evaluate(() => window.captureStart);
+    await page.clock.setFixedTime(captureStart + 29_000);
+    await cursorButton.click();
+    const beforeZoom = await cursorPosition(0);
+    const liveBounds = await plotCanvas.boundingBox();
+    const liveY = beforeZoom.y;
+    await page.mouse.move(liveBounds.x + liveBounds.width * 0.4, liveY);
+    await page.mouse.down();
+    await page.clock.setFixedTime(captureStart + 34_000);
+    const beforeRelease = await cursorPosition(0, beforeZoom.x - 20);
+    await page.mouse.move(liveBounds.x + liveBounds.width * 0.6, liveY, { steps: 4 });
+    await page.mouse.up();
+    await firstPlot.locator(".btn-reset-zoom").click();
+    assert.ok(Math.abs((await cursorPosition(0)).x - beforeRelease.x) <= 1,
+        "reset restores the live range at the time the drag completed");
+    await cursorButton.click();
+    await page.locator("#btn-pause-view").click();
     for (const button of ["right", "middle", "left"]) {
         if (button === "left") await page.keyboard.down("Shift");
         await plotCanvas.hover();
@@ -823,6 +847,20 @@ try {
     await firstPlot.locator(".btn-reset-zoom").waitFor();
     assert.match(await firstPlot.locator(".cursor-readout").innerText(), /\+14\.00 km\/h/);
     await firstPlot.locator(".btn-reset-zoom").click();
+    const a = await cursorPosition(0);
+    const b = await cursorPosition(0, undefined, [56, 189, 248]);
+    await page.mouse.move(b.x, b.handleY);
+    await page.mouse.down();
+    await page.mouse.move(a.x, b.handleY, { steps: 4 });
+    await page.mouse.up();
+    await page.waitForFunction(() => document.querySelector(".cr-head").textContent === "Δt 0.0 ms");
+    await page.mouse.move(a.x, b.handleY);
+    await page.mouse.down();
+    await page.mouse.move(b.x, b.handleY, { steps: 4 });
+    await page.mouse.up();
+    await page.waitForFunction(() => document.querySelector(".cr-head").textContent.includes("14.000 s"));
+    assert.match(await firstPlot.locator(".cursor-readout").innerText(), /\+14\.00 km\/h/,
+        "the B handle can be dragged away from A after both snap to the same sample");
     await page.locator("#view-trace").click();
     await page.locator('.trace-expand-table [data-sig="Speed"]').click({ button: "right" });
     await page.getByText("Add to Plot", { exact: true }).click();
