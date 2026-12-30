@@ -1143,8 +1143,8 @@ function startPlotPan(pane: PlotPane, down: MouseEvent) {
 const PLOT_HELP = [
     "Drag to zoom in on time. Drag A or B to move a measurement cursor.",
     "Pan with Shift + drag, right-drag or middle-drag.",
-    "Scroll with two fingers or the mouse wheel to zoom the Y axis.",
-    "Double-click or double-tap to reset time and undo Y zoom or pan on this plot.",
+    "Use the mouse wheel to zoom the Y axis.",
+    "Double-click to reset time and undo Y zoom or pan on this plot.",
 ].join("\n");
 
 function createPlotPane(): PlotPane {
