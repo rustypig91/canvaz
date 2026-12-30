@@ -383,6 +383,7 @@ interface PlotPane {
     cursors: { a: number; b: number } | null;
     readoutHtml: string;
     tooltipValueWidth?: number;
+    tooltipTimeWidth?: number;
 }
 
 const plotPanes: PlotPane[] = [];
@@ -933,6 +934,13 @@ function formatSigValue(value: number, unit: string): string {
     return unit ? `${s} ${unit}` : s;
 }
 
+function reservePlotTooltipWidths(pane: PlotPane, items: ReadonlyArray<{ formattedValue: string; label: string }>) {
+    for (const { formattedValue, label } of items) {
+        pane.tooltipValueWidth = Math.max(pane.tooltipValueWidth ?? 10, formattedValue.length);
+        pane.tooltipTimeWidth = Math.max(pane.tooltipTimeWidth ?? 12, label.length);
+    }
+}
+
 // ── Pane lifecycle ────────────────────────────────────────────────────────────
 
 function clearPaneZoom(pane: PlotPane) {
@@ -964,8 +972,7 @@ function resetAllZoom() {
     }
 }
 
-function snapshotPlotPanes() {
-    const range = plotWindowRange();
+function snapshotPlotPanes(range = plotWindowRange()) {
     tracePlotPause = { range, lastSequence: lastTraceSequence };
     const { min, max } = range;
     for (const pane of plotPanes) {
@@ -1340,10 +1347,8 @@ function createPlotPane(): PlotPane {
                             if (items.length > 1) return "";
                         },
                         beforeBody(items) {
-                            // Size the value column before any row is rendered.
-                            for (const item of items) {
-                                pane.tooltipValueWidth = Math.max(pane.tooltipValueWidth ?? 10, item.formattedValue.length);
-                            }
+                            // Size both columns before any row is rendered.
+                            reservePlotTooltipWidths(pane, items);
                         },
                     },
                 },
@@ -1657,7 +1662,7 @@ function syncDatasets(pane: PlotPane) {
                     // needed by a wider reading for the rest of this capture.
                     const name = `${s.signalName}:`.padEnd(nameWidth + 1);
                     const value = item.formattedValue.padStart(pane.tooltipValueWidth ?? 10);
-                    const time = this.title.length ? "" : ` (${item.label} s)`.padStart(17);
+                    const time = this.title.length ? "" : ` (${item.label} s)`.padStart((pane.tooltipTimeWidth ?? 12) + 5);
                     return `${name} ${value} ${unit.padEnd(unitWidth)}${time}`.trimEnd();
                 },
             },
@@ -5896,6 +5901,7 @@ async function finishStartingCapture(reportMissing: boolean) {
             series.frozen = null;
         }
         delete pane.tooltipValueWidth;
+        delete pane.tooltipTimeWidth;
         setPaneCursors(pane, null);
         clearPaneZoom(pane);
         const xScale = (pane.chart.options.scales as any)["x"];
@@ -10622,10 +10628,10 @@ async function showDemoScene(scene: { dbc: ParsedDbc; start_ms: number; duration
     statistics.setRunning(true);
     renderBusStats(await invoke<BusStats[]>("get_bus_stats"));
     viewPaused = true;
-    snapshotPlotPanes();
+    // The sample uses a fixed start timestamp. Freeze at its recorded end.
+    snapshotPlotPanes({ min: 0, max: windowSizeSec });
     document.querySelectorAll<HTMLDetailsElement>("#dbc-tree details").forEach(d => { d.open = true; });
     updatePauseViewBtn();
-    // Freeze at the end of the sample, independent of the capture machine clock.
     const engineRow = document.querySelector<HTMLTableRowElement>('#trace-tbody tr[data-canid="256"]')!;
     expandTraceRow(engineRow);
     for (const name of ["EngineRPM", "ThrottlePercent"]) {
@@ -10635,10 +10641,6 @@ async function showDemoScene(scene: { dbc: ParsedDbc; start_ms: number; duration
     }
     for (const tp of tracePlots.values()) {
         if (tp.data.length === 0) throw new Error("Signal history is empty");
-        const axis = tp.chart.options.scales!.x!;
-        axis.min = 0;
-        axis.max = windowSizeSec;
-        tp.chart.update("none");
     }
     await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
 }

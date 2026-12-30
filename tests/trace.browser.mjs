@@ -23,6 +23,13 @@ try {
         const callbacks = new Map(), listeners = new Map();
         const demo = new URLSearchParams(location.search).has("demo");
         const virtual = new URLSearchParams(location.search).has("virtual");
+        if (demo) {
+            const fillText = CanvasRenderingContext2D.prototype.fillText;
+            CanvasRenderingContext2D.prototype.fillText = function (text, ...args) {
+                if (this.canvas.matches(".te-plot canvas")) (this.canvas.drawnLabels ??= []).push(text);
+                return fillText.call(this, text, ...args);
+            };
+        }
         const nodes = ["Virtual CAN 1A", "Virtual CAN 1B"].map(name => ({
             name, backend: "virtual", capabilities: { fd: true, external_timing: false },
         }));
@@ -117,7 +124,7 @@ try {
             }
             return popup;
         };
-        const start = Date.now() - 15000;
+        const start = demo ? 1_700_000_000_000 : Date.now() - 15000;
         window.addCounter = low => {
             // Like the live event, the raw i64 has been converted to a JS number.
             const data = [low, 0, 0, 0, 0, 0, 0, 128];
@@ -2222,6 +2229,12 @@ try {
     assert.equal(await page.locator("#pause-status").isVisible(), true);
     await page.mouse.move(0, 0);
     assert.deepEqual(await controlStyles(), liveControlStyles);
+    const rpmToggle = page.locator('[data-sig="EngineRPM"] .trace-chart');
+    await rpmToggle.click();
+    await rpmToggle.click();
+    const reopenedRpmPlot = page.locator('[data-sig="EngineRPM"] + tr .te-plot canvas');
+    assert.ok(await reopenedRpmPlot.evaluate(canvas => canvas.drawnLabels?.includes("30s")),
+        "reopening a demo trace plot keeps the same 30-second pause window");
 
     await page.evaluate(() => sessionStorage.clear());
     await page.goto(`http://127.0.0.1:${server.address().port}/?virtual`);

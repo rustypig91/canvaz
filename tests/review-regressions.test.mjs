@@ -2240,6 +2240,24 @@ test("tooltip timestamps stay aligned after resuming with new DBC units", () => 
     assert.equal(new Set(timestampColumns()).size, 1);
 });
 
+test("tooltip timestamps keep their width after a long, precise reading", () => {
+    const datasets = [];
+    const pane = {
+        series: new Map([["Speed", { signalName: "Speed", unit: "km/h", data: [] }]]),
+        chart: { data: { datasets } },
+    };
+    const ctx = harness(["syncDatasets", "seriesViewData", "reservePlotTooltipWidths"], {
+        plotDatasetColors: () => ({}), renderPaneLegend() {}, updateCursorReadout() {}, markPaneDirty() {},
+    });
+    ctx.syncDatasets(pane);
+    const label = timestamp => {
+        const item = { label: timestamp, formattedValue: "1" };
+        ctx.reservePlotTooltipWidths(pane, [item]);
+        return datasets[0].tooltip.callbacks.label.call({ title: [] }, item);
+    };
+    assert.equal(label("10,000.123456").length, label("10,001").length);
+});
+
 test("a failed local reopen keeps delayed frames from the previous connection", async () => {
     const opening = deferred();
     const channel = {
