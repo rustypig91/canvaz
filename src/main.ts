@@ -538,6 +538,11 @@ function plotWindowEnd(): number {
     return appRunning ? (Date.now() - appStartTime) / 1000 : stoppedPlotWindowEnd;
 }
 
+function plotWindowRange() {
+    const end = plotWindowEnd();
+    return { min: Math.max(0, end - windowSizeSec), max: Math.max(windowSizeSec, end) };
+}
+
 // Saved entries restored after project channels and their DBCs are loaded.
 let pendingPaneSignals: PlotSignalEntry[][] = [];
 // Simulated message instances awaiting project restoration.
@@ -960,10 +965,9 @@ function resetAllZoom() {
 }
 
 function snapshotPlotPanes() {
-    const windowEnd = plotWindowEnd();
-    tracePlotPause = { windowEnd, lastSequence: lastTraceSequence };
-    const min = Math.max(0, windowEnd - windowSizeSec);
-    const max = Math.max(windowSizeSec, windowEnd);
+    const range = plotWindowRange();
+    tracePlotPause = { range, lastSequence: lastTraceSequence };
+    const { min, max } = range;
     for (const pane of plotPanes) {
         // The scroll loop stops when Plot is hidden. Catch up before another
         // pane can inherit this range from the paused chart.
@@ -1303,8 +1307,8 @@ function createPlotPane(): PlotPane {
         wheelSaveTimer = setTimeout(() => scheduleAutoSave("plot y-zoom"), 400);
     }, { passive: false });
 
-    const now = viewPaused && tracePlotPause ? tracePlotPause.windowEnd : plotWindowEnd();
-    const sharedX = zoomed || viewPaused ? first?.chart.scales.x : undefined;
+    const sharedX = (zoomed || viewPaused ? first?.chart.scales.x : undefined)
+        ?? (viewPaused ? tracePlotPause?.range : undefined) ?? plotWindowRange();
     const xStyle = plotScaleStyle();
     const container = viewElement("plot-panes-container")!;
     container.insertBefore(el, viewElement("drop-zone-new"));
@@ -1391,8 +1395,8 @@ function createPlotPane(): PlotPane {
                 x: {
                     ...xStyle,
                     type: "linear" as const,
-                    min: sharedX?.min ?? Math.max(0, now - windowSizeSec),
-                    max: sharedX?.max ?? Math.max(windowSizeSec, now),
+                    min: sharedX.min,
+                    max: sharedX.max,
                     afterBuildTicks: (axis: any) => {
                         const range = axis.max - axis.min;
                         const rawStep = range / 6;
@@ -1557,10 +1561,10 @@ async function addSignalToPane(pane: PlotPane, handle: number, sig: DbcSignal, d
     // or have pruned samples that the backend still retains.
     await loadPlotSeriesHistory(series);
 
-    // History loading yields to the UI; the pane may have been closed or
-    // replaced by another project before the request completes.
-    if (!plotPanes.includes(pane)) return;
-    syncDatasets(pane);
+    // The series can move to another pane while its history is loading.
+    const owner = plotPanes.find(current => current.series.get(key) === series);
+    if (!owner) return;
+    syncDatasets(owner);
     updateSignalHighlights();
     scheduleAutoSave("signal added to plot");
 }
@@ -9165,7 +9169,7 @@ interface TracePlot extends PlotSamples {
 
 // Keyed by the plot's own <tr> inside the expansion's signal table.
 const tracePlots = new Map<HTMLTableRowElement, TracePlot>();
-let tracePlotPause: { windowEnd: number; lastSequence: number } | null = null;
+let tracePlotPause: { range: { min: number; max: number }; lastSequence: number } | null = null;
 // Membership test used in the hot per-frame decode loop.
 let tracePlotSigKeys = new Set<string>();
 let tracePlotRaf: number | null = null;
@@ -9269,7 +9273,7 @@ async function toggleTracePlot(sigRow: HTMLTableRowElement, handle: number, msgI
     const sigKey = plotKey(handle, msgId, sig.name, dbcRevision);
     const data: PlotPoint[] = [];
     const openingPause = viewPaused ? tracePlotPause : null;
-    const now = openingPause?.windowEnd ?? plotWindowEnd();
+    const range = openingPause?.range ?? plotWindowRange();
     const xStyle = plotScaleStyle();
     const chart = new Chart(canvas, {
         type: "line",
@@ -9295,8 +9299,7 @@ async function toggleTracePlot(sigRow: HTMLTableRowElement, handle: number, msgI
                 x: {
                     ...xStyle,
                     type: "linear",
-                    min: Math.max(0, now - windowSizeSec),
-                    max: Math.max(windowSizeSec, now),
+                    ...range,
                     ticks: { ...xStyle.ticks, maxTicksLimit: 6, callback: (v: any) => `${Math.round(Number(v))}s` },
                 },
                 y: plotScaleStyle(),

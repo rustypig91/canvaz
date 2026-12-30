@@ -21,6 +21,7 @@ function harness(names, globals = {}) {
     if (names.includes("traceFormatLabel")) names.push("traceFormatKey", "traceFormatName");
     if (names.includes("updateTraceDataCell")) names.push("traceIsoTpPreview");
     if (names.includes("finishStoppingCapture") && !names.includes("plotWindowEnd")) names.push("plotWindowEnd");
+    if (names.includes("snapshotPlotPanes") || names.includes("toggleTracePlot")) names.push("plotWindowRange");
     if (names.some(name => ["openProject", "saveProject", "saveProjectAs"].includes(name))) {
         names.push("rememberProject", "setRecentProjects", "recentProjectPaths");
     }
@@ -1039,6 +1040,27 @@ test("a second plot loads retained history while the first plot has only live sa
     }
 });
 
+test("delayed history redraws the pane that now owns a moved signal", async () => {
+    const signal = { name: "Speed", message_id: 123, unit: "km/h" };
+    const source = { id: "source", series: new Map() };
+    const target = { id: "target", series: new Map() };
+    const history = deferred();
+    const rendered = new Map();
+    const ctx = harness(["addSignalToPane", "loadPlotSeriesHistory", "mergePlotHistory", "plotKey", "moveSigBetweenPanes"], {
+        plotPanes: [source, target], invoke: () => history.promise,
+        pickPlotColor: () => 0, updateSignalHighlights() {}, scheduleAutoSave() {},
+        syncDatasets: pane => rendered.set(pane.id, [...pane.series.values()][0].data),
+        closePlotPane: () => ctx.plotPanes.shift(),
+    });
+
+    const loading = ctx.addSignalToPane(source, 1, signal, 1);
+    ctx.moveSigBetweenPanes(source, target, "1::123::Speed");
+    assert.deepEqual(Array.from(rendered.get("target")), []);
+    history.resolve([{ sequence: 10, timestamp_ms: 10000, value: 42 }]);
+    await loading;
+    assert.deepEqual(Array.from(rendered.get("target"), point => point.y), [42]);
+});
+
 test("plot measurements skip the interpolated line anchor at the window edge", () => {
     const series = { data: [{ sequence: 1, x: 0, y: 0 }, { sequence: 2, x: 20, y: 100 }] };
     const pane = { series: new Map([["Speed", series]]), chart: { scales: { x: { min: 10, max: 40 } } } };
@@ -1093,7 +1115,7 @@ test("a signal added while paused measures only frozen samples until resume", as
     const signal = { name: "Speed", message_id: 123, unit: "km/h" };
     const ctx = harness(["addSignalToPane", "loadPlotSeriesHistory", "mergePlotHistory", "plotKey",
         "seriesValueAt", "seriesViewData", "nearestSampleIdx"], {
-        plotPanes: [pane], viewPaused: true, tracePlotPause: { lastSequence: 10, windowEnd: 30 },
+        plotPanes: [pane], viewPaused: true, tracePlotPause: { lastSequence: 10, range: { min: 0, max: 30 } },
         invoke: async () => [
             { sequence: 10, timestamp_ms: 10000, value: 42 },
             { sequence: 11, timestamp_ms: 20000, value: 99 },
@@ -1150,7 +1172,7 @@ test("Add to Plot can recover the frozen inline Trace samples after backend evic
         data: [{ sequence: 11, x: 45, y: 99 }],
     });
     const ctx = harness(["addSignalToPane", "loadPlotSeriesHistory", "mergePlotHistory", "plotKey"], {
-        plotPanes: [pane], viewPaused: true, tracePlotPause: { lastSequence: 10, windowEnd: 30 },
+        plotPanes: [pane], viewPaused: true, tracePlotPause: { lastSequence: 10, range: { min: 0, max: 30 } },
         tracePlots: new Map([[1, inline(1, 7)], [2, inline(2, 42)]]),
         invoke: async () => [{ sequence: 11, timestamp_ms: 45000, value: 99 }],
         pickPlotColor: () => 0, syncDatasets() {}, updateSignalHighlights() {}, scheduleAutoSave() {},
@@ -1168,7 +1190,7 @@ test("delayed history fills the frozen plot after the live DBC changes", async (
         data: [], frozen: { data: [], unit: "km/h", dbcRevision: 1 },
     };
     const ctx = harness(["loadPlotSeriesHistory", "mergePlotHistory"], {
-        tracePlotPause: { lastSequence: 10, windowEnd: 30 },
+        tracePlotPause: { lastSequence: 10, range: { min: 0, max: 30 } },
         invoke: () => history.promise,
     });
     const loading = ctx.loadPlotSeriesHistory(series);
@@ -2167,10 +2189,11 @@ test("pausing freezes hidden plots and inline plots still loading history at the
     ctx.snapshotPlotPanes();
     now = 180_100;
     ctx.lastTraceSequence = 11;
+    ctx.windowSizeSec = 30;
 
     const openedWhilePaused = ctx.toggleTracePlot(signalRow, 1, 0x123, { name: "Status" }, 2);
     history.resolve([
-        { sequence: 10, timestamp_ms: 100_100, value: 42 },
+        { sequence: 10, timestamp_ms: 80_100, value: 42 },
         // A later frame may have an earlier timestamp than the pause.
         { sequence: 11, timestamp_ms: 110_100, value: 72 },
     ]);
