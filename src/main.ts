@@ -34,6 +34,7 @@ import {
     type ChartDataset,
     type InteractionItem,
     type InteractionModeFunction,
+    type Plugin,
 } from "chart.js";
 import ZoomPlugin from "chartjs-plugin-zoom";
 
@@ -112,7 +113,7 @@ export interface ParsedDbc {
 // Per-frame decoded signal carried for trace display (value + raw from Rust).
 interface FrameSignal {
     name: string;
-    value: number;
+    value: number | null;
     raw: number;
     unit: string;
 }
@@ -651,6 +652,31 @@ function seriesValueAt(s: PlotSeries, x: number, min = -Infinity, max = Infinity
     const arr = seriesViewData(s);
     return arr[nearestSampleIdx(arr, x, min, max)]?.y ?? null;
 }
+
+// A multiplexed signal may be active for only one frame at a time. Chart.js
+// has no line to stroke for those segments. Reuse its segment boundaries so
+// ordinary lines keep shared point options and need no extra per-sample work.
+const isolatedSamples: Plugin<"line"> = {
+    id: "isolatedSamples",
+    afterDatasetDraw({ ctx, data, chartArea }, { meta, index }) {
+        const dataset = data.datasets[index];
+        if (dataset.pointRadius !== 0 || !(meta.dataset instanceof LineElement)) return;
+        ctx.save();
+        ctx.fillStyle = meta.dataset.options.borderColor;
+        ctx.beginPath();
+        for (const { start, end } of meta.dataset.segments) {
+            if (start !== end) continue;
+            const point = meta.data[start] as PointElement;
+            if (point.skip || point.active) continue;
+            const { x, y } = point;
+            if (x < chartArea.left || x > chartArea.right || y < chartArea.top || y > chartArea.bottom) continue;
+            ctx.moveTo(x + 2, y);
+            ctx.arc(x, y, 2, 0, 2 * Math.PI);
+        }
+        ctx.fill();
+        ctx.restore();
+    },
+};
 
 // Draws the cursor lines. Registered globally; charts that aren't plot panes
 // (inline trace plots) fail the pane lookup and are left untouched.
@@ -1322,6 +1348,7 @@ function createPlotPane(): PlotPane {
     const chart = new Chart(canvas, {
         type: "line",
         data: { datasets: [] },
+        plugins: [isolatedSamples],
         options: {
             animation: false,
             responsive: true,
@@ -7811,18 +7838,18 @@ function updateTraceRowEl(tr: HTMLTableRowElement, entry: TraceEntry) {
             const maxCells = next.querySelectorAll<HTMLElement>(".te-max");
             const enumCells = next.querySelectorAll<HTMLElement>(".te-enum");
             msg.signals.forEach((sig: DbcSignal, i: number) => {
-                // Null pairs mark signals of a multiplexer group not active in this frame.
-                const hasVal = 2 * i + 1 < vals.length && vals[2 * i] != null;
+                // Active IEEE NaN and infinity serialize as null but retain a raw reading.
+                const active = vals[2 * i + 1] != null;
                 const row = valCells[i].parentElement!;
-                if (row.hidden === hasVal) {
-                    row.hidden = !hasVal;
+                if (row.hidden === active) {
+                    row.hidden = !active;
                     const inline = row.nextElementSibling as HTMLElement | null;
-                    if (inline?.dataset.sigplot) inline.hidden = !hasVal;
+                    if (inline?.dataset.sigplot) inline.hidden = !active;
                     if (row.hidden && tipTarget && row.contains(tipTarget)) hideTooltip();
                 }
-                if (!hasVal) return;
+                if (!active) return;
                 const raw = rawReading(sig, vals[2 * i + 1], entry.data);
-                updateTraceSignalCell(valCells[i], vals[2 * i]!, raw);
+                updateTraceSignalCell(valCells[i], vals[2 * i] ?? undefined, raw);
                 // Keyed by the DBC message id (not the wire id): J1939 frames from
                 // different senders share the same signal series.
                 const key = plotKey(entry.channelHandle, msg.key ?? msg.id, sig.name, entry.dbcRevision);
@@ -7936,10 +7963,12 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
                 const value = ev.signals[2 * i];
                 const { plot: sigKey, trace: traceSigKey } = keys[i];
                 if (ev.sequence > (signalLastSequences.get(traceSigKey) ?? -1)) {
-                    if (value != null) {
+                    const raw = ev.signals[2 * i + 1];
+                    if (raw != null) {
                         signalLastSequences.set(traceSigKey, ev.sequence);
-                        signalLastValues.set(traceSigKey, value);
-                        signalLastRaw.set(traceSigKey, ev.signals[2 * i + 1]!);
+                        if (value == null) signalLastValues.delete(traceSigKey);
+                        else signalLastValues.set(traceSigKey, value);
+                        signalLastRaw.set(traceSigKey, raw);
                         if (keys[i].needsPayload) signalLastPayload.set(traceSigKey, ev.data);
                     } else if (msg.signals[i].mux || msg.signals[i].multiplexor) {
                         signalLastSequences.set(traceSigKey, ev.sequence);
@@ -8119,7 +8148,7 @@ function traceAppendIndexAt(offset: number): number {
 
 function traceAppendDetailsHeight(values: (number | null)[]): number {
     let count = 0;
-    for (let i = 0; i < values.length; i += 2) {
+    for (let i = 1; i < values.length; i += 2) {
         if (values[i] != null) count++;
     }
     return TRACE_DETAILS_BASE_HEIGHT + TRACE_SIGNAL_HEIGHT * count;
@@ -9414,18 +9443,17 @@ function expandTraceRow(tr: HTMLTableRowElement, savedRanges?: TraceSignalRange[
     const ranges = savedRanges ?? traceSignalRanges(trHandle, msg, decoded.dbcRevision);
     for (let i = 0; i < msg.signals.length; i++) {
         const sig = msg.signals[i];
-        // Null pairs mark signals of a multiplexer group not active in this frame.
-        const hasVal = 2 * i + 1 < vals.length && vals[2 * i] != null;
-        const raw = hasVal ? rawReading(sig, vals[2 * i + 1], decoded.data) : undefined;
+        const active = vals[2 * i + 1] != null;
+        const raw = active ? rawReading(sig, vals[2 * i + 1], decoded.data) : undefined;
         const [mn, mx] = ranges[i];
         const fmt = (v: number | undefined) => v !== undefined ? formatSigValue(v, "") : "—";
         const rawTip = (v: number | undefined) => v !== undefined ? ` data-tip="Raw: ${physToRaw(sig, v)}"` : "";
         const name = escapeHtml(sig.name);
-        html += `<tr data-sig="${name}"${hasVal ? "" : " hidden"}>
+        html += `<tr data-sig="${name}"${active ? "" : " hidden"}>
         <td class="te-name">${traceMode === "overwrite" ? `<button type="button" class="trace-chart" aria-pressed="false"
           title="Show or hide inline plot" aria-label="Plot ${name} inline">
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 2v12h12M4 10l3-4 3 2 4-6"/></svg></button>` : ""}${name}${inspectButton(sig.name)}</td>
-        <td class="te-val"${raw ? ` data-tip="Raw: ${raw}"` : ""}>${hasVal ? formatSigValue(vals[2 * i]!, "") : "—"}</td>
+        <td class="te-val"${raw ? ` data-tip="Raw: ${raw}"` : ""}>${fmt(vals[2 * i] ?? undefined)}</td>
         <td class="te-min"${rawTip(mn)}>${fmt(mn)}</td>
         <td class="te-max"${rawTip(mx)}>${fmt(mx)}</td>
         <td class="te-unit">${escapeHtml(sig.unit || "—")}</td>`

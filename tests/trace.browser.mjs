@@ -136,21 +136,22 @@ try {
             return popup;
         };
         const start = demo ? 1_700_000_000_000 : Date.now() - 15000;
-        window.addCounter = low => {
+        window.addCounter = (low, invalidFloat = false) => {
             // Like the live event, the raw i64 has been converted to a JS number.
             const data = [low, 0, 0, 0, 0, 0, 0, 128];
+            if (invalidFloat) data.splice(0, 4, 0, 0, 192, 127); // IEEE 754 NaN
             const view = new DataView(Uint8Array.from(data).buffer);
             const signed = Number(view.getBigInt64(0));
             callbacks.get(listeners.get("can-frame-batch"))({ payload: [{
                 sequence: ++sequence, channel_handle: 1, can_id: 290, dbc_message_id: 290, dbc_revision: 1,
                 is_extended: false, format: "classical", dlc: 8, timestamp_ms: start + sequence, data,
                 signals: [Number(view.getBigUint64(0, true)), Number(view.getBigInt64(0, true)), signed, signed,
-                    view.getFloat32(0, true) + 10, 0],
+                    invalidFloat ? null : view.getFloat32(0, true) + 10, 0],
             }] });
         };
         const historyFrame = frame => ({
             ...frame, signals: (dbc.messages[frame.can_id]?.signals ?? []).flatMap(({ name }, i) =>
-                frame.signals[2 * i] == null ? [] : [{ name, value: frame.signals[2 * i], raw: frame.signals[2 * i + 1] }]),
+                frame.signals[2 * i + 1] == null ? [] : [{ name, value: frame.signals[2 * i], raw: frame.signals[2 * i + 1] }]),
         });
         window.addFrames = (count, { id: forcedCanId, value: forcedValue, direction = "rx", timestampOffset = 0, subMsUs, cycleMs = 2, signals } = {}) => {
             const batch = Array.from({ length: count }, () => {
@@ -672,6 +673,14 @@ try {
     await page.evaluate(() => window.addCounter(2));
     assert.equal(await rawValue.textContent(), "9223372036854775809");
     assert.equal(await floatRow.locator(".te-val").getAttribute("data-tip"), "Raw: 2.802596928649634e-45");
+    await closeInspector.click();
+    await page.evaluate(() => window.addCounter(0, true));
+    assert.equal(await floatRow.isVisible(), true, "an active IEEE NaN still has raw bits");
+    assert.equal(await floatRow.locator(".te-val").textContent(), "—");
+    assert.equal(await floatRow.locator(".te-val").getAttribute("data-tip"), "Raw: NaN");
+    await page.locator("#dbc-tree").getByRole("button", { name: "Inspect Float" }).first().click();
+    assert.equal(await rawValue.textContent(), "NaN");
+    assert.equal(await inspector.locator(".di-capture dd").first().textContent(), "—");
     // Reload with the inspector still open and the saved session intact.
     await page.reload();
     await page.waitForSelector("#btn-app-run.running");
@@ -695,9 +704,16 @@ try {
         const ctx = canvas.getContext("2d");
         const draw = ctx.fillText.bind(ctx);
         const clear = ctx.clearRect.bind(ctx);
+        const arc = ctx.arc.bind(ctx);
         let frame = 0;
+        ctx.arc = (x, ...args) => {
+            window.pointPositions.push(x);
+            arc(x, ...args);
+        };
+        window.pointPositions = [];
         ctx.clearRect = (...args) => {
             frame++;
+            window.pointPositions = [];
             clear(...args);
         };
         window.tooltipLines = [];
@@ -716,6 +732,10 @@ try {
     // Hover actual samples. Between them Temp is inactive, even when it
     // has a nearby sample on either side of the gap.
     const ticks = await page.evaluate(() => window.tickPositions);
+    const points = await page.evaluate(() => window.pointPositions);
+    for (const tick of ["0s", "5s", "10s", "15s"]) {
+        assert.ok(points.some(x => Math.abs(x - ticks[tick]) < 2), `isolated Temp sample at ${tick} is visible by default`);
+    }
     for (const [tick, expectedTemp] of [["10s", "-123,456,789,012"], ["0s", "20"], ["5s", "25"]]) {
         const tempLabel = `Temp: ${expectedTemp} °C`;
         await page.evaluate(() => { window.tooltipLines = []; });
