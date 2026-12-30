@@ -572,8 +572,9 @@ function seriesViewData(s: PlotSeries): PlotPoint[] {
     return viewPaused && s.frozen ? s.frozen.data : s.data;
 }
 
-// Index of the sample nearest to x (arrays are sorted by x).
-function nearestSampleIdx(arr: PlotPoint[], x: number): number {
+// Index of the nearest actual sample within the requested range, or -1.
+function nearestSampleIdx(arr: PlotPoint[], x: number, min = -Infinity, max = Infinity): number {
+    if (x < min || x > max) return -1;
     let lo = 0, hi = arr.length;
     while (lo < hi) {
         const mid = (lo + hi) >> 1;
@@ -584,7 +585,9 @@ function nearestSampleIdx(arr: PlotPoint[], x: number): number {
     let before = lo - 1;
     while (arr[before]?.interpolated) before--;
     while (arr[lo]?.interpolated) lo++;
-    if (lo === arr.length || (before >= 0 && x - arr[before].x < arr[lo].x - x)) return before;
+    if (before >= 0 && arr[before].x < min) before = -1;
+    if (lo === arr.length || arr[lo].x > max) return before;
+    if (before >= 0 && x - arr[before].x < arr[lo].x - x) return before;
     return lo;
 }
 
@@ -610,6 +613,8 @@ Interaction.modes.plotTime = (chart, event) => {
     const items: InteractionItem[] = [];
     for (const meta of chart.getSortedVisibleDatasetMetas()) {
         const samples = chart.data.datasets[meta.index].data as PlotPoint[];
+        // A slow signal may span the entire zoomed view between samples.
+        // Only cursor handles need to snap inside the viewport.
         if (!samples.length || samples[0].x > axis.max || samples[samples.length - 1].x < axis.min) continue;
         const index = nearestSampleIdx(samples, time);
         const element = meta.data[index] as PointElement;
@@ -618,28 +623,26 @@ Interaction.modes.plotTime = (chart, event) => {
     return items;
 };
 
-// Nearest sample x across all series of the pane; null when the pane is empty.
+// Nearest visible sample across all series, or null if none is in view.
 function snapToNearestSample(pane: PlotPane, x: number): number | null {
     const { min, max } = pane.chart.scales.x;
     let best: number | null = null;
     let bestDist = Infinity;
     for (const s of pane.series.values()) {
         const arr = seriesViewData(s);
-        if (!arr.length) continue;
-        const index = nearestSampleIdx(arr, x);
+        const index = nearestSampleIdx(arr, x, min, max);
         if (index < 0) continue;
         const sx = arr[index].x;
-        if (sx < min || sx > max) continue;
         const d = Math.abs(sx - x);
         if (d < bestDist) { bestDist = d; best = sx; }
     }
     return best;
 }
 
-// Series value at data-x: the sample nearest to x, or null when empty.
-function seriesValueAt(s: PlotSeries, x: number): number | null {
+// Series value at the cursor, or null outside the retained range.
+function seriesValueAt(s: PlotSeries, x: number, min = -Infinity, max = Infinity): number | null {
     const arr = seriesViewData(s);
-    return arr[nearestSampleIdx(arr, x)]?.y ?? null;
+    return arr[nearestSampleIdx(arr, x, min, max)]?.y ?? null;
 }
 
 // Draws the cursor lines. Registered globally; charts that aren't plot panes
@@ -712,12 +715,15 @@ function fmtCursorDt(dt: number): string {
 function updateCursorReadout(pane: PlotPane) {
     if (!pane.cursors) return;
     const { a, b } = pane.cursors;
+    // Zoom can hide a valid measurement. Once live scrolling evicts it,
+    // don't substitute a newer sample at the edge of the retained window.
+    const { min, max } = preZoomX ?? pane.chart.scales.x;
     const dt = Math.abs(b - a);
     const freq = dt > 0 ? ` · ${(1 / dt).toFixed(1 / dt >= 100 ? 0 : 2)} Hz` : "";
     let html = `<span class="cr-head">Δt ${fmtCursorDt(dt)}${freq}</span>`;
     for (const s of pane.series.values()) {
-        const va = seriesValueAt(s, a);
-        const vb = seriesValueAt(s, b);
+        const va = seriesValueAt(s, a, min, max);
+        const vb = seriesValueAt(s, b, min, max);
         const f = (v: number | null) => v === null ? "—" : formatSigValue(v, "");
         const dv = va !== null && vb !== null
             ? `${vb - va >= 0 ? "+" : ""}${formatSigValue(vb - va, s.frozen?.unit ?? s.unit)}`
@@ -1335,6 +1341,9 @@ function createPlotPane(): PlotPane {
                         onZoomComplete: () => {
                             // A cancelled drag must not leave a stale reset range.
                             preZoomX ??= dragStartRange;
+                            // Chart.js already drew the selected range before this callback.
+                            // Recheck the cursors against the full window now that it's saved.
+                            updateCursorReadout(pane);
                             pane.zoomed = true;
                             resetZoomBtn.style.display = "";
                             // Freeze the view (only meaningful while capture is live).
@@ -1509,8 +1518,16 @@ async function addSignalToPane(pane: PlotPane, handle: number, sig: DbcSignal, d
         // The backend can evict the paused window while another pane still
         // displays it. Only reuse samples decoded with the same definition.
         const existing = plotPanes.map(p => p.series.get(key)?.frozen)
-            .find(snapshot => snapshot && snapshot.dbcRevision === dbcRevision);
-        series.frozen = { data: existing?.data.slice() ?? [], unit: sig.unit, dbcRevision };
+            .find(snapshot => snapshot?.data.length && snapshot.dbcRevision === dbcRevision);
+        let data = existing?.data;
+        if (!data) {
+            // An expanded Trace row may be the only remaining copy. Its chart
+            // holds the snapshot while the separate live array keeps growing.
+            const sigKey = plotKey(handle, sig.message_id, sig.name, dbcRevision);
+            const inline = [...tracePlots.values()].find(plot => plot.sigKey === sigKey && plot.chart.data.datasets[0].data.length);
+            data = inline?.chart.data.datasets[0].data as PlotPoint[] | undefined;
+        }
+        series.frozen = { data: data?.slice() ?? [], unit: sig.unit, dbcRevision };
     }
     // Register the series NOW so live signal-value events are captured immediately
     // while we await the history fetch below.

@@ -812,6 +812,17 @@ try {
     await page.locator(".plot-pane:has(.legend-item) .btn-cursors").click();
     await waitForCanvasColor(mainPlot, [59, 130, 246]);
     await waitForCanvasColor(mainPlot, [250, 204, 21]);
+    // Zoom between the two paused samples. Both cursor lines move offscreen,
+    // but their readings still belong to the frozen capture.
+    const pausedBounds = await plotCanvas.boundingBox();
+    const pausedY = pausedBounds.y + pausedBounds.height / 2;
+    await page.mouse.move(pausedBounds.x + pausedBounds.width * 0.4, pausedY);
+    await page.mouse.down();
+    await page.mouse.move(pausedBounds.x + pausedBounds.width * 0.6, pausedY, { steps: 4 });
+    await page.mouse.up();
+    await firstPlot.locator(".btn-reset-zoom").waitFor();
+    assert.match(await firstPlot.locator(".cursor-readout").innerText(), /\+14\.00 km\/h/);
+    await firstPlot.locator(".btn-reset-zoom").click();
     await page.locator("#view-trace").click();
     await page.locator('.trace-expand-table [data-sig="Speed"]').click({ button: "right" });
     await page.getByText("Add to Plot", { exact: true }).click();

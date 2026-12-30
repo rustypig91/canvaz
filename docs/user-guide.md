@@ -351,9 +351,11 @@ any manually entered limits. Select the active **Y** button to return to
 automatic scaling.
 
 Select **Measurement cursors** (⌖) on any plot to show A and B on every
-plot. Drag either line on the chart whose samples you want to snap to.
+plot. Drag either line to snap it to the nearest visible sample on that chart.
 Each plot shows the time difference, its reciprocal in Hz, and the nearest
 sample values for each signal at those two times. **Δ** is B minus A.
+When a cursor falls behind the live capture window, its value and **Δ**
+show a dash. Zooming in preserves measurements outside the visible range.
 Select the control again to hide both cursors. Starting a new capture
 clears the cursors.
 

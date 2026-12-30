@@ -1052,6 +1052,42 @@ test("plot measurements skip the interpolated line anchor at the window edge", (
     assert.equal(ctx.snapToNearestSample(pane, 11), 20);
 });
 
+test("cursor snapping finds the nearest visible sample on either side of a zoom boundary", () => {
+    const series = { data: [9, 14, 16, 21].map(x => ({ x, y: x })) };
+    const pane = { series: new Map([["Speed", series]]), chart: { scales: { x: { min: 10, max: 20 } } } };
+    const ctx = harness(["snapToNearestSample", "seriesViewData", "nearestSampleIdx"]);
+    assert.equal(ctx.snapToNearestSample(pane, 10), 14);
+    assert.equal(ctx.snapToNearestSample(pane, 20), 16);
+    pane.chart.scales.x = { min: 10, max: 12 };
+    assert.equal(ctx.snapToNearestSample(pane, 11), null);
+});
+
+test("a live cursor that ages out stops reporting the next retained sample as its measurement", () => {
+    const series = { signalName: "Speed", unit: "km/h", colorIndex: 0,
+        data: [{ sequence: 1, x: 8, y: 8 }, { sequence: 2, x: 22, y: 22 }] };
+    const x = { min: 0, max: 30 };
+    const pane = { series: new Map([["Speed", series]]), chart: { scales: { x } },
+        cursors: { a: 8, b: 22 }, el: { querySelector: () => ({}) } };
+    const ctx = harness(["pruneOldData", "seriesValueAt", "seriesViewData", "nearestSampleIdx",
+        "updateCursorReadout", "fmtCursorDt", "formatSigValue"], {
+        appRunning: true, demoMode: false, Date: { now: () => 40000 }, windowSizeSec: 30,
+        plotPanes: [pane], markPaneDirty() {}, preZoomX: null, PLOT_COLOR_PROPERTIES: ["--blue"], escapeHtml: String,
+    });
+    ctx.updateCursorReadout(pane);
+    assert.match(pane.readoutHtml, /Δ \+14\.00 km\/h/);
+    ctx.preZoomX = { ...x };
+    x.min = 10;
+    ctx.updateCursorReadout(pane);
+    assert.match(pane.readoutHtml, /Δ \+14\.00 km\/h/, "zooming preserves measurements outside the viewport");
+    ctx.preZoomX = null;
+    x.max = 40;
+    ctx.pruneOldData();
+    ctx.updateCursorReadout(pane);
+    assert.match(pane.readoutHtml, /A<\/b> —/);
+    assert.match(pane.readoutHtml, /B<\/b> 22\.00/);
+    assert.match(pane.readoutHtml, /Δ —/);
+});
+
 test("a signal added while paused measures only frozen samples until resume", async () => {
     const pane = { series: new Map() };
     const signal = { name: "Speed", message_id: 123, unit: "km/h" };
@@ -1103,6 +1139,26 @@ test("a paused plot keeps samples across delayed history and backend eviction", 
     await ctx.addSignalToPane(differentRevision, 1, signal, 2);
     const [changed] = differentRevision.series.values();
     assert.equal(changed.frozen.data.length, 0, "never copy a different DBC revision");
+});
+
+test("Add to Plot can recover the frozen inline Trace samples after backend eviction", async () => {
+    const pane = { series: new Map() };
+    const signal = { name: "Speed", message_id: 123, unit: "km/h" };
+    const inline = (revision, value) => ({
+        sigKey: `dbc:${revision}::1::123::Speed`,
+        chart: { data: { datasets: [{ data: [{ sequence: 10, x: 10, y: value }] }] } },
+        data: [{ sequence: 11, x: 45, y: 99 }],
+    });
+    const ctx = harness(["addSignalToPane", "loadPlotSeriesHistory", "mergePlotHistory", "plotKey"], {
+        plotPanes: [pane], viewPaused: true, tracePlotPause: { lastSequence: 10, windowEnd: 30 },
+        tracePlots: new Map([[1, inline(1, 7)], [2, inline(2, 42)]]),
+        invoke: async () => [{ sequence: 11, timestamp_ms: 45000, value: 99 }],
+        pickPlotColor: () => 0, syncDatasets() {}, updateSignalHighlights() {}, scheduleAutoSave() {},
+    });
+    await ctx.addSignalToPane(pane, 1, signal, 2);
+    const [copy] = pane.series.values();
+    assert.deepEqual(Array.from(copy.frozen.data, p => p.y), [42]);
+    assert.deepEqual(Array.from(copy.data, p => p.y), [99]);
 });
 
 test("retained Trace plots use only history and live samples from their DBC revision", async () => {
