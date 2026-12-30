@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { rawReading, setupInspector } from "./dbc-inspector";
+import { muxActive, muxDescription, type MuxCondition } from "./multiplex";
 import { listen } from "@tauri-apps/api/event";
 import { open as dialogOpen, save as dialogSave } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -57,9 +58,7 @@ export interface DbcSignal {
     enum_values?: SignalEnumValue[];
     // True for a multiplexor switch signal (M in the DBC).
     multiplexor?: boolean;
-    // For multiplexed signals (m<v>): the switch value this signal is active
-    // for. Absent for plain signals and the switch itself.
-    mux_value?: number | null;
+    mux?: MuxCondition[];
     // IEEE float width from SIG_VALTYPE_ (32 or 64); absent = integer signal.
     // Float signals have no integer raw value — no quantization applies.
     float_bits?: number | null;
@@ -337,13 +336,13 @@ interface SignalSample {
     sequence: number;
     timestamp_ms: number;
     timestamp_sub_ms_us?: number;
-    value: number;
+    value: number | null;
 }
 
 interface PlotPoint {
     sequence: number;
     x: number;
-    y: number;
+    y: number | null;
     interpolated?: true;
 }
 
@@ -406,6 +405,7 @@ function applyYRange(pane: PlotPane) {
         const arr = seriesViewData(s);
         if (arr.length === 0) continue;
         const y = arr[0].y;
+        if (y === null) continue;
         if (y < yMin) yMin = y;
         if (y > yMax) yMax = y;
     }
@@ -638,7 +638,7 @@ function snapToNearestSample(pane: PlotPane, x: number): number | null {
     for (const s of pane.series.values()) {
         const arr = seriesViewData(s);
         const index = nearestSampleIdx(arr, x, min, max);
-        if (index < 0) continue;
+        if (index < 0 || arr[index].y === null) continue;
         const sx = arr[index].x;
         const d = Math.abs(sx - x);
         if (d < bestDist) { bestDist = d; best = sx; }
@@ -1471,7 +1471,7 @@ function closePlotPane(id: string) {
 
 // ── Signal → pane ─────────────────────────────────────────────────────────────
 
-function appendPlotPoint(samples: PlotSamples, sequence: number, x: number, y: number): boolean {
+function appendPlotPoint(samples: PlotSamples, sequence: number, x: number, y: number | null): boolean {
     const { data } = samples;
     const last = data[data.length - 1];
     if (!last || x > last.x || (x === last.x && sequence > last.sequence)) {
@@ -1650,7 +1650,7 @@ function syncDatasets(pane: PlotPane) {
         const s = seriesEntries[i][1];
         const hovered = pane.hoveredDatasetIndex === i;
         const showDot = pane.showPoints || hovered;
-        const ds = pane.chart.data.datasets[i] as ChartDataset<"line">;
+        const ds = pane.chart.data.datasets[i] as ChartDataset<"line", PlotPoint[]>;
         ds.label = s.signalName;
         ds.data = seriesViewData(s);
         ds.tooltip = {
@@ -4107,15 +4107,16 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
         // Reserve the enum column for the whole message (not per-row) so the raw
         // inputs stay aligned whether or not a given signal has named values.
         const hasEnums = entry.signals.some(s => (s.def.enum_values ?? []).length > 0);
-        // Multiplexed message support: rows of a mux group not selected by the
-        // switch's current value are dimmed — the backend won't encode them.
-        const muxDef = entry.signals.find(s => s.def.multiplexor && s.def.mux_value == null)?.def
-            ?? entry.signals.find(s => s.def.multiplexor)?.def;
-        const currentMuxRaw = () => {
-            const ms = muxDef && entry.signals.find(s => s.def === muxDef);
-            return ms ? normalizeSignalValue(muxDef!, ms.value).raw : null;
+        const definitions = entry.signals.map(s => s.def);
+        const switchRaw = (index: number) => {
+            const s = entry.signals[index];
+            return s.gen ? undefined : normalizeSignalValue(s.def, s.value).raw;
         };
-        const muxRaw0 = currentMuxRaw();
+        const refreshBranches = () => {
+            el.querySelectorAll(".sim-signal-row").forEach((row, i) => {
+                row.classList.toggle("sim-sig-inactive", !muxActive(definitions[i], switchRaw));
+            });
+        };
         el.innerHTML = `
       <div class="sim-group-header toolbar">
         <span class="sim-kind-badge kind-msg">MSG</span>
@@ -4152,16 +4153,20 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
               <option value="" hidden disabled${enums.some(e => e.value === raw) ? "" : " selected"}>—</option>
               ${enums.map(e => `<option value="${e.value}"${e.value === raw ? " selected" : ""}>${escapeHtml(e.description)} (${e.value})</option>`).join("")}
             </select>` : "";
-            const muxBadge = s.def.multiplexor
-                ? `<span class="sim-mux-badge" title="Multiplexor switch">M</span>`
-                : s.def.mux_value != null
-                    ? `<span class="sim-mux-badge" title="Active when ${escapeHtml(muxDef?.name ?? "switch")} = ${s.def.mux_value}">m${s.def.mux_value}</span>`
-                    : "";
-            const inactive = s.def.mux_value != null && s.def.mux_value !== muxRaw0;
+            const condition = muxDescription(s.def, definitions);
+            const single = s.def.mux?.length === 1 && s.def.mux[0].ranges.length === 1 && s.def.mux[0].ranges[0];
+            const badge = s.def.multiplexor ? "M" : single && single[0] === single[1] ? "m" + single[0] : "m";
+            const muxBadge = s.def.multiplexor || condition
+                ? `<span class="sim-mux-badge" title="${condition ? "Active when " + escapeHtml(condition) : "Multiplexor switch"}">${badge}</span>`
+                : "";
+            const inactive = !muxActive(s.def, switchRaw);
             const genVal = simGenSelValue(s.gen);
             const genSel = `
             <select class="control sim-gen-sel" aria-label="${escapeHtml(s.def.name)}: Signal generator" data-idx="${i}" title="${simGenTooltip(genVal)}">
-              ${SIM_GEN_OPTIONS.map(([v, label, tip]) => `<option value="${v}" title="${tip}"${v === genVal ? " selected" : ""}>${label}</option>`).join("")}
+              ${SIM_GEN_OPTIONS.map(([v, label, tip]) => {
+                const disabled = s.def.multiplexor && ["xor8", "sum8", "crc8_sae"].includes(v);
+                return `<option value="${v}" title="${disabled ? "A checksum cannot select a branch" : tip}"${disabled ? " disabled" : ""}${v === genVal ? " selected" : ""}>${label}</option>`;
+            }).join("")}
             </select>`;
             const wave = isWaveformGen(s.gen);
             return `
@@ -4206,15 +4211,7 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
             physInp.value = fmtNum(phys);
             rawInp.value = s.def.float_bits ? fmtNum(raw) : String(raw);
             if (enumSel) enumSel.value = (s.def.enum_values ?? []).some(e => e.value === raw) ? String(raw) : "";
-            // Changing the multiplexor switch selects a different mux group;
-            // re-dim the rows the backend will now skip when encoding.
-            if (muxDef && s.def === muxDef) {
-                const mr = currentMuxRaw();
-                el.querySelectorAll(".sim-signal-row").forEach((r, j) => {
-                    const mv = entry.signals[j]?.def.mux_value;
-                    r.classList.toggle("sim-sig-inactive", mv != null && mv !== mr);
-                });
-            }
+            if (s.def.multiplexor) refreshBranches();
             await updateRunningSim(key);
             scheduleAutoSave("sim signal value changed");
         };
@@ -4272,6 +4269,7 @@ function createSimEntryEl(key: string, entry: SimEntry): HTMLElement {
                 // Generated signals ignore the entered value — disable its inputs.
                 row.querySelectorAll<HTMLInputElement | HTMLSelectElement>(".sim-phys-input, .sim-raw-input, .sim-enum-sel")
                     .forEach(inp => { inp.disabled = s.gen != null; });
+                if (s.def.multiplexor) refreshBranches();
                 await updateRunningSim(key);
                 scheduleAutoSave("sim generator changed");
             });
@@ -6764,6 +6762,12 @@ function pruneOldData() {
             if (i >= 1) {
                 const p0 = s.data[i - 1];
                 const p1 = s.data[i];
+                if (p0.y === null || p1?.y === null) {
+                    // There is no line crossing the boundary. Keeping p0 here
+                    // would also keep an expired reading in the Y-axis range.
+                    s.data.splice(0, i);
+                    continue;
+                }
                 if (p1 !== undefined && p0.x !== p1.x) {
                     const ratio = (cutoffX - p0.x) / (p1.x - p0.x);
                     s.data[i - 1] = { sequence: p0.sequence, x: cutoffX, y: p0.y + ratio * (p1.y - p0.y), interpolated: true };
@@ -7809,8 +7813,16 @@ function updateTraceRowEl(tr: HTMLTableRowElement, entry: TraceEntry) {
             msg.signals.forEach((sig: DbcSignal, i: number) => {
                 // Null pairs mark signals of a multiplexer group not active in this frame.
                 const hasVal = 2 * i + 1 < vals.length && vals[2 * i] != null;
-                const raw = hasVal ? rawReading(sig, vals[2 * i + 1], entry.data) : undefined;
-                updateTraceSignalCell(valCells[i], hasVal ? vals[2 * i]! : undefined, raw);
+                const row = valCells[i].parentElement!;
+                if (row.hidden === hasVal) {
+                    row.hidden = !hasVal;
+                    const inline = row.nextElementSibling as HTMLElement | null;
+                    if (inline?.dataset.sigplot) inline.hidden = !hasVal;
+                    if (row.hidden && tipTarget && row.contains(tipTarget)) hideTooltip();
+                }
+                if (!hasVal) return;
+                const raw = rawReading(sig, vals[2 * i + 1], entry.data);
+                updateTraceSignalCell(valCells[i], vals[2 * i]!, raw);
                 // Keyed by the DBC message id (not the wire id): J1939 frames from
                 // different senders share the same signal series.
                 const key = plotKey(entry.channelHandle, msg.key ?? msg.id, sig.name, entry.dbcRevision);
@@ -7922,16 +7934,22 @@ function onCanFrameBatch(events: CanFrameEvent[]) {
             const n = Math.min(keys.length, ev.signals.length >>> 1);
             for (let i = 0; i < n; i++) {
                 const value = ev.signals[2 * i];
-                if (value == null) continue; // inactive multiplexer group in this frame
-                const raw = ev.signals[2 * i + 1]!;
                 const { plot: sigKey, trace: traceSigKey } = keys[i];
                 if (ev.sequence > (signalLastSequences.get(traceSigKey) ?? -1)) {
-                    signalLastSequences.set(traceSigKey, ev.sequence);
-                    signalLastValues.set(traceSigKey, value);
-                    signalLastRaw.set(traceSigKey, raw);
-                    if (keys[i].needsPayload) signalLastPayload.set(traceSigKey, ev.data);
+                    if (value != null) {
+                        signalLastSequences.set(traceSigKey, ev.sequence);
+                        signalLastValues.set(traceSigKey, value);
+                        signalLastRaw.set(traceSigKey, ev.signals[2 * i + 1]!);
+                        if (keys[i].needsPayload) signalLastPayload.set(traceSigKey, ev.data);
+                    } else if (msg.signals[i].mux || msg.signals[i].multiplexor) {
+                        signalLastSequences.set(traceSigKey, ev.sequence);
+                        signalLastValues.delete(traceSigKey);
+                        signalLastRaw.delete(traceSigKey);
+                        signalLastPayload.delete(traceSigKey);
+                    }
                 }
-                updateSignalRange(traceSigKey, value);
+                // A null point breaks the line without contributing to extrema.
+                if (value != null) updateSignalRange(traceSigKey, value);
                 dirtySignals.add(traceSigKey);
                 for (const pane of plotPanes) {
                     const series = pane.series.get(sigKey);
@@ -8099,8 +8117,12 @@ function traceAppendIndexAt(offset: number): number {
     return low;
 }
 
-function traceAppendDetailsHeight(message: DbcMessage): number {
-    return TRACE_DETAILS_BASE_HEIGHT + TRACE_SIGNAL_HEIGHT * message.signals.length;
+function traceAppendDetailsHeight(values: (number | null)[]): number {
+    let count = 0;
+    for (let i = 0; i < values.length; i += 2) {
+        if (values[i] != null) count++;
+    }
+    return TRACE_DETAILS_BASE_HEIGHT + TRACE_SIGNAL_HEIGHT * count;
 }
 
 function updateTraceAppendOffsets() {
@@ -8109,7 +8131,7 @@ function updateTraceAppendOffsets() {
     for (const entry of traceAppendVisible) {
         offset += preferences.comfortableTraceRows ? 32 : TRACE_FRAME_HEIGHT;
         if (traceAppendExpanded.has(entry)) {
-            offset += traceAppendDetailsHeight(entry.dbcMessage!);
+            offset += traceAppendDetailsHeight(entry.signals);
         }
         traceAppendOffsets.push(offset);
     }
@@ -9188,7 +9210,7 @@ function rebuildTracePlotKeys() {
     tracePlotSigKeys = new Set([...tracePlots.values()].map(tp => tp.sigKey));
 }
 
-function pushTracePlotPoint(sigKey: string, sequence: number, x: number, value: number) {
+function pushTracePlotPoint(sigKey: string, sequence: number, x: number, value: number | null) {
     for (const tp of tracePlots.values()) {
         if (tp.sigKey === sigKey && appendPlotPoint(tp, sequence, x, value)) tp.dirty = true;
     }
@@ -9334,7 +9356,7 @@ async function toggleTracePlot(sigRow: HTMLTableRowElement, handle: number, msgI
         );
         if (tracePlots.get(plotTr) !== tp || captureStart !== appStartTime || firstSequence !== firstCaptureFrameSequence) return;
         mergePlotHistory(tp, history, captureStart, firstSequence);
-        const dataset = tp.chart.data.datasets[0];
+        const dataset = tp.chart.data.datasets[0] as ChartDataset<"line", PlotPoint[]>;
         if (viewPaused) {
             if (!tracePlotPause) return;
             // A pause during the request may already have frozen live samples.
@@ -9376,7 +9398,7 @@ function expandTraceRow(tr: HTMLTableRowElement, savedRanges?: TraceSignalRange[
     const expandTr = document.createElement("tr");
     expandTr.dataset.expand = "1";
     // Keep the mounted row as tall as its reserved space when zoom rounds borders.
-    if (savedRanges) expandTr.style.height = `${traceAppendDetailsHeight(msg)}px`;
+    if (savedRanges) expandTr.style.height = `${traceAppendDetailsHeight(vals)}px`;
     const td = document.createElement("td");
     td.colSpan = visibleTraceCols().length;
     td.className = "trace-expand-cell";
@@ -9399,7 +9421,7 @@ function expandTraceRow(tr: HTMLTableRowElement, savedRanges?: TraceSignalRange[
         const fmt = (v: number | undefined) => v !== undefined ? formatSigValue(v, "") : "—";
         const rawTip = (v: number | undefined) => v !== undefined ? ` data-tip="Raw: ${physToRaw(sig, v)}"` : "";
         const name = escapeHtml(sig.name);
-        html += `<tr data-sig="${name}">
+        html += `<tr data-sig="${name}"${hasVal ? "" : " hidden"}>
         <td class="te-name">${traceMode === "overwrite" ? `<button type="button" class="trace-chart" aria-pressed="false"
           title="Show or hide inline plot" aria-label="Plot ${name} inline">
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 2v12h12M4 10l3-4 3 2 4-6"/></svg></button>` : ""}${name}${inspectButton(sig.name)}</td>
@@ -9843,14 +9865,14 @@ function refreshSidebarValues(keys: Iterable<string> = signalValueEls.keys()) {
         if (!rows) continue;
         const v = signalLastValues.get(key);
         const mn = signalMinValues.get(key);
-        if (v == null || mn === undefined) continue;
-        const text = sidebarValueText(key, v, signalUnits.get(key) ?? "");
-        const rangeText = `↓${formatSigValue(mn, "")} ↑${formatSigValue(signalMaxValues.get(key)!, "")}`;
+        const unit = signalUnits.get(key) ?? "";
+        const text = v == null ? unit : sidebarValueText(key, v, unit);
+        const rangeText = mn === undefined ? "↓— ↑—" : `↓${formatSigValue(mn, "")} ↑${formatSigValue(signalMaxValues.get(key)!, "")}`;
         for (const { value, range } of rows) {
             value.textContent = text;
-            value.classList.remove("sig-value--empty");
+            value.classList.toggle("sig-value--empty", v == null);
             range.textContent = rangeText;
-            range.classList.remove("sig-value--empty");
+            range.classList.toggle("sig-value--empty", mn === undefined);
         }
     }
 }
@@ -9914,7 +9936,7 @@ function resumeFromPause() {
         pane.chart.update();
     }
     for (const { chart, data } of tracePlots.values()) {
-        chart.data.datasets[0].data = data;
+        (chart.data.datasets[0] as ChartDataset<"line", PlotPoint[]>).data = data;
     }
     startScrollLoop();
 }

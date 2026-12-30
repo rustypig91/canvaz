@@ -50,6 +50,18 @@
         }
       ],
       "interpolation": "none"
+    },
+    {
+      "signals": [
+        {
+          "signal_name": "Reading",
+          "channel": "virtual:Virtual CAN 1A",
+          "message_id": 768,
+          "message_is_extended": false
+        }
+      ],
+      "interpolation": "none",
+      "show_points": true
     }
   ],
   "simulate_messages": [
@@ -149,6 +161,51 @@
             "mode": "checksum",
             "algorithm": "crc8_sae"
           }
+        }
+      ]
+    },
+    {
+      "entry_id": "drive-bank",
+      "name": "Multiplexed drive feedback",
+      "format": "classical",
+      "channel": "virtual:Virtual CAN 1B",
+      "message_id": 768,
+      "message_is_extended": false,
+      "period_ms": 200,
+      "running": true,
+      "signals": [
+        {
+          "name": "Reading",
+          "value": 42.0,
+          "generator": {
+            "mode": "sine",
+            "min": 36.0,
+            "max": 48.0,
+            "period_ms": 8000
+          }
+        },
+        {
+          "name": "Check",
+          "value": 0.0,
+          "generator": {
+            "mode": "checksum",
+            "algorithm": "xor8"
+          }
+        },
+        {
+          "name": "Page",
+          "value": 2.0
+        },
+        {
+          "name": "Mode",
+          "value": 12.0,
+          "generator": {
+            "mode": "counter"
+          }
+        },
+        {
+          "name": "Status",
+          "value": 1.0
         }
       ]
     }

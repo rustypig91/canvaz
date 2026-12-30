@@ -44,6 +44,17 @@ try {
             288: { id: 288, key: 288, name: "Status", transmitter: "ECU", dlc: 8, signals: [signal] },
         } };
         const inspect = location.search === "?inspect";
+        const mux = location.search === "?mux";
+        if (mux) {
+            const field = { ...signal, message_id: 288, message_name: "Status", length: 8, max: 255, unit: "" };
+            const mode = { switch: 3, ranges: [[1, 3], [7, 7]] };
+            dbc.messages[288].signals = [
+                { ...field, name: "Reading", start_bit: 16, mux: [mode, { switch: 2, ranges: [[2, 3]] }] },
+                { ...field, name: "Check", start_bit: 16, mux: [{ switch: 3, ranges: [[0, 0], [4, 6], [8, 15]] }] },
+                { ...field, name: "Page", start_bit: 8, multiplexor: true, mux: [mode] },
+                { ...field, name: "Mode", length: 4, factor: 2, offset: 10, min: 10, max: 40, multiplexor: true },
+            ];
+        }
         if (inspect) {
             dbc.path = "/mock/bench.dbc";
             dbc.metadata = {
@@ -96,8 +107,8 @@ try {
                 signals: [{ ...signal, message_id: 289, message_name: "LongPayload", name: "Tail", start_bit: 512, length: 8 }] };
             dbc.messages[288].signals.push(
                 { ...signal, name: "Mode", unit: "", start_bit: 16, length: 4, multiplexor: true },
-                { ...signal, name: "Temp", unit: "°C", start_bit: 35, length: 8, little_endian: false, mux_value: 0 },
-                { ...signal, name: "Load", start_bit: 35, length: 8, little_endian: false, mux_value: 1 },
+                { ...signal, name: "Temp", unit: "°C", start_bit: 35, length: 8, little_endian: false, mux: [{ switch: 1, ranges: [[0, 0]] }] },
+                { ...signal, name: "Load", start_bit: 35, length: 8, little_endian: false, mux: [{ switch: 1, ranges: [[1, 1]] }] },
                 { ...signal, name: "Counter", start_bit: 504, length: 8 },
                 { ...signal, name: "Flag", start_bit: 504, length: 1 },
             );
@@ -138,7 +149,8 @@ try {
             }] });
         };
         const historyFrame = frame => ({
-            ...frame, signals: frame.signals.length ? [{ name: "Speed", value: frame.signals[0], raw: frame.signals[1] }] : [],
+            ...frame, signals: (dbc.messages[frame.can_id]?.signals ?? []).flatMap(({ name }, i) =>
+                frame.signals[2 * i] == null ? [] : [{ name, value: frame.signals[2 * i], raw: frame.signals[2 * i + 1] }]),
         });
         window.addFrames = (count, { id: forcedCanId, value: forcedValue, direction = "rx", timestampOffset = 0, subMsUs, cycleMs = 2, signals } = {}) => {
             const batch = Array.from({ length: count }, () => {
@@ -146,7 +158,7 @@ try {
                 const id = forcedCanId ?? canId(sequence);
                 const value = forcedValue ?? sequence % 256;
                 return { sequence, channel_handle: 1, can_id: id, dbc_message_id: id === 288 ? id : null,
-                    dbc_revision: inspect ? 1 : undefined,
+                    dbc_revision: inspect || mux ? 1 : undefined,
                     message_name: id === 288 ? "Status" : null, is_extended: false, format: "classical", dlc: 8,
                     timestamp_ms: start + sequence + timestampOffset, timestamp_sub_ms_us: subMsUs,
                     data: [value & 0xff, value >> 8, 2, 3, 4, 5, 6, 7],
@@ -206,10 +218,11 @@ try {
                         if (!demo) return null;
                         const engine = { ...dbc.messages[288], id: 256, key: 256, name: "Engine",
                             signals: ["EngineRPM", "ThrottlePercent"].map(name => ({ ...signal, name })) };
+                        dbc.messages = { 256: engine };
                         history = [{ sequence: 1, channel_handle: 1, can_id: 256, dbc_message_id: 256,
                             message_name: "Engine", is_extended: false, format: "classical", dlc: 2,
                             timestamp_ms: start, data: [50, 20], direction: "rx", signals: [50, 50, 20, 20] }];
-                        return { dbc: { ...dbc, path: "powertrain.dbc", messages: { 256: engine } }, start_ms: start, duration_ms: 30000 };
+                        return { dbc: { ...dbc, path: "powertrain.dbc" }, start_ms: start, duration_ms: 30000 };
                     }
                     case "demo_ready": window.demoReady = true; return null;
                     case "get_app_data_dir": return "/mock";
@@ -316,6 +329,72 @@ try {
     });
     await page.goto(`http://127.0.0.1:${server.address().port}/?virtual`);
     await checkRecentProjects(page);
+    await page.evaluate(() => sessionStorage.clear());
+    await page.goto(`http://127.0.0.1:${server.address().port}/?mux`);
+    await page.waitForSelector("#btn-app-run.running");
+    await page.locator("#view-simulate").click();
+    await page.locator('#dbc-tree [data-message-id="288"] > summary').dblclick();
+    const rawInput = name => page.locator(`#sim-entries [aria-label="${name}: Raw signal value"]`);
+    const setRaw = async (name, value) => {
+        await rawInput(name).fill(String(value));
+        await rawInput(name).blur();
+    };
+    await setRaw("Mode", 1);
+    await setRaw("Page", 2);
+    await setRaw("Reading", 42);
+    for (const mode of [0, 1, 3, 4, 8, 7]) {
+        await setRaw("Mode", mode);
+        const selected = [1, 3, 7].includes(mode);
+        assert.equal(await rawInput("Page").isVisible(), selected);
+        assert.equal(await rawInput("Reading").isVisible(), selected);
+        assert.equal(await rawInput("Check").isVisible(), !selected);
+    }
+    await setRaw("Page", 4);
+    assert.equal(await rawInput("Reading").isVisible(), false);
+    await setRaw("Page", 2);
+    const modeGenerator = page.getByLabel("Mode: Signal generator");
+    assert.ok(await modeGenerator.locator('option[value="xor8"]').isDisabled());
+    await modeGenerator.selectOption("counter");
+    assert.equal(await rawInput("Check").isVisible(), true, "generated switches keep possible branches editable");
+    await modeGenerator.selectOption("");
+    assert.equal(await rawInput("Check").isVisible(), false);
+    await page.locator("#sim-entries .sim-send-once").click();
+    await page.waitForFunction(() => window.transmissions.length);
+    assert.deepEqual(await page.evaluate(() => window.transmissions[0][1].signal_values),
+        { Mode: 24, Page: 2, Reading: 42, Check: 0 });
+    await page.locator("#view-trace").click();
+    await page.evaluate(() => window.addFrames(1, { id: 288, signals: [42, 42, null, null, 2, 2, 24, 7] }));
+    await page.locator("#trace-tbody .trace-disclosure").click();
+    const reading = page.locator('#trace-tbody [data-sig="Reading"]');
+    assert.equal(Number(await reading.locator(".te-val").textContent()), 42);
+    await reading.locator(".dbc-inspect").click();
+    assert.match(await page.locator(".di-definition").innerText(), /Mode = 1–3, 7 and Page = 2–3/);
+    await page.getByLabel("Mode multiplexer group").selectOption("4");
+    assert.equal(await page.getByLabel("Page multiplexer group").isVisible(), false);
+    assert.equal(await page.locator(".di-legend").getByText("Reading").count(), 0);
+    await page.getByRole("button", { name: "Close DBC Inspector" }).click();
+    await page.locator("#btn-pause-view").click();
+    await page.evaluate(() => window.addFrames(1, { id: 288, signals: [null, null, 77, 77, null, null, 18, 4] }));
+    assert.equal(await reading.isVisible(), true);
+    await page.locator("#btn-pause-view").click();
+    assert.equal(await reading.isVisible(), false);
+    const check = page.locator('#trace-tbody [data-sig="Check"] .te-val');
+    assert.equal(Number(await check.innerText()), 77);
+    for (const action of ["Disable", "Enable"]) {
+        await page.getByRole("switch", { name: action + " vcan0" }).click();
+        await page.waitForFunction(() => document.querySelector(".btn-toggle-ch").getAttribute("aria-disabled") === "false");
+        assert.equal(Number(await check.innerText()), 77);
+    }
+    await page.evaluate(() => window.addFrames(1, { id: 288, signals: [0, 0, null, null, 2, 2, 12, 1] }));
+    await page.locator("#btn-app-run").click();
+    await page.waitForSelector("#btn-app-run:not(.running)");
+    assert.equal(await reading.isVisible(), true);
+    assert.equal(Number(await reading.locator(".te-val").innerText()), 0);
+    await page.locator("#btn-trace-all").click();
+    await page.locator('#trace-tbody [data-sequence="1"]').waitFor();
+    await page.locator("#btn-trace-expand-all").click();
+    await page.locator('#trace-tbody [data-sig="Check"]:visible').waitFor();
+    assert.equal(await page.locator('#trace-tbody [data-sig="Reading"]:visible').count(), 2);
     await page.evaluate(() => sessionStorage.clear());
     await page.goto(`http://127.0.0.1:${server.address().port}/?inspect`);
     await page.waitForSelector("#btn-app-run.running");
@@ -611,7 +690,6 @@ try {
             window.addFrames(1, { id: 288, timestampOffset: second * 1000, subMsUs: 123, signals: [speed, speed, mode, mode, temp, temp] });
         }
     });
-    await page.locator("#btn-pause-view").click();
     const hoverCanvas = page.locator(".plot-pane canvas").first();
     await hoverCanvas.evaluate(canvas => {
         const ctx = canvas.getContext("2d");
@@ -623,19 +701,25 @@ try {
             clear(...args);
         };
         window.tooltipLines = [];
+        window.tickPositions = {};
         ctx.fillText = (text, x, y, ...args) => {
+            if (/^\d+s$/.test(text)) window.tickPositions[text] = ctx.getTransform().e + x;
             if (/^(Speed|Temp|Mode|Load):/.test(text)) {
                 window.tooltipLines.push({ frame, text: text.replace(/ +/g, " "), width: ctx.measureText(text).width, y });
             }
             draw(text, x, y, ...args);
         };
     });
+    await page.locator("#btn-pause-view").click();
     const hoverBounds = await hoverCanvas.boundingBox();
     const readings = [];
-    for (const [fraction, expectedTemp] of [[0.39, "-123,456,789,012"], [0.15, "20"], [0.21, "25"]]) {
+    // Hover actual samples. Between them Temp is inactive, even when it
+    // has a nearby sample on either side of the gap.
+    const ticks = await page.evaluate(() => window.tickPositions);
+    for (const [tick, expectedTemp] of [["10s", "-123,456,789,012"], ["0s", "20"], ["5s", "25"]]) {
         const tempLabel = `Temp: ${expectedTemp} °C`;
         await page.evaluate(() => { window.tooltipLines = []; });
-        await page.mouse.move(hoverBounds.x + hoverBounds.width * fraction, hoverBounds.y + hoverBounds.height / 2);
+        await page.mouse.move(hoverBounds.x + ticks[tick] + 2, hoverBounds.y + hoverBounds.height / 2);
         const rows = await (await page.waitForFunction(label => {
             const reading = window.tooltipLines.find(row => row.text.startsWith(label));
             if (reading) return window.tooltipLines.filter(row => row.frame === reading.frame);
@@ -650,6 +734,10 @@ try {
     }
     assert.equal(new Set(readings.map(row => row.width)).size, 1, "changing digits and timestamps keep the same width");
     assert.equal(new Set(readings.map(row => row.y)).size, 1, "the tooltip stays at the pointer height as samples change");
+    await page.evaluate(() => { window.tooltipLines = []; });
+    await page.mouse.move(hoverBounds.x + (ticks["5s"] + ticks["10s"]) / 2, hoverBounds.y + hoverBounds.height / 2);
+    await page.waitForFunction(() => window.tooltipLines.some(row => row.text.startsWith("Speed:")));
+    assert.ok(!await page.evaluate(() => window.tooltipLines.some(row => row.text.startsWith("Temp:"))));
     await page.evaluate(() => sessionStorage.clear());
     await page.goto(`http://127.0.0.1:${server.address().port}`);
     const frames = page.locator("#trace-tbody tr[data-sequence]");

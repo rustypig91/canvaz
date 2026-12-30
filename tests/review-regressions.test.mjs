@@ -1061,6 +1061,32 @@ test("delayed history redraws the pane that now owns a moved signal", async () =
     assert.deepEqual(Array.from(rendered.get("target"), point => point.y), [42]);
 });
 
+test("Plot preserves inactive mux gaps across history, live data, cursors and pruning", () => {
+    const series = { data: [] };
+    const pane = { series: new Map([["Reading", series]]), chart: { scales: { x: { min: 0, max: 40 } } } };
+    const ctx = harness(["appendPlotPoint", "mergePlotHistory", "pruneOldData", "seriesValueAt",
+        "seriesViewData", "nearestSampleIdx", "snapToNearestSample", "applyYRange"], {
+        appRunning: true, demoMode: false, Date: { now: () => 40000 }, windowSizeSec: 30,
+        plotPanes: [pane], markPaneDirty() {},
+    });
+    ctx.appendPlotPoint(series, 3, 25, 0);
+    ctx.appendPlotPoint(series, 4, 30, null);
+    ctx.mergePlotHistory(series, [
+        { sequence: 1, timestamp_ms: 0, value: 42 },
+        { sequence: 2, timestamp_ms: 15000, value: null },
+        { sequence: 3, timestamp_ms: 25000, value: 0 },
+    ], 0, 1);
+    assert.deepEqual(Array.from(series.data, p => p.y), [42, null, 0, null]);
+    assert.equal(ctx.seriesValueAt(series, 15), null);
+    assert.equal(ctx.seriesValueAt(series, 25), 0);
+    assert.equal(ctx.snapToNearestSample(pane, 30), null);
+    ctx.pruneOldData();
+    assert.deepEqual(Array.from(series.data, p => p.y), [null, 0, null]);
+    pane.chart.options = { scales: { y: {} } };
+    ctx.applyYRange(pane);
+    assert.deepEqual(pane.chart.options.scales.y, {});
+});
+
 test("plot measurements skip the interpolated line anchor at the window edge", () => {
     const series = { data: [{ sequence: 1, x: 0, y: 0 }, { sequence: 2, x: 20, y: 100 }] };
     const pane = { series: new Map([["Speed", series]]), chart: { scales: { x: { min: 10, max: 40 } } } };

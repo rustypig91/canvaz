@@ -1301,9 +1301,7 @@ body.plot-panning, body.plot-panning * { cursor: grabbing !important; user-selec
 .sim-sig-unit { font-size: 11px; }
 .sim-sig-raw-lbl { font-size: 11px; }
 
-/* Multiplexed messages: badge marks the switch (M) and each muxed signal (m<v>);
-   rows of the group not selected by the switch's current value are dimmed —
-   their values are not encoded into the frame. */
+/* The badge title lists the switch values that select this branch. */
 .sim-mux-badge {
   display: inline-block;
   margin-left: 6px;
@@ -1314,7 +1312,7 @@ body.plot-panning, body.plot-panning * { cursor: grabbing !important; user-selec
   background: rgba(var(--overlay-rgb), 0.08);
   color: var(--text-muted);
 }
-.sim-sig-inactive { opacity: 0.45; }
+.sim-sig-inactive, .sim-sig-inactive + .sim-gen-params { display: none; }
 
 .sim-phys-input,
 .sim-raw-input { text-align: right; }
