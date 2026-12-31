@@ -544,15 +544,17 @@ impl ChannelData {
                     && f.dbc_msg_id == Some(can_id)
                     && dbc_revision.is_none_or(|revision| f.dbc_revision == Some(revision))
             })
-            .filter_map(|f| {
-                let signal = f.signals.iter().find(|s| s.name == signal_name)?;
+            .map(|f| {
+                // Keep the frame timestamp as a Plot gap. As in live events,
+                // NaN serializes to null and never enters signal storage or CSV.
+                let signal = f.signals.iter().find(|s| s.name == signal_name);
                 let us = f.sample_time_us();
-                Some(SignalSample {
+                SignalSample {
                     sequence: f.sequence,
                     timestamp_ms: us / 1000,
                     timestamp_sub_ms_us: (us % 1000) as u16,
-                    value: signal.value,
-                })
+                    value: signal.map_or(f64::NAN, |s| s.value),
+                }
             })
             .collect()
     }
@@ -1627,6 +1629,11 @@ fn encode_dbc_transmission(
     }
     let metadata = tx.metadata(msg.wire_format().unwrap_or_default());
     let wire_len = msg.transmit_length(metadata.format)?;
+    for s in &msg.signals {
+        if s.multiplexor && matches!(generators.get(&s.name), Some(SignalGen::Checksum { .. })) {
+            return Err(format!("{}.{}: a checksum cannot select a multiplexing branch", msg.name, s.name));
+        }
+    }
     let mut data = msg.encode_signals(signal_values);
     data.resize(wire_len, 0);
     let source = (!generators.is_empty()).then(|| {
@@ -2116,7 +2123,12 @@ mod tests {
         }
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            let ready = shared.lock().unwrap().channels.values().all(|ch| ch.stats.traffic.rx_frames >= 2 && ch.stats.traffic.tx_frames >= 2);
+            // Wait for each schedule on both endpoints, including the slower Bank message.
+            let ready = shared.lock().unwrap().channels.values().all(|ch| {
+                project.simulate_messages.iter().all(|entry| {
+                    ch.frames.iter().filter(|f| f.can_id == entry.message_id).take(2).count() == 2
+                })
+            });
             if ready { break; }
             assert!(Instant::now() < deadline, "Missing periodic TX or peer RX");
             std::thread::sleep(Duration::from_millis(5));
@@ -2146,13 +2158,18 @@ mod tests {
         }
         let csv = std::fs::read_to_string(log).unwrap();
         assert!(csv.contains(",100,rx,8,") && csv.contains(",200,rx,16,") && csv.contains(",fd,1,0"));
+        assert!(csv.contains(",300,rx,4,"));
         for signal in project.plot_panes.iter().flat_map(|pane| &pane.signals) {
             let (_, handle, _) = &nodes[&signal.channel];
             let id = signal.message_id.unwrap();
             let history = state.get_signal_history(*handle, id, &signal.signal_name, 0, None);
             assert!(history.len() >= 2, "Missing {}", signal.signal_name);
-            for frame in &state.channels[handle].frames {
-                assert_eq!(frame.direction == "rx", frame.can_id == id);
+            if id == 768 {
+                assert!(history[0].value.is_nan(), "Mode 0 carries the checksum");
+                assert!((36.0..=48.0).contains(&history[1].value), "Mode 1 carries the voltage");
+            }
+            for frame in state.channels[handle].frames.iter().filter(|f| f.can_id == id) {
+                assert_eq!(frame.direction, "rx");
                 assert_eq!(frame.metadata.brs, frame.can_id == 512);
             }
         }
@@ -2170,6 +2187,50 @@ mod tests {
             validate_assignment_handles(&assignments),
             Err("Channel assigned more than once".into())
         );
+    }
+
+    #[test]
+    fn extended_mux_transmission_matches_received_trace_history_and_csv() {
+        let dbc = Arc::new(ParsedDbc::new("../examples/debug/virtual-can.dbc").unwrap());
+        let msg = &dbc.messages[&768];
+        let mut state = ManagerShared::new();
+        state.register_channel_info(1, ChannelInfo { capabilities: None, backend: "virtual".into(), name: "Peer".into() });
+        let checksums = HashMap::from([("Mode".into(), SignalGen::Checksum {
+            algorithm: crate::sim_generator::ChecksumAlgorithm::Sum8,
+        })]);
+        assert!(encode_dbc_transmission(msg, &HashMap::new(), &checksums, TxFormat::default()).is_err());
+        for (mode, value, bytes) in [(1, 42, [1, 2, 42, 0]), (4, 99, [4, 0, 77, 0]), (7, 0, [7, 2, 0, 0])] {
+            if mode == 7 {
+                state.channels.get_mut(&1).unwrap().prepare_capture(true);
+            }
+            let values = HashMap::from([
+                ("Mode".into(), f64::from(mode * 2 + 10)), ("Page".into(), 2.0),
+                ("Reading".into(), f64::from(value)), ("Check".into(), 77.0),
+            ]);
+            let (mut raw, _) = encode_dbc_transmission(msg, &values, &HashMap::new(), TxFormat::default()).unwrap();
+            assert_eq!(raw.data, bytes);
+            raw.timestamp_ms = Some(100 + mode as u64);
+            state.capture(PendingCapture {
+                handle: 1, protocol: Protocol::None, dbc: Some(dbc.clone()), raw, sequence: state.next_frame_sequence,
+                direction: "rx", reassembled: None, captured_at: Instant::now(), confirmation: None,
+            });
+        }
+        let frames = state.get_frames(Some(1), 3);
+        let history = state.get_signal_history(1, 768, "Reading", 0, Some(dbc.revision));
+        assert_eq!(history.len(), 3);
+        for (i, expected) in [Some(42.0), None, Some(0.0)].into_iter().enumerate() {
+            let live = serde_json::to_value(&state.pending_events[i]).unwrap();
+            let stored = frames[i].signals.iter().find(|s| s.name == "Reading");
+            assert_eq!(stored.map(|s| s.value), expected);
+            assert_eq!(live["signals"][0].as_f64(), expected);
+            assert_eq!(serde_json::to_value(&history[i]).unwrap()["value"].as_f64(), expected);
+        }
+        let mut csv = Vec::new();
+        recording::write_signals(&mut csv, state.channels[&1].frames.iter().map(|f| ("Peer", f)), 100).unwrap();
+        let csv = String::from_utf8(csv).unwrap();
+        assert_eq!(csv.lines().filter(|row| row.contains(",Reading,")).collect::<Vec<_>>(),
+            ["101,0.001,Peer,Bank,Reading,42,V", "107,0.007,Peer,Bank,Reading,0,V"]);
+        assert!(csv.contains("104,0.004,Peer,Bank,Check,77,"));
     }
 
     #[test]

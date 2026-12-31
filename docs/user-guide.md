@@ -115,6 +115,41 @@ For messages longer than 64 bytes, use the byte range selector to change pages.
 Click **×** on the tab, press Delete with the tab focused, or press Escape
 inside the inspector to close it. The inspector stays closed on startup.
 
+### Multiplexed messages
+
+Start the [virtual CAN project](#virtual-can-in-debug-builds). In **Trace**,
+expand the **Bank** RX frame (`0x300`) on **Controller**. Every 200 ms,
+**Drive** increments the four-bit **Mode** counter. Raw values **1–3** and
+**7** select **Page** and **Status**. With **Page** set to **2**, byte 2
+holds the voltage **Reading**. Other modes use that byte for **Check**,
+an XOR checksum. The third **Plot** pane shows the voltage with gaps when
+it is inactive. The signal CSV includes only active readings.
+
+To try the switches manually, open **Transmit** and find **Multiplexed
+drive feedback**. Change the **Mode** generator from **count** to **const**.
+Set **Mode** to raw **1** (physical **12**), then change **Page** from **2**
+to **4**. Only **Reading** disappears. Set **Mode** to raw **4** to hide
+**Page** and **Status** and activate **Check**. Restore **Page** to **2**
+with **Mode** at raw **1**, then select **count** to resume cycling.
+
+In **DBC Inspector**, **Active when** lists all required switches. The
+payload selectors let you preview range boundaries without transmitting.
+Ranges for the same switch are alternatives. Conditions on different
+switches must all match, including conditions on parent switches.
+`SG_MUL_VAL_` overrides the signal's `mN` hint. A plain `mN` needs one
+unambiguous top-level `M` switch.
+
+Switches need a nonzero scale factor. Range endpoints must fit the raw
+integer field and be between 0 and 2⁵³ − 1. Canvaz rejects missing or
+ambiguous switches, cycles and contradictory ranges at load time.
+To bound memory use, the loader processes up to 65,536 inherited ranges
+per message without expanding ranges into individual values.
+
+With a counter or waveform on a switch, the editor keeps possible branches
+available for configuration. Each transmission uses the generated switch
+value. Counters advance only on active frames. Checksums run after branch
+selection and cannot drive a switch.
+
 ## Hardware and connections
 
 ### Supported adapters and servers
@@ -216,15 +251,16 @@ Protocol reference: [socketcand protocol](https://github.com/linux-can/socketcan
 Start a debug build with `npm run tauri dev`. In **Project → Open Project**
 select [virtual-can.canvaz](../examples/debug/virtual-can.canvaz), keeping
 [virtual-can.dbc](../examples/debug/virtual-can.dbc) beside it. Press **Start**.
-The project has two armed periodic messages on bus 1.
+The project has three armed periodic messages on bus 1.
 
 | Sender | Message | Format | Period | Receiver |
 |---|---|---|---:|---|
 | Controller (1A) | `0x100` DriveCommand | Classical CAN, 8 bytes | 100 ms | Drive (1B) |
 | Drive (1B) | `0x200` DriveStatus | CAN FD with BRS, 16 bytes | 20 ms | Controller (1A) |
+| Drive (1B) | `0x300` Bank | Classical CAN, 4 bytes | 200 ms | Controller (1A) |
 
 **Trace** shows a TX and an RX for each message. **Plot** shows the received
-target speed, motor speed and torque. The two waveforms run independently.
+target speed, motor speed, torque and [multiplexed voltage](#multiplexed-messages).
 Use **Transmit** to change the generators or stop a schedule. Disable one
 channel to interrupt reception and enable it again to resume with a fresh queue.
 

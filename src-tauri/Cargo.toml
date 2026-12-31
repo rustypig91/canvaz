@@ -20,6 +20,7 @@ tauri-plugin-fs = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 can-dbc = "9"
+can-dbc-pest = "0.8"
 socketcan = { version = "3.6.2", optional = true }
 nix = { version = "0.29", features = ["socket", "uio", "poll"], optional = true }
 libloading = { version = "0.8", optional = true }

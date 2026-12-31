@@ -1,6 +1,7 @@
 import type { DbcMessage, DbcSignal, ParsedDbc } from "./main";
 import { clearMetadata, databaseOverview, field, objectMetadata, setAllExpanded, type DbcMetadata } from "./dbc-metadata";
 import type { setupTabs } from "./tabs";
+import { muxActive, muxDescription } from "./multiplex";
 import "./dbc-inspector.css";
 
 const BYTES_PER_PAGE = 64;
@@ -54,10 +55,10 @@ function physicalText(value: number) {
     return Math.abs(value) > Number.MAX_SAFE_INTEGER ? value.toFixed(0) : String(value);
 }
 
-function payloadBits(signals: DbcSignal[], mux?: number) {
+function payloadBits(signals: DbcSignal[], raw: (index: number) => number) {
     const bits = new Map<number, number[]>();
     signals.forEach((s, index) => {
-        if (s.mux_value != null && s.mux_value !== mux) return;
+        if (!muxActive(s, raw)) return;
         for (const bit of signalBits(s)) {
             const owners = bits.get(bit) ?? [];
             owners.push(index);
@@ -71,7 +72,8 @@ export function setupInspector(tabs: ReturnType<typeof setupTabs>, source: (hand
     const panel = document.getElementById("dbc-inspector")!;
     const find = <T extends HTMLElement = HTMLElement>(selector: string) => panel.querySelector<T>(selector)!;
     const selection = find<HTMLSelectElement>(".di-selection");
-    const mux = find<HTMLSelectElement>(".di-mux");
+    const switches = new Map<number, HTMLSelectElement>();
+    const switchRaw = (index: number) => Number(switches.get(index)!.value);
     const page = find<HTMLSelectElement>(".di-page");
     const database = find(".di-overview");
     const extra = find(".di-extra");
@@ -99,7 +101,6 @@ export function setupInspector(tabs: ReturnType<typeof setupTabs>, source: (hand
     let overviewChannel: { handle: number; revision: number } | null = null;
     let opener: HTMLElement | null = null;
     let current: Inspection | null = null;
-    let switchName = "";
     const enumRows = new Map<string, HTMLElement>();
     let highlighted: HTMLElement | undefined;
 
@@ -162,7 +163,8 @@ export function setupInspector(tabs: ReturnType<typeof setupTabs>, source: (hand
         if (!current) return;
         const { signals, dlc } = current.message;
         const selected = Number(selection.value);
-        const bits = payloadBits(signals, mux.hidden ? undefined : Number(mux.value));
+        for (const [i, control] of switches) control.hidden = !muxActive(signals[i], switchRaw);
+        const bits = payloadBits(signals, switchRaw);
         const legend = find(".di-legend");
         grid.replaceChildren();
         legend.replaceChildren();
@@ -247,9 +249,11 @@ export function setupInspector(tabs: ReturnType<typeof setupTabs>, source: (hand
             field(list, "Byte order", s.little_endian ? "Little-endian (Intel)" : "Big-endian (Motorola)");
             field(list, "Start / length", "Bit " + s.start_bit + " · " + s.length + " bits");
             if (s.multiplexor) field(list, "Role", "Multiplexer");
-            if (s.mux_value != null) {
-                field(list, "Active when", switchName + " = " + s.mux_value);
-                mux.value = String(s.mux_value);
+            if (s.mux) {
+                field(list, "Active when", muxDescription(s, msg.signals));
+                if (!muxActive(s, switchRaw)) {
+                    for (const gate of s.mux) switches.get(gate.switch)!.value = String(gate.ranges[0][0]);
+                }
             }
             if (jump) page.value = String(Math.floor(s.start_bit / (8 * BYTES_PER_PAGE)) * BYTES_PER_PAGE);
             for (const entry of s.enum_values ?? []) {
@@ -275,11 +279,43 @@ export function setupInspector(tabs: ReturnType<typeof setupTabs>, source: (hand
 
     selection.onchange = () => select(Number(selection.value));
     page.onchange = layout;
-    mux.onchange = () => {
-        const s = current?.message.signals[Number(selection.value)];
-        if (s?.mux_value != null) select(-1);
-        else layout();
-    };
+    function setupSwitches(info: Inspection) {
+        for (const control of switches.values()) control.remove();
+        switches.clear();
+        // One choice per boundary, plus the observed raw value. A large
+        // inclusive range must never turn into millions of DOM options.
+        const groups = new Map<number, Set<number>>();
+        const { signals } = info.message;
+        for (const s of signals) {
+            for (const gate of s.mux ?? []) {
+                const values = groups.get(gate.switch) ?? new Set<number>();
+                for (const [lo, hi] of gate.ranges) {
+                    values.add(lo);
+                    values.add(hi);
+                }
+                groups.set(gate.switch, values);
+            }
+        }
+        for (const [i, values] of groups) {
+            const control = document.createElement("select");
+            const name = signals[i].name;
+            control.className = "control di-mux";
+            control.setAttribute("aria-label", name + " multiplexer group");
+            const raw = info.read(i).raw;
+            if (raw != null) values.add(raw);
+            for (const value of [...values].sort((a, b) => a - b)) {
+                control.add(new Option(name + " = " + value, String(value)));
+            }
+            if (raw != null) control.value = String(raw);
+            control.onchange = () => {
+                const s = signals[Number(selection.value)];
+                if (s && !muxActive(s, switchRaw)) select(-1);
+                else layout();
+            };
+            page.before(control);
+            switches.set(i, control);
+        }
+    }
 
     function overview(dbc: ParsedDbc, handle: number, channel: string, trigger: HTMLElement) {
         current = null;
@@ -311,14 +347,7 @@ export function setupInspector(tabs: ReturnType<typeof setupTabs>, source: (hand
         for (const name of ["Value", "Raw", "Observed range"]) field(readings, name, "");
         selection.replaceChildren(new Option(msg.name + " · Message", "-1"));
         signals.forEach((s, i) => selection.add(new Option(s.name, String(i))));
-        const switchIndex = signals.findIndex(s => s.multiplexor && s.mux_value == null);
-        switchName = signals[switchIndex]?.name ?? "Switch";
-        const groups = new Set(signals.flatMap(s => s.mux_value == null ? [] : [s.mux_value]));
-        mux.replaceChildren();
-        for (const group of [...groups].sort((a, b) => a - b)) mux.add(new Option(switchName + " = " + group, String(group)));
-        const activeGroup = switchIndex >= 0 ? info.read(switchIndex).raw : null;
-        if (activeGroup != null && groups.has(activeGroup)) mux.value = String(activeGroup);
-        mux.hidden = !groups.size;
+        setupSwitches(info);
         page.replaceChildren();
         for (let byte = 0; byte < msg.dlc; byte += BYTES_PER_PAGE) {
             const last = Math.min(byte + BYTES_PER_PAGE, msg.dlc) - 1;

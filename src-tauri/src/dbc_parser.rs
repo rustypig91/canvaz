@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use crate::can_communication::{CanFrame, FrameFormat, FD_LENGTHS};
 
 mod metadata;
+mod multiplex;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParsedDbc {
@@ -96,12 +97,11 @@ pub struct ParsedSignal {
     /// True for a multiplexor switch signal (`M`, or the switch half of `m<v>M`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub multiplexor: bool,
-    /// For multiplexed signals (`m<v>`): the switch value this signal is active
-    /// for. `None` for plain signals and the top-level switch. Extended
-    /// multiplexing (`SG_MUL_VAL_`) is not interpreted; such signals gate on
-    /// their `m<v>` value against the top-level switch like plain mux.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mux_value: Option<i64>,
+    /// Legacy mN hint, used only while resolving the message.
+    #[serde(skip)]
+    mux_value: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mux: Vec<multiplex::MuxCondition>,
     /// IEEE float width from `SIG_VALTYPE_`: 32 or 64. `None` = plain integer
     /// signal. Float signals reinterpret the extracted bits as f32/f64 before
     /// factor/offset scaling instead of treating them as an integer.
@@ -204,38 +204,28 @@ impl ParsedMessage {
         Ok(self.decode_data(&frame.data))
     }
 
-    /// The top-level multiplexor switch signal, if this message is multiplexed.
-    /// A switch that is itself multiplexed (`m<v>M`, extended multiplexing) is
-    /// only used as a fallback when no plain `M` switch exists.
-    pub fn multiplexor(&self) -> Option<&ParsedSignal> {
-        self.signals
-            .iter()
-            .find(|s| s.multiplexor && s.mux_value.is_none())
-            .or_else(|| self.signals.iter().find(|s| s.multiplexor))
-    }
-
     /// Decode this message's signals out of a raw data buffer, without any CAN
     /// id check (J1939 frames match by PGN, not by exact id). Signals of
     /// inactive multiplexer groups are returned as inactive placeholders so the
     /// result stays index-aligned with `self.signals`.
     pub fn decode_data(&self, data: &[u8]) -> DecodedCanMessage {
-        // Multiplexed messages: decode the switch first — signals of inactive
-        // groups share bit positions, so extracting them would yield garbage.
-        let mux_raw = self.multiplexor().map(|m| {
-            raw_signed(
-                extract_bits(data, m.start_bit, m.length, m.little_endian),
-                m.length,
-                m.signed,
-            )
-        });
-
-        let mut decoded_signals = Vec::new();
-        for sig in &self.signals {
-            let active = match sig.mux_value {
-                None => true,
-                Some(v) => mux_raw == Some(v),
-            };
-            if !active {
+        // A short Classical frame must not select a zero branch by accident.
+        // Reverse the bit index within each byte for Motorola's MSB-first order.
+        let fits = |s: &ParsedSignal| {
+            let first = if s.little_endian { s.start_bit } else { s.start_bit ^ 7 };
+            first + s.length <= data.len() as u64 * 8
+        };
+        let read = |s: &ParsedSignal| extract_bits(data, s.start_bit, s.length, s.little_endian);
+        // Cache each switch once, even when many branches share it. No extra
+        // allocation on ordinary messages.
+        let switches: Vec<_> = if self.signals.iter().any(|s| s.multiplexor) {
+            self.signals.iter().map(|s| (s.multiplexor && fits(s)).then(|| read(s))).collect()
+        } else {
+            Vec::new()
+        };
+        let mut decoded_signals = Vec::with_capacity(self.signals.len());
+        for (i, sig) in self.signals.iter().enumerate() {
+            if !sig.active(|index| switches[index]) || ((sig.multiplexor || !sig.mux.is_empty()) && !fits(sig)) {
                 decoded_signals.push(DecodedCanSignal {
                     name: String::new(),
                     physical: f64::NAN,
@@ -245,7 +235,7 @@ impl ParsedMessage {
                 });
                 continue;
             }
-            let bits = extract_bits(data, sig.start_bit, sig.length, sig.little_endian);
+            let bits = if sig.multiplexor { switches[i].unwrap() } else { read(sig) };
             let (physical, raw) = if let Some(width) = sig.float_bits {
                 // SIG_VALTYPE_ float/double: the bit pattern IS an IEEE float,
                 // not an integer. Reinterpret, then scale. There is no integer
@@ -278,28 +268,35 @@ impl ParsedMessage {
     }
 
     /// Encode the given signal values into a buffer sized to this message's DLC.
-    /// For multiplexed messages only the switch, plain signals, and the group
-    /// selected by the provided switch value are encoded — inactive groups
-    /// share bits and would overwrite each other.
+    /// Only write active signals, since branches can share payload bits.
     pub fn encode_signals(&self, signal_values: &HashMap<String, f64>) -> Vec<u8> {
+        self.encode_with_counters(signal_values, &HashMap::new()).0
+    }
+
+    /// Raw counter overrides must participate in branch selection before any
+    /// shared bits are written. Return the same mask for post-encode checksums.
+    pub(crate) fn encode_with_counters(
+        &self,
+        signal_values: &HashMap<String, f64>,
+        counters: &HashMap<String, u64>,
+    ) -> (Vec<u8>, Vec<bool>) {
         let mut buf = vec![0u8; self.dlc as usize];
-        let mux_raw = self.multiplexor().map(|m| {
-            let v = signal_values.get(&m.name).copied().unwrap_or(0.0);
-            if m.factor == 0.0 {
-                0
-            } else {
-                ((v - m.offset) / m.factor).round() as i64
-            }
-        });
+        let mut active = Vec::with_capacity(self.signals.len());
+        let bits = |s: &ParsedSignal| {
+            let raw = counters.get(&s.name).copied().unwrap_or_else(|| {
+                signal_values.get(&s.name).map_or(0, |&value| integer_raw(s, value))
+            });
+            raw & (u64::MAX >> (64 - s.length))
+        };
         for sig in &self.signals {
-            let active = match sig.mux_value {
-                None => true,
-                Some(v) => mux_raw == Some(v),
-            };
-            if !active {
+            let selected = sig.active(|i| Some(bits(&self.signals[i])));
+            active.push(selected);
+            if !selected {
                 continue;
             }
-            if let Some(&v) = signal_values.get(&sig.name) {
+            if let Some(&raw) = counters.get(&sig.name) {
+                pack_bits(&mut buf, raw, sig.start_bit, sig.length, sig.little_endian);
+            } else if let Some(&v) = signal_values.get(&sig.name) {
                 if let Some(width) = sig.float_bits {
                     // Float signal: unscale to the IEEE base value and pack its
                     // bit pattern — no integer rounding anywhere.
@@ -311,11 +308,11 @@ impl ParsedMessage {
                     };
                     pack_bits(&mut buf, bits, sig.start_bit, sig.length, sig.little_endian);
                 } else {
-                    encode(&mut buf, v, sig.start_bit, sig.length, sig.little_endian, sig.signed, sig.factor, sig.offset);
+                    pack_bits(&mut buf, integer_raw(sig, v), sig.start_bit, sig.length, sig.little_endian);
                 }
             }
         }
-        buf
+        (buf, active)
     }
 }
 
@@ -343,6 +340,7 @@ impl ParsedDbc {
         static NEXT_REVISION: AtomicU32 = AtomicU32::new(1);
         let text = std::fs::read_to_string(self.path.as_str()).map_err(|e| format!("Failed to read DBC file: {e}"))?;
         let dbc = Dbc::try_from(text.as_str()).map_err(|e| format!("Failed to parse DBC: {e}"))?;
+        multiplex::validate_source(&text, &dbc)?;
 
         // Attribute/comment lookups prebuilt once: the crate only offers linear
         // scans, which would make populating every signal O(n²) on large DBCs.
@@ -383,6 +381,10 @@ impl ParsedDbc {
             }
         }
 
+        let mut mappings = HashMap::<_, Vec<_>>::new();
+        for mapping in &dbc.extended_multiplex {
+            mappings.entry(mapping.message_id).or_default().push(mapping);
+        }
         let mut messages = HashMap::new();
         for msg in &dbc.messages {
             // Vector stores unassigned signals in a zero-length pseudo-message.
@@ -427,7 +429,7 @@ impl ParsedDbc {
             let key = message_key(raw_id, is_extended);
             let msg_name = msg.name.clone();
 
-            let signals = msg
+            let mut signals: Vec<_> = msg
                 .signals
                 .iter()
                 .map(|sig| {
@@ -446,8 +448,8 @@ impl ParsedDbc {
                         .unwrap_or_default();
                     let (multiplexor, mux_value) = match sig.multiplexer_indicator {
                         MultiplexIndicator::Multiplexor => (true, None),
-                        MultiplexIndicator::MultiplexedSignal(v) => (false, Some(v as i64)),
-                        MultiplexIndicator::MultiplexorAndMultiplexedSignal(v) => (true, Some(v as i64)),
+                        MultiplexIndicator::MultiplexedSignal(v) => (false, Some(v)),
+                        MultiplexIndicator::MultiplexorAndMultiplexedSignal(v) => (true, Some(v)),
                         MultiplexIndicator::Plain => (false, None),
                     };
                     let float_bits = match dbc.extended_value_type_for_signal(msg.id, &sig.name) {
@@ -477,6 +479,7 @@ impl ParsedDbc {
                         enum_values,
                         multiplexor,
                         mux_value,
+                        mux: Vec::new(),
                         float_bits,
                         start_value,
                         comment: sig_comments.get(&(msg.id, sig.name.as_str())).map(|c| c.to_string()),
@@ -484,6 +487,10 @@ impl ParsedDbc {
                 })
                 .collect();
 
+            multiplex::resolve(&msg.name, &mut signals, mappings.remove(&msg.id).unwrap_or_default())?;
+            if messages.contains_key(&key) {
+                return Err(format!("Duplicate DBC message ID {} ({})", msg.id.raw(), msg.name));
+            }
             let transmitter = match &msg.transmitter {
                 can_dbc::Transmitter::NodeName(n) => Some(n.clone()),
                 can_dbc::Transmitter::VectorXXX => None,
@@ -514,6 +521,10 @@ impl ParsedDbc {
                     comment: msg_comments.get(&msg.id).map(|c| c.to_string()),
                 },
             );
+        }
+
+        if let Some((id, entries)) = mappings.into_iter().next() {
+            return Err(format!("SG_MUL_VAL_ {}: unknown message ID {}", entries[0].signal_name, id.raw()));
         }
 
         for senders in &dbc.message_transmitters {
@@ -577,19 +588,14 @@ impl ParsedDbc {
 
 }
 
-fn encode(data: &mut [u8], value: f64, start_bit: u64, length: u64, little_endian: bool, signed: bool, factor: f64, offset: f64) {
-    // A degenerate factor of 0 means every raw value encodes the same physical
-    // (the offset) — use raw 0 rather than dividing to ±inf and saturating.
-    let raw = if factor == 0.0 {
+fn integer_raw(sig: &ParsedSignal, value: f64) -> u64 {
+    if sig.factor == 0.0 {
         0
-    } else if signed {
-        ((value - offset) / factor).round() as i64 as u64
+    } else if sig.signed {
+        ((value - sig.offset) / sig.factor).round() as i64 as u64
     } else {
-        ((value - offset) / factor).round() as u64
-    };
-    let mask = if length >= 64 { u64::MAX } else { (1u64 << length) - 1 };
-    let raw_u64 = raw & mask;
-    pack_bits(data, raw_u64, start_bit, length, little_endian);
+        ((value - sig.offset) / sig.factor).round() as u64
+    }
 }
 
 /// Sign-extend a raw bit pattern into a signed integer for signed signals. DBC
@@ -1058,6 +1064,125 @@ BA_ "VFrameFormat" BO_ 2364531712 2;
         let no_cycle = dbc.messages.get(&513).expect("NoCycle message");
         assert_eq!(no_cycle.cycle_time_ms, None, "cycle time 0 means not cyclic");
         assert_eq!(no_cycle.comment, None);
+    }
+
+    #[test]
+    fn extended_mux_vectors() {
+        let dbc = ParsedDbc::new("../examples/debug/virtual-can.dbc").unwrap();
+        let msg = &dbc.messages[&768];
+        for mode in [0u8, 1, 2, 3, 4, 7, 8] {
+            let selected = matches!(mode, 1..=3 | 7);
+            for page in [1u8, 2, 3, 4] {
+                let reading = selected && matches!(page, 2 | 3);
+                let decoded = msg.decode_data(&[mode, page, 0xAB, 0xCD]);
+                let raw: Vec<_> = decoded.signals.iter().map(|s| s.active.then_some(s.raw)).collect();
+                assert_eq!(raw, [
+                    reading.then_some(0xAB), (!selected).then_some(0xAB), selected.then_some(page.into()),
+                    Some(mode.into()), selected.then_some(0xCD),
+                ], "mode {mode}, page {page}");
+                let bytes = msg.encode_signals(&HashMap::from([
+                    ("Mode".into(), f64::from(mode) * 2.0 + 10.0), ("Page".into(), page.into()),
+                    ("Reading".into(), 171.0), ("Check".into(), 85.0), ("Status".into(), 205.0),
+                ]));
+                assert_eq!(bytes, [mode, if selected { page } else { 0 },
+                    if reading { 0xAB } else if selected { 0 } else { 0x55 },
+                    if selected { 0xCD } else { 0 }]);
+            }
+        }
+    }
+
+    #[test]
+    fn extended_mux_switches_are_local_to_the_full_message_id() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("ids.dbc");
+        std::fs::write(&path, r#"VERSION ""
+
+NS_ :
+
+BS_:
+
+BU_:
+
+BO_ 512 Standard: 2 Vector__XXX
+ SG_ Mode M : 0|8@1+ (1,0) [0|255] "" Vector__XXX
+ SG_ Value m1 : 8|8@1+ (1,0) [0|255] "" Vector__XXX
+
+BO_ 2147484160 Extended: 2 Vector__XXX
+ SG_ Value m1 : 8|8@1+ (1,0) [0|255] "" Vector__XXX
+ SG_ Other M : 0|4@1+ (1,0) [0|15] "" Vector__XXX
+ SG_ Mode M : 7|4@0+ (1,0) [0|15] "" Vector__XXX
+
+SG_MUL_VAL_ 2147484160 Value Mode 2-3;
+SG_MUL_VAL_ 2147484160 Value Other 1-1;
+"#).unwrap();
+        let dbc = ParsedDbc::new(path.to_str().unwrap()).unwrap();
+        let standard = &dbc.messages[&512];
+        let extended = &dbc.messages[&message_key(512, true)];
+        for (byte, simple, both) in [(0x01, true, false), (0x21, false, true), (0x30, false, false)] {
+            assert_eq!(standard.decode_data(&[byte, 12]).signals[1].active, simple);
+            assert_eq!(extended.decode_data(&[byte, 12]).signals[0].active, both);
+        }
+    }
+
+    #[test]
+    fn extended_mux_rejects_lossy_message_ids_and_missing_values() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("bank.dbc");
+        let fixture = include_str!("../../examples/debug/virtual-can.dbc");
+        for (from, to, expected) in [
+            // 66304 aliases 768 when narrowed to u16.
+            ("SG_MUL_VAL_ 768 Reading", "SG_MUL_VAL_ 66304 Reading", "66304"),
+            ("BO_ 768 Bank", "BO_ 66304 Bank", "66304"),
+            ("Enable :", "Enable m :", "Enable"),
+        ] {
+            std::fs::write(&path, fixture.replace(from, to)).unwrap();
+            let result = ParsedDbc::new(path.to_str().unwrap());
+            assert!(result.is_err(), "accepted {to}");
+            assert!(result.unwrap_err().contains(expected));
+        }
+        let explicit = fixture.replace("Reading m2", "Reading m")
+            .replace("Reading and Check", "SG_MUL_VAL_ 66304 is a comment. Reading and Check");
+        std::fs::write(&path, explicit).unwrap();
+        let dbc = ParsedDbc::new(path.to_str().unwrap()).unwrap();
+        let msg = &dbc.messages[&768];
+        assert!(msg.decode_data(&[1, 2, 42, 0]).signals[0].active);
+        assert!(!msg.decode_data(&[4, 2, 42, 0]).signals[0].active);
+    }
+
+    #[test]
+    fn extended_mux_multiple_dependencies_and_diagnostics() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("bank.dbc");
+        let fixture = include_str!("../../examples/debug/virtual-can.dbc");
+        let parse = |text: String| {
+            std::fs::write(&path, text).unwrap();
+            ParsedDbc::new(path.to_str().unwrap())
+        };
+        let dbc = parse(format!("{fixture}\nSG_MUL_VAL_ 768 Reading Mode 3-4;\nSG_MUL_VAL_ 768 Reading Page 6-6;\n")).unwrap();
+        let msg = &dbc.messages[&768];
+        for (mode, page, active) in [(1, 2, false), (3, 2, true), (3, 6, true), (3, 5, false), (4, 2, false)] {
+            assert_eq!(msg.decode_data(&[mode, page, 0xFE, 1]).signals[0].active, active);
+        }
+        assert!(msg.decode_data(&[]).signals.iter().all(|s| !s.active));
+        assert!(!msg.decode_data(&[3, 2]).signals[0].active);
+        for (from, to, expected) in [
+            ("Reading Page", "Reading Missing", "unknown switch Missing"),
+            ("Reading Page", "Reading Check", "Check must be marked"),
+            ("Reading Page", "Absent Page", "unknown signal Absent"),
+            ("768 Reading", "769 Reading", "unknown message ID 769"),
+            ("Page 2-3", "Page 3-2", "range 3-2"),
+            ("Mode 1-3", "Mode 1-16", "range 1-16"),
+            ("Mode M", "Mode", "Mode must be marked"),
+            ("Mode M : 0|4@1+ (2,10)", "Mode M : 0|4@1+ (0,10)", "nonzero factor"),
+        ] {
+            let err = parse(fixture.replace(from, to)).unwrap_err();
+            assert!(err.contains(expected), "{err}");
+        }
+        let err = parse(format!("{fixture}\nSG_MUL_VAL_ 768 Reading Mode 4-4;\n")).unwrap_err();
+        assert!(err.contains("conflicting ranges"), "{err}");
+        // Page already depends on Mode. Add the reverse dependency.
+        let err = parse(format!("{fixture}\nSG_MUL_VAL_ 768 Mode Page 1-1;\n")).unwrap_err();
+        assert!(err.contains("cycle") && err.contains("Bank"), "{err}");
     }
 
     #[test]

@@ -91,54 +91,6 @@ fn checksum(alg: ChecksumAlgorithm, data: &[u8]) -> u8 {
     }
 }
 
-/// Stamp counter and checksum signals into an already-encoded frame. Counters
-/// go first so checksums cover the live counter value; both respect the
-/// multiplexer gate the same way `encode_signals` does (writing a signal of an
-/// inactive mux group would corrupt the active group's shared bits).
-fn apply_generated(
-    msg: &ParsedMessage,
-    gens: &HashMap<String, SignalGen>,
-    values: &HashMap<String, f64>,
-    counters: &mut HashMap<String, u64>,
-    buf: &mut [u8],
-) {
-    let mux_raw = msg.multiplexor().map(|m| {
-        let v = values.get(&m.name).copied().unwrap_or(0.0);
-        if m.factor == 0.0 {
-            0
-        } else {
-            ((v - m.offset) / m.factor).round() as i64
-        }
-    });
-    let active = |mux_value: Option<i64>| match mux_value {
-        None => true,
-        Some(v) => mux_raw == Some(v),
-    };
-
-    for sig in &msg.signals {
-        if !active(sig.mux_value) {
-            continue;
-        }
-        if let Some(SignalGen::Counter) = gens.get(&sig.name) {
-            let c = counters.entry(sig.name.clone()).or_insert(0);
-            // pack_bits writes only the low `length` bits, so the wire value
-            // wraps at 2^length by construction.
-            pack_bits(buf, *c, sig.start_bit, sig.length, sig.little_endian);
-            *c = c.wrapping_add(1);
-        }
-    }
-    for sig in &msg.signals {
-        if !active(sig.mux_value) {
-            continue;
-        }
-        if let Some(SignalGen::Checksum { algorithm }) = gens.get(&sig.name) {
-            pack_bits(buf, 0, sig.start_bit, sig.length, sig.little_endian);
-            let sum = checksum(*algorithm, buf);
-            pack_bits(buf, sum as u64, sig.start_bit, sig.length, sig.little_endian);
-        }
-    }
-}
-
 /// Build the per-tick payload closure for a periodic message with generators.
 /// `values` holds the constant (UI-entered) physical values; signals present in
 /// `gens` override or post-process them. Checksums include any CAN FD padding.
@@ -150,7 +102,9 @@ pub fn build_frame_source(
     wire_len: usize,
 ) -> FrameDataSource {
     let start = Instant::now();
-    let mut counters: HashMap<String, u64> = HashMap::new();
+    let mut counters: HashMap<String, u64> = gens.iter()
+        .filter(|(_, gen)| matches!(gen, SignalGen::Counter))
+        .map(|(name, _)| (name.clone(), 0)).collect();
     Box::new(move || {
         let t_ms = start.elapsed().as_secs_f64() * 1000.0;
         let mut vals = values.clone();
@@ -159,9 +113,21 @@ pub fn build_frame_source(
                 vals.insert(name.clone(), v);
             }
         }
-        let mut buf = msg.encode_signals(&vals);
+        let (mut buf, active) = msg.encode_with_counters(&vals, &counters);
         buf.resize(wire_len, 0);
-        apply_generated(&msg, &gens, &vals, &mut counters, &mut buf);
+        for (sig, selected) in msg.signals.iter().zip(active) {
+            if !selected {
+                continue;
+            }
+            if let Some(counter) = counters.get_mut(&sig.name) {
+                *counter = counter.wrapping_add(1);
+            }
+            if let Some(SignalGen::Checksum { algorithm }) = gens.get(&sig.name) {
+                pack_bits(&mut buf, 0, sig.start_bit, sig.length, sig.little_endian);
+                let sum = checksum(*algorithm, &buf);
+                pack_bits(&mut buf, sum as u64, sig.start_bit, sig.length, sig.little_endian);
+            }
+        }
         buf
     })
 }
@@ -181,6 +147,24 @@ mod tests {
              SG_ Crc : 56|8@1+ (1,0) [0|255] \"\" Vector__XXX\n";
         std::fs::write(&path, content).expect("write temp dbc");
         ParsedDbc::new(path.to_str().unwrap()).expect("parse dbc")
+    }
+
+    #[test]
+    fn extended_mux_counters_select_branches_before_checksum() {
+        let dbc = ParsedDbc::new("../examples/debug/virtual-can.dbc").unwrap();
+        let gens = HashMap::from([
+            ("Mode".into(), SignalGen::Counter),
+            ("Reading".into(), SignalGen::Counter),
+            ("Check".into(), SignalGen::Checksum { algorithm: ChecksumAlgorithm::Xor8 }),
+        ]);
+        let mut source = build_frame_source(dbc.messages[&768].clone(),
+            HashMap::from([("Page".into(), 2.0), ("Status".into(), 99.0)]), gens, 4);
+        for bytes in [
+            [0, 0, 0, 0], [1, 2, 0, 99], [2, 2, 1, 99], [3, 2, 2, 99],
+            [4, 0, 4, 0], [5, 0, 5, 0], [6, 0, 6, 0], [7, 2, 3, 99],
+        ] {
+            assert_eq!(source(), bytes);
+        }
     }
 
     #[test]
